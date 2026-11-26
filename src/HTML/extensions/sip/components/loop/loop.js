@@ -82,7 +82,7 @@ export default class ov_SIP_Loop extends ov_Loop {
                 }
         } else {
             this.setAttribute("sip_status", "waiting");
-            if ((this.state === ov_Loop.STATE.MONITOR || this.state === ov_Loop.STATE.TALK) /*&& this.sip_permission !== undefined*/)
+            if ((this.state === ov_Loop.STATE.MONITOR || this.state === ov_Loop.STATE.TALK) && this.sip_permission !== undefined)
                 this.shadowRoot.querySelector("#loop_sip").disabled = false;
         }
     }
