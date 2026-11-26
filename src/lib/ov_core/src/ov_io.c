@@ -3170,8 +3170,6 @@ static bool process_https(Connection *conn, ov_http_message *msg) {
         OV_ASSERT(out);
         OV_ASSERT(is_handshake);
 
-        conn->type = OV_IO_WEBSOCKET_CONNECTION;
-
         snprintf(conn->uri, PATH_MAX, "%.*s", (int)msg->request.uri.length,
                  msg->request.uri.start);
 
@@ -3184,9 +3182,11 @@ static bool process_https(Connection *conn, ov_http_message *msg) {
 
         } else {
 
+            conn->type = OV_IO_WEBSOCKET_CONNECTION;
             out = ov_http_message_free(out);
             goto done;
         }
+
         goto done;
     }
 
