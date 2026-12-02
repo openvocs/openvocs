@@ -3513,16 +3513,13 @@ static bool process_websocket(Connection *conn, ov_websocket_frame *frame) {
     OV_ASSERT(conn);
     OV_ASSERT(frame);
 
-    bool result = false;
     bool text = false;
 
     if (conn->io->debug.websocket)
         ov_log_debug("IO websocket at %i", conn->socket);
 
     if (frame->opcode >= 0x08) {
-
-        result = process_wss_control_frame(conn, frame);
-        goto done;
+        return process_wss_control_frame(conn, frame);
     }
 
     switch (frame->opcode) {
@@ -3544,13 +3541,6 @@ static bool process_websocket(Connection *conn, ov_websocket_frame *frame) {
 
     UNUSED(text);
     return defragmented_wss_delivery(conn, frame);
-
-done:
-    if (!result)
-        goto error;
-
-    ov_websocket_frame_free(frame);
-    return true;
 error:
     frame = ov_websocket_frame_free(frame);
     return false;
@@ -3582,7 +3572,14 @@ static bool process_websocket_input(ov_io *self, Connection *conn) {
         case OV_WEBSOCKET_PARSER_SUCCESS:
 
             OV_ASSERT(msg);
+
             result = process_websocket(conn, msg);
+
+            if (!result && msg->opcode != OV_WEBSOCKET_OPCODE_CLOSE) {
+                ov_log_error("WSS frame rejected socket=%i opcode=0x%x",
+                    conn->socket, msg->opcode);
+            }
+            
             break;
 
         case OV_WEBSOCKET_PARSER_PROGRESS:
@@ -3624,11 +3621,9 @@ static bool process_https_io(ov_io *self, Connection *conn,
 
         case OV_IO_WEB_CONNECTION:
             result = process_https_input(self, conn);
-            if (!result) ov_log_error("HTTPs failed");
             break;
         case OV_IO_WEBSOCKET_CONNECTION:
             result = process_websocket_input(self, conn);
-            if (!result) ov_log_error("WSS failed");
             break;
         default:
             goto error;
