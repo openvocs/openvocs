@@ -546,7 +546,7 @@ static bool check_connection_timeout(const void *key, void *val, void *data) {
     
     if (conn->created_usec == conn->last_update_usec){
 
-        if (container->now - conn->created_usec <
+        if (container->now - conn->created_usec >=
             conn->io->config.limits.timeout_usec){
 
             ov_list_push(container->list, (void*) key);
