@@ -1100,6 +1100,10 @@ static Stream *stream_free(Stream *self) {
     if (!self)
         return NULL;
 
+    ov_dict *streams = self->session->proxy->streams;
+    if (ov_dict_get(streams, self->uuid) == self)
+        ov_dict_del(streams, self->uuid);
+
     self->valid = ov_list_free(self->valid);
     self->trigger = ov_list_free(self->trigger);
 
@@ -1141,6 +1145,7 @@ static uint32_t create_ssrc() {
 static Stream *stream_create(Session *session, int i) {
 
     Stream *stream = NULL;
+    char *key = NULL;
 
     if (!session)
         goto error;
@@ -1167,15 +1172,17 @@ static Stream *stream_create(Session *session, int i) {
     if (!ov_ice_string_fill_random(stream->local.pass, OV_ICE_PASS_MIN))
         goto error;
 
-    if (!ov_node_push((void **)&session->streams, stream))
+    key = ov_string_dup(stream->uuid);
+    if (!key || !ov_dict_set(session->proxy->streams, key, stream, NULL))
         goto error;
+    key = NULL;
 
-    if (!ov_dict_set(session->proxy->streams, ov_string_dup(stream->uuid),
-                     stream, NULL))
+    if (!ov_node_push((void **)&session->streams, stream))
         goto error;
 
     return stream;
 error:
+    free(key);
     stream_free(stream);
     return NULL;
 }
@@ -2510,10 +2517,8 @@ static bool io_stun_request(ov_ice_proxy *self, uint8_t *buffer, size_t size,
         goto bad_request;
 
     stream = get_stream_by_ufrag(self, (char *)ptr, ufrag_in_len);
-    if (!stream)
+    if (!stream || !stream->session)
         goto unauthorized;
-
-    OV_ASSERT(stream->session);
 
     pass = stream->local.pass;
     if (!pass)
