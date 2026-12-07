@@ -534,16 +534,24 @@ static void cb_event_ice_session_update_response(ov_mc_frontend *self,
         goto error;
     UNUSED(socket);
 
+    ov_response_state state = {0};
+    if (!ov_response_state_from_message(input, &state) || !state.id)
+        goto error;
+
     const char *id = ov_json_string_get(
         ov_json_get(input, "/" OV_KEY_RESPONSE "/" OV_KEY_SESSION));
 
-    OV_ASSERT(id);
+    if (!id && state.result.error_code == OV_ERROR_NOERROR) {
+        ov_log_error("ICE session update response missing session ID");
+        state.result.error_code = OV_ERROR_CODE_PROCESSING_ERROR;
+        state.result.message = OV_ERROR_DESC_PROCESSING_ERROR;
+    }
+
+    if (!id)
+        id = ov_json_string_get(ov_json_get(ov_event_api_get_request(input),
+                                          "/" OV_KEY_PARAMETER "/" OV_KEY_SESSION));
     if (!id)
         goto error;
-
-    ov_response_state state = {0};
-
-    ov_response_state_from_message(input, &state);
 
     self->config.callback.session.update(self->config.callback.userdata, state,
                                          id);
