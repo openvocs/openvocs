@@ -41,6 +41,7 @@ import ov_Dialog from "/components/dialog/dialog.js";
 const DOM = {};
 
 var mic_vis;
+var mic_stream;
 
 export async function init() {
     DOM.menu_button = document.getElementById("open_menu_button");
@@ -67,11 +68,12 @@ export async function init() {
 
     hide_slider();
 
-    DOM.slider_button.addEventListener("click", function () {
+    DOM.slider_button.addEventListener("click", async () => {
         if (!DOM.slider.open) {
-            if (DOM.audio_details.open)
+            if (DOM.audio_details.open) {
+                // update_device_lists();
                 start_mic_oscillation();
-            //update_device_lists();
+            }
             DOM.slider.show();
         } else
             hide_slider();
@@ -101,10 +103,8 @@ export async function init() {
     });
 
     // navigator.mediaDevices.ondevicechange = async (event) => {
-    //     console.log(event);
     //     update_device_lists();
     // };
-
 
 
     //-------------------------------------------------------------------------
@@ -198,32 +198,33 @@ function open_slider() {
 
 async function update_device_lists() {
     await ov_WebRTCs.find_audio_devices();
-    DOM.mic_list.replaceChildren();
-    for (let mic of ov_WebRTCs.microphones) {
-        let element = document.createElement("input");
-        element.type = "radio";
-        element.id = "mic_" + mic.deviceId;
-        element.value = mic.deviceId;
-        element.name = "mic";
-        let label = document.createElement("label");
-        label.htmlFor = "mic_" + mic.deviceId;
-        label.textContent = mic.label || `Microphone ${mic.deviceId}`;
-        label.classList.add("button");
+    // DOM.mic_list.replaceChildren();
+    // for (let mic of ov_WebRTCs.microphones) {
+    //     let element = document.createElement("input");
+    //     element.type = "radio";
+    //     element.id = "mic_" + mic.deviceId;
+    //     element.value = mic.deviceId;
+    //     element.name = "mic";
+    //     let label = document.createElement("label");
+    //     label.htmlFor = "mic_" + mic.deviceId;
+    //     label.textContent = mic.label || `Microphone ${mic.deviceId}`;
+    //     label.classList.add("button");
 
-        DOM.mic_list.appendChild(element);
-        DOM.mic_list.appendChild(label);
+    //     DOM.mic_list.appendChild(element);
+    //     DOM.mic_list.appendChild(label);
 
-        if (ov_WebRTCs.selected_microphones.includes(mic.deviceId))
-            element.checked = true;
+    //     if (ov_WebRTCs.selected_microphones.includes(mic.deviceId))
+    //         element.checked = true;
 
-        element.addEventListener("change", () => {
-            console.log("mic", element.value);
-            ov_WebRTCs.switch_local_media_stream(element.value);
-            ov_WebRTCs.mute_outbound_stream(true);
-        });
-    }
+    //     element.addEventListener("change", () => {
+    //         ov_WebRTCs.switch_local_media_stream(element.value);
+    //         // ov_WebRTCs.mute_outbound_stream(true);
+    //         start_mic_oscillation(element.value);
+    //     });
+    // }
 
     DOM.speaker_list.replaceChildren();
+    let no_selection = true;
     for (let speaker of ov_WebRTCs.speakers) {
         let element = document.createElement("input");
         element.type = "radio";
@@ -235,17 +236,26 @@ async function update_device_lists() {
         label.textContent = speaker.label || `Speaker ${speaker.deviceId}`;
         label.classList.add("button");
 
-        if (ov_WebRTCs.selected_speaker === speaker.deviceId)
+        if (ov_WebRTCs.selected_speaker() === speaker.deviceId || no_selection){
             element.checked = true;
+            no_selection = false;
+        }
 
         DOM.speaker_list.appendChild(element);
         DOM.speaker_list.appendChild(label);
+
+        element.addEventListener("change", async () => {
+            ov_WebRTCs.select_speaker(element.value);
+            await DOM.test_audio.setSinkId(element.value);
+        });
     }
 }
 
-function start_mic_oscillation() {
+function start_mic_oscillation(device_id) {
     try {
-        ov_Audio.media_stream_from_microphone().then((audio) => {
+        ov_Audio.media_stream_from_microphone(device_id).then((audio) => {
+            if (mic_vis)
+                mic_vis.stop();
             mic_vis = audio.create_visualization(DOM.mic_oscillation);
         });
     } catch (error) {
