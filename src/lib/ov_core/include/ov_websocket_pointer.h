@@ -171,6 +171,7 @@ typedef struct ov_websocket_frame_config {
 
         size_t default_size;      // default buffer size
         size_t max_bytes_recache; // max buffer size to recache
+        size_t max_payload_bytes; // max payload of a frame, default 16 MB
 
     } buffer;
 
@@ -263,6 +264,9 @@ bool ov_websocket_frame_shift_trailing_bytes(ov_websocket_frame *source,
                         so any error repsonse with is_handshake true is a
                         processing error of the handshake
 
+    NOTE out MAY be set if false is returned: it is the response to send (some
+    version which is not supported). It MUST be freed by the caller.
+
     @returns false if the request is NOT a handshake request,
     or processing failed.
 */
@@ -287,6 +291,9 @@ bool ov_websocket_process_handshake_request(const ov_http_message *msg,
     @param mask     if true apply masking
 
     @returns true if the data was set to the frame (frame will be reparsed)
+
+    NOTE byte 0 of the buffer (FIN and opcode) is kept as set by the caller, and
+    MUST be valid: e.g. a control frame with more than 125 bytes is refused.
 */
 bool ov_websocket_set_data(ov_websocket_frame *frame, const uint8_t *data,
                            size_t length, bool mask);
@@ -300,7 +307,7 @@ bool ov_websocket_set_data(ov_websocket_frame *frame, const uint8_t *data,
 
     @returns true if mask is NOT set
     @returns true if unmasking was successful
-    @returns false if mask is set without content
+    @returns true if mask is set without content (nothing to unmask)
     @returns false if unmasking failed
 
 */
@@ -314,6 +321,17 @@ bool ov_websocket_frame_unmask(ov_websocket_frame *parsed_frame);
  *      ------------------------------------------------------------------------
  */
 
+/**
+    Parse the frame at the start of the buffer of the frame.
+
+    OV_WEBSOCKET_PARSER_SUCCESS     next points behind the frame
+    OV_WEBSOCKET_PARSER_PROGRESS    some bytes of the frame are missing
+    OV_WEBSOCKET_PARSER_ERROR       no valid frame, or more payload than
+                                    max_payload_bytes
+
+    NOTE it is not checked if the frame is masked, as it depends on the role: a
+    server MUST refuse frames without mask, a client frames with mask.
+*/
 ov_websocket_parser_state ov_websocket_parse_frame(ov_websocket_frame *self,
                                                    uint8_t **next);
 
@@ -358,6 +376,16 @@ ov_websocket_frame_config_to_json(ov_websocket_frame_config config);
 
 /*----------------------------------------------------------------------------*/
 
+/**
+    Pop the first frame out of some buffer filled by IO.
+
+    OV_WEBSOCKET_PARSER_SUCCESS     the frame returned owns the buffer, *buffer
+                                    is a new one with the bytes behind the frame
+                                    or NULL
+    OV_WEBSOCKET_PARSER_PROGRESS    *buffer is unchanged, a frame returned has no
+                                    buffer and MUST be freed
+    OV_WEBSOCKET_PARSER_ERROR       *buffer is unchanged, NULL is returned
+*/
 ov_websocket_frame *
 ov_websocket_frame_pop(ov_buffer **buffer,
                        const ov_websocket_frame_config *config,

@@ -799,10 +799,7 @@ ov_http_parser_state ov_http_pointer_parse_header_line(const uint8_t *buffer,
     size_t size = length;
 
     // remove leading whitespace
-    while (http_is_whitespace(*ptr)) {
-
-        if ((size_t)(ptr - buffer) >= size)
-            break;
+    while ((size > 0) && http_is_whitespace(*ptr)) {
 
         ptr++;
         size--;
@@ -837,11 +834,11 @@ ov_http_parser_state ov_http_pointer_parse_header_line(const uint8_t *buffer,
     ptr = end + 1;
     size = size - line->name.length - 1;
 
-    // remove optional whitespace
-    while (http_is_whitespace(*ptr)) {
+    /* Remove optional whitespace. The bytes behind the name were compared
+     * with the bytes before it, so the whitespace was left within the value of
+     * the last header: "Sec-WebSocket-Version: 13" was not version 13. */
 
-        if ((size_t)(ptr - buffer) >= size)
-            break;
+    while ((size > 0) && http_is_whitespace(*ptr)) {
 
         ptr++;
         size--;
@@ -863,11 +860,12 @@ ov_http_parser_state ov_http_pointer_parse_header_line(const uint8_t *buffer,
         if (size == 2)
             return OV_HTTP_PARSER_PROGRESS;
 
+        // the bytes left, without the value (which were searched again)
         ptr = lineend + 2;
-        size -= 2;
+        size = length - (ptr - buffer);
 
         // check obs-fold
-        if (http_is_whitespace(*ptr)) {
+        if ((size > 0) && http_is_whitespace(*ptr)) {
 
             lineend = (uint8_t *)ov_string_find((char *)ptr, size, "\r\n", 2);
             if (!lineend)
@@ -2604,6 +2602,10 @@ bool ov_http_is_request(const ov_http_message *msg, const char *method) {
         goto error;
 
     if (NULL == msg->request.method.start)
+        goto error;
+
+    // the length too: "G" was a GET
+    if (strlen(method) != msg->request.method.length)
         goto error;
 
     if (0 != strncasecmp(method, (char *)msg->request.method.start,

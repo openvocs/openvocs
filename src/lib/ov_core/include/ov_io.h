@@ -65,6 +65,15 @@ typedef struct ov_io_config {
         uint64_t timeout_usec;
         uint64_t threadlock_timeout_usec;
 
+        /* A message (or frame) of a websocket client with more bytes closes
+         * the connection, default 16 MB */
+        uint64_t max_websocket_message_bytes;
+
+        /* A websocket client which does not read is closed, if a message would
+         * let more bytes wait for it, default 16 MB. A single message is sent
+         * whatever its size is. */
+        uint64_t max_send_queue_bytes;
+
     } limits;
 
     ov_http_message_config http_message;

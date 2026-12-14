@@ -241,20 +241,39 @@ export default class ov_Websocket {
                 console.log(this.#log_prefix() + "connect to websocket " + this.#url);
                 this.#pending_requests = new Set();
 
-                let error;
-                this.#ws_state = ov_Websocket.WEBSOCKET_STATE.CONNECTING;
-                this.#websocket = new WebSocket(this.#url);
+                // still open e.g. after a logout, its events are ignored from here on
+                if (this.#websocket)
+                    this.#websocket.close();
 
-                this.#websocket.onclose = (event) => {
-                    this.#handel_close_websocket(event, error);
+                let error;
+                const websocket = new WebSocket(this.#url);
+                this.#websocket = websocket;
+                this.#ws_state = ov_Websocket.WEBSOCKET_STATE.CONNECTING;
+
+                websocket.onclose = (event) => {
+                    if (websocket === this.#websocket)
+                        this.#handel_close_websocket(event, error);
                     reject(false);
                 };
 
-                this.#websocket.onmessage = (response) => {
-                    this.#handle_websocket_event(JSON.parse(response.data));
+                websocket.onmessage = (response) => {
+                    if (websocket !== this.#websocket)
+                        return;
+
+                    let message;
+                    try {
+                        message = JSON.parse(response.data);
+                    } catch (parse_error) {
+                        console.error(this.#log_prefix() + "incoming message is no JSON", parse_error);
+                        return;
+                    }
+                    this.#handle_websocket_event(message);
                 };
 
-                this.#websocket.onopen = async () => {
+                websocket.onopen = async () => {
+                    if (websocket !== this.#websocket)
+                        return;
+
                     console.log(this.#log_prefix() + "connected");
                     this.#ws_state = ov_Websocket.WEBSOCKET_STATE.CONNECTED;
                     this.#event_target.dispatchEvent(new CustomEvent("connected"));
@@ -264,11 +283,10 @@ export default class ov_Websocket {
                     resolve(true);
                 };
 
-                this.#websocket.onerror = (error) => {
+                // always followed by onclose, which does the rest
+                websocket.onerror = () => {
                     console.error(this.#log_prefix() + "websocket error");
-                    this.#ws_state = ov_Websocket.WEBSOCKET_STATE.DISCONNECTED;
                     error = { description: "Websocket Error" };
-                    reject(false);
                 };
             } else
                 resolve(this.connected);
@@ -277,13 +295,14 @@ export default class ov_Websocket {
 
     disconnect() {
         console.log(this.#log_prefix() + "disconnect websocket");
-        this.#websocket.close();
+        if (this.#websocket)
+            this.#websocket.close();
     }
 
     #handel_close_websocket(event, error) {
         if (event)
             console.warn(this.#log_prefix() + "Websocket closed. Code: " + event.code +
-                ", reason: " + event.reason, + ", clean: " + event.wasClean);
+                ", reason: " + event.reason + ", clean: " + event.wasClean);
         else
             console.warn(this.#log_prefix() + "Websocket closing. Triggered by client.");
         this.#ws_state = ov_Websocket.WEBSOCKET_STATE.DISCONNECTED;
@@ -310,9 +329,7 @@ export default class ov_Websocket {
     //-----------------------------------------------------------------------------
     async #handle_websocket_event(event) {
         if (this.#log_incoming_events) {
-            if (event.event === ov_Websocket.EVENT.LOGIN)
-                event.request.parameter.password = "***";
-            console.log(this.#log_prefix() + "incoming event", JSON.stringify(event));
+            console.log(this.#log_prefix() + "incoming event", this.#to_log(event));
         }
 
         if (!event.hasOwnProperty("event")) {
@@ -367,9 +384,7 @@ export default class ov_Websocket {
         if (this.#websocket.readyState === WebSocket.OPEN) {
             let message = JSON.stringify(event);
             if (this.#log_outgoing_events) {
-                if (event.event === ov_Websocket.EVENT.LOGIN)
-                    event.parameter.password = "***";
-                console.log(this.#log_prefix() + "outgoing event", JSON.stringify(event));
+                console.log(this.#log_prefix() + "outgoing event", this.#to_log(event));
             }
             if (event.event === ov_Websocket.EVENT.LOGIN)
                 this.#ws_state = ov_Websocket.WEBSOCKET_STATE.AUTHENTICATING;
@@ -411,8 +426,9 @@ export default class ov_Websocket {
             }
 
             let event_handler = (ev) => {
+                // some responses have no type: they were taken as the response to each open request of that event
                 if (ev.detail.sender.client === event.client && ev.detail.sender.message_id === event.uuid &&
-                    ev.detail.sender.message_type === ov_Websocket.MESSAGE_TYPE.UNICAST || ev.detail.sender.message_type === undefined) {
+                    (ev.detail.sender.message_type === ov_Websocket.MESSAGE_TYPE.UNICAST || ev.detail.sender.message_type === undefined)) {
                     if (timeout)
                         clearTimeout(timeout);
                     this.removeEventListener(event.event, event_handler);
@@ -426,13 +442,17 @@ export default class ov_Websocket {
             }
 
             let disconnect_handler = () => {
+                if (timeout)
+                    clearTimeout(timeout);
                 this.removeEventListener(event.event, event_handler);
                 this.removeEventListener("disconnected", disconnect_handler);
                 reject({ error: "server disconnected" });
             }
 
-            if (!this.connected)
+            if (!this.connected) {
                 reject({ error: "not connected to server" });
+                return;
+            }
 
             this.addEventListener(event.event, event_handler);
             this.addEventListener("disconnected", disconnect_handler);
@@ -551,6 +571,11 @@ export default class ov_Websocket {
     //-----------------------------------------------------------------------------
     #log_prefix() {
         return "(" + this.server_name + " websocket) ";
+    }
+
+    // passwords are masked within the log only, the event itself may be sent again
+    #to_log(event) {
+        return JSON.stringify(event, (key, value) => key === "password" ? "***" : value);
     }
 }
 

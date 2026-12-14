@@ -29,6 +29,8 @@
 */
 #include "../include/ov_websocket_message.h"
 
+#include <strings.h>
+
 ov_http_message *ov_websocket_upgrade_request(const char *host, const char *uri,
                                               ov_memory_pointer sec_key) {
 
@@ -105,8 +107,9 @@ bool ov_websocket_is_upgrade_response(const ov_http_message *msg,
     if (header->value.length != strlen(OV_WEBSOCKET_KEY))
         goto error;
 
-    if (0 !=
-        memcmp(OV_WEBSOCKET_KEY, header->value.start, header->value.length))
+    // case insensitive, RFC 6455 4.1
+    if (0 != strncasecmp(OV_WEBSOCKET_KEY, (const char *)header->value.start,
+                         header->value.length))
         goto error;
 
     header = ov_http_header_get_unique(msg->header, msg->config.header.capacity,
@@ -115,11 +118,10 @@ bool ov_websocket_is_upgrade_response(const ov_http_message *msg,
     if (!header)
         goto error;
 
-    if (header->value.length != strlen(OV_HTTP_KEY_UPGRADE))
-        goto error;
-
-    if (0 !=
-        memcmp(OV_HTTP_KEY_UPGRADE, header->value.start, header->value.length))
+    if (!ov_http_pointer_find_item_in_comma_list(
+            header->value.start, header->value.length,
+            (const uint8_t *)OV_HTTP_KEY_UPGRADE, strlen(OV_HTTP_KEY_UPGRADE),
+            true))
         goto error;
 
     header = ov_http_header_get_unique(msg->header, msg->config.header.capacity,

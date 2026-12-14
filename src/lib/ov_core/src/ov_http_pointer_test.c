@@ -761,6 +761,17 @@ int test_ov_http_pointer_parse_header_line() {
     testrun(0 == strncmp("field", (char *)line.name.start, line.name.length));
     testrun(0 == strncmp("value", (char *)line.value.start, line.value.length));
 
+    /* Whitespace in front of the value of the last header: it was part of the
+     * value, if less bytes followed than the name has. */
+    buf = "Sec-WebSocket-Version: \t 13\r\n\r\n";
+    len = strlen(buf);
+    testrun(OV_HTTP_PARSER_SUCCESS ==
+            ov_http_pointer_parse_header_line((uint8_t *)buf, len, &line, 0,
+                                              &next));
+    testrun(next == (uint8_t *)buf + len - 2);
+    testrun(2 == line.value.length);
+    testrun(0 == strncmp("13", (char *)line.value.start, 2));
+
     // check obs fold
     buf = "\t field:   \t   value\r\n 1\r\n 2\r\nnext";
     len = strlen(buf);

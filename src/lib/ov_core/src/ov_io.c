@@ -41,6 +41,11 @@
 #include <ov_base/ov_file.h>
 #include <ov_base/ov_json_io_buffer.h>
 #include <ov_base/ov_linked_list.h>
+#include <ov_base/ov_utf8.h>
+
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 
 #include <openssl/conf.h>
 #include <openssl/err.h>
@@ -48,8 +53,28 @@
 
 #define OV_IO_MAGIC_BYTES 0xf1f0
 
-#define OV_SSL_MAX_BUFFER 16000 // 16kb SSL buffer max
+/* The whole content of a TLS record (2^14 bytes): with less the rest of a record
+ * stayed within OpenSSL, where the event loop does not see it, until the peer
+ * sent something else. */
+#define OV_SSL_MAX_BUFFER 16384
 #define OV_SSL_ERROR_STRING_BUFFER_SIZE 200
+
+#define IMPL_DEFAULT_MAX_WEBSOCKET_MESSAGE_BYTES (16 * 1024 * 1024)
+#define IMPL_DEFAULT_MAX_SEND_QUEUE_BYTES (16 * 1024 * 1024)
+
+// output waiting for the peer, with more of it no ping is answered
+#define IMPL_MAX_OUT_BYTES_FOR_PONG (64 * 1024)
+
+// a peer which is gone without a close is noticed after about 40 seconds
+#define IMPL_KEEPALIVE_IDLE_SEC 20
+#define IMPL_KEEPALIVE_INTERVAL_SEC 5
+#define IMPL_KEEPALIVE_COUNT 4
+
+// status codes of a websocket close, RFC 6455 7.4.1
+#define IMPL_WEBSOCKET_CLOSE_PROTOCOL_ERROR 1002
+#define IMPL_WEBSOCKET_CLOSE_NO_STATUS 1005 // never sent
+#define IMPL_WEBSOCKET_CLOSE_INVALID_DATA 1007
+#define IMPL_WEBSOCKET_CLOSE_TOO_BIG 1009
 
 /*----------------------------------------------------------------------------*/
 
@@ -74,6 +99,14 @@ typedef struct Connection {
 
     uint64_t created_usec;
     uint64_t last_update_usec;
+
+    /* Set for each connection: a socket is reused as soon as it is closed, with
+     * the id it is known if a connection is still the same one. */
+    uint64_t id;
+
+    // closed as soon as all the output is sent, input is ignored
+    bool closing;
+    uint64_t closing_usec;
 
     int socket;
     int listener;
@@ -100,6 +133,7 @@ typedef struct Connection {
 
             ov_buffer *buffer;
             ov_list *queue;
+            size_t bytes; // of buffer and queue
 
         } out;
 
@@ -113,9 +147,12 @@ typedef struct Connection {
 
     struct {
 
-        ov_list *queue;
-        uint64_t counter;
+        ov_buffer *fragments; // content of the message not complete yet
+        ov_websocket_opcode opcode;
         ov_websocket_fragmentation_state last;
+
+        // bytes delivered since the last JSON value
+        uint64_t open_json;
 
     } websocket;
 
@@ -172,6 +209,7 @@ struct ov_io {
 
     ov_thread_lock lock;
     ov_dict *connections;
+    uint64_t last_id;
 
     ov_json_io_buffer *json_io_buffer;
 };
@@ -183,6 +221,7 @@ static void *connection_free(void *self) {
     if (!self)
         return NULL;
     Connection *conn = (Connection *)self;
+    const int socket = conn->socket;
 
     ov_thread_lock_clear(&conn->lock);
 
@@ -245,7 +284,12 @@ static void *connection_free(void *self) {
     conn->io_data.in.buffer = ov_buffer_free(conn->io_data.in.buffer);
     conn->io_data.out.buffer = ov_buffer_free(conn->io_data.out.buffer);
     conn->io_data.out.queue = ov_list_free(conn->io_data.out.queue);
-    conn->websocket.queue = ov_list_free(conn->websocket.queue);
+    conn->websocket.fragments = ov_buffer_free(conn->websocket.fragments);
+
+    /* The start of a JSON value the peer did not complete was set in front of
+     * the first message of the next connection with the same socket. */
+    if (conn->io && (0 < socket))
+        ov_json_io_buffer_drop(conn->io->json_io_buffer, socket);
 
     conn = ov_data_pointer_free(conn);
     return NULL;
@@ -274,6 +318,9 @@ static Connection *connection_create(ov_io *self, int socket,
         goto error;
     }
 
+    self->last_id++;
+
+    conn->id = self->last_id;
     conn->socket = socket;
     conn->io = self;
     conn->created_usec = ov_time_get_current_time_usecs();
@@ -286,6 +333,29 @@ static Connection *connection_create(ov_io *self, int socket,
 error:
     return NULL;
 
+}
+
+/*----------------------------------------------------------------------------*/
+
+static Connection *connection_get(ov_io *self, int socket, uint64_t id) {
+
+    Connection *conn = ov_dict_get(self->connections, (void *)(intptr_t)socket);
+    if (!conn || (conn->id != id))
+        return NULL;
+
+    return conn;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Close when the output is sent. Nothing is sent or received behind this call. */
+static void connection_close_after_send(Connection *conn) {
+
+    if (conn->closing)
+        return;
+
+    conn->closing = true;
+    conn->closing_usec = ov_time_get_current_time_usecs();
 }
 
 /*----------------------------------------------------------------------------*/
@@ -543,7 +613,17 @@ static bool check_connection_timeout(const void *key, void *val, void *data) {
     struct container1 *container = (struct container1 *)data;
 
     if (conn->type == OV_IO_LISTENER) return true;
-    
+
+    // the peer does not take what is to be sent before the close
+    if (conn->closing) {
+
+        if (container->now - conn->closing_usec >=
+            conn->io->config.limits.timeout_usec)
+            ov_list_push(container->list, (void*) key);
+
+        return true;
+    }
+
     if (conn->created_usec == conn->last_update_usec){
 
         if (container->now - conn->created_usec >=
@@ -628,6 +708,17 @@ static bool init_config(ov_io_config *config) {
 
     if (0 == config->name[0])
         strncat(config->name, "io", PATH_MAX);
+
+    if (0 == config->limits.max_websocket_message_bytes)
+        config->limits.max_websocket_message_bytes =
+            IMPL_DEFAULT_MAX_WEBSOCKET_MESSAGE_BYTES;
+
+    if (0 == config->limits.max_send_queue_bytes)
+        config->limits.max_send_queue_bytes = IMPL_DEFAULT_MAX_SEND_QUEUE_BYTES;
+
+    if (0 == config->frame.buffer.max_payload_bytes)
+        config->frame.buffer.max_payload_bytes =
+            config->limits.max_websocket_message_bytes;
 
     config->http_message = ov_http_message_config_init(config->http_message);
 
@@ -727,6 +818,8 @@ static void json_success(void *userdata, int socket, ov_json_value *val) {
     if (!self || !conn)
         goto error;
 
+    conn->websocket.open_json = 0;
+
     ov_domain *domain = ov_io_get_domain(self, conn->domain);
     if (!domain) {
         ov_log_debug("JSON IO - domain %s not found", conn->domain);
@@ -751,6 +844,10 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+static bool websocket_close(ov_io *self, Connection *conn, uint16_t code);
+
+/*----------------------------------------------------------------------------*/
+
 static void json_failure(void *userdata, int socket) {
 
     if (!userdata)
@@ -758,8 +855,15 @@ static void json_failure(void *userdata, int socket) {
 
     ov_io *self = (ov_io *)userdata;
 
+    /* Called as well if the connection was closed by the callback of the
+     * message, which is no failure. */
+
+    Connection *conn = ov_dict_get(self->connections, (void *)(intptr_t)socket);
+    if (!conn || conn->closing || (OV_IO_WEBSOCKET_CONNECTION != conn->type))
+        goto error;
+
     ov_log_error("JSON IO failure at %i - closing", socket);
-    ov_io_close(self, socket);
+    websocket_close(self, conn, IMPL_WEBSOCKET_CLOSE_INVALID_DATA);
 
 error:
     return;
@@ -966,6 +1070,18 @@ static bool stream_recv_unbuffered(ov_io *self, Connection *conn) {
 
 /*----------------------------------------------------------------------------*/
 
+static void output_done(Connection *conn) {
+
+    const ov_buffer *buffer = conn->io_data.out.buffer;
+
+    if (buffer)
+        conn->io_data.out.bytes -= buffer->length;
+
+    conn->io_data.out.buffer = ov_buffer_free(conn->io_data.out.buffer);
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool stream_send(ov_io *self, Connection *conn) {
 
     if (!self || !conn)
@@ -982,7 +1098,7 @@ static bool stream_send(ov_io *self, Connection *conn) {
         if (bytes < 1) {
             goto done;
         } else {
-            conn->io_data.out.buffer = ov_buffer_free(conn->io_data.out.buffer);
+            output_done(conn);
             goto done;
         }
 
@@ -1004,7 +1120,8 @@ static bool stream_send(ov_io *self, Connection *conn) {
 
             bytes = send(conn->socket, buffer->start, buffer->length, 0);
             if (bytes > 1) {
-                buffer = ov_buffer_free(buffer);
+                conn->io_data.out.buffer = buffer;
+                output_done(conn);
                 goto done;
             } else {
                 conn->io_data.out.buffer = buffer;
@@ -1246,7 +1363,7 @@ static bool io_stream_ssl(int socket, uint8_t events, void *data) {
 
             if (bytes > 0) {
 
-                conn->io_data.out.buffer = ov_buffer_free(conn->io_data.out.buffer);
+                output_done(conn);
                 result = true;
                 goto done;
             
@@ -2493,6 +2610,12 @@ ov_io_config ov_io_config_from_json(const ov_json_value *input) {
     config.limits.timeout_usec = ov_json_number_get(
         ov_json_get(conf, "/" OV_KEY_LIMITS "/" OV_KEY_TIMEOUT_USEC));
 
+    config.limits.max_websocket_message_bytes = ov_json_number_get(
+        ov_json_get(conf, "/" OV_KEY_LIMITS "/max_websocket_message_bytes"));
+
+    config.limits.max_send_queue_bytes = ov_json_number_get(
+        ov_json_get(conf, "/" OV_KEY_LIMITS "/max_send_queue_bytes"));
+
     return config;
 }
 
@@ -2533,6 +2656,9 @@ static bool io_send(ov_io *self, Connection *conn, ov_memory_pointer buffer){
 
     OV_ASSERT(self);
     OV_ASSERT(conn);
+
+    if (conn->closing)
+        goto error;
 
     conn->last_update_usec = ov_time_get_current_time_usecs();
 
@@ -2580,6 +2706,7 @@ static bool io_send(ov_io *self, Connection *conn, ov_memory_pointer buffer){
             }
 
             temp = NULL;
+            conn->io_data.out.bytes += len;
             open = open - max;
 
             if (open > 0)
@@ -2603,6 +2730,10 @@ static bool io_send(ov_io *self, Connection *conn, ov_memory_pointer buffer){
         goto error;
     }
 
+    conn->io_data.out.bytes += buffer.length;
+
+    // NOTE conn MAY be closed (and freed) by the following calls
+
     if (conn->tls.ssl){
         io_stream_ssl(conn->socket, OV_EVENT_IO_OUT, self);
     } else {
@@ -2618,97 +2749,133 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+/* The buffer as one text message, in frames with up to 1000 bytes of payload. */
 static bool send_websocket_frames(ov_io *self, Connection *conn, ov_memory_pointer buffer){
 
     OV_ASSERT(self);
     OV_ASSERT(conn);
 
-    ov_websocket_frame *frame = NULL;
+    const size_t chunk = 1000;
+    const size_t header = 4; // at most, for a frame of a chunk
+    const int socket = conn->socket;
 
     size_t counter = 0;
 
-    frame = ov_websocket_frame_create(self->config.frame);
-    if (!frame)
+    ov_buffer *out = NULL;
+    ov_websocket_frame *frame = NULL;
+
+    if (conn->closing)
         goto error;
 
-    ov_websocket_frame_clear(frame);
+    /* All the frames are one send. Each frame was sent for itself, and the
+     * connection was used for the next one, even if it was closed (and freed)
+     * by the send of the last one. */
 
-    size_t chunk = 1000;
+    const size_t size = buffer.length + (buffer.length / chunk + 1) * header;
 
-    if (buffer.length < chunk) {
+    if ((0 < conn->io_data.out.bytes) &&
+        (conn->io_data.out.bytes + size >
+         self->config.limits.max_send_queue_bytes)) {
 
-        frame->buffer->start[0] = 0x80 | OV_WEBSOCKET_OPCODE_TEXT;
+        /* What is queued is of no use for the peer anymore, as some message is
+         * missing. Closed by the event loop, the caller may iterate over the
+         * connections. */
 
-        if (!ov_websocket_set_data(frame, (uint8_t *)buffer.start, buffer.length, false))
-            goto error;
+        ov_log_error("socket %i does not read, %zu bytes waiting - closing",
+                     socket, conn->io_data.out.bytes);
 
-        if (!io_send(self, conn,
-                        (ov_memory_pointer){.start = frame->buffer->start,
-                                            .length = frame->buffer->length}))
-            goto error;
+        conn->io_data.out.queue = ov_list_free(conn->io_data.out.queue);
+        conn->io_data.out.queue = ov_list_create((ov_list_config){
+            .item.free = ov_buffer_free});
 
-        counter++;
-        goto done;
+        connection_close_after_send(conn);
+        goto error;
     }
 
-    // send in chunks
+    out = ov_buffer_create(size);
+    frame = ov_websocket_frame_create(self->config.frame);
+    if (!out || !frame)
+        goto error;
 
-    uint8_t *ptr = (uint8_t *)buffer.start;
+    const uint8_t *ptr = buffer.start;
     size_t open = buffer.length;
 
-    frame->buffer->start[0] = 0x00 | OV_WEBSOCKET_OPCODE_TEXT;
+    do {
 
-    if (!ov_websocket_set_data(frame, ptr, chunk, false))
-        goto error;
+        const size_t len = (open > chunk) ? chunk : open;
 
-    if (!io_send(self, conn,
-                    (ov_memory_pointer){.start = frame->buffer->start,
-                                        .length = frame->buffer->length}))
-        goto error;
+        frame->buffer->start[0] =
+            ((0 == counter) ? OV_WEBSOCKET_OPCODE_TEXT
+                            : OV_WEBSOCKET_OPCODE_CONTINUATION) |
+            ((len == open) ? 0x80 : 0x00);
 
-    counter++;
-    open -= chunk;
-    ptr += chunk;
-
-    while (open > chunk) {
-
-        frame->buffer->start[0] = 0x00;
-
-        if (!ov_websocket_set_data(frame, ptr, chunk, false))
+        if (!ov_websocket_set_data(frame, ptr, len, false))
             goto error;
 
-        if (!io_send(self, conn,
-                        (ov_memory_pointer){.start = frame->buffer->start,
-                                            .length = frame->buffer->length}))
+        if (!ov_buffer_push(out, frame->buffer->start, frame->buffer->length))
             goto error;
 
-        open -= chunk;
-        ptr += chunk;
-
+        open -= len;
+        ptr += len;
         counter++;
-    }
 
-    frame->buffer->start[0] = 0x80;
+    } while (0 < open);
 
-    if (!ov_websocket_set_data(frame, ptr, open, false))
+    // NOTE conn MAY be freed behind this call
+
+    if (!io_send(self, conn, (ov_memory_pointer){.start = out->start,
+                                                 .length = out->length}))
         goto error;
-
-    if (!io_send(self, conn,
-                    (ov_memory_pointer){.start = frame->buffer->start,
-                                        .length = frame->buffer->length}))
-        goto error;
-
-
-done:
 
     if (self->debug.websocket)
-        ov_log_debug("Send %i websocket frames at %i", counter, conn->socket);
+        ov_log_debug("Send %zu websocket frames at %i", counter, socket);
 
+    ov_buffer_free(out);
     ov_websocket_frame_free(frame);
     return true;
 error:
+    ov_buffer_free(out);
     ov_websocket_frame_free(frame);
     return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Send a close frame and close the connection when it is sent.
+ * NOTE conn MAY be freed behind this call */
+static bool websocket_close(ov_io *self, Connection *conn, uint16_t code) {
+
+    OV_ASSERT(self);
+    OV_ASSERT(conn);
+
+    const int socket = conn->socket;
+    const uint64_t id = conn->id;
+
+    if (conn->closing)
+        return true;
+
+    uint8_t frame[4] = {0x80 | OV_WEBSOCKET_OPCODE_CLOSE, 2, code >> 8,
+                        code & 0xff};
+    size_t length = 4;
+
+    if (IMPL_WEBSOCKET_CLOSE_NO_STATUS == code) {
+        frame[1] = 0;
+        length = 2;
+    }
+
+    bool result = io_send(
+        self, conn, (ov_memory_pointer){.start = frame, .length = length});
+
+    conn = connection_get(self, socket, id);
+    if (!conn)
+        return true;
+
+    connection_close_after_send(conn);
+
+    if (!result)
+        return ov_io_close(self, socket);
+
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -3157,72 +3324,152 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+/* Answer a request without body and close the connection behind it. */
+static bool answer_and_close(Connection *conn, const ov_http_message *msg,
+                             uint16_t code, const char *phrase) {
+
+    bool result = false;
+
+    ov_io *self = conn->io;
+    const int socket = conn->socket;
+    const uint64_t id = conn->id;
+
+    ov_http_message *out =
+        ov_http_create_status_string(msg->config, msg->version, code, phrase);
+
+    if (!out || !ov_http_message_set_content_length(out, 0) ||
+        !ov_http_message_add_header_string(out, OV_HTTP_KEY_CONNECTION,
+                                           "close") ||
+        !ov_http_message_close_header(out))
+        goto error;
+
+    result = io_send(self, conn,
+                     (ov_memory_pointer){.start = out->buffer->start,
+                                         .length = out->buffer->length});
+
+    conn = connection_get(self, socket, id);
+    if (conn)
+        connection_close_after_send(conn);
+
+error:
+    ov_http_message_free(out);
+    return result;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool process_handshake(Connection *conn, const ov_http_message *msg,
+                              const ov_http_message *response) {
+
+    ov_io *self = conn->io;
+    const int socket = conn->socket;
+    const uint64_t id = conn->id;
+
+    int length = snprintf(conn->uri, PATH_MAX, "%.*s",
+                          (int)msg->request.uri.length, msg->request.uri.start);
+
+    ov_domain *domain = ov_io_get_domain(self, conn->domain);
+
+    /* Without a callback for the uri each message was dropped, the client was
+     * connected and never got an answer. */
+
+    if ((length < 0) || (length >= PATH_MAX) || !domain ||
+        !domain->event_handler.uri ||
+        !ov_dict_get(domain->event_handler.uri, conn->uri)) {
+
+        ov_log_error("no websocket at %s%s - refused socket %i", conn->domain,
+                     conn->uri, socket);
+
+        return answer_and_close(conn, msg, 404, OV_HTTP_NOT_FOUND);
+    }
+
+    if (!io_send(self, conn,
+                 (ov_memory_pointer){.start = response->buffer->start,
+                                     .length = response->buffer->length}))
+        return false;
+
+    conn = connection_get(self, socket, id);
+    if (conn)
+        conn->type = OV_IO_WEBSOCKET_CONNECTION;
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool process_https(Connection *conn, ov_http_message *msg) {
 
     OV_ASSERT(conn);
     OV_ASSERT(msg);
 
-    ov_http_message *out = NULL;
+    bool result = false;
     bool is_handshake = false;
+
+    ov_http_message *out = NULL;
 
     if (ov_websocket_process_handshake_request(msg, &out, &is_handshake)) {
 
         OV_ASSERT(out);
         OV_ASSERT(is_handshake);
 
-        snprintf(conn->uri, PATH_MAX, "%.*s", (int)msg->request.uri.length,
-                 msg->request.uri.start);
+        result = process_handshake(conn, msg, out);
 
-        if (!ov_io_send(conn->io, conn->socket,
-                        (ov_memory_pointer){.start = out->buffer->start,
-                                            .length = out->buffer->length})) {
+    } else if (out) {
 
-            out = ov_http_message_free(out);
-            goto error;
+        // version not supported, the response tells the one which is
 
-        } else {
+        ov_io *self = conn->io;
+        const int socket = conn->socket;
+        const uint64_t id = conn->id;
 
-            conn->type = OV_IO_WEBSOCKET_CONNECTION;
-            out = ov_http_message_free(out);
-            goto done;
-        }
+        result = io_send(self, conn,
+                         (ov_memory_pointer){.start = out->buffer->start,
+                                             .length = out->buffer->length});
 
-        goto done;
+        conn = connection_get(self, socket, id);
+        if (conn)
+            connection_close_after_send(conn);
+
+    } else if (is_handshake) {
+
+        result = answer_and_close(conn, msg, 400, OV_HTTP_BAD_REQUEST);
+
+    } else {
+
+        result = process_https_message(conn, msg);
     }
 
-    if (is_handshake)
-        goto error;
-
-    bool result = process_https_message(conn, msg);
-    if (!result)
-        goto error;
-
-done:
+    ov_http_message_free(out);
     ov_http_message_free(msg);
-    return true;
-error:
-    ov_http_message_free(msg);
-    return false;
+    return result;
 }
 
 /*----------------------------------------------------------------------------*/
 
-static bool process_https_input(ov_io *self, Connection *conn){
+static bool process_websocket_input(ov_io *self, int socket, uint64_t id);
+
+/*----------------------------------------------------------------------------*/
+
+/* @returns false if the connection is to be closed */
+static bool process_https_input(ov_io *self, int socket, uint64_t id) {
 
     OV_ASSERT(self);
-    OV_ASSERT(conn);
 
     ov_http_parser_state state = OV_HTTP_PARSER_ERROR;
 
-    bool all_done = false;
-    bool result = false;
+    while (true) {
 
-    while (!all_done) {
+        // MAY have been closed by what was called for the last message
 
-        if (!conn->io_data.in.buffer) {
-            conn->io_data.in.buffer = ov_buffer_create(2048);
-            goto done;
-        }
+        Connection *conn = connection_get(self, socket, id);
+
+        if (!conn || conn->closing || !conn->io_data.in.buffer)
+            return true;
+
+        // what follows the handshake are frames
+
+        if (OV_IO_WEBSOCKET_CONNECTION == conn->type)
+            return process_websocket_input(self, socket, id);
 
         ov_http_message *msg = ov_http_message_pop(
             &conn->io_data.in.buffer, &self->config.http_message, &state);
@@ -3231,375 +3478,306 @@ static bool process_https_input(ov_io *self, Connection *conn){
 
         case OV_HTTP_PARSER_SUCCESS:
 
-            if (msg) {
-                result = process_https(conn, msg);
-            } else {
-                goto done;
-            }
+            if (!msg)
+                return true;
+
+            if (!process_https(conn, msg))
+                return false;
+
             break;
 
         case OV_HTTP_PARSER_PROGRESS:
 
-            if (msg)
-                msg = ov_http_message_free(msg);
-            goto done;
+            ov_http_message_free(msg);
+            return true;
 
         default:
-            goto error;
+            return false;
         }
-
-        if (!result)
-            goto error;
     }
-
-done:
-    return true;
-error:
-    return false;
 }
 
 /*----------------------------------------------------------------------------*/
 
-static bool process_wss_control_frame(Connection *conn,
+/* conn MAY be freed behind this call */
+static bool process_wss_control_frame(ov_io *self, Connection *conn,
                                       ov_websocket_frame *frame) {
 
+    OV_ASSERT(self);
     OV_ASSERT(conn);
     OV_ASSERT(frame);
 
-    ov_websocket_frame *response = NULL;
+    const uint8_t *content = frame->content.start;
+    const size_t length = frame->content.length;
 
     switch (frame->opcode) {
 
     case OV_WEBSOCKET_OPCODE_PONG:
-        break;
+        return true;
 
-    case OV_WEBSOCKET_OPCODE_PING:
+    case OV_WEBSOCKET_OPCODE_PING: {
 
-        response = ov_websocket_frame_create(frame->config);
+        // not each ping needs a pong, RFC 6455 5.5.3
 
-        if (!response)
-            goto error;
+        if (conn->io_data.out.bytes > IMPL_MAX_OUT_BYTES_FOR_PONG)
+            return true;
 
-        // set fin and OV_WEBSOCKET_OPCODE_PONG
-        response->buffer->start[0] = 0x8A;
+        uint8_t pong[2 + 125] = {0x80 | OV_WEBSOCKET_OPCODE_PONG, length};
 
-        if (frame->content.start) {
+        OV_ASSERT(length <= 125);
+        if (content)
+            memcpy(pong + 2, content, length);
 
-            if (!ov_websocket_frame_unmask(frame))
-                goto error;
+        /* Sent as it is: ov_io_send made the frame the content of a text
+         * message, the peer never got a pong. */
 
-            if (!ov_websocket_set_data(response, frame->content.start,
-                                       frame->content.length, false))
-                goto error;
+        return io_send(
+            self, conn,
+            (ov_memory_pointer){.start = pong, .length = length + 2});
+    }
 
-        } else {
+    case OV_WEBSOCKET_OPCODE_CLOSE: {
 
-            response->buffer->length = 2;
+        uint16_t code = IMPL_WEBSOCKET_CLOSE_NO_STATUS;
+
+        if (1 == length) {
+
+            code = IMPL_WEBSOCKET_CLOSE_PROTOCOL_ERROR;
+
+        } else if (content) {
+
+            code = (content[0] << 8) | content[1];
+
+            // 1004, 1005 and 1006 MUST NOT be sent, RFC 6455 7.4
+            if ((code < 1000) || ((code > 1003) && (code < 1007)) ||
+                ((code > 1014) && (code < 3000)) || (code > 4999))
+                code = IMPL_WEBSOCKET_CLOSE_PROTOCOL_ERROR;
         }
 
-        if (!ov_io_send(
-                conn->io, conn->socket,
-                (ov_memory_pointer){.start = response->buffer->start,
-                                    .length = response->buffer->length}))
-            goto error;
-
-        break;
-
-    case OV_WEBSOCKET_OPCODE_CLOSE:
-        goto error;
+        return websocket_close(self, conn, code);
+    }
 
     default:
-        goto error;
+        return websocket_close(self, conn, IMPL_WEBSOCKET_CLOSE_PROTOCOL_ERROR);
     }
-
-    frame = ov_websocket_frame_free(frame);
-    response = ov_websocket_frame_free(response);
-    return true;
-error:
-    frame = ov_websocket_frame_free(frame);
-    response = ov_websocket_frame_free(response);
-    return false;
 }
 
 /*----------------------------------------------------------------------------*/
 
-static bool defragmented_callback(Connection *conn) {
+/* Deliver a complete message. conn MAY be freed behind this call */
+static bool websocket_deliver(ov_io *self, Connection *conn,
+                              const ov_memory_pointer message) {
 
-    OV_ASSERT(conn);
-    OV_ASSERT(conn->websocket.queue);
+    // valid, but no JSON
+    if (!message.start || (0 == message.length))
+        return true;
 
-    ov_websocket_frame *frame = NULL;
-    ov_buffer *buffer = ov_buffer_create(2048);
-    if (!buffer)
-        goto error;
+    if ((OV_WEBSOCKET_OPCODE_TEXT == conn->websocket.opcode) &&
+        !ov_utf8_validate_sequence(message.start, message.length)) {
 
-    frame = ov_list_queue_pop(conn->websocket.queue);
-    if (!frame)
-        goto error;
+        ov_log_error("websocket text is no UTF-8 at %i - closing",
+                     conn->socket);
 
-    while (frame) {
-
-        if (!ov_buffer_push(buffer, (void *)frame->content.start,
-                            frame->content.length)) {
-            frame = ov_websocket_frame_free(frame);
-            goto error;
-        }
-
-        frame = ov_websocket_frame_free(frame);
-        frame = ov_list_queue_pop(conn->websocket.queue);
+        return websocket_close(self, conn, IMPL_WEBSOCKET_CLOSE_INVALID_DATA);
     }
 
-    if (conn->io->debug.websocket)
+    /* A JSON value MAY be contained in more than one message, but it has to
+     * be complete at some point. */
+
+    conn->websocket.open_json += message.length;
+
+    if (conn->websocket.open_json >
+        self->config.limits.max_websocket_message_bytes) {
+
+        ov_log_error("websocket JSON too large at %i - closing", conn->socket);
+        return websocket_close(self, conn, IMPL_WEBSOCKET_CLOSE_TOO_BIG);
+    }
+
+    if (self->debug.websocket)
         ov_log_debug("IO websocket push to JSON at %i", conn->socket);
 
-    // we expect only JSON websocket frames
-    if (!ov_json_io_buffer_push(conn->io->json_io_buffer, conn->socket,
-                                (ov_memory_pointer){.start = buffer->start,
-                                                    .length = buffer->length})){
+    /* We expect only JSON. The connection is closed by json_failure if it is
+     * none, so the result is of no interest here. */
 
-        ov_log_error("NO JSON input - dropping.");
-        goto error;
-    }
-
-    buffer = ov_buffer_free(buffer);
-    conn->websocket.counter = 0;
+    ov_json_io_buffer_push(self->json_io_buffer, conn->socket, message);
     return true;
-error:
-    ov_buffer_free(buffer);
-    return false;
 }
 
 /*----------------------------------------------------------------------------*/
 
-static bool process_non_fragmented_frame(Connection *conn,
-                                         ov_websocket_frame *frame) {
+/* conn MAY be freed behind this call */
+static bool process_wss_data_frame(ov_io *self, Connection *conn,
+                                   const ov_websocket_frame *frame) {
 
+    OV_ASSERT(self);
     OV_ASSERT(conn);
     OV_ASSERT(frame);
 
-    if (conn->io->debug.websocket)
-        ov_log_debug("IO websocket push to JSON at %i", conn->socket);
+    const bool first = (OV_WEBSOCKET_FRAGMENTATION_NONE == frame->state) ||
+                       (OV_WEBSOCKET_FRAGMENTATION_START == frame->state);
 
-    // we expect only JSON websocket frames
-    if (!ov_json_io_buffer_push(
-            conn->io->json_io_buffer, conn->socket,
-            (ov_memory_pointer){.start = frame->content.start,
-                                .length = frame->content.length})){
+    const bool open =
+        (OV_WEBSOCKET_FRAGMENTATION_START == conn->websocket.last) ||
+        (OV_WEBSOCKET_FRAGMENTATION_CONTINUE == conn->websocket.last);
 
-        ov_log_error("NO JSON input - dropping.");
-        goto error;
+    /* A new message MUST NOT start within a fragmented one, and a continuation
+     * needs a start. */
+
+    if (first == open) {
+
+        ov_log_error("websocket fragmentation mismatch at %i - closing",
+                     conn->socket);
+
+        return websocket_close(self, conn, IMPL_WEBSOCKET_CLOSE_PROTOCOL_ERROR);
     }
 
-    frame = ov_websocket_frame_free(frame);
-    return true;
-error:
-    frame = ov_websocket_frame_free(frame);
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool defragmented_wss_delivery(Connection *conn,
-                                      ov_websocket_frame *frame) {
-
-    OV_ASSERT(conn);
-    OV_ASSERT(frame);
-
-    bool callback_queue = false;
-
-    ov_websocket_frame *out = NULL;
-
-    switch (frame->state) {
-
-    case OV_WEBSOCKET_FRAGMENTATION_NONE:
-
-        switch (conn->websocket.last) {
-
-        case OV_WEBSOCKET_FRAGMENTATION_NONE:
-        case OV_WEBSOCKET_FRAGMENTATION_LAST:
-            break;
-
-        default:
-            goto error;
-        }
-
-        // non fragmented frame
-        return process_non_fragmented_frame(conn, frame);
-
-    case OV_WEBSOCKET_FRAGMENTATION_START:
-
-        switch (conn->websocket.last) {
-
-        case OV_WEBSOCKET_FRAGMENTATION_NONE:
-        case OV_WEBSOCKET_FRAGMENTATION_LAST:
-            break;
-
-        default:
-            goto error;
-        }
-
-        if (!conn->websocket.queue)
-            conn->websocket.queue = ov_linked_list_create(
-                (ov_list_config){.item.free = ov_websocket_frame_free});
-
-        // at fragmentation start the queue should be empty
-
-        out = ov_list_queue_pop(conn->websocket.queue);
-        if (out) {
-
-            out = ov_websocket_frame_free(out);
-            goto error;
-        }
-
-        // push to queue
-        break;
-
-    case OV_WEBSOCKET_FRAGMENTATION_CONTINUE:
-
-        switch (conn->websocket.last) {
-
-        case OV_WEBSOCKET_FRAGMENTATION_START:
-        case OV_WEBSOCKET_FRAGMENTATION_CONTINUE:
-            break;
-
-        default:
-            goto error;
-        }
-
-        // push to queue
-        break;
-
-    case OV_WEBSOCKET_FRAGMENTATION_LAST:
-
-        switch (conn->websocket.last) {
-
-        case OV_WEBSOCKET_FRAGMENTATION_START:
-        case OV_WEBSOCKET_FRAGMENTATION_CONTINUE:
-            break;
-
-        default:
-            goto error;
-        }
-
-        callback_queue = true;
-        // push to queue
-        break;
-
-    default:
-        // fragmentation mismatch
-        goto error;
-    }
-
-    if (!ov_list_queue_push(conn->websocket.queue, frame))
-        goto error;
-
-    conn->websocket.counter++;
     conn->websocket.last = frame->state;
-    frame = NULL;
 
-    if (callback_queue)
-        return defragmented_callback(conn);
+    if (first)
+        conn->websocket.opcode = frame->opcode;
 
-    return true;
-error:
-    ov_websocket_frame_free(frame);
-    return false;
+    if (OV_WEBSOCKET_FRAGMENTATION_NONE == frame->state)
+        return websocket_deliver(self, conn, frame->content);
+
+    /* Only the content of the fragments is kept, up to the limit. Each frame
+     * was kept in a list without limit. */
+
+    if (!conn->websocket.fragments)
+        conn->websocket.fragments = ov_buffer_create(2048);
+
+    ov_buffer *fragments = conn->websocket.fragments;
+    if (!fragments)
+        return false;
+
+    if (fragments->length + frame->content.length >
+        self->config.limits.max_websocket_message_bytes) {
+
+        ov_log_error("websocket message too large at %i - closing",
+                     conn->socket);
+
+        return websocket_close(self, conn, IMPL_WEBSOCKET_CLOSE_TOO_BIG);
+    }
+
+    if ((0 < frame->content.length) &&
+        !ov_buffer_push(fragments, (void *)frame->content.start,
+                        frame->content.length))
+        return false;
+
+    if (OV_WEBSOCKET_FRAGMENTATION_LAST != frame->state)
+        return true;
+
+    // taken from the connection, which MAY be closed by the delivery
+
+    conn->websocket.fragments = NULL;
+
+    bool result = websocket_deliver(
+        self, conn, (ov_memory_pointer){.start = fragments->start,
+                                        .length = fragments->length});
+
+    ov_buffer_free(fragments);
+    return result;
 }
 
 /*----------------------------------------------------------------------------*/
 
-static bool process_websocket(Connection *conn, ov_websocket_frame *frame) {
+/* conn MAY be freed behind this call */
+static bool process_websocket(ov_io *self, Connection *conn,
+                              ov_websocket_frame *frame) {
 
+    OV_ASSERT(self);
     OV_ASSERT(conn);
     OV_ASSERT(frame);
 
-    bool text = false;
-
-    if (conn->io->debug.websocket)
+    if (self->debug.websocket)
         ov_log_debug("IO websocket at %i", conn->socket);
 
-    if (frame->opcode >= 0x08) {
-        return process_wss_control_frame(conn, frame);
+    // a client MUST mask each frame, RFC 6455 5.1
+
+    if (!frame->mask || !ov_websocket_frame_unmask(frame)) {
+
+        ov_log_error("WSS frame without mask rejected socket=%i opcode=0x%x",
+                     conn->socket, frame->opcode);
+
+        return websocket_close(self, conn, IMPL_WEBSOCKET_CLOSE_PROTOCOL_ERROR);
     }
 
-    switch (frame->opcode) {
+    if (frame->opcode >= OV_WEBSOCKET_OPCODE_CLOSE)
+        return process_wss_control_frame(self, conn, frame);
 
-    case OV_WEBSOCKET_OPCODE_CONTINUATION:
-        break;
-    case OV_WEBSOCKET_OPCODE_TEXT:
-        text = true;
-        break;
-    case OV_WEBSOCKET_OPCODE_BINARY:
-        text = false;
-        break;
-    default:
-        goto error;
-    }
-
-    if (!ov_websocket_frame_unmask(frame))
-        goto error;
-
-    UNUSED(text);
-    return defragmented_wss_delivery(conn, frame);
-error:
-    frame = ov_websocket_frame_free(frame);
-    return false;
+    return process_wss_data_frame(self, conn, frame);
 }
 
 /*----------------------------------------------------------------------------*/
 
-static bool process_websocket_input(ov_io *self, Connection *conn) {
+/* Status code for input which is refused by the parser. */
+static uint16_t websocket_refused_code(const ov_io *self,
+                                       const ov_buffer *buffer) {
 
-    OV_ASSERT(conn);
+    if (!buffer || (buffer->length < 10) || (127 != (buffer->start[1] & 0x7f)))
+        return IMPL_WEBSOCKET_CLOSE_PROTOCOL_ERROR;
+
+    uint64_t length = 0;
+    for (size_t i = 2; i < 10; i++)
+        length = (length << 8) | buffer->start[i];
+
+    if (length > self->config.frame.buffer.max_payload_bytes)
+        return IMPL_WEBSOCKET_CLOSE_TOO_BIG;
+
+    return IMPL_WEBSOCKET_CLOSE_PROTOCOL_ERROR;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* @returns false if the connection is to be closed */
+static bool process_websocket_input(ov_io *self, int socket, uint64_t id) {
+
+    OV_ASSERT(self);
 
     ov_websocket_parser_state state = OV_WEBSOCKET_PARSER_ERROR;
 
-    bool all_done = false;
-    bool result = false;
+    while (true) {
 
-    while (!all_done) {
+        /* The connection MAY have been closed (and freed) by what was called
+         * for the last frame: a callback, the failure of a send, or input
+         * which is no JSON. It was used here nevertheless. */
 
-        if (!conn->io_data.in.buffer) {
-            conn->io_data.in.buffer = ov_buffer_create(2048);
-            goto done;
-        }
+        Connection *conn = connection_get(self, socket, id);
 
-        ov_websocket_frame *msg = ov_websocket_frame_pop(
+        if (!conn || conn->closing || !conn->io_data.in.buffer)
+            return true;
+
+        ov_websocket_frame *frame = ov_websocket_frame_pop(
             &conn->io_data.in.buffer, &self->config.frame, &state);
 
         switch (state) {
 
-        case OV_WEBSOCKET_PARSER_SUCCESS:
+        case OV_WEBSOCKET_PARSER_SUCCESS: {
 
-            OV_ASSERT(msg);
+            OV_ASSERT(frame);
 
-            result = process_websocket(conn, msg);
+            bool result = process_websocket(self, conn, frame);
+            ov_websocket_frame_free(frame);
 
-            if (!result && msg->opcode != OV_WEBSOCKET_OPCODE_CLOSE) {
-                ov_log_error("WSS frame rejected socket=%i opcode=0x%x",
-                    conn->socket, msg->opcode);
-            }
-            
+            if (!result)
+                return false;
+
             break;
+        }
 
         case OV_WEBSOCKET_PARSER_PROGRESS:
 
-            if (msg) msg = ov_websocket_frame_free(msg);
-            goto done;
+            ov_websocket_frame_free(frame);
+            return true;
 
         default:
-            if (msg) msg = ov_websocket_frame_free(msg);
-            goto error;
+
+            ov_log_error("WSS frame rejected socket=%i", socket);
+
+            return websocket_close(
+                self, conn,
+                websocket_refused_code(self, conn->io_data.in.buffer));
         }
-
-        if (!result)
-            goto error;
     }
-
-done:
-    return true;
-error:
-    return false;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -3607,35 +3785,84 @@ error:
 static bool process_https_io(ov_io *self, Connection *conn, 
     const uint8_t *buffer, size_t size){
 
-    if (!self || !conn || !buffer) goto error;
+    if (!self || !conn || !buffer) return false;
 
-    if (0 == conn->io_data.in.buffer){
-        conn->io_data.in.buffer = ov_buffer_create(size);
-    }
-
-    ov_buffer_push(conn->io_data.in.buffer, (uint8_t*)buffer, size);
+    const int socket = conn->socket;
+    const uint64_t id = conn->id;
 
     bool result = false;
+
+    // the connection will be closed, input is of no interest anymore
+    if (conn->closing) return true;
+
+    if (0 == conn->io_data.in.buffer)
+        conn->io_data.in.buffer = ov_buffer_create(size);
+
+    if (!ov_buffer_push(conn->io_data.in.buffer, (uint8_t*)buffer, size))
+        goto error;
 
     switch(conn->type){
 
         case OV_IO_WEB_CONNECTION:
-            result = process_https_input(self, conn);
+            result = process_https_input(self, socket, id);
             break;
         case OV_IO_WEBSOCKET_CONNECTION:
-            result = process_websocket_input(self, conn);
+            result = process_websocket_input(self, socket, id);
             break;
         default:
             goto error;
     }
 
-    if (!result) goto error;
-    return result;
+    if (result) return true;
 
 error:
-    if (self && conn)
-        ov_dict_del(self->connections, (void*)(intptr_t)conn->socket);
+
+    // conn MAY be freed already
+
+    if (connection_get(self, socket, id))
+        ov_dict_del(self->connections, (void*)(intptr_t)socket);
+
     return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Let the system notice a peer which is gone without a close (cable, sleep,
+ * crash): the connection, and the user logged in with it, stayed for ever. */
+static void set_keepalive(int socket) {
+
+    const int on = 1;
+    const int idle = IMPL_KEEPALIVE_IDLE_SEC;
+    const int interval = IMPL_KEEPALIVE_INTERVAL_SEC;
+    const int count = IMPL_KEEPALIVE_COUNT;
+
+#if defined(TCP_KEEPIDLE)
+    const int idle_option = TCP_KEEPIDLE;
+#else
+    const int idle_option = TCP_KEEPALIVE; // macOS
+#endif
+
+    if ((0 != setsockopt(socket, IPPROTO_TCP, idle_option, &idle,
+                         sizeof(idle))) ||
+        (0 != setsockopt(socket, IPPROTO_TCP, TCP_KEEPINTVL, &interval,
+                         sizeof(interval))) ||
+        (0 != setsockopt(socket, IPPROTO_TCP, TCP_KEEPCNT, &count,
+                         sizeof(count))) ||
+        (0 != setsockopt(socket, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on))))
+        ov_log_warning("no keepalive at socket %i", socket);
+
+#if defined(TCP_USER_TIMEOUT)
+
+    /* No keepalive is sent while data is on its way, which is sent again for
+     * about 15 minutes. */
+
+    const unsigned int timeout = 1000 * (idle + interval * count);
+
+    if (0 != setsockopt(socket, IPPROTO_TCP, TCP_USER_TIMEOUT, &timeout,
+                        sizeof(timeout)))
+        ov_log_warning("no user timeout at socket %i", socket);
+
+#endif
 }
 
 /*----------------------------------------------------------------------------*/
@@ -3669,6 +3896,8 @@ static bool accept_https(int socket, uint8_t events, void *data) {
 
     conn->type = OV_IO_WEB_CONNECTION;
     conn->https = listener_conn->https;
+
+    set_keepalive(conn->socket);
 
     if (listener_conn->tls.ctx) {
 
@@ -3757,6 +3986,13 @@ static bool io_stream_https(int socket, uint8_t events, void *data) {
         if (!conn->io_data.out.buffer)
             conn->io_data.out.buffer = ov_list_queue_pop(conn->io_data.out.queue);
 
+        if (!conn->io_data.out.buffer && conn->closing) {
+
+            ov_thread_lock_unlock(&conn->lock);
+            ov_dict_del(self->connections, (void *)(intptr_t)socket);
+            return true;
+        }
+
         if (!conn->io_data.out.buffer ){
 
             ov_event_loop *loop = self->config.loop;
@@ -3784,7 +4020,7 @@ static bool io_stream_https(int socket, uint8_t events, void *data) {
 
             if (bytes > 0) {
 
-                conn->io_data.out.buffer = ov_buffer_free(conn->io_data.out.buffer);
+                output_done(conn);
                 result = true;
                 goto done;
             

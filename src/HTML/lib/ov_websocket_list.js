@@ -45,7 +45,7 @@ export function setup_connections(ov_Websocket) {
     let auto_login = false;
     for (let server of SIGNALING_SERVERS) {
         let websocket_address = server.WEBSOCKET_URL ? server.WEBSOCKET_URL + "/api" :
-            "wss://" + window.location.hostname + "/api";
+            "wss://" + window.location.host + "/api";
 
         let active_session = ov_Web_Storage.get_session(APP, websocket_address);
         if (active_session && active_session.client !== undefined)

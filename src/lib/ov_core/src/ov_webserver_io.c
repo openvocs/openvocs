@@ -37,6 +37,8 @@
 #include <ov_base/ov_uri.h>
 #include <ov_base/ov_utils.h>
 
+#define IMPL_MAX_WEBSOCKET_MESSAGE_BYTES (16 * 1024 * 1024)
+
 struct ov_webserver_io {
 
     uint16_t magic_bytes;
@@ -83,6 +85,7 @@ typedef struct Connection {
 
         ov_list *queue;
         uint64_t counter;
+        uint64_t bytes; // of the message not complete yet
         ov_websocket_fragmentation_state last;
 
     } websocket;
@@ -115,7 +118,7 @@ static void *connection_free(void *connection) {
 
     if (-1 != conn->socket) {
 
-        close(conn->socket);
+        // the socket is closed by ov_io, which owns it
 
         ov_event_loop_unset(conn->server->config.loop, conn->socket, NULL);
 
@@ -218,6 +221,22 @@ static bool process_wss_control_frame(Connection *conn,
         ov_log_debug("received websocket close from %s:%i", conn->remote.host,
                      conn->remote.port);
 
+        // the close is answered, with the status code of the peer
+
+        if (ov_websocket_frame_unmask(frame)) {
+
+            uint8_t close[4] = {0x88, 0};
+
+            if (1 < frame->content.length) {
+                close[1] = 2;
+                memcpy(close + 2, frame->content.start, 2);
+            }
+
+            ov_io_send(conn->server->config.io, conn->socket,
+                       (ov_memory_pointer){.start = close,
+                                           .length = 2 + (size_t)close[1]});
+        }
+
         goto error;
 
     default:
@@ -240,6 +259,10 @@ static bool defragmented_callback(Connection *conn) {
     OV_ASSERT(conn);
     OV_ASSERT(conn->websocket.queue);
 
+    // conn MAY be freed by the delivery below
+    conn->websocket.counter = 0;
+    conn->websocket.bytes = 0;
+
     ov_websocket_frame *frame = NULL;
     ov_buffer *buffer = ov_buffer_create(2048);
     if (!buffer)
@@ -251,7 +274,10 @@ static bool defragmented_callback(Connection *conn) {
 
     while (frame) {
 
-        if (!ov_buffer_push(buffer, (void *)frame->content.start,
+        // (nothing to push for a frame without content, which is valid)
+
+        if ((0 < frame->content.length) &&
+            !ov_buffer_push(buffer, (void *)frame->content.start,
                             frame->content.length)) {
             frame = ov_websocket_frame_free(frame);
             goto error;
@@ -261,14 +287,14 @@ static bool defragmented_callback(Connection *conn) {
         frame = ov_list_queue_pop(conn->websocket.queue);
     }
 
-    // we expect only JSON websocket frames
-    if (!ov_json_io_buffer_push(conn->server->json_io_buffer, conn->socket,
+    // we expect only JSON websocket frames, an empty message is no failure
+    if ((0 < buffer->length) &&
+        !ov_json_io_buffer_push(conn->server->json_io_buffer, conn->socket,
                                 (ov_memory_pointer){.start = buffer->start,
                                                     .length = buffer->length}))
         goto error;
 
     buffer = ov_buffer_free(buffer);
-    conn->websocket.counter = 0;
     return true;
 error:
     ov_buffer_free(buffer);
@@ -283,8 +309,9 @@ static bool process_non_fragmented_frame(Connection *conn,
     OV_ASSERT(conn);
     OV_ASSERT(frame);
 
-    // we expect only JSON websocket frames
-    if (!ov_json_io_buffer_push(
+    // we expect only JSON websocket frames, an empty message is no failure
+    if ((0 < frame->content.length) &&
+        !ov_json_io_buffer_push(
             conn->server->json_io_buffer, conn->socket,
             (ov_memory_pointer){.start = frame->content.start,
                                 .length = frame->content.length}))
@@ -390,6 +417,16 @@ static bool defragmented_wss_delivery(Connection *conn,
         goto error;
     }
 
+    // each frame is limited by the parser, their number was not
+
+    conn->websocket.bytes += frame->buffer->length;
+
+    if (conn->websocket.bytes > IMPL_MAX_WEBSOCKET_MESSAGE_BYTES) {
+        ov_log_error("websocket message too large at %i - closing",
+                     conn->socket);
+        goto error;
+    }
+
     if (!ov_list_queue_push(conn->websocket.queue, frame))
         goto error;
 
@@ -413,24 +450,19 @@ static bool process_websocket(Connection *conn, ov_websocket_frame *frame) {
     OV_ASSERT(conn);
     OV_ASSERT(frame);
 
-    bool result = false;
-    bool text = false;
+    // a client MUST mask each frame, RFC 6455 5.1
+    if (!frame->mask)
+        goto error;
 
-    if (frame->opcode >= 0x08) {
-
-        result = process_wss_control_frame(conn, frame);
-        goto done;
-    }
+    // the frame is freed there (it was freed here again)
+    if (frame->opcode >= 0x08)
+        return process_wss_control_frame(conn, frame);
 
     switch (frame->opcode) {
 
     case OV_WEBSOCKET_OPCODE_CONTINUATION:
-        break;
     case OV_WEBSOCKET_OPCODE_TEXT:
-        text = true;
-        break;
     case OV_WEBSOCKET_OPCODE_BINARY:
-        text = false;
         break;
     default:
         goto error;
@@ -439,15 +471,8 @@ static bool process_websocket(Connection *conn, ov_websocket_frame *frame) {
     if (!ov_websocket_frame_unmask(frame))
         goto error;
 
-    UNUSED(text);
     return defragmented_wss_delivery(conn, frame);
 
-done:
-    if (!result)
-        goto error;
-
-    ov_websocket_frame_free(frame);
-    return true;
 error:
     frame = ov_websocket_frame_free(frame);
     return false;
@@ -459,12 +484,21 @@ static bool io_connection_websocket(Connection *conn) {
 
     OV_ASSERT(conn);
 
+    ov_webserver_io *self = conn->server;
+    const int socket = conn->socket;
+
     ov_websocket_parser_state state = OV_WEBSOCKET_PARSER_ERROR;
 
     bool all_done = false;
     bool result = false;
 
     while (!all_done) {
+
+        /* The connection MAY have been closed (and freed) by what was called
+         * for the last frame. */
+
+        if (conn != ov_dict_get(self->connections, (void *)(intptr_t)socket))
+            goto done;
 
         if (!conn->buffer) {
             conn->buffer = ov_buffer_create(2048);
@@ -698,6 +732,18 @@ static bool process_http(Connection *conn, ov_http_message *msg) {
         goto done;
     }
 
+    if (out) {
+
+        // version not supported, the response tells the one which is
+
+        ov_io_send(conn->server->config.io, conn->socket,
+                   (ov_memory_pointer){.start = out->buffer->start,
+                                       .length = out->buffer->length});
+
+        out = ov_http_message_free(out);
+        goto error;
+    }
+
     if (is_handshake)
         goto error;
 
@@ -719,12 +765,25 @@ static bool io_connection_http(Connection *conn) {
 
     OV_ASSERT(conn);
 
+    ov_webserver_io *self = conn->server;
+    const int socket = conn->socket;
+
     ov_http_parser_state state = OV_HTTP_PARSER_ERROR;
 
     bool all_done = false;
     bool result = false;
 
     while (!all_done) {
+
+        // closed by what was called for the last message ?
+
+        if (conn != ov_dict_get(self->connections, (void *)(intptr_t)socket))
+            goto done;
+
+        // what follows the handshake are frames
+
+        if (WEBSOCKET == conn->type)
+            return io_connection_websocket(conn);
 
         if (!conn->buffer) {
             conn->buffer = ov_buffer_create(2048);
@@ -1145,7 +1204,13 @@ bool ov_webserver_io_close(ov_webserver_io *self, int socket) {
     if (!self)
         return false;
 
-    return ov_dict_del(self->connections, (void *)(intptr_t)socket);
+    /* Closed by ov_io, which calls cb_close. The socket was closed here only:
+     * ov_io still knew it, and closed the next connection with that number. */
+
+    if (!ov_dict_get(self->connections, (void *)(intptr_t)socket))
+        return false;
+
+    return ov_io_close(self->config.io, socket);
 }
 
 /*
@@ -1165,8 +1230,9 @@ bool ov_webserver_io_send_json(ov_webserver_io *self, int socket,
     if (!self || !msg)
         goto error;
 
-    Connection *conn = ov_dict_get(self->connections, (void *)(intptr_t)socket);
-    if (!conn)
+    // conn is not used below, it MAY be closed (and freed) by each send
+
+    if (!ov_dict_get(self->connections, (void *)(intptr_t)socket))
         goto error;
 
     string = ov_json_value_to_string(msg);
@@ -1190,7 +1256,7 @@ bool ov_webserver_io_send_json(ov_webserver_io *self, int socket,
         if (!ov_websocket_set_data(frame, (uint8_t *)string, length, false))
             goto error;
 
-        if (!ov_io_send(self->config.io, conn->socket,
+        if (!ov_io_send(self->config.io, socket,
                         (ov_memory_pointer){.start = frame->buffer->start,
                                             .length = frame->buffer->length}))
             goto error;
@@ -1208,7 +1274,7 @@ bool ov_webserver_io_send_json(ov_webserver_io *self, int socket,
     if (!ov_websocket_set_data(frame, ptr, chunk, false))
         goto error;
 
-    if (!ov_io_send(self->config.io, conn->socket,
+    if (!ov_io_send(self->config.io, socket,
                     (ov_memory_pointer){.start = frame->buffer->start,
                                         .length = frame->buffer->length}))
         goto error;
@@ -1223,7 +1289,7 @@ bool ov_webserver_io_send_json(ov_webserver_io *self, int socket,
         if (!ov_websocket_set_data(frame, ptr, chunk, false))
             goto error;
 
-        if (!ov_io_send(self->config.io, conn->socket,
+        if (!ov_io_send(self->config.io, socket,
                         (ov_memory_pointer){.start = frame->buffer->start,
                                             .length = frame->buffer->length}))
             goto error;
@@ -1237,7 +1303,7 @@ bool ov_webserver_io_send_json(ov_webserver_io *self, int socket,
     if (!ov_websocket_set_data(frame, ptr, open, false))
         goto error;
 
-    if (!ov_io_send(self->config.io, conn->socket,
+    if (!ov_io_send(self->config.io, socket,
                     (ov_memory_pointer){.start = frame->buffer->start,
                                         .length = frame->buffer->length}))
         goto error;
