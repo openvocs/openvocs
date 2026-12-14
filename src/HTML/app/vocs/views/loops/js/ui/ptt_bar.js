@@ -63,26 +63,18 @@ export function init() {
     DOM.login_message = document.querySelector("#login_dialog>div:last-child");
 
     // PTT --------------------------------------------------------------------
-    DOM.ptt_button.addEventListener("mousedown", function () {
+    DOM.ptt_button.addEventListener("pointerdown", function () {
         activate_mic_soft();
     });
 
-    DOM.ptt_button.addEventListener("mouseup", function () {
+    DOM.ptt_button.addEventListener("pointerup", function () {
         release_mic_soft();
     });
 
-    DOM.ptt_button.addEventListener("mouseout", function () {
+    DOM.ptt_button.addEventListener("pointerleave", function () {
         // deactivate PTT when user moves out of the element 
         if (DOM.ptt_button.classList.contains(DOM.CLASS.ptt_active))
             release_mic_soft();
-    });
-
-    DOM.ptt_button.addEventListener("touchstart", function () {
-        activate_mic_soft();
-    });
-
-    DOM.ptt_button.addEventListener("touchend", function () {
-        release_mic_soft();
     });
 
     // mute -------------------------------------------------------------------
@@ -96,22 +88,12 @@ export function init() {
     // FPTT -------------------------------------------------------------------
     DOM.fptt_area.classList.add("hidden");
 
-    DOM.fptt_area.addEventListener("mousedown", function () {
+    DOM.fptt_area.addEventListener("pointerdown", function () {
         button_press_down();
     });
 
-    DOM.fptt_area.addEventListener("mouseup", function () {
+    DOM.fptt_area.addEventListener("pointerup", function () {
         button_release();
-    });
-
-    DOM.fptt_area.addEventListener("touchstart", function (event) {
-        button_press_down();
-        event.preventDefault()
-    });
-
-    DOM.fptt_area.addEventListener("touchend", function (event) {
-        button_release();
-        event.preventDefault();
     });
 
     document.addEventListener("keydown", function (event) {
