@@ -1,5 +1,26 @@
 # Changelog
 
+## Version 3.0.2 - 2026-12-DD
+
+### ADDED
+- ov_io: limits `max_websocket_message_bytes` and `max_send_queue_bytes` (default 16 MB each) in the `limits` section of the `io` configuration.
+- ov_io: a client which is gone without a close (cable, sleep, crash) is noticed after about 40 seconds.
+
+### CHANGED
+- ov_io: a websocket client gets a close frame with a status code if its input is refused (1002 protocol error, 1007 no UTF-8 or no JSON, 1009 too large), and its own close is answered.
+- ov_io: a websocket handshake is refused with a HTTP status: 400 invalid, 404 no websocket at this URI, 426 version not supported.
+- Frames of a client without mask, with RSV bits set, and invalid control frames are refused (RFC 6455).
+- ov_io_config and ov_websocket_frame_config have new members: modules which use them have to be built again.
+
+### FIXED
+- ov_io, ov_webserver_io: use of freed memory for websocket input which is refused or no JSON, and if the connection is closed while its input is processed.
+- ov_io: a ping was answered with a text message instead of a pong.
+- ov_io: messages of some sizes (last TLS record of more than 16000 bytes) were not processed until the client sent something else.
+- ov_io: an incomplete JSON message of a closed connection was set in front of the first message of the next one.
+- ov_webserver_io: memory was freed twice for each ping, closing a connection closed a new one with the same socket number later.
+- HTTP: whitespace was left within the value of the last header, so some websocket clients could not connect.
+- HTTP: the start of a method (`G`) was taken as that method (`GET`).
+
 ## Version 3.0.1 - 2026-07-DD
 
 ### ADDED
