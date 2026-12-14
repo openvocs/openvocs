@@ -86,13 +86,15 @@
                 <span>by<span id="R"></span></span>
                 <div class="logo logo_dlr"></div>
             </div>
-            <details open id="audio_options" class="fieldset main_fieldset">
-                <summary>audio</summary>
-                <label for="speaker_test">Speaker</label>
+            <details open id="speaker_options" class="fieldset main_fieldset">
+                <summary>Speaker</summary>
                 <button id="speaker_test" class="fluentui_icon"></button>
                 <div id="speaker_list"></div>
                 <audio loop src="/app/vocs/resources/sounds/bass.ogg" id="speaker_test_audio"></audio>
-                <label for="microphone_test">Microphone</label>
+                
+            </details>
+            <details open id="microphone_options" class="fieldset main_fieldset">
+                <summary>Microphone</summary>
                 <div id="microphone_test"><canvas loop="true"></canvas></div>
                 <div id="microphone_list"></div>
             </details>

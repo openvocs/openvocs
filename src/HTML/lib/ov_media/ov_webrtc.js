@@ -105,13 +105,15 @@ export default class ov_WebRTC {
             this.#audio_element.play();
     }
 
-    set output_device(device_id) {
+    async switch_output_device(device_id) {
         if (this.#audio_element)
-            this.#audio_element.setSinkId(device_id);
+            await this.#audio_element.setSinkId(device_id);
     }
 
     get output_device() {
-        return this.#audio_element.sinkId;
+        if (this.#audio_element)
+            return this.#audio_element.sinkId;
+        return undefined;
     }
 
     //-----------------------------------------------------------------------------
@@ -295,15 +297,11 @@ export default class ov_WebRTC {
     }
 
     async update_outbound_stream() {
-        const senders = this.#peer_connection.getSenders().filter(sender => sender.track && sender.track.kind === "audio");
+        const senders = this.#peer_connection.getSenders().filter(sender => sender.track?.kind === "audio");
 
         let mute = this.#outbound_stream.mute;
-
-        this.#outbound_stream = ov_Audio.clone(ov_WebRTC.#local_stream);
-
-        this.mute_outbound_stream(mute);
-        let new_audio_tracks = this.#outbound_stream.stream.getAudioTracks();
-
+        let cloned_stream = ov_Audio.clone(ov_WebRTC.#local_stream);
+        let new_audio_tracks = cloned_stream.stream.getAudioTracks();
         let min_length = Math.min(senders.length, new_audio_tracks.length);
 
         for (let index = 0; index < min_length; index++)
@@ -317,10 +315,11 @@ export default class ov_WebRTC {
         for (let index = min_length; index < senders.length; index++)
             this.#peer_connection.removeTrack(senders[index]);
 
-        // for (let track of this.#outbound_stream.stream.getAudioTracks())
-        //     track.stop();
+        for (let track of this.#outbound_stream.stream.getAudioTracks())
+            track.stop();
 
-        //this.#outbound_stream = cloned_stream;
+        this.#outbound_stream = cloned_stream;
+        this.mute_outbound_stream(mute);
     }
 
     mute_outbound_stream(mute) {

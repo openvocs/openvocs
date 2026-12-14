@@ -269,3 +269,33 @@ todo: stop single instance? (only ice? or gateway or mixer?)
 * [ ] remove this user from the LDAP/configuration
 * [ ] save configuration
 * [ ] -> user should get logged out (user is no longer valid)
+
+## Change Mic
+* [ ] open settings slider
+* [ ] -> check all connected Mics are displayed
+* [ ] open a second client
+* [ ] speak without pressing PTT
+* [ ] -> no voice should reach the second client
+* [ ] press PTT and speak
+* [ ] -> voice of the selected mic should be played by second client
+* [ ] switch mic and speak without pressing PTT
+* [ ] -> no voice should reach the second client
+* [ ] press PTT and speak
+* [ ] -> voice of the selected mic should be played by second client
+* [ ] turn off/remove active mic
+* [ ] -> one of the still connected mics should still be connected
+* [ ] turn the mic back on
+* [ ] -> the mic should be displayed in the mic list again
+
+## Change speaker
+* [ ] open settings slider
+* [ ] -> check all connected Speakers are displayed
+* [ ] open a second client
+* [ ] speak in the second client (with PTT)
+* [ ] -> voice should be played on the selected speaker
+* [ ] switch speaker
+* [ ] -> voice should be played on the selected speaker
+* [ ] turn off/remove active speaker
+* [ ] -> one of the still connected speaker should still be connected
+* [ ] turn the speaker back on
+* [ ] -> the speaker should be displayed in the speaker list again

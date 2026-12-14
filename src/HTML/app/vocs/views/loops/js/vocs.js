@@ -89,7 +89,6 @@ export async function render(container) {
             ws.resend_events_after_timeout = false;
         }
         ov_WebRTCs.setup_connections();
-
         await View.init();
         View.indicate_loading(true, "Establishing connection to server...");
     } catch (error) {
@@ -182,6 +181,7 @@ async function establish_media_connection(websocket) {
                 console.log(log_prefix(websocket) + "reconnected to server - redraw frontend");
                 let media = ov_WebRTCs.get_lead();
                 media.start_playback();
+                View.update_device_lists();
                 View.draw_loops(); //otherwise the var references will be faulty
                 View.indicate_loading(false);
                 return;

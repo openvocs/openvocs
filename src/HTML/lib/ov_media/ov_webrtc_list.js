@@ -57,7 +57,7 @@ export function get_lead() {
     return list.get(ov_Websockets.current_lead_websocket.client_id);
 }
 
-export function selected_speaker(){
+export function selected_speaker() {
     return get_lead().output_device;
 };
 
@@ -78,40 +78,53 @@ export function local_stream() {
 
 export async function create_local_media_stream() {
     await ov_WebRTC.create_local_media_stream();
-    //await find_audio_devices();
 }
 
 export async function switch_local_media_stream(device_id) {
-    console.log("mic", local_stream().stream.getAudioTracks()[0].getSettings());
     await ov_WebRTC.switch_local_media_stream(device_id);
-    console.log("mic", local_stream().stream.getAudioTracks()[0].getSettings());
-    // for (let webRTC of list.values()) {
-    //     webRTC.update_outbound_stream();
-    // }
+    let settings = local_stream().stream.getAudioTracks()[0].getSettings();
+    console.log("Switch to MIC", settings.label ? settings.label : settings.deviceId);
+    if (settings.deviceId)
+        select_microphone(settings.deviceId);
+    for (let webRTC of list.values()) {
+        webRTC.update_outbound_stream(device_id);
+    }
 }
 
 export async function find_audio_devices() {
     const devices = await navigator.mediaDevices.enumerateDevices();
     microphones = devices.filter(device => device.kind === 'audioinput');
     speakers = devices.filter(device => device.kind === 'audiooutput');
-    selected_microphones = [];
-    // let senders = get_lead().peer_connection.getSenders().filter(sender => sender.track && sender.track.kind === 'audio');
-    // if (senders.length !== 0)
-    //     for (let sender of senders)
-    //         select_microphone(sender.track.getSettings().deviceId);
-}
-
-export function select_speaker(device_id) {
-    if (speakers.find((element) => element.deviceId === device_id)) {
-        console.log("found device")
-        for (let webRTC of list.values()) {
-            webRTC.output_device = select_speaker;
-        }
+    if (!selected_microphones) {
+        selected_microphones = [];
+        let settings = local_stream().stream.getAudioTracks()[0].getSettings();
+        console.log("MIC", settings.label ? settings.label : settings.deviceId);
+        if (settings.deviceId)
+            select_microphone(settings.deviceId);
+    }
+    for (let selected_mic of selected_microphones) {
+        if (microphones.find(mic => mic.deviceId === selected_mic) === undefined)
+            deselect_microphone(selected_mic);
+    }
+    if (!selected_speaker()) {
+        console.log("SPEAKER", speakers[0].deviceId);
+        await select_speaker(speakers[0].deviceId);
     }
 }
 
+
+export async function select_speaker(device_id) {
+    let promises = [];
+    if (speakers.find((element) => element.deviceId === device_id)) {
+        for (let webRTC of list.values()) {
+            promises.push(webRTC.switch_output_device(device_id).then(()=> console.log("done")));
+        }
+    }
+    await Promise.allSettled(promises);
+}
+
 export function select_microphone(device_id) {
-    if (!selected_microphones.includes(device_id) && microphones.find((element) => element.deviceId === device_id)) {
+    if (!selected_microphones.includes(device_id)) {
         selected_microphones.push(device_id);
     }
 }

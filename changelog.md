@@ -13,6 +13,7 @@
 - Added logout button on initial (empty) page to clean session, in case session reconnection fails
 - Added logout button on role selection page in vocs ui
 - Added optional delay for opening microphone when pressing PTT. Per default DELAY_STREAM_UNMUTE = 0. You can overwriting this value in config_vocs.js.
+- Option to select  which speaker and which mic to use.
 
 ### CHANGED
 - SSL/ov_io ?

@@ -180,9 +180,11 @@
     /* font-size: 1.1rem; */
 }
 
-#settings_slider #audio_options,
+#settings_slider #microphone_options,
+#settings_slider #speaker_options,
 #settings_slider #ptt_options {
     flex: 1 1;
+    max-width: 20rem;
 }
 
 #settings_slider div[slot=dialog-content] {
@@ -218,7 +220,7 @@
 #settings_slider details[open] summary {
     border-bottom: 1px solid;
     padding-bottom: 0.5rem;
-
+    margin-bottom: 0.5rem;
     border-color: var(--element_art_color);
 }
 
@@ -271,7 +273,7 @@
 
 #microphone_test {
     width: 100%;
-    height: 4.5rem;
+    height: 4rem;
     background-color: var(--input_background_color);
     max-width: 20rem;
 }
