@@ -10,6 +10,7 @@
 - ov_io: a websocket client gets a close frame with a status code if its input is refused (1002 protocol error, 1007 no UTF-8 or no JSON, 1009 too large), and its own close is answered.
 - ov_io: a websocket handshake is refused with a HTTP status: 400 invalid, 404 no websocket at this URI, 426 version not supported.
 - Frames of a client without mask, with RSV bits set, and invalid control frames are refused (RFC 6455).
+- ov_mc_ice_proxy: `multiplexing` is `true` in the default configuration, browsers got no sound without it. All clients use the one UDP port of `external`.
 - ov_io_config and ov_websocket_frame_config have new members: modules which use them have to be built again.
 
 ### FIXED
