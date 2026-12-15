@@ -355,7 +355,7 @@ function button_release() {
 async function activate_mic_soft() {
     if (!soft_mic_active) {
         soft_mic_active = true;
-        if (ov_WebRTCs.local_stream()) {
+        if (ov_WebRTCs.local_stream()){
             await ov_Websockets.sleep(DELAY_STREAM_UNMUTE);
             ov_WebRTCs.mute_outbound_stream(false);
         }
@@ -381,10 +381,6 @@ function release_mic_soft() {
             audio_output_indicator.waveform_color = "rgb(127, 127, 127)";
         Loop_View.talk(soft_mic_active);
     }
-}
-
-export function update_vis() {
-    audio_output_indicator = ov_WebRTCs.local_stream().create_visualization(DOM.audio_output_indicator, "rgb(127, 127, 127)");
 }
 
 export function enable_PTT_button(value) {

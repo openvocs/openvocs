@@ -44,7 +44,6 @@ export default class ov_Audio_Visualization {
     #waveform_color;
     #analyser;
     #source
-    #running;
 
     constructor(element) {
         if (!element)
@@ -63,10 +62,10 @@ export default class ov_Audio_Visualization {
         if (!this.#analyser) {
             this.#analyser = audio_context.createAnalyser();
             this.#analyser.fftSize = ANALYSER_FFT_SIZE;
+
+            this.#source = source_node;
+            this.#source.connect(this.#analyser);
         }
-        this.#source = source_node;
-        this.#source.connect(this.#analyser);
-        this.#running = true;
 
         // for every pixel in width one waveform value
         let waveform_data = new Uint8Array(ANALYSER_FFT_SIZE);
@@ -106,17 +105,10 @@ export default class ov_Audio_Visualization {
     }
 
     stop() {
-        if (this.#running) {
-            this.#source.disconnect(this.#analyser);
-            this.#running = false;
-        }
+        this.#source.disconnect(this.#analyser);
     }
 
     set waveform_color(color) {
         this.#waveform_color = color;
-    }
-
-    get running() {
-        return this.#running;
     }
 }

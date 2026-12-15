@@ -59,7 +59,7 @@ export async function init() {
     if (!document.adoptedStyleSheets.includes(await ov_Nav.style_sheet))
         document.adoptedStyleSheets = [...document.adoptedStyleSheets, await ov_Nav.style_sheet, await ov_Login_Form.style_sheet];
 
-    if (HIDE_PTT_MENU)
+    if(HIDE_PTT_MENU)
         document.getElementById("push_to_talk_menu").style.visibility = "hidden";
 }
 
@@ -85,5 +85,3 @@ export function indicate_loading(value, message) {
 export { ask_for_relogin } from "./ptt_bar.js";
 
 export { switch_server } from "./menu_slider.js";
-
-export { update_device_lists } from "./settings_slider.js";

@@ -27,14 +27,21 @@
     	
     ---------------------------------------------------------------------------
 */
+import * as ov_Websockets from "/lib/ov_websocket_list.js";
+import * as ov_Vocs from "/lib/ov_vocs.js";
+
 import ov_Audio from "/lib/ov_media/ov_audio.js";
 import * as ov_WebRTCs from "/lib/ov_media/ov_webrtc_list.js";
 
 import * as PTT_Bar from "./ptt_bar.js";
+import * as Loop_View from "./loop_view.js";
+
+import ov_Dialog from "/components/dialog/dialog.js";
 
 const DOM = {};
 
 var mic_vis;
+var mic_stream;
 
 export async function init() {
     DOM.menu_button = document.getElementById("open_menu_button");
@@ -42,7 +49,7 @@ export async function init() {
 
     DOM.slider = document.getElementById("settings_slider");
 
-    DOM.audio_details = DOM.slider.querySelector("#microphone_options");
+    DOM.audio_details = DOM.slider.querySelector("#audio_options");
     DOM.toggle_audio_test = DOM.slider.querySelector("#speaker_test");
     DOM.test_audio = DOM.slider.querySelector("#speaker_test_audio");
     DOM.mic_oscillation = DOM.slider.querySelector("#microphone_test").querySelector("canvas");
@@ -64,6 +71,7 @@ export async function init() {
     DOM.slider_button.addEventListener("click", async () => {
         if (!DOM.slider.open) {
             if (DOM.audio_details.open) {
+                // update_device_lists();
                 start_mic_oscillation();
             }
             DOM.slider.show();
@@ -85,8 +93,8 @@ export async function init() {
     });
 
     DOM.toggle_audio_test.addEventListener("click", function () {
-        if (DOM.test_audio.paused) {
-            DOM.test_audio.play();
+        if (DOM.test_audio.paused){
+            DOM.test_audio.play(); 
             DOM.toggle_audio_test.classList.add("play");
         } else {
             DOM.test_audio.pause();
@@ -94,10 +102,10 @@ export async function init() {
         }
     });
 
-    navigator.mediaDevices.ondevicechange = async (event) => {
-        await ov_WebRTCs.switch_local_media_stream();
-        update_device_lists();
-    };
+    // navigator.mediaDevices.ondevicechange = async (event) => {
+    //     update_device_lists();
+    // };
+
 
     //-------------------------------------------------------------------------
     // ui options
@@ -153,6 +161,8 @@ export async function init() {
             update_hid_device_list();
         });
     });
+    update_hid_device_list();
+
 
     if (SECURE_VOICE_PTT)
         DOM.mute_browser_options.classList.add("removed");
@@ -186,35 +196,35 @@ function open_slider() {
 
 }
 
-export async function update_device_lists() {
-    console.log("Update Device List")
+async function update_device_lists() {
     await ov_WebRTCs.find_audio_devices();
-    DOM.mic_list.replaceChildren();
-    for (let mic of ov_WebRTCs.microphones) {
-        let element = document.createElement("input");
-        element.type = "radio";
-        element.id = "mic_" + mic.deviceId;
-        element.value = mic.deviceId;
-        element.name = "mic";
-        let label = document.createElement("label");
-        label.htmlFor = "mic_" + mic.deviceId;
-        label.textContent = mic.label || `Microphone ${mic.deviceId}`;
-        label.classList.add("button");
+    // DOM.mic_list.replaceChildren();
+    // for (let mic of ov_WebRTCs.microphones) {
+    //     let element = document.createElement("input");
+    //     element.type = "radio";
+    //     element.id = "mic_" + mic.deviceId;
+    //     element.value = mic.deviceId;
+    //     element.name = "mic";
+    //     let label = document.createElement("label");
+    //     label.htmlFor = "mic_" + mic.deviceId;
+    //     label.textContent = mic.label || `Microphone ${mic.deviceId}`;
+    //     label.classList.add("button");
 
-        DOM.mic_list.appendChild(element);
-        DOM.mic_list.appendChild(label);
+    //     DOM.mic_list.appendChild(element);
+    //     DOM.mic_list.appendChild(label);
 
-        if (ov_WebRTCs.selected_microphones.includes(mic.deviceId))
-            element.checked = true;
+    //     if (ov_WebRTCs.selected_microphones.includes(mic.deviceId))
+    //         element.checked = true;
 
-        element.addEventListener("change", async () => {
-            await ov_WebRTCs.switch_local_media_stream(element.value);
-            start_mic_oscillation(element.value);
-            PTT_Bar.update_vis();
-        });
-    }
+    //     element.addEventListener("change", () => {
+    //         ov_WebRTCs.switch_local_media_stream(element.value);
+    //         // ov_WebRTCs.mute_outbound_stream(true);
+    //         start_mic_oscillation(element.value);
+    //     });
+    // }
 
     DOM.speaker_list.replaceChildren();
+    let no_selection = true;
     for (let speaker of ov_WebRTCs.speakers) {
         let element = document.createElement("input");
         element.type = "radio";
@@ -226,8 +236,10 @@ export async function update_device_lists() {
         label.textContent = speaker.label || `Speaker ${speaker.deviceId}`;
         label.classList.add("button");
 
-        if (ov_WebRTCs.selected_speaker() === speaker.deviceId)
+        if (ov_WebRTCs.selected_speaker() === speaker.deviceId || no_selection){
             element.checked = true;
+            no_selection = false;
+        }
 
         DOM.speaker_list.appendChild(element);
         DOM.speaker_list.appendChild(label);
@@ -242,6 +254,8 @@ export async function update_device_lists() {
 function start_mic_oscillation(device_id) {
     try {
         ov_Audio.media_stream_from_microphone(device_id).then((audio) => {
+            if (mic_vis)
+                mic_vis.stop();
             mic_vis = audio.create_visualization(DOM.mic_oscillation);
         });
     } catch (error) {
