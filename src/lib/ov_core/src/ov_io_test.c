@@ -931,7 +931,8 @@ static int test_websocket(void) {
 
     ov_io_https_config https = {
         .socket = ov_socket_load_dynamic_port(
-            (ov_socket_configuration){.type = TLS, .host = "localhost"})};
+            (ov_socket_configuration){.type = TLS, .host = "localhost"}),
+        .callbacks = {0}};
 
     testrun(-1 != ov_io_open_https(test.io, https));
     test.server = https.socket;
