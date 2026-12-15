@@ -31,9 +31,6 @@ import * as ov_Websockets from "/lib/ov_websocket_list.js";
 import ov_WebRTC from "/lib/ov_media/ov_webrtc.js";
 
 export var list;
-export var microphones;
-export var speakers;
-export var selected_microphones;
 
 export function setup_connections() {
     list = new Map();
@@ -57,10 +54,6 @@ export function get_lead() {
     return list.get(ov_Websockets.current_lead_websocket.client_id);
 }
 
-export function selected_speaker(){
-    return get_lead().output_device;
-};
-
 export function mute_outbound_stream(mute, force) {
     ov_WebRTC.local_stream.mute = mute;
     if (SHARED_MULTICAST_ADDRESSES && !force) {
@@ -76,50 +69,8 @@ export function local_stream() {
     return ov_WebRTC.local_stream;
 }
 
-export async function create_local_media_stream() {
+export async function create_local_media_stream(){
     await ov_WebRTC.create_local_media_stream();
-    //await find_audio_devices();
-}
-
-export async function switch_local_media_stream(device_id) {
-    console.log("mic", local_stream().stream.getAudioTracks()[0].getSettings());
-    await ov_WebRTC.switch_local_media_stream(device_id);
-    console.log("mic", local_stream().stream.getAudioTracks()[0].getSettings());
-    // for (let webRTC of list.values()) {
-    //     webRTC.update_outbound_stream();
-    // }
-}
-
-export async function find_audio_devices() {
-    const devices = await navigator.mediaDevices.enumerateDevices();
-    microphones = devices.filter(device => device.kind === 'audioinput');
-    speakers = devices.filter(device => device.kind === 'audiooutput');
-    selected_microphones = [];
-    // let senders = get_lead().peer_connection.getSenders().filter(sender => sender.track && sender.track.kind === 'audio');
-    // if (senders.length !== 0)
-    //     for (let sender of senders)
-    //         select_microphone(sender.track.getSettings().deviceId);
-}
-
-export function select_speaker(device_id) {
-    if (speakers.find((element) => element.deviceId === device_id)) {
-        console.log("found device")
-        for (let webRTC of list.values()) {
-            webRTC.output_device = select_speaker;
-        }
-    }
-}
-
-export function select_microphone(device_id) {
-    if (!selected_microphones.includes(device_id) && microphones.find((element) => element.deviceId === device_id)) {
-        selected_microphones.push(device_id);
-    }
-}
-
-export function deselect_microphone(device_id) {
-    if (selected_microphones.includes(device_id)) {
-        selected_microphones.splice(selected_microphones.indexOf(device_id), 1);
-    }
 }
 
 function log_prefix(websocket) {

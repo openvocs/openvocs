@@ -95,6 +95,7 @@ export default class ov_WebRTC {
         return this.#peer_connection && this.#peer_connection.iceConnectionState === "connected";
     }
 
+
     pause_playback() {
         if (this.#audio_element)
             this.#audio_element.pause();
@@ -103,15 +104,6 @@ export default class ov_WebRTC {
     start_playback() {
         if (this.#audio_element)
             this.#audio_element.play();
-    }
-
-    set output_device(device_id) {
-        if (this.#audio_element)
-            this.#audio_element.setSinkId(device_id);
-    }
-
-    get output_device() {
-        return this.#audio_element.sinkId;
     }
 
     //-----------------------------------------------------------------------------
@@ -288,39 +280,6 @@ export default class ov_WebRTC {
         const audio_tracks = ov_WebRTC.#local_stream.stream.getAudioTracks();
         if (audio_tracks.length > 0)
             console.log("(ov_WebRTC): Using audio device: ${audio_tracks[0].label}");
-    }
-
-    static async switch_local_media_stream(device_id) {
-        await ov_WebRTC.#local_stream.update_media_stream_from_microphone(device_id);
-    }
-
-    async update_outbound_stream() {
-        const senders = this.#peer_connection.getSenders().filter(sender => sender.track && sender.track.kind === "audio");
-
-        let mute = this.#outbound_stream.mute;
-
-        this.#outbound_stream = ov_Audio.clone(ov_WebRTC.#local_stream);
-
-        this.mute_outbound_stream(mute);
-        let new_audio_tracks = this.#outbound_stream.stream.getAudioTracks();
-
-        let min_length = Math.min(senders.length, new_audio_tracks.length);
-
-        for (let index = 0; index < min_length; index++)
-            await senders[index].replaceTrack(new_audio_tracks[index]);
-
-        // Add new tracks if we have more new tracks than existing senders
-        for (let index = min_length; index < new_audio_tracks.length; index++)
-            this.#peer_connection.addTrack(new_audio_tracks[index]);
-
-        // Remove extra old senders if we have fewer new tracks
-        for (let index = min_length; index < senders.length; index++)
-            this.#peer_connection.removeTrack(senders[index]);
-
-        // for (let track of this.#outbound_stream.stream.getAudioTracks())
-        //     track.stop();
-
-        //this.#outbound_stream = cloned_stream;
     }
 
     mute_outbound_stream(mute) {

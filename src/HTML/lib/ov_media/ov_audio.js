@@ -55,22 +55,6 @@ export default class ov_Audio {
         return this.#stream;
     }
 
-    async update_media_stream_from_microphone(device_id) {
-        console.log("(ov) audio: Ask for local audio stream");
-        let constrains;
-        if (device_id) {
-            constrains = {
-                audio: { deviceId: { exact: device_id } },
-                video: false
-            }
-        } else
-            constrains = { audio: true, video: false };
-
-        this.#stream = await navigator.mediaDevices.getUserMedia(constrains);
-        ov_Audio.#audio_context = ov_Audio.audio_context();
-        this.#source = ov_Audio.#audio_context.createMediaStreamSource(this.#stream );
-    }
-
     get mute() {
         return !this.#stream.getAudioTracks()[0].enabled;
     }
@@ -188,23 +172,14 @@ export default class ov_Audio {
         return new ov_Audio(dest.stream, audio_context);
     }
 
-    static async media_stream_from_microphone(device_id) {
+    static async media_stream_from_microphone() {
         console.log("(ov) audio: Ask for local audio stream");
-        let constrains;
-        if (device_id) {
-            constrains = {
-                audio: { deviceId: { exact: device_id } },
-                video: false
-            }
-        } else
-            constrains = { audio: true, video: false };
-
-        let stream = await navigator.mediaDevices.getUserMedia(constrains);
+        let stream = await navigator.mediaDevices.getUserMedia({ audio: true });
         console.log("(ov) audio: Got local audio stream");
         return new ov_Audio(stream, ov_Audio.audio_context());
     }
 
-    static clone(ov_audio) {
+    static clone(ov_audio){
         return new ov_Audio(ov_audio.stream.clone(), ov_Audio.audio_context());
     }
 
