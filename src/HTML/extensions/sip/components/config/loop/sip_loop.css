@@ -20,11 +20,15 @@
     text-align: left;
     line-height: 2.7rem;
     margin-left: 0.5rem;
-    font-size: 1rem;
+    /* font-size: 1rem; */
+    text-transform: uppercase;
 }
 
+
 :host([global=true]) #loop_name::after {
-    content: "\29BF";
+    content: "\e968";
+    font-family: FluentSystemIcons-Resizable !important;
+    font-size: 1rem;
     margin-left: 0.1rem;
 }
 

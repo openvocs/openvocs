@@ -253,33 +253,6 @@ generate_config_ice_proxy() {
 
 #-------------------------------------------------------------------------------
 
-generate_config_mixers() {
-
-   echo "{
-     \"log\" : {
-       \"systemd\" : true,
-       \"file\" : \"stdout\",
-       \"level\" : \"debug\"
-     },
-     \"app\" :
-     {
-       \"resource_manager\" :
-       {
-         \"host\" : \"$MIXER_HOST\",
-         \"port\" : $MIXER_PORT,
-         \"type\" : \"TCP\"
-       },
-       \"limit\":
-       {
-         \"reconnect_interval_secs\" : 3
-       }
-     }
-   }" > $DIR_OV_MC_MIXER"/config.json"
-
-}
-
-#-------------------------------------------------------------------------------
-
 generate_config_vad() {
 
    echo "{
@@ -315,12 +288,31 @@ generate_config_ov_vocs() {
      \"vocs\" :
      {
        \"domain\" : \"$IP\",
+       \"mixer\"  : 50,
 
        \"cluster\":
         {
            \"host\":\"224.0.0.10\",
            \"port\":12345,
            \"type\":\"UDP\"
+        },
+
+        \"events\":
+        {
+           \"host\":\"127.0.0.1\",
+           \"port\":60000,
+           \"type\":\"TCP\"
+        },
+
+
+        \"sessions\":
+        {
+           \"path\":\"/tmp/openvocs/sessions\"
+        },
+
+        \"password\":
+        {
+           \"path\":\"/etc/openvocs/ov_mc_vocs/password\"
         },
 
        \"sip\" :
@@ -359,18 +351,6 @@ generate_config_ov_vocs() {
            {
              \"host\" : \"$ICE_PROXY_HOST\",
              \"port\" : $ICE_PROXY_PORT,
-             \"type\" : \"TCP\"
-           }
-         }
-       },
-       \"events\" :
-       {
-         \"socket\" :
-         {
-           \"manager\":
-           {
-             \"host\" : \"$ICE_INTERNAL_HOST\",
-             \"port\" : $EVENTS_PORT,
              \"type\" : \"TCP\"
            }
          }
@@ -420,6 +400,8 @@ generate_config_ov_vocs() {
        },
        \"recorder\" :
        {
+          \"amount\" : 50,
+          \"config\" : \"/etc/openvocs/ov_mc_recorder/config.json\",
           \"socket\":
           {
             \"manager\" :
@@ -454,9 +436,15 @@ generate_config_ov_vocs() {
      },
      \"ldap\" : {
        \"enabled\" : false,
+       \"roles\" : false,
        \"threads\" : 4,
        \"host\": \"localhost\",
        \"user_dn_tree\" : \"ou=people,dc=openvocs,dc=org\",
+       \"role_dn_tree\" : \"ou=roles,dc=openvocs,dc=org\",
+       \"domain\" : \"localhost\",
+       \"user\" : \"user\",
+       \"password\" : \"password\",
+       \"update_time\" : \"00:00:00\",
        \"timeout\":
        {
          \"network\" : 3000000
@@ -472,11 +460,6 @@ generate_config_ov_vocs() {
      
      \"webserver\":
      {
-       \"name\":\"VOCS GATEWAY\",
-       \"domains\":
-       {
-         \"$IP\" : \"/srv/openvocs/HTML\"
-       },
        \"socket\":
        {
            \"host\":\"$IP\",
@@ -563,7 +546,6 @@ fi
 
 generate_config_domain
 generate_config_ice_proxy
-generate_config_mixers
 generate_config_ov_vocs
 generate_config_vad
 generate_certificates

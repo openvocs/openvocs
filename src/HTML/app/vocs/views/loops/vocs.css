@@ -64,14 +64,15 @@
 
 #menu_slider div[slot="dialog-content"] {
     display: grid;
-    grid-template-rows: minmax(0, auto) 10.5rem 14rem;
+    grid-template-rows: minmax(0, auto) 8.5rem 14rem;
     height: calc(100% - 3rem);
-    font-size: 1.1rem;
+    padding-top: 0.5rem;
 }
 
-#menu_slider .icon {
-    width: 1.5rem;
-    height: 1.5rem;
+#menu_slider .fluentui_icon {
+    /* width: 1.5rem;
+    height: 1.5rem; */
+    font-size: 2.5rem;
 }
 
 #menu_slider .button:not(label),
@@ -84,22 +85,23 @@
     margin-top: var(--default_space);
 }
 
+#menu_slider #switch_role_select input[type="radio"]+label {
+    text-transform: uppercase;
+}
+
 #menu_slider #switch_role_select input[type="radio"]:checked+label {
     background-color: var(--blue) !important;
     box-shadow: var(--element_inset_box_shadow) !important;
     color: var(--white) !important;
 }
 
-#user_data>label {
-    position: sticky;
-    top: 0rem;
-    width: calc(100% + 0.2rem);
+#user_data>label,
+#server_label {
+    position: absolute;
     background-color: var(--secondary_background_color);
-    padding: 0.7rem 0 0 0;
-}
-
-#menu_slider #logout_button {
-    width: 13.2rem;
+    margin-top: -0.9rem;
+    inset-inline-start: 1rem;
+    line-height: 1rem;
 }
 
 #user_data {
@@ -123,11 +125,6 @@
     overflow: hidden;
 }
 
-#server_label {
-    grid-column: 1 / span 2;
-    margin: 0.7rem;
-}
-
 #server_list .server_button {
     width: 6rem;
     height: 6rem;
@@ -148,6 +145,7 @@
     overflow-wrap: break-word;
     hyphens: auto;
     hyphenate-character: "";
+    text-transform: uppercase;
 }
 
 #server_list .server_button .server_sync_level {
@@ -179,17 +177,19 @@
     width: calc(100vw - var(--default_slider_width));
     min-width: 30rem;
     bottom: var(--menu_bar_height);
-    font-size: 1.1rem;
+    /* font-size: 1.1rem; */
 }
 
-/* #settings_slider div[slot=dialog-content] {
-    display: grid;
-    padding: 1rem 0.5rem;
+#settings_slider #audio_options,
+#settings_slider #ptt_options {
+    flex: 1 1;
+}
+
+#settings_slider div[slot=dialog-content] {
+    display: flex;
+    flex-wrap: wrap;
     gap: 0.5rem;
-    align-items: baseline;
-    grid-template-columns: 1fr 1fr;
-    grid-template-rows: min-content min-content min-content;
-} */
+}
 
 #settings_slider input[type="text"],
 #settings_slider input[type="number"],
@@ -211,6 +211,10 @@
     align-self: stretch;
 }
 
+#settings_slider details summary {
+    line-height: 3rem;
+}
+
 #settings_slider details[open] summary {
     border-bottom: 1px solid;
     padding-bottom: 0.5rem;
@@ -219,13 +223,21 @@
 }
 
 #speaker_test {
-    font-size: 3rem;
-    line-height: 2rem;
     display: block;
     margin: 0;
 }
 
-#speaker_list, #microphone_list {
+#speaker_test::before {
+    content: "\ee48";
+    font-size: 2rem;
+}
+
+#speaker_test.play::before {
+    content: "\ed18";
+}
+
+#speaker_list,
+#microphone_list {
     display: flex;
     margin: 0.5rem 0;
     gap: 0.5rem;
@@ -261,6 +273,7 @@
     width: 100%;
     height: 4.5rem;
     background-color: var(--input_background_color);
+    max-width: 20rem;
 }
 
 #microphone_test canvas {
@@ -279,7 +292,7 @@
     flex-direction: column;
 }
 
-#ptt_mute_options label.checkbox_label {
+#settings_slider .checkbox_label {
     line-height: 2.9rem;
 }
 
@@ -295,9 +308,10 @@
 #imprint {
     /* grid-column: 1 / span 2; */
     display: flex;
-    flex-direction: column;
     align-items: center;
     margin: 1rem;
+    gap: 1rem;
+    flex: 1 1 100%;
 }
 
 #settings_slider .logo_openvocs {
@@ -443,7 +457,7 @@ div:has(> #keyset_name:empty) {
 }
 
 #R {
-    font-size: 1rem;
+    /* font-size: 1rem; */
     vertical-align: super;
 }
 

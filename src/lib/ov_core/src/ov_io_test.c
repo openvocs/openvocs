@@ -722,6 +722,437 @@ int test_ov_io_open_connection() {
 
 /*----------------------------------------------------------------------------*/
 
+/*----------------------------------------------------------------------------*/
+
+#define WS_KEY "dGhlIHNhbXBsZSBub25jZQ=="
+#define WS_ACCEPT "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+struct websocket_test {
+
+    ov_event_loop *loop;
+    ov_io *io;
+    ov_socket_configuration server;
+
+    SSL_CTX *ctx;
+    SSL *ssl;
+    int client;
+
+    int messages;
+};
+
+/*----------------------------------------------------------------------------*/
+
+/* Answers each message, closes the connection for "close". */
+static void websocket_test_message(void *userdata, int socket,
+                                   ov_json_value *msg) {
+
+    struct websocket_test *test = userdata;
+    test->messages++;
+
+    const char *string = ov_json_string_get(msg);
+
+    if (string && (0 == strcmp(string, "close"))) {
+
+        ov_io_close(test->io, socket);
+
+    } else {
+
+        char *out = ov_json_value_to_string(msg);
+        ov_io_send(test->io, socket,
+                   (ov_memory_pointer){.start = (uint8_t *)out,
+                                       .length = strlen(out)});
+        free(out);
+    }
+
+    ov_json_value_free(msg);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static void websocket_test_disconnect(struct websocket_test *test) {
+
+    if (test->ssl)
+        SSL_free(test->ssl);
+
+    if (0 < test->client)
+        close(test->client);
+
+    test->ssl = NULL;
+    test->client = -1;
+    ov_event_loop_run(test->loop, TEST_RUNTIME_USECS);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Send the bytes and read size bytes of the answer.
+ * @returns bytes read, less if the connection is closed */
+static ssize_t websocket_test_exchange(struct websocket_test *test,
+                                       const void *bytes, size_t length,
+                                       char *out, size_t size) {
+
+    if ((0 < length) && ((int)length != SSL_write(test->ssl, bytes, length)))
+        return -1;
+
+    size_t received = 0;
+
+    for (int i = 0; (i < 50) && (received < size); i++) {
+
+        ov_event_loop_run(test->loop, TEST_RUNTIME_USECS / 5);
+
+        int r = SSL_read(test->ssl, out + received, size - received);
+        if (0 < r) {
+            received += r;
+        } else if (SSL_ERROR_WANT_READ != SSL_get_error(test->ssl, r)) {
+            break;
+        }
+    }
+
+    return received;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Nothing more to read, and closed. */
+static bool websocket_test_closed(struct websocket_test *test) {
+
+    char c = 0;
+
+    for (int i = 0; i < 50; i++) {
+
+        ov_event_loop_run(test->loop, TEST_RUNTIME_USECS / 5);
+
+        int r = SSL_read(test->ssl, &c, 1);
+        if (0 < r)
+            return false;
+
+        if (SSL_ERROR_WANT_READ != SSL_get_error(test->ssl, r))
+            return true;
+    }
+
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* @returns status code of the response to the handshake, or 0 */
+static int websocket_test_connect(struct websocket_test *test, const char *uri,
+                                  const char *version) {
+
+    websocket_test_disconnect(test);
+
+    test->client = ov_socket_create(test->server, true, NULL);
+    if (!ov_socket_ensure_nonblocking(test->client))
+        return 0;
+
+    test->ssl = SSL_new(test->ctx);
+    SSL_set_fd(test->ssl, test->client);
+    SSL_set_connect_state(test->ssl);
+    SSL_set_tlsext_host_name(test->ssl, TEST_DOMAIN_NAME);
+
+    int err = 0;
+    int errorcode = 0;
+    run_client_handshake(test->loop, test->ssl, &err, &errorcode);
+
+    // the version is the last header
+
+    char request[1000] = {0};
+    snprintf(request, sizeof(request),
+             "GET %s HTTP/1.1\r\nHost: " TEST_DOMAIN_NAME
+             "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+             "Sec-WebSocket-Key: " WS_KEY "\r\n"
+             "Sec-WebSocket-Version: %s\r\n\r\n",
+             uri, version);
+
+    char response[1000] = {0};
+    size_t length = 0;
+
+    if ((ssize_t)strlen(request) !=
+        SSL_write(test->ssl, request, strlen(request)))
+        return 0;
+
+    while (!strstr(response, "\r\n\r\n") && (length < sizeof(response) - 1)) {
+
+        if (1 != websocket_test_exchange(test, NULL, 0, response + length, 1))
+            return 0;
+        length++;
+    }
+
+    int code = atoi(response + strlen("HTTP/1.1 "));
+
+    if ((101 == code) && !strstr(response, WS_ACCEPT))
+        return 0;
+
+    if ((426 == code) && !strstr(response, "Sec-WebSocket-Version"))
+        return 0;
+
+    return code;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A masked frame (with the mask 0, so the content is readable) */
+static size_t websocket_test_frame(uint8_t *out, uint8_t byte0,
+                                   const char *content, size_t length) {
+
+    size_t header = 2;
+
+    out[0] = byte0;
+
+    if (length < 126) {
+        out[1] = 0x80 | length;
+    } else {
+        out[1] = 0x80 | 126;
+        out[2] = length >> 8;
+        out[3] = length & 0xff;
+        header = 4;
+    }
+
+    memset(out + header, 0, 4);
+    memcpy(out + header + 4, content, length);
+    return header + 4 + length;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int test_websocket(void) {
+
+    struct websocket_test test = {.client = -1};
+
+    test.loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 100, .max.timers = 100});
+    testrun(test.loop);
+
+    ov_io_config config = {.loop = test.loop,
+                           .limits.max_websocket_message_bytes = 20000};
+    strncpy(config.domain.path, test_resource_dir, PATH_MAX - 1);
+
+    test.io = ov_io_create(config);
+    testrun(test.io);
+
+    ov_io_https_config https = {
+        .socket = ov_socket_load_dynamic_port(
+            (ov_socket_configuration){.type = TLS, .host = "localhost"}),
+        .callbacks = {0}};
+
+    testrun(-1 != ov_io_open_https(test.io, https));
+    test.server = https.socket;
+
+    testrun(ov_io_enable_websocket_events(test.io, TEST_DOMAIN_NAME, "/api",
+                                          &test, websocket_test_message));
+
+    test.ctx = SSL_CTX_new(TLS_client_method());
+    testrun(test.ctx);
+
+    uint8_t in[70000] = {0};
+    char out[70000] = {0};
+    size_t len = 0;
+
+    // handshake
+
+    testrun(404 == websocket_test_connect(&test, "/other", "13"));
+    testrun(websocket_test_closed(&test));
+    testrun(426 == websocket_test_connect(&test, "/api", "12"));
+    testrun(websocket_test_closed(&test));
+    testrun(426 == websocket_test_connect(&test, "/api", "1"));
+    testrun(101 == websocket_test_connect(&test, "/api", "13"));
+
+    // message, a fragmented one with a ping within, empty messages
+
+    len = websocket_test_frame(in, 0x81, "\"ab\"", 4);
+    testrun(6 == websocket_test_exchange(&test, in, len, out, 6));
+    testrun(0 == memcmp(out, "\x81\x04\"ab\"", 6));
+
+    len = websocket_test_frame(in, 0x01, "\"a", 2);
+    len += websocket_test_frame(in + len, 0x89, "hi", 2);
+    len += websocket_test_frame(in + len, 0x00, "", 0);
+    len += websocket_test_frame(in + len, 0x80, "c\"", 2);
+    len += websocket_test_frame(in + len, 0x81, "", 0);
+    len += websocket_test_frame(in + len, 0x89, "", 0);
+    testrun(12 == websocket_test_exchange(&test, in, len, out, 12));
+    testrun(0 == memcmp(out, "\x8a\x02hi\x81\x04\"ac\"\x8a\x00", 12));
+
+    /* A message of one TLS record with more than 16000 bytes, answered in
+     * frames of 1000 bytes */
+
+    char *large = calloc(1, 16201);
+    testrun(large);
+    memset(large, 'x', 16200);
+    large[0] = '"';
+    large[16199] = '"';
+
+    len = websocket_test_frame(in, 0x81, large, 16200);
+    testrun(16200 + 17 * 4 ==
+            websocket_test_exchange(&test, in, len, out, 16200 + 17 * 4));
+    testrun(0 == memcmp(out, "\x01\x7e\x03\xe8\"x", 6));
+    testrun(0 == memcmp(out + 1004, "\x00\x7e\x03\xe8xx", 6));
+    testrun(0 == memcmp(out + 16 * 1004, "\x80\x7e\x00\xc8xx", 6));
+
+    // close is answered with the code of the client
+
+    len = websocket_test_frame(in, 0x88, "\x03\xe8 bye", 6);
+    testrun(4 == websocket_test_exchange(&test, in, len, out, 4));
+    testrun(0 == memcmp(out, "\x88\x02\x03\xe8", 4));
+    testrun(websocket_test_closed(&test));
+
+    // input refused, with the code of the close frame
+
+    struct {
+
+        uint8_t byte0;
+        const char *content;
+        uint8_t code;
+
+    } refused[] = {
+
+        {0x81, "no json", 1007 & 0xff},
+        {0x81, "\"\xff\"", 1007 & 0xff},
+        {0xc1, "\"a\"", 1002 & 0xff},   // RSV1
+        {0x83, "\"a\"", 1002 & 0xff},   // opcode
+        {0x80, "\"a\"", 1002 & 0xff},   // continuation without start
+        {0x09, "a", 1002 & 0xff},       // fragmented ping
+        {0x88, "a", 1002 & 0xff},       // close with one byte
+        {0x88, "\x03\xed", 1002 & 0xff} // 1005 MUST NOT be sent
+    };
+
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+
+        testrun(101 == websocket_test_connect(&test, "/api", "13"));
+
+        // some message behind it, which is not to be processed
+
+        test.messages = 0;
+        len = websocket_test_frame(in, refused[i].byte0, refused[i].content,
+                                   strlen(refused[i].content));
+        len += websocket_test_frame(in + len, 0x81, "1", 1);
+
+        testrun(4 == websocket_test_exchange(&test, in, len, out, 4));
+        testrun(0 == memcmp(out, "\x88\x02\x03", 3));
+        testrun(refused[i].code == (uint8_t)out[3]);
+        testrun(websocket_test_closed(&test));
+        testrun(0 == test.messages);
+    }
+
+    // without mask
+
+    testrun(101 == websocket_test_connect(&test, "/api", "13"));
+    testrun(4 == websocket_test_exchange(&test, "\x81\x01" "1", 3, out, 4));
+    testrun(0 == memcmp(out, "\x88\x02\x03\xea", 4));
+    testrun(websocket_test_closed(&test));
+
+    // too large: a frame, a message of fragments, JSON which does not end
+
+    testrun(101 == websocket_test_connect(&test, "/api", "13"));
+    testrun(4 == websocket_test_exchange(
+                     &test, "\x81\xff\x00\x00\x00\x00\x00\x01\x00\x00", 10, out,
+                     4));
+    testrun(0 == memcmp(out, "\x88\x02\x03\xf1", 4));
+
+    for (uint8_t byte0 = 0x01; byte0 != 0; byte0 = (0x01 == byte0) ? 0x81 : 0) {
+
+        testrun(101 == websocket_test_connect(&test, "/api", "13"));
+
+        large[16199] = 'x';
+        large[0] = '"';
+        len = websocket_test_frame(in, byte0, large, 16200);
+        large[0] = 'x';
+        len += websocket_test_frame(in + len, byte0 & 0x80 ? 0x81 : 0x00, large,
+                                    16200);
+
+        testrun(4 == websocket_test_exchange(&test, in, len, out, 4));
+        testrun(0 == memcmp(out, "\x88\x02\x03\xf1", 4));
+    }
+
+    // closed by the callback, with more input behind that message
+
+    testrun(101 == websocket_test_connect(&test, "/api", "13"));
+    test.messages = 0;
+    len = websocket_test_frame(in, 0x01, "\"clo", 4);
+    len += websocket_test_frame(in + len, 0x80, "se\"", 3);
+    len += websocket_test_frame(in + len, 0x81, "1", 1);
+    testrun(0 == websocket_test_exchange(&test, in, len, out, 1));
+    testrun(1 == test.messages);
+
+    /* The start of a JSON value of a connection closed is not part of the
+     * first message of the next one, which has the same socket */
+
+    testrun(101 == websocket_test_connect(&test, "/api", "13"));
+    len = websocket_test_frame(in, 0x81, "[1,", 3);
+    testrun(0 == websocket_test_exchange(&test, in, len, out, 1));
+    testrun(101 == websocket_test_connect(&test, "/api", "13"));
+    len = websocket_test_frame(in, 0x81, "\"ab\"", 4);
+    testrun(6 == websocket_test_exchange(&test, in, len, out, 6));
+    testrun(0 == memcmp(out, "\x81\x04\"ab\"", 6));
+
+    free(large);
+    websocket_test_disconnect(&test);
+    SSL_CTX_free(test.ctx);
+
+    testrun(NULL == ov_io_free(test.io));
+    testrun(NULL == ov_event_loop_free(test.loop));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A client which does not read is closed, as soon as too much waits for it */
+static int test_websocket_send_limit(void) {
+
+    ov_event_loop *loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 100, .max.timers = 100});
+    testrun(loop);
+
+    ov_io *io = ov_io_create(
+        (ov_io_config){.loop = loop, .limits.max_send_queue_bytes = 5000});
+    testrun(io);
+
+    int pair[2] = {0};
+    testrun(0 == socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    testrun(ov_socket_ensure_nonblocking(pair[0]));
+
+    Connection *conn = connection_create(io, pair[0], io_stream);
+    testrun(conn);
+    conn->type = OV_IO_WEBSOCKET_CONNECTION;
+
+    // fill the buffer of the socket, nothing is sent anymore
+
+    char buffer[4000] = {0};
+    while (0 < send(pair[0], buffer, sizeof(buffer), 0)) {
+    }
+
+    ov_memory_pointer msg = {.start = (uint8_t *)buffer,
+                             .length = sizeof(buffer)};
+
+    testrun(ov_io_send(io, pair[0], msg));
+    testrun(4000 + 4 * 4 == conn->io_data.out.bytes);
+    testrun(!conn->closing);
+
+    testrun(!ov_io_send(io, pair[0], msg));
+    testrun(conn->closing);
+    testrun(!ov_io_send(io, pair[0], msg));
+
+    // not before the timeout
+
+    struct container1 container = {
+        .now = conn->closing_usec + io->config.limits.timeout_usec - 1,
+        .list = ov_list_create((ov_list_config){0})};
+    void *key = (void *)(intptr_t)pair[0];
+
+    testrun(check_connection_timeout(key, conn, &container));
+    testrun(NULL == ov_list_pop(container.list));
+    container.now++;
+    testrun(check_connection_timeout(key, conn, &container));
+    testrun(key == ov_list_pop(container.list));
+
+    ov_list_free(container.list);
+    close(pair[1]);
+
+    testrun(NULL == ov_io_free(io));
+    testrun(NULL == ov_event_loop_free(loop));
+
+    return testrun_log_success();
+}
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -730,7 +1161,37 @@ int test_ov_io_open_connection() {
  *      ------------------------------------------------------------------------
  */
 
-OV_TEST_RUN("ov_io", domains_init,
+static int test_initial_input_timeout(void) {
+    ov_io io = {0};
+    io.config.limits.timeout_usec = 100;
+    Connection conn = {.io = &io, .type = OV_IO_CLIENT_CONNECTION,
+                       .created_usec = 1000, .last_update_usec = 1000};
+    struct container1 container = {.now = 1099,
+        .list = ov_list_create((ov_list_config){0})};
+    testrun(container.list);
+    void *key = (void *)(intptr_t)42;
+    testrun(check_connection_timeout(key, &conn, &container));
+    testrun(NULL == ov_list_pop(container.list));
+    container.now = 1100;
+    testrun(check_connection_timeout(key, &conn, &container));
+    testrun(key == ov_list_pop(container.list));
+    container.now = 1200;
+    testrun(check_connection_timeout(key, &conn, &container));
+    testrun(key == ov_list_pop(container.list));
+    conn.last_update_usec = 1001;
+    testrun(check_connection_timeout(key, &conn, &container));
+    testrun(NULL == ov_list_pop(container.list));
+    conn.last_update_usec = conn.created_usec;
+    conn.type = OV_IO_LISTENER;
+    testrun(check_connection_timeout(key, &conn, &container));
+    testrun(NULL == ov_list_pop(container.list));
+    testrun(NULL == ov_list_free(container.list));
+    return testrun_log_success();
+}
+
+OV_TEST_RUN("ov_io", domains_init, test_initial_input_timeout,
+
+            test_websocket, test_websocket_send_limit,
 
             test_ov_io_create, test_ov_io_free,
 

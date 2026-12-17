@@ -130,7 +130,23 @@ struct ov_interconnect_session {
         uint32_t keepalive;
 
     } timer;
+
+    struct {
+
+        uint64_t open;
+
+    } keepalive;
 };
+
+/*----------------------------------------------------------------------------*/
+
+static bool reset_session(ov_interconnect_session *self){
+
+    if (!self) return false;
+
+    return ov_interconnect_reset_session(self->config.base, self->id, 
+        ov_interconnect_session_get_signaling_socket(self));
+}
 
 /*----------------------------------------------------------------------------*/
 
@@ -176,7 +192,9 @@ static bool send_stun_binding_request(ov_interconnect_session *session) {
     ssize_t out =
         sendto(socket, ptr, nxt - ptr, 0, (struct sockaddr *)&dest, len);
 
-    UNUSED(out);
+    if (out > 0)
+        session->keepalive.open += 1;
+
     return true;
 error:
     return false;
@@ -191,13 +209,16 @@ static bool send_keepalive(uint32_t timer, void *data) {
     if (!self)
         goto error;
 
-    send_stun_binding_request(self);
-
     ov_log_debug("sending STUN keepalive for %s", self->id);
+
+    send_stun_binding_request(self);
 
     self->timer.keepalive = ov_event_loop_timer_set(
         self->config.loop, self->config.keepalive_trigger_usec, self,
         send_keepalive);
+
+    if (self->keepalive.open >= 5)
+        reset_session(self);
 
     return true;
 error:
@@ -270,6 +291,8 @@ void *ov_interconnect_session_free(void *data) {
         return NULL;
 
     ov_interconnect_session *self = (ov_interconnect_session *)data;
+
+    ov_log_debug("dropping session %s", self->id);
 
     if (OV_TIMER_INVALID != self->timer.handshake) {
         ov_event_loop_timer_unset(self->config.loop, self->timer.handshake,
@@ -467,348 +490,6 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-static bool perform_ssl_client_handshake_triggered(uint32_t id, void *userdata);
-
-/*----------------------------------------------------------------------------*/
-
-static bool perform_ssl_client_handshake(ov_interconnect_session *self) {
-
-    int r = 0, n = 0;
-
-    bool shutdown = true;
-
-    OV_ASSERT(self);
-    if (!self)
-        goto error;
-
-    ov_event_loop *loop = self->config.loop;
-
-    if (OV_TIMER_INVALID != self->timer.handshake) {
-
-        loop->timer.unset(loop, self->timer.handshake, NULL);
-        self->timer.handshake = OV_TIMER_INVALID;
-    }
-
-    r = SSL_connect(self->dtls.ssl);
-
-    switch (r) {
-
-    case 1:
-
-        r = check_cert(self);
-        switch (r) {
-
-        case 1:
-            goto success;
-
-        case 0:
-            goto close;
-        default:
-            OV_ASSERT(1 == 0);
-            goto error;
-        }
-
-    default:
-
-        n = SSL_get_error(self->dtls.ssl, r);
-        switch (n) {
-
-        case SSL_ERROR_NONE:
-            OV_ASSERT(1 == 0);
-            break;
-
-        case SSL_ERROR_ZERO_RETURN:
-            // ov_log_debug("SSL_ERROR_ZERO_RETURN");
-            goto close;
-            break;
-
-        case SSL_ERROR_WANT_READ:
-            // ov_log_debug("SSL_ERROR_WANT_READ");
-            break;
-        case SSL_ERROR_WANT_WRITE:
-            // ov_log_debug("SSL_ERROR_WANT_WRITE");
-            break;
-        case SSL_ERROR_WANT_CONNECT:
-            // ov_log_debug("SSL_ERROR_WANT_CONNECT");
-            break;
-        case SSL_ERROR_WANT_X509_LOOKUP:
-            // ov_log_debug("SSL_ERROR_WANT_X509_LOOKUP");
-            break;
-        case SSL_ERROR_WANT_ASYNC:
-            // ov_log_debug("SSL_ERROR_WANT_ASYNC");
-            break;
-        case SSL_ERROR_WANT_ASYNC_JOB:
-            // ov_log_debug("SSL_ERROR_WANT_ASYNC_JOB");
-            break;
-        case SSL_ERROR_WANT_CLIENT_HELLO_CB:
-            // ov_log_debug("SSL_ERROR_WANT_CLIENT_HELLO_CB");
-            goto call_again_later;
-            break;
-
-        case SSL_ERROR_SYSCALL:
-            goto close;
-            break;
-
-        case SSL_ERROR_SSL:
-            shutdown = false;
-
-            goto close;
-            break;
-
-        case SSL_ERROR_WANT_ACCEPT:
-            break;
-        }
-        break;
-    }
-
-call_again_later:
-
-    /*
-     *      Handshake not successfull, but also not failed yet.
-     *      Need to recall the function. This will be done
-     *      via a timed callback.
-     */
-
-    self->timer.handshake =
-        loop->timer.set(loop, self->config.reconnect_interval_usecs, self,
-                        perform_ssl_client_handshake_triggered);
-
-    if (OV_TIMER_INVALID == self->timer.handshake)
-        goto error;
-
-success:
-    self->dtls.handshaked = true;
-    return true;
-
-close:
-
-    if (shutdown)
-        SSL_shutdown(self->dtls.ssl);
-
-error:
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-bool perform_ssl_client_handshake_triggered(uint32_t id, void *userdata) {
-
-    if (!userdata)
-        return false;
-
-    ov_interconnect_session *session = (ov_interconnect_session *)(userdata);
-    session->timer.handshake = OV_TIMER_INVALID;
-    UNUSED(id);
-    // handshake function MUST reset any timer if required
-    return perform_ssl_client_handshake(session);
-}
-
-/*----------------------------------------------------------------------------*/
-
-bool ov_interconnect_session_handshake_active(ov_interconnect_session *self,
-                                              const char *fingerprint) {
-
-    int r = 0;
-
-    if (!self || !fingerprint)
-        goto error;
-
-    ov_dtls *dtls = self->config.dtls;
-
-    memcpy(self->remote.fingerprint, fingerprint, OV_DTLS_FINGERPRINT_MAX);
-
-    if (self->dtls.ssl) {
-
-        SSL_free(self->dtls.ssl);
-        self->dtls.ssl = NULL;
-    }
-
-    self->dtls.dtls = dtls;
-    self->dtls.handshaked = false;
-    self->dtls.type = OV_DTLS_ACTIVE;
-
-    self->dtls.ctx = SSL_CTX_new(DTLS_client_method());
-    if (!self->dtls.ctx)
-        goto error;
-
-    if (1 != SSL_CTX_set_min_proto_version(self->dtls.ctx, DTLS1_2_VERSION))
-        goto error;
-
-    // use default SSL verify
-    SSL_CTX_set_verify(self->dtls.ctx, SSL_VERIFY_PEER, NULL);
-
-    // load verify data path from ov_ice_ssl config
-
-    const char *file = ov_dtls_get_verify_file(dtls);
-    const char *path = ov_dtls_get_verify_path(dtls);
-
-    if (file || path) {
-
-        if (0 == ov_string_len(file))
-            file = NULL;
-        if (0 == ov_string_len(path))
-            path = NULL;
-
-        r = SSL_CTX_load_verify_locations(self->dtls.ctx, file, path);
-
-        if (r != 1) {
-            goto error;
-        }
-    }
-
-    // create the DTLS session context
-    self->dtls.ssl = SSL_new(self->dtls.ctx);
-    if (!self->dtls.ssl)
-        goto error;
-
-    r = SSL_set_tlsext_use_srtp(self->dtls.ssl, ov_dtls_get_srtp_profile(dtls));
-    if (0 != r)
-        goto error;
-
-    self->dtls.read = BIO_new(BIO_s_mem());
-    self->dtls.write = ov_interconnect_dtls_bio_create(self);
-    BIO_set_mem_eof_return(self->dtls.read, -1);
-    BIO_set_mem_eof_return(self->dtls.write, -1);
-
-    SSL_set_bio(self->dtls.ssl, self->dtls.read, self->dtls.write);
-
-    SSL_set_options(self->dtls.ssl, SSL_OP_COOKIE_EXCHANGE);
-    SSL_set_connect_state(self->dtls.ssl);
-    SSL_CTX_set_client_hello_cb(self->dtls.ctx, dummy_client_hello_cb, NULL);
-
-    ov_event_loop *loop = self->config.loop;
-    self->timer.handshake =
-        loop->timer.set(loop, self->config.reconnect_interval_usecs, self,
-                        perform_ssl_client_handshake_triggered);
-
-    if (OV_TIMER_INVALID == self->timer.handshake)
-        goto error;
-
-    ov_log_debug("started DTLS handshake");
-
-    return true;
-error:
-    return false;
-}
-
-/*---------------------------------------------------------------------------*/
-
-static bool
-srtp_get_key_length_of_profile(const SRTP_PROTECTION_PROFILE *profile,
-                               uint32_t *keylen, uint32_t *saltlen) {
-
-    if (!profile || !keylen || !saltlen)
-        goto error;
-
-    if (!profile->id)
-        goto error;
-
-    switch (profile->id) {
-
-    case SRTP_AES128_CM_SHA1_80:
-        *keylen = 16;
-        *saltlen = 14;
-        break;
-
-    case SRTP_AES128_CM_SHA1_32:
-        *keylen = 16;
-        *saltlen = 14;
-        break;
-
-    case SRTP_AEAD_AES_128_GCM:
-        *keylen = 16;
-        *saltlen = 12;
-        break;
-
-    case SRTP_AEAD_AES_256_GCM:
-        *keylen = 32;
-        *saltlen = 12;
-        break;
-
-    default:
-        goto error;
-    }
-
-    return true;
-error:
-    return false;
-}
-
-/*---------------------------------------------------------------------------*/
-
-static const char *session_get_srtp_keys(ov_interconnect_session *self,
-                                         uint32_t *key_len, uint32_t *salt_len,
-                                         uint8_t *server_key,
-                                         uint8_t *server_salt,
-                                         uint8_t *client_key,
-                                         uint8_t *client_salt) {
-
-    size_t size = 2 * OV_DTLS_KEY_MAX + 2 * OV_DTLS_SALT_MAX + 1;
-
-    uint8_t buffer[size];
-    memset(buffer, 0, size);
-
-    if (!self || !self->dtls.ssl || !key_len || !salt_len || !server_key ||
-        !server_salt || !client_key || !client_salt)
-        goto error;
-
-    uint32_t keylen = 0;
-    uint32_t saltlen = 0;
-
-    SRTP_PROTECTION_PROFILE *profile =
-        SSL_get_selected_srtp_profile(self->dtls.ssl);
-
-    if (!srtp_get_key_length_of_profile(profile, &keylen, &saltlen))
-        goto error;
-
-    if (keylen > *key_len)
-        goto error;
-
-    if (saltlen > *salt_len)
-        goto error;
-
-    /*      The total length of keying material obtained
-            should be equal to two times the sum of
-            the master key length and the salt length
-            as defined for the protection profile in use.
-
-            This provides the client write master key,
-            the server write master key,
-            the client write master salt and
-            the server write master salt in that order.
-
-    */
-
-    if (1 != SSL_export_keying_material(
-                 self->dtls.ssl, buffer, size, label_extractor_srtp,
-                 strlen(label_extractor_srtp), NULL, 0, 0))
-        goto error;
-
-    *key_len = keylen;
-    *salt_len = saltlen;
-
-    uint8_t *ptr = buffer;
-
-    if (!memcpy(client_key, ptr, keylen))
-        return false;
-    ptr += keylen;
-    if (!memcpy(server_key, ptr, keylen))
-        return false;
-    ptr += keylen;
-    if (!memcpy(client_salt, ptr, saltlen))
-        return false;
-    ptr += saltlen;
-    if (!memcpy(server_salt, ptr, saltlen))
-        return false;
-    ptr += saltlen;
-
-    return profile->name;
-error:
-    return NULL;
-}
-
-/*----------------------------------------------------------------------------*/
-
 static bool srtp_unset_data(ov_interconnect_session *self) {
 
     if (!self)
@@ -852,12 +533,12 @@ static bool add_srtp_stream(const void *key, void *val, void *data) {
 
     srtp_t srtp_session = self->srtp.local.session;
 
-    self->srtp.local.policy.ssrc.type = ssrc_any_inbound;
+    self->srtp.local.policy.ssrc.type = ssrc_specific;
     self->srtp.local.policy.ssrc.value = remote_ssrc;
     self->srtp.local.policy.key = self->srtp.local.key;
     self->srtp.local.policy.next = NULL;
 
-    self->srtp.remote.policy.ssrc.type = ssrc_any_inbound;
+    self->srtp.remote.policy.ssrc.type = ssrc_specific;
     self->srtp.remote.policy.ssrc.value = local_ssrc;
     self->srtp.remote.policy.key = self->srtp.remote.key;
     self->srtp.remote.policy.next = NULL;
@@ -867,9 +548,11 @@ static bool add_srtp_stream(const void *key, void *val, void *data) {
     switch (r) {
 
     case srtp_err_status_ok:
+        ov_log_debug("SRTP %s OK local stream", name);
         break;
 
     default:
+        ov_log_debug("SRTP %s NOK local stream", name);
         goto done;
         break;
     }
@@ -879,9 +562,11 @@ static bool add_srtp_stream(const void *key, void *val, void *data) {
     switch (r) {
 
     case srtp_err_status_ok:
+        ov_log_debug("SRTP %s OK remote stream", name);
         break;
 
     default:
+        ov_log_debug("SRTP %s NOK remote stream", name);
         goto done;
         break;
     }
@@ -1010,6 +695,385 @@ error:
     return false;
 }
 
+/*---------------------------------------------------------------------------*/
+
+static bool
+srtp_get_key_length_of_profile(const SRTP_PROTECTION_PROFILE *profile,
+                               uint32_t *keylen, uint32_t *saltlen) {
+
+    if (!profile || !keylen || !saltlen)
+        goto error;
+
+    if (!profile->id)
+        goto error;
+
+    switch (profile->id) {
+
+    case SRTP_AES128_CM_SHA1_80:
+        *keylen = 16;
+        *saltlen = 14;
+        break;
+
+    case SRTP_AES128_CM_SHA1_32:
+        *keylen = 16;
+        *saltlen = 14;
+        break;
+
+    case SRTP_AEAD_AES_128_GCM:
+        *keylen = 16;
+        *saltlen = 12;
+        break;
+
+    case SRTP_AEAD_AES_256_GCM:
+        *keylen = 32;
+        *saltlen = 12;
+        break;
+
+    default:
+        goto error;
+    }
+
+    return true;
+error:
+    return false;
+}
+
+/*---------------------------------------------------------------------------*/
+
+static const char *session_get_srtp_keys(ov_interconnect_session *self,
+                                         uint32_t *key_len, uint32_t *salt_len,
+                                         uint8_t *server_key,
+                                         uint8_t *server_salt,
+                                         uint8_t *client_key,
+                                         uint8_t *client_salt) {
+
+    size_t size = 2 * OV_DTLS_KEY_MAX + 2 * OV_DTLS_SALT_MAX + 1;
+
+    uint8_t buffer[size];
+    memset(buffer, 0, size);
+
+    if (!self || !self->dtls.ssl || !key_len || !salt_len || !server_key ||
+        !server_salt || !client_key || !client_salt)
+        goto error;
+
+    uint32_t keylen = 0;
+    uint32_t saltlen = 0;
+
+    SRTP_PROTECTION_PROFILE *profile =
+        SSL_get_selected_srtp_profile(self->dtls.ssl);
+
+    if (!srtp_get_key_length_of_profile(profile, &keylen, &saltlen))
+        goto error;
+
+    if (keylen > *key_len)
+        goto error;
+
+    if (saltlen > *salt_len)
+        goto error;
+
+    /*      The total length of keying material obtained
+            should be equal to two times the sum of
+            the master key length and the salt length
+            as defined for the protection profile in use.
+
+            This provides the client write master key,
+            the server write master key,
+            the client write master salt and
+            the server write master salt in that order.
+
+    */
+
+    if (1 != SSL_export_keying_material(
+                 self->dtls.ssl, buffer, size, label_extractor_srtp,
+                 strlen(label_extractor_srtp), NULL, 0, 0))
+        goto error;
+
+    *key_len = keylen;
+    *salt_len = saltlen;
+
+    uint8_t *ptr = buffer;
+
+    if (!memcpy(client_key, ptr, keylen))
+        return false;
+    ptr += keylen;
+    if (!memcpy(server_key, ptr, keylen))
+        return false;
+    ptr += keylen;
+    if (!memcpy(client_salt, ptr, saltlen))
+        return false;
+    ptr += saltlen;
+    if (!memcpy(server_salt, ptr, saltlen))
+        return false;
+    ptr += saltlen;
+
+    return profile->name;
+error:
+    return NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool perform_ssl_client_handshake_triggered(uint32_t id, void *userdata);
+
+/*----------------------------------------------------------------------------*/
+
+static bool perform_ssl_client_handshake(ov_interconnect_session *self) {
+
+    int r = 0, n = 0;
+
+    bool shutdown = true;
+
+    OV_ASSERT(self);
+    if (!self)
+        goto error;
+
+    ov_event_loop *loop = self->config.loop;
+
+    if (OV_TIMER_INVALID != self->timer.handshake) {
+
+        loop->timer.unset(loop, self->timer.handshake, NULL);
+        self->timer.handshake = OV_TIMER_INVALID;
+    }
+
+    r = SSL_connect(self->dtls.ssl);
+
+    switch (r) {
+
+    case 1:
+
+        r = check_cert(self);
+        switch (r) {
+
+        case 1:
+            goto success;
+
+        case 0:
+            goto close;
+        default:
+            OV_ASSERT(1 == 0);
+            goto error;
+        }
+
+    default:
+
+        n = SSL_get_error(self->dtls.ssl, r);
+        switch (n) {
+
+        case SSL_ERROR_NONE:
+            OV_ASSERT(1 == 0);
+            break;
+
+        case SSL_ERROR_ZERO_RETURN:
+            // ov_log_debug("SSL_ERROR_ZERO_RETURN");
+            goto close;
+            break;
+
+        case SSL_ERROR_WANT_READ:
+            // ov_log_debug("SSL_ERROR_WANT_READ");
+            break;
+        case SSL_ERROR_WANT_WRITE:
+            // ov_log_debug("SSL_ERROR_WANT_WRITE");
+            break;
+        case SSL_ERROR_WANT_CONNECT:
+            // ov_log_debug("SSL_ERROR_WANT_CONNECT");
+            break;
+        case SSL_ERROR_WANT_X509_LOOKUP:
+            // ov_log_debug("SSL_ERROR_WANT_X509_LOOKUP");
+            break;
+        case SSL_ERROR_WANT_ASYNC:
+            // ov_log_debug("SSL_ERROR_WANT_ASYNC");
+            break;
+        case SSL_ERROR_WANT_ASYNC_JOB:
+            // ov_log_debug("SSL_ERROR_WANT_ASYNC_JOB");
+            break;
+        case SSL_ERROR_WANT_CLIENT_HELLO_CB:
+            // ov_log_debug("SSL_ERROR_WANT_CLIENT_HELLO_CB");
+            goto call_again_later;
+            break;
+
+        case SSL_ERROR_SYSCALL:
+            goto close;
+            break;
+
+        case SSL_ERROR_SSL:
+            shutdown = false;
+
+            goto close;
+            break;
+
+        case SSL_ERROR_WANT_ACCEPT:
+            break;
+        }
+        break;
+    }
+
+call_again_later:
+
+    /*
+     *      Handshake not successfull, but also not failed yet.
+     *      Need to recall the function. This will be done
+     *      via a timed callback.
+     */
+
+    self->timer.handshake =
+        loop->timer.set(loop, self->config.reconnect_interval_usecs, self,
+                        perform_ssl_client_handshake_triggered);
+
+    if (OV_TIMER_INVALID == self->timer.handshake)
+        goto error;
+
+    return true;
+
+success:
+    self->dtls.handshaked = true;
+
+    srtp_unset_data(self);
+
+    const char *profile = session_get_srtp_keys(
+        self, &self->srtp.key_len, &self->srtp.salt_len,
+        self->srtp.server.key, self->srtp.server.salt,
+        self->srtp.client.key, self->srtp.client.salt);
+    
+    if (profile) {
+    
+        self->srtp.ready = true;
+        self->srtp.profile = ov_data_pointer_free(self->srtp.profile);
+        self->srtp.profile = strdup(profile);
+    
+        if (!self->srtp.local.session) {
+    
+            srtp_err_status_t r =
+                srtp_create(&self->srtp.local.session, NULL);
+    
+            switch (r) {
+    
+            case srtp_err_status_ok:
+                ov_log_debug("Session %s SRTP READY", self->id);
+                prepare_streams(self);
+                ov_interconnect_srtp_ready(self->config.base, self);
+    
+                break;
+    
+            default:
+                ov_log_error("Session %s srtp failed %i", self->id, r);
+                goto error;
+            }
+        }
+    }
+
+    return true;
+
+close:
+
+    if (shutdown)
+        SSL_shutdown(self->dtls.ssl);
+
+error:
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool perform_ssl_client_handshake_triggered(uint32_t id, void *userdata) {
+
+    if (!userdata)
+        return false;
+
+    ov_interconnect_session *session = (ov_interconnect_session *)(userdata);
+    session->timer.handshake = OV_TIMER_INVALID;
+    UNUSED(id);
+    // handshake function MUST reset any timer if required
+    return perform_ssl_client_handshake(session);
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_interconnect_session_handshake_active(ov_interconnect_session *self,
+                                              const char *fingerprint) {
+
+    int r = 0;
+
+    if (!self || !fingerprint)
+        goto error;
+
+    ov_dtls *dtls = self->config.dtls;
+
+    memcpy(self->remote.fingerprint, fingerprint, OV_DTLS_FINGERPRINT_MAX);
+
+    if (self->dtls.ssl) {
+
+        SSL_free(self->dtls.ssl);
+        self->dtls.ssl = NULL;
+    }
+
+    self->dtls.dtls = dtls;
+    self->dtls.handshaked = false;
+    self->dtls.type = OV_DTLS_ACTIVE;
+
+    self->dtls.ctx = SSL_CTX_new(DTLS_client_method());
+    if (!self->dtls.ctx)
+        goto error;
+
+    if (1 != SSL_CTX_set_min_proto_version(self->dtls.ctx, DTLS1_2_VERSION))
+        goto error;
+
+    // use default SSL verify
+    SSL_CTX_set_verify(self->dtls.ctx, SSL_VERIFY_PEER, NULL);
+
+    // load verify data path from ov_ice_ssl config
+
+    const char *file = ov_dtls_get_verify_file(dtls);
+    const char *path = ov_dtls_get_verify_path(dtls);
+
+    if (file || path) {
+
+        if (0 == ov_string_len(file))
+            file = NULL;
+        if (0 == ov_string_len(path))
+            path = NULL;
+
+        r = SSL_CTX_load_verify_locations(self->dtls.ctx, file, path);
+
+        if (r != 1) {
+            goto error;
+        }
+    }
+
+    // create the DTLS session context
+    self->dtls.ssl = SSL_new(self->dtls.ctx);
+    if (!self->dtls.ssl)
+        goto error;
+
+    r = SSL_set_tlsext_use_srtp(self->dtls.ssl, ov_dtls_get_srtp_profile(dtls));
+    if (0 != r)
+        goto error;
+
+    self->dtls.read = BIO_new(BIO_s_mem());
+    self->dtls.write = ov_interconnect_dtls_bio_create(self);
+    BIO_set_mem_eof_return(self->dtls.read, -1);
+    BIO_set_mem_eof_return(self->dtls.write, -1);
+
+    SSL_set_bio(self->dtls.ssl, self->dtls.read, self->dtls.write);
+
+    SSL_set_options(self->dtls.ssl, SSL_OP_COOKIE_EXCHANGE);
+    SSL_set_connect_state(self->dtls.ssl);
+    SSL_CTX_set_client_hello_cb(self->dtls.ctx, dummy_client_hello_cb, NULL);
+
+    ov_event_loop *loop = self->config.loop;
+    self->timer.handshake =
+        loop->timer.set(loop, self->config.reconnect_interval_usecs, self,
+                        perform_ssl_client_handshake_triggered);
+
+    if (OV_TIMER_INVALID == self->timer.handshake)
+        goto error;
+
+    ov_log_debug("started DTLS handshake");
+
+    return true;
+error:
+    return false;
+}
+
 /*----------------------------------------------------------------------------*/
 
 static bool handshake_passive(ov_interconnect_session *self,
@@ -1065,6 +1129,40 @@ static bool handshake_passive(ov_interconnect_session *self,
     if (r >= 1) {
 
         self->dtls.handshaked = true;
+
+        srtp_unset_data(self);
+
+        const char *profile = session_get_srtp_keys(
+            self, &self->srtp.key_len, &self->srtp.salt_len,
+            self->srtp.server.key, self->srtp.server.salt,
+            self->srtp.client.key, self->srtp.client.salt);
+        
+        if (profile) {
+        
+            self->srtp.ready = true;
+            self->srtp.profile = ov_data_pointer_free(self->srtp.profile);
+            self->srtp.profile = strdup(profile);
+        
+            if (!self->srtp.local.session) {
+        
+                srtp_err_status_t r =
+                    srtp_create(&self->srtp.local.session, NULL);
+        
+                switch (r) {
+        
+                case srtp_err_status_ok:
+                    ov_log_debug("Session %s SRTP READY", self->id);
+                    prepare_streams(self);
+        
+                    break;
+        
+                default:
+                    ov_log_error("Session %s srtp failed %i", self->id, r);
+                    goto error;
+                }
+            }
+        }
+
         goto done;
 
     } else if (r == 0) {
@@ -1153,8 +1251,41 @@ bool ov_interconnect_session_media_io_ssl_external(
 
             r = SSL_do_handshake(self->dtls.ssl);
 
-            if (SSL_is_init_finished(self->dtls.ssl)) {
+            if (1 == SSL_is_init_finished(self->dtls.ssl)) {
+                
                 self->dtls.handshaked = true;
+
+                srtp_unset_data(self);
+
+                const char *profile = session_get_srtp_keys(
+                    self, &self->srtp.key_len, &self->srtp.salt_len,
+                    self->srtp.server.key, self->srtp.server.salt,
+                    self->srtp.client.key, self->srtp.client.salt);
+        
+                if (profile) {
+        
+                    self->srtp.ready = true;
+                    self->srtp.profile = ov_data_pointer_free(self->srtp.profile);
+                    self->srtp.profile = strdup(profile);
+        
+                    if (!self->srtp.local.session) {
+        
+                        srtp_err_status_t r =
+                            srtp_create(&self->srtp.local.session, NULL);
+        
+                        switch (r) {
+        
+                        case srtp_err_status_ok:
+                            ov_log_debug("Session %s SRTP READY", self->id);
+                            prepare_streams(self);
+                            break;
+        
+                        default:
+                            ov_log_error("Session %s srtp failed %i", self->id, r);
+                            goto error;
+                        }
+                    }
+                }
             }
 
             break;
@@ -1162,40 +1293,6 @@ bool ov_interconnect_session_media_io_ssl_external(
         case OV_DTLS_ACTIVE:
             perform_ssl_client_handshake(self);
             break;
-        }
-
-        srtp_unset_data(self);
-
-        const char *profile = session_get_srtp_keys(
-            self, &self->srtp.key_len, &self->srtp.salt_len,
-            self->srtp.server.key, self->srtp.server.salt,
-            self->srtp.client.key, self->srtp.client.salt);
-
-        if (profile) {
-
-            self->srtp.ready = true;
-            self->srtp.profile = ov_data_pointer_free(self->srtp.profile);
-            self->srtp.profile = strdup(profile);
-
-            if (!self->srtp.local.session) {
-
-                srtp_err_status_t r =
-                    srtp_create(&self->srtp.local.session, NULL);
-
-                switch (r) {
-
-                case srtp_err_status_ok:
-                    ov_log_debug("Session %s SRTP READY", self->id);
-                    prepare_streams(self);
-                    ov_interconnect_srtp_ready(self->config.base, self);
-
-                    break;
-
-                default:
-                    ov_log_error("Session %s srtp failed %i", self->id, r);
-                    goto error;
-                }
-            }
         }
 
     } else {
@@ -1295,30 +1392,34 @@ bool ov_interconnect_session_add(ov_interconnect_session *self,
     self->srtp.remote.policy.key = self->srtp.remote.key;
     self->srtp.remote.policy.next = NULL;
 
-    int r = srtp_add_stream(srtp_session, &self->srtp.local.policy);
+    int r = 0;
 
+    r = srtp_err_status_ok;
+
+    r = srtp_add_stream(srtp_session, &self->srtp.local.policy);
+    
     switch (r) {
 
-    case srtp_err_status_ok:
-        // ov_log_debug("add srtp_stream local policy %s", loop_name);
-        break;
+        case srtp_err_status_ok:
+            ov_log_debug("add srtp_stream local policy %s", loop_name);
+            break;
 
-    default:
-        ov_log_error("Failed to add srtp_stream local policy %s", loop_name);
-        break;
+        default:
+            ov_log_error("Failed to add srtp_stream local policy %s", loop_name);
+            break;
     }
 
     r = srtp_add_stream(srtp_session, &self->srtp.remote.policy);
-
+    
     switch (r) {
 
-    case srtp_err_status_ok:
-        // ov_log_debug("add srtp_stream remote policy %s", loop_name);
-        break;
+        case srtp_err_status_ok:
+            ov_log_debug("add srtp_stream remote policy %s", loop_name);
+            break;
 
-    default:
-        ov_log_error("Failed to add srtp_stream remote policy %s", loop_name);
-        break;
+        default:
+            ov_log_error("Failed to add srtp_stream remote policy %s", loop_name);
+            break;
     }
 
 done:
@@ -1390,11 +1491,11 @@ bool ov_interconnect_session_media_io_external(ov_interconnect_session *self,
         switch (r) {
 
         case srtp_err_status_ok:
-            // ov_log_debug("SRTP protect success.");
+            //ov_log_debug("SRTP protect success.");
             break;
 
         default:
-            // ov_log_error("SRTP unprotect error");
+            ov_log_error("SRTP unprotect error");
             goto ignore;
             break;
         }
@@ -1424,7 +1525,7 @@ bool ov_interconnect_session_media_io_external(ov_interconnect_session *self,
     uint32_t u32 = htonl(ssrc_to_set);
     memcpy(buffer + 8, &u32, 4);
 
-    if (!ov_interconnect_loop_send(loop, buffer, l)) {
+    if (!ov_interconnect_loop_send((ov_interconnect_loop*)loop, buffer, l)) {
         ov_log_error("Could not send at loop %s", loop_name);
         goto ignore;
     }
@@ -1481,7 +1582,7 @@ bool ov_interconnect_session_forward_loop_io(ov_interconnect_session *self,
             break;
 
         default:
-            // ov_log_error("SRTP protect error cannot send.");
+            ov_log_error("SRTP protect error cannot send.");
             goto done;
             break;
         }
@@ -1539,8 +1640,28 @@ bool ov_interconnect_session_added_loops(ov_interconnect_session *self) {
     return true;
 }
 
+/*----------------------------------------------------------------------------*/
+
 ov_socket_data ov_interconnect_session_get_media_remote(ov_interconnect_session *self){
 
     if (!self) return (ov_socket_data){0};
     return self->config.remote.media;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_interconnect_session_set_keepalive_response(ov_interconnect_session *self){
+
+    if (!self) return false;
+
+    self->keepalive.open = 0;
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_interconnect_session_set_keepalive_error(ov_interconnect_session *self, int counter){
+
+    self->keepalive.open = counter;
+    return true;
 }

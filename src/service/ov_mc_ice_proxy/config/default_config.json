@@ -8,7 +8,7 @@
 
     "proxy" : {
 
-    	"multiplexing" : false,
+    	"multiplexing" : true,
 
     	"ssl" :
 		{

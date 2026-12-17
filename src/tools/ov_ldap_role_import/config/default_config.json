@@ -1,0 +1,14 @@
+{
+	"ldap" : 
+	{
+		"host" : "ldap.dmz1sec.office",
+		"user" :  "uid=toepfer,ou=people,dc=ldap,dc=rb",
+		"filter" : "VoCSRoleExtension",
+		"password" : "",
+		"base" : "ou=project,dc=ldap,dc=rb",
+		"timeout (usec)" : 5000000
+	},
+
+	"path" : "/tmp/ov_ldap_role_config",
+	"domain" : "localhost"
+}

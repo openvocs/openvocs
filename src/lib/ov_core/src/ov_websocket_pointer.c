@@ -42,9 +42,11 @@
 #include <ov_encryption/ov_hash.h>
 
 #define OV_WEBSOCKET_FRAME_DEFAULT_BUFFER_SIZE 1024
+#define OV_WEBSOCKET_FRAME_DEFAULT_MAX_PAYLOAD_BYTES (16U * 1024U * 1024U)
 
-static const size_t ws_key_len = strlen(OV_WEBSOCKET_KEY);
-static const size_t ws_key_upgrade_len = strlen(OV_WEBSOCKET_KEY_UPGRADE);
+// (constants: strlen is no constant expression of C at file scope)
+static const size_t ws_key_len = sizeof(OV_WEBSOCKET_KEY) - 1;
+static const size_t ws_key_upgrade_len = sizeof(OV_WEBSOCKET_KEY_UPGRADE) - 1;
 
 static const char *GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 static const size_t GUID_LEN = 36;
@@ -69,10 +71,11 @@ bool ov_websocket_generate_secure_websocket_key(uint8_t *buffer, size_t size) {
     if (size < OV_WEBSOCKET_SECURE_KEY_SIZE)
         goto error;
 
-    ov_id uuid = {0};
-    ov_id_fill_with_uuid(uuid);
+    uint8_t raw[16] = {0};
+    if (!ov_random_bytes_with_zeros(raw, sizeof(raw)))
+        goto error;
 
-    if (!ov_base64_encode((uint8_t *)uuid, 16, &buffer, &size))
+    if (!ov_base64_encode(raw, sizeof(raw), &buffer, &size))
         goto error;
 
     return true;
@@ -88,23 +91,21 @@ bool ov_websocket_generate_secure_accept_key(const uint8_t *key, size_t len,
     if (!key || (len != OV_WEBSOCKET_SECURE_KEY_SIZE) || !result || !size)
         return false;
 
-    size_t length = len + 2 + GUID_LEN;
-
-    uint8_t acceptkey[length];
-    memset(acceptkey, 0, length);
+    size_t accept_len = len + GUID_LEN;
+    uint8_t acceptkey[OV_WEBSOCKET_SECURE_KEY_SIZE + GUID_LEN + 1];
+    memset(acceptkey, 0, sizeof(acceptkey));
 
     memcpy(acceptkey, key, len);
 
-    // STEP 2 - concatenate the GUID
-    strcat((char *)acceptkey, GUID);
+    // STEP 2 - concatenate the GUID (length-safe, no NUL truncation)
+    memcpy(acceptkey + len, GUID, GUID_LEN);
 
     // STEP 3 - SHA1 hash the result
     size_t buf_size = OV_SHA1_SIZE;
     uint8_t buf[buf_size];
     uint8_t *hash = buf;
 
-    if (!ov_hash_string(OV_HASH_SHA1, acceptkey, strlen((char *)acceptkey),
-                        &hash, &buf_size))
+    if (!ov_hash_string(OV_HASH_SHA1, acceptkey, accept_len, &hash, &buf_size))
         return false;
 
     // STEP 4 - BASE64 encode the result
@@ -173,7 +174,15 @@ bool ov_websocket_process_handshake_request(const ov_http_message *msg,
     memset(buffer, 0, accept_key_size);
     uint8_t *accept_key = buffer;
 
-    if (!msg || !out || !ov_http_is_request(msg, OV_HTTP_METHOD_GET))
+
+    if (!out)
+        return false;
+
+    *out = NULL;
+    if (is_handshake)
+        *is_handshake = false;
+
+    if (!msg || !ov_http_is_request(msg, OV_HTTP_METHOD_GET))
         goto error;
 
     if (!is_upgrade_request(msg))
@@ -195,33 +204,47 @@ bool ov_websocket_process_handshake_request(const ov_http_message *msg,
     if (is_handshake)
         *is_handshake = true;
 
+    if ((msg->version.major < 1) ||
+        ((msg->version.major == 1) && (msg->version.minor < 1)))
+        goto error;
+
     /*  NOTE
      *  Origin is not checked, as we do not limit based on origin.
      *  PATH is not checked, as we do not differentiate between paths
      */
 
-    if (0 != strncmp(OV_WEBSOCKET_VERSION, (char *)sec_ver->value.start,
-                     sec_ver->value.length)) {
+    /* The version MUST be the whole value: the length of the value was
+     * used for the compare, so "1" and an empty value were version 13. */
+
+    if ((sec_ver->value.length != strlen(OV_WEBSOCKET_VERSION)) ||
+        (0 != memcmp(OV_WEBSOCKET_VERSION, sec_ver->value.start,
+                     sec_ver->value.length))) {
 
         *out = ov_http_create_status_string(msg->config, msg->version, 426,
                                             OV_HTTP_UPGRADE_REQUIRED);
 
-        ov_http_message_add_header_string(*out, OV_WEBSOCKET_KEY_SECURE_VERSION,
-                                          OV_WEBSOCKET_VERSION);
-
-        ov_http_message_close_header(*out);
+        // all of it or nothing
+        if (*out &&
+            !(ov_http_message_add_header_string(
+                  *out, OV_WEBSOCKET_KEY_SECURE_VERSION,
+                  OV_WEBSOCKET_VERSION) &&
+              ov_http_message_set_content_length(*out, 0) &&
+              ov_http_message_add_header_string(*out, OV_HTTP_KEY_CONNECTION,
+                                                "close") &&
+              ov_http_message_close_header(*out)))
+            *out = ov_http_message_free(*out);
 
         goto error;
     }
 
     if (ov_http_header_get(msg->header, msg->config.header.capacity,
                            OV_WEBSOCKET_KEY_SECURE_EXTENSION))
-        ov_log_error("Websocket request with extension set - "
+        ov_log_debug("Websocket request with extension set - "
                      " unsupported (ignoring extensions!)");
 
     if (ov_http_header_get(msg->header, msg->config.header.capacity,
                            OV_WEBSOCKET_KEY_SECURE_PROTOCOL))
-        ov_log_error("Websocket request with subprotocols set - "
+        ov_log_debug("Websocket request with subprotocols set - "
                      " unsupported (ignoring subprotocols!)");
 
     /*  sec_key
@@ -229,7 +252,14 @@ bool ov_websocket_process_handshake_request(const ov_http_message *msg,
      *  MUST be a base64 encoded 16 byte value
      *  (24 bytes) */
 
-    if (sec_key->value.length != 24)
+    uint8_t decoded_key[24] = {0};
+    uint8_t *decoded_ptr = decoded_key;
+    size_t decoded_len = sizeof(decoded_key);
+
+    if ((sec_key->value.length != 24) ||
+        !ov_base64_decode(sec_key->value.start, sec_key->value.length,
+                          &decoded_ptr, &decoded_len) ||
+        (16 != decoded_len))
         goto error;
 
     if (!ov_websocket_generate_secure_accept_key(sec_key->value.start,
@@ -242,21 +272,26 @@ bool ov_websocket_process_handshake_request(const ov_http_message *msg,
     *out = ov_http_create_status_string(msg->config, msg->version, 101,
                                         OV_HTTP_SWITCH_PROTOCOLS);
 
-    ov_http_message_add_header_string(*out, OV_HTTP_KEY_UPGRADE,
-                                      OV_WEBSOCKET_KEY);
+    // no success without a complete response
+    if (!*out)
+        goto error;
 
-    ov_http_message_add_header_string(*out, OV_HTTP_KEY_CONNECTION,
-                                      OV_HTTP_KEY_UPGRADE);
+    if (!ov_http_message_add_header_string(*out, OV_HTTP_KEY_UPGRADE,
+                                           OV_WEBSOCKET_KEY) ||
+        !ov_http_message_add_header_string(*out, OV_HTTP_KEY_CONNECTION,
+                                           OV_HTTP_KEY_UPGRADE) ||
+        !ov_http_message_add_header_string(
+            *out, OV_WEBSOCKET_KEY_SECURE_ACCEPT, (char *)accept_key) ||
+        !ov_http_message_close_header(*out)) {
 
-    ov_http_message_add_header_string(*out, OV_WEBSOCKET_KEY_SECURE_ACCEPT,
-                                      (char *)accept_key);
-
-    ov_http_message_close_header(*out);
+        *out = ov_http_message_free(*out);
+        goto error;
+    }
 
     return true;
 error:
-    if (is_handshake)
-        *is_handshake = false;
+    /* Keep *is_handshake as determined above: callers use it to distinguish
+     * a malformed WebSocket upgrade from a normal HTTP GET request. */
     return false;
 }
 
@@ -277,7 +312,11 @@ void ov_websocket_enable_caching(size_t capacity) {
 
     };
 
-    g_cache = ov_registered_cache_extend("websocket_frame", cfg);
+    // (NULL: the one which is there stays)
+    ov_registered_cache *cache =
+        ov_registered_cache_extend("websocket_frame", cfg);
+    if (cache)
+        g_cache = cache;
 }
 
 /*
@@ -292,6 +331,9 @@ static ov_websocket_frame_config config_init(ov_websocket_frame_config config) {
 
     if (0 == config.buffer.default_size)
         config.buffer.default_size = OV_WEBSOCKET_FRAME_DEFAULT_BUFFER_SIZE;
+    if (0 == config.buffer.max_payload_bytes)
+        config.buffer.max_payload_bytes =
+            OV_WEBSOCKET_FRAME_DEFAULT_MAX_PAYLOAD_BYTES;
     return config;
 }
 
@@ -327,11 +369,16 @@ static ov_websocket_frame *frame_create(ov_registered_cache *cache,
     } else {
 
         frame->buffer = ov_buffer_create(config.buffer.default_size);
+        if (!frame->buffer)
+            goto error;
     }
 
     return frame;
 error:
-    ov_websocket_frame_free_uncached(frame);
+    if (frame) {
+        frame->buffer = ov_buffer_free_uncached(frame->buffer);
+        frame = ov_data_pointer_free(frame);
+    }
     return NULL;
 }
 
@@ -379,6 +426,10 @@ bool ov_websocket_frame_clear(ov_websocket_frame *data) {
     if (!frame->buffer)
         frame->buffer = ov_buffer_create(frame->config.buffer.default_size);
 
+    // a frame without buffer is not cleared, but unusable
+    if (!frame->buffer)
+        goto error;
+
     return true;
 error:
     return false;
@@ -386,20 +437,54 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-void *ov_websocket_frame_free(void *data) {
+/* Free a pointer known to be a frame, without the magic byte check of the
+ * public functions: used for the frames made in this file, whose release
+ * clang-analyzer otherwise cannot follow (the magic byte is read by memcpy). */
+static ov_websocket_frame *frame_free_uncached(ov_websocket_frame *frame) {
 
-    ov_websocket_frame *frame = ov_websocket_frame_cast(data);
-    if (!ov_websocket_frame_clear(frame))
-        return data;
+    if (!frame)
+        return NULL;
 
-    if ((0 != frame->config.buffer.max_bytes_recache) &&
+    frame->opcode = 0;
+    frame->state = OV_WEBSOCKET_FRAGMENTATION_NONE;
+    frame->mask = NULL;
+    frame->content = (ov_memory_pointer){0};
+
+    frame->buffer = ov_buffer_free_uncached(frame->buffer);
+    return ov_data_pointer_free(frame);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static ov_websocket_frame *frame_free(ov_websocket_frame *frame) {
+
+    if (!frame)
+        return NULL;
+
+    frame->opcode = 0;
+    frame->state = OV_WEBSOCKET_FRAGMENTATION_NONE;
+    frame->mask = NULL;
+    frame->content = (ov_memory_pointer){0};
+
+    if (frame->buffer && (0 != frame->config.buffer.max_bytes_recache) &&
         (frame->buffer->capacity > frame->config.buffer.max_bytes_recache)) {
         frame->buffer = ov_buffer_free_uncached(frame->buffer);
     }
 
     frame->buffer = ov_buffer_free(frame->buffer);
     frame = ov_registered_cache_put(g_cache, frame);
-    return ov_websocket_frame_free_uncached(frame);
+    return frame_free_uncached(frame);
+}
+
+/*----------------------------------------------------------------------------*/
+
+void *ov_websocket_frame_free(void *data) {
+
+    ov_websocket_frame *frame = ov_websocket_frame_cast(data);
+    if (!frame)
+        return data;
+
+    return frame_free(frame);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -407,12 +492,10 @@ void *ov_websocket_frame_free(void *data) {
 void *ov_websocket_frame_free_uncached(void *data) {
 
     ov_websocket_frame *frame = ov_websocket_frame_cast(data);
-    if (!ov_websocket_frame_clear(frame))
+    if (!frame)
         return data;
 
-    frame->buffer = ov_buffer_free_uncached(frame->buffer);
-    frame = ov_data_pointer_free(frame);
-    return frame;
+    return frame_free_uncached(frame);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -473,112 +556,103 @@ static ov_websocket_parser_state parse_payload_length(ov_websocket_frame *frame,
     if (frame->buffer->length < 2)
         return OV_WEBSOCKET_PARSER_PROGRESS;
 
-    int64_t length = frame->buffer->start[1] & 0x7F;
+    /*
+     *  header is the length of the frame in front of the content:
+     *  2 bytes, the extended payload length and the masking key.
+     *
+     *  Each byte is read once the buffer is known to contain it.
+     */
 
-    if (length < 126) {
+    const uint8_t *start = frame->buffer->start;
+    const size_t available = frame->buffer->length;
 
-        frame->content.start = frame->buffer->start + 2;
-        frame->content.length = length;
-
-        if (length == 0)
-            frame->content.start = NULL;
-
-        state = OV_WEBSOCKET_PARSER_SUCCESS;
-        goto finish;
-    }
+    size_t header = 2;
+    uint64_t length = start[1] & 0x7F;
 
     if (length == 126) {
 
-        if (frame->buffer->length < 4)
+        if (available < 4)
             return OV_WEBSOCKET_PARSER_PROGRESS;
 
-        frame->content.start = frame->buffer->start + 4;
+        header = 4;
+        length = ((uint64_t)start[2] << 8) | (uint64_t)start[3];
 
-        length = frame->buffer->start[2] << 8 | frame->buffer->start[3];
-        if (length < 125)
+        // the minimal number of bytes MUST be used for the length
+        if (length < 126)
             goto error;
 
-        frame->content.length = length;
+    } else if (length == 127) {
 
-        state = OV_WEBSOCKET_PARSER_SUCCESS;
-        goto finish;
+        if (available < 3)
+            return OV_WEBSOCKET_PARSER_PROGRESS;
+
+        // most significant bit must be 0
+        if (start[2] & 0x80)
+            goto error;
+
+        if (available < 10)
+            return OV_WEBSOCKET_PARSER_PROGRESS;
+
+        header = 10;
+        length = 0;
+
+        /*
+         *  Byte shift at copy level of the original buffer,
+         *  independent of the host encoding (litte or big endian)
+         */
+
+        for (size_t i = 2; i < 10; i++) {
+            length = (length << 8) | (uint64_t)start[i];
+        }
+
+        if (length < 0x10000)
+            goto error;
+
+        if (length > (uint64_t)INT64_MAX)
+            goto error;
     }
 
-    if (length != 127) {
-        goto error;
-    }
-
-    length = 0;
-
-    // most significant bit must be 0
-    if (frame->buffer->start[2] & 0x80)
+    if ((0 != frame->config.buffer.max_payload_bytes) &&
+        (length > frame->config.buffer.max_payload_bytes))
         goto error;
 
-    if (frame->buffer->length < 10)
-        return OV_WEBSOCKET_PARSER_PROGRESS;
-
-    /*
-     *  Here we use integer assignments,
-     *  to BYTE SHIFT at COPY level of the original buffer.
-     *
-     *  Some other network to host conversion may be used,
-     *  but this byte shifting approach will work
-     *  independent of the host encoding (litte or big endian)
-     */
-
-    int64_t byte1 = frame->buffer->start[2];
-    int64_t byte2 = frame->buffer->start[3];
-    int64_t byte3 = frame->buffer->start[4];
-    int64_t byte4 = frame->buffer->start[5];
-    int64_t byte5 = frame->buffer->start[6];
-    int64_t byte6 = frame->buffer->start[7];
-    int64_t byte7 = frame->buffer->start[8];
-    int64_t byte8 = frame->buffer->start[9];
-
-    length = (byte1 << 56) + (byte2 << 48) + (byte3 << 40) + (byte4 << 32) +
-             (byte5 << 24) + (byte6 << 16) + (byte7 << 8) + byte8;
-
-    if (length < 0x10000)
+#if SIZE_MAX < UINT64_MAX
+    /* 32 bit: a length beyond size_t was cut to its lower bits below (a
+     * frame of 4 GiB + 10 was one of 10 bytes) */
+    if (length > (uint64_t)SIZE_MAX)
         goto error;
-
-    frame->content.start = frame->buffer->start + +10;
-    frame->content.length = length;
-
-    state = OV_WEBSOCKET_PARSER_SUCCESS;
-
-finish:
-
-    OV_ASSERT(state == OV_WEBSOCKET_PARSER_SUCCESS);
+#endif
 
     /* Masking used ? */
 
-    if (frame->buffer->start[1] & 0x80) {
+    if (start[1] & 0x80) {
 
-        if (NULL == frame->content.start)
-            goto error;
+        if (available < header + 4)
+            return OV_WEBSOCKET_PARSER_PROGRESS;
 
-        frame->mask = frame->content.start;
-        frame->content.start += 4;
+        frame->mask = start + header;
+        header += 4;
     }
+
+    /*  A frame without content is valid with and without a mask, the
+     *  masking key is contained, but masks nothing. A masked frame without
+     *  content was an error. */
+
+    frame->content.length = (size_t)length;
+    frame->content.start = NULL;
+
+    if (0 != length)
+        frame->content.start = start + header;
 
     /*  All bytes of content received ? */
 
-    if (frame->content.start) {
+    if ((uint64_t)(available - header) < length)
+        return OV_WEBSOCKET_PARSER_PROGRESS;
 
-        if (frame->buffer->length <
-            ((frame->content.start - frame->buffer->start) +
-             frame->content.length))
-            return OV_WEBSOCKET_PARSER_PROGRESS;
+    if (next)
+        *next = (uint8_t *)start + header + (size_t)length;
 
-        if (next)
-            *next = (uint8_t *)frame->content.start + frame->content.length;
-
-    } else if (next) {
-
-        // no content (0 length)
-
-        *next = frame->buffer->start + 2;
-    }
+    state = OV_WEBSOCKET_PARSER_SUCCESS;
 
     return state;
 error:
@@ -663,12 +737,18 @@ ov_websocket_parser_state ov_websocket_parse_frame(ov_websocket_frame *frame,
     frame->content.start = NULL;
     frame->content.length = 0;
 
-    state = parse_payload_length(frame, next);
+    /*  The first two bytes are checked as soon as they are received, some
+     *  frame which is invalid is not waited for.
+     *
+     *  RSV1, RSV2 and RSV3 MUST be 0, as no extension is negotiated.
+     *  (RFC 6455 5.2) */
 
-    if (state != OV_WEBSOCKET_PARSER_SUCCESS)
-        return state;
+    const uint8_t byte0 = frame->buffer->start[0];
 
-    switch (0x0F & frame->buffer->start[0]) {
+    if (byte0 & 0x70)
+        goto error;
+
+    switch (0x0F & byte0) {
 
     case OV_WEBSOCKET_OPCODE_CONTINUATION:
     case OV_WEBSOCKET_OPCODE_TEXT:
@@ -676,13 +756,40 @@ ov_websocket_parser_state ov_websocket_parse_frame(ov_websocket_frame *frame,
     case OV_WEBSOCKET_OPCODE_CLOSE:
     case OV_WEBSOCKET_OPCODE_PING:
     case OV_WEBSOCKET_OPCODE_PONG:
-        frame->opcode = 0x0F & frame->buffer->start[0];
         break;
     default:
         goto error;
     }
 
-    frame->state = fragmentation_state(frame->buffer->start[0]);
+    if (byte0 & 0x08) {
+
+        /*  Control frames MUST NOT be fragmented and MUST have a payload
+         *  of 125 bytes or less. (RFC 6455 5.5) */
+
+        if (!(byte0 & 0x80))
+            goto error;
+
+        if ((frame->buffer->length > 1) &&
+            ((frame->buffer->start[1] & 0x7F) > 125))
+            goto error;
+    }
+
+    state = parse_payload_length(frame, next);
+
+    switch (state) {
+
+    case OV_WEBSOCKET_PARSER_SUCCESS:
+        break;
+
+    case OV_WEBSOCKET_PARSER_PROGRESS:
+        return state;
+
+    default:
+        goto error;
+    }
+
+    frame->opcode = 0x0F & byte0;
+    frame->state = fragmentation_state(byte0);
 
     return OV_WEBSOCKET_PARSER_SUCCESS;
 
@@ -706,7 +813,7 @@ static bool generate_masking_key(uint8_t *buffer, size_t size) {
     if (!buffer || size < 4)
         return false;
 
-    return ov_random_bytes(buffer, 4);
+    return ov_random_bytes_with_zeros(buffer, 4);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -735,13 +842,9 @@ bool ov_websocket_frame_unmask(ov_websocket_frame *frame) {
     if (!frame)
         goto error;
 
-    if (!frame->content.start) {
-
-        if (frame->mask)
-            goto error;
-
+    // nothing to unmask without content (with and without a masking key)
+    if (!frame->content.start || (0 == frame->content.length))
         goto done;
-    }
 
     if (frame->mask)
         return mask_data((uint8_t *)frame->content.start, frame->content.length,
@@ -768,15 +871,22 @@ bool ov_websocket_set_data(ov_websocket_frame *frame, const uint8_t *data,
     if (0 == length)
         data = NULL;
 
+    /*  16 bit of length hold up to 0xffff bytes, including 0xffff: 64 bit
+     *  were written for exactly 0xffff bytes, which is no valid frame, so
+     *  the frame was refused by the parser below. */
+
     if (length < 126) {
 
         required = 2 + length;
 
-    } else if (length < 0xffff) {
+    } else if (length <= 0xffff) {
 
         required = 4 + length;
 
     } else {
+
+        if (length > (size_t)INT64_MAX - 14)
+            goto error;
 
         required = 10 + length;
     }
@@ -787,22 +897,31 @@ bool ov_websocket_set_data(ov_websocket_frame *frame, const uint8_t *data,
     if (!frame->buffer) {
 
         frame->buffer = ov_buffer_create(required);
+        if (!frame->buffer)
+            goto error;
 
     } else if (frame->buffer->capacity < required) {
+
+        /*  Byte 0 (FIN and opcode) is kept: ov_buffer_extend clears the
+         *  buffer behind its length, which is 0 for a frame just created,
+         *  so the opcode set was lost for content which did not fit. */
+
+        uint8_t byte0 = 0;
+        if (frame->buffer->start && (frame->buffer->capacity > 0))
+            byte0 = frame->buffer->start[0];
 
         if (!ov_buffer_extend(frame->buffer,
                               required - frame->buffer->capacity))
             goto error;
+
+        frame->buffer->start[0] = byte0;
     }
+
+    if (!frame->buffer->start || (frame->buffer->capacity < required))
+        goto error;
 
     // set buffer to empty do not change byte 0
     memset(frame->buffer->start + 1, 0, frame->buffer->capacity - 1);
-
-    if (!data || (0 == length)) {
-
-        if (mask)
-            goto error;
-    }
 
     uint8_t *next = NULL;
     uint8_t *mask_start = NULL;
@@ -814,27 +933,28 @@ bool ov_websocket_set_data(ov_websocket_frame *frame, const uint8_t *data,
     // set length
     if (length < 126) {
 
-        frame->buffer->start[1] = flag_mask | length;
+        frame->buffer->start[1] = (uint8_t)(flag_mask | length);
         next = frame->buffer->start + 2;
 
-    } else if (length < 0xffff) {
+    } else if (length <= 0xffff) {
 
         frame->buffer->start[1] = flag_mask | 126;
-        frame->buffer->start[2] = length >> 8;
-        frame->buffer->start[3] = length;
+        frame->buffer->start[2] = (uint8_t)(length >> 8);
+        frame->buffer->start[3] = (uint8_t)length;
         next = frame->buffer->start + 4;
 
     } else {
 
+        uint64_t len64 = (uint64_t)length;
         frame->buffer->start[1] = flag_mask | 127;
-        frame->buffer->start[2] = length >> 56;
-        frame->buffer->start[3] = length >> 48;
-        frame->buffer->start[4] = length >> 40;
-        frame->buffer->start[5] = length >> 32;
-        frame->buffer->start[6] = length >> 24;
-        frame->buffer->start[7] = length >> 16;
-        frame->buffer->start[8] = length >> 8;
-        frame->buffer->start[9] = length;
+        frame->buffer->start[2] = (uint8_t)(len64 >> 56);
+        frame->buffer->start[3] = (uint8_t)(len64 >> 48);
+        frame->buffer->start[4] = (uint8_t)(len64 >> 40);
+        frame->buffer->start[5] = (uint8_t)(len64 >> 32);
+        frame->buffer->start[6] = (uint8_t)(len64 >> 24);
+        frame->buffer->start[7] = (uint8_t)(len64 >> 16);
+        frame->buffer->start[8] = (uint8_t)(len64 >> 8);
+        frame->buffer->start[9] = (uint8_t)len64;
         next = frame->buffer->start + 10;
     }
 
@@ -853,7 +973,8 @@ bool ov_websocket_set_data(ov_websocket_frame *frame, const uint8_t *data,
             goto error;
     }
 
-    if (mask) {
+    // a frame without content has a masking key, but nothing to mask
+    if (mask && (0 != length)) {
 
         if (!mask_data(next, length, mask_start))
             goto error;
@@ -864,10 +985,12 @@ bool ov_websocket_set_data(ov_websocket_frame *frame, const uint8_t *data,
     next = NULL;
     frame->buffer->length = frame->buffer->capacity;
 
-    if (OV_WEBSOCKET_PARSER_SUCCESS != ov_websocket_parse_frame(frame, &next))
+    if (OV_WEBSOCKET_PARSER_SUCCESS != ov_websocket_parse_frame(frame, &next)) {
+        frame->buffer->length = 0;
         goto error;
+    }
 
-    frame->buffer->length = next - frame->buffer->start;
+    frame->buffer->length = (size_t)(next - frame->buffer->start);
 
     return true;
 error:
@@ -884,6 +1007,16 @@ bool ov_websocket_frame_shift_trailing_bytes(ov_websocket_frame *source,
     if (!source || !next || !dest)
         goto error;
 
+    if (!source->buffer || !source->buffer->start)
+        goto error;
+
+    // next MUST point into the content of the buffer (or to its end)
+    if (next < source->buffer->start)
+        goto error;
+
+    if ((size_t)(next - source->buffer->start) > source->buffer->length)
+        goto error;
+
     new = ov_websocket_frame_create(source->config);
     if (!new)
         goto error;
@@ -891,7 +1024,7 @@ bool ov_websocket_frame_shift_trailing_bytes(ov_websocket_frame *source,
     if (next == source->buffer->start + source->buffer->length)
         goto done;
 
-    size_t len = source->buffer->length - (next - source->buffer->start);
+    size_t len = source->buffer->length - ((size_t)(next - source->buffer->start));
 
     if (!ov_buffer_set(new->buffer, next, len))
         goto error;
@@ -899,13 +1032,13 @@ bool ov_websocket_frame_shift_trailing_bytes(ov_websocket_frame *source,
     if (!memset(next, 0, len))
         goto error;
 
-    source->buffer->length = (next - source->buffer->start);
+    source->buffer->length = ((size_t)(next - source->buffer->start));
 
 done:
     *dest = new;
     return true;
 error:
-    new = ov_websocket_frame_free(new);
+    new = frame_free(new);
     return false;
 }
 /*----------------------------------------------------------------------------*/
@@ -927,6 +1060,8 @@ ov_websocket_frame_config_from_json(const ov_json_value *value) {
         ov_json_number_get(ov_json_object_get(val, OV_KEY_SIZE));
     out.buffer.max_bytes_recache =
         ov_json_number_get(ov_json_object_get(val, OV_KEY_MAX_CACHE));
+    out.buffer.max_payload_bytes =
+        ov_json_number_get(ov_json_object_get(val, "max_payload_bytes"));
 
     return out;
 error:
@@ -961,6 +1096,13 @@ ov_websocket_frame_config_to_json(ov_websocket_frame_config config) {
     if (!ov_json_object_set(item, OV_KEY_MAX_CACHE, val))
         goto error;
 
+    if (0 != config.buffer.max_payload_bytes) {
+
+        val = ov_json_number(config.buffer.max_payload_bytes);
+        if (!ov_json_object_set(item, "max_payload_bytes", val))
+            goto error;
+    }
+
     return out;
 error:
     ov_json_value_free(val);
@@ -983,13 +1125,20 @@ ov_websocket_frame_pop(ov_buffer **input,
     if (!input || !config || !state)
         goto error;
 
-    ov_buffer *buffer = *input;
+    ov_buffer *buffer = ov_buffer_cast(*input);
+    if (!buffer)
+        goto error;
+
+    if (0 == buffer->length) {
+        *state = OV_WEBSOCKET_PARSER_PROGRESS;
+        return NULL;
+    }
 
     frame = calloc(1, sizeof(ov_websocket_frame));
     if (!frame)
         goto error;
     frame->magic_byte = OV_WEBSOCKET_MAGIC_BYTE;
-    frame->config = *config;
+    frame->config = config_init(*config);
     frame->buffer = buffer;
 
     uint8_t *next = NULL;
@@ -1007,23 +1156,28 @@ ov_websocket_frame_pop(ov_buffer **input,
         break;
 
     default:
-        frame->buffer = NULL;
         goto error;
     }
 
-    if (next == frame->buffer->start + frame->buffer->length)
+    if (!next || (next < buffer->start) ||
+        ((size_t)(next - buffer->start) > buffer->length))
+        goto error;
+
+    if (next == buffer->start + buffer->length)
         goto done;
 
-    size_t len = frame->buffer->length - (next - frame->buffer->start);
+    size_t len = buffer->length - (size_t)(next - buffer->start);
     new_buffer = ov_buffer_create(len);
+
+    if (!new_buffer)
+        goto error;
 
     if (!ov_buffer_set(new_buffer, next, len))
         goto error;
 
-    if (!memset(next, 0, len))
-        goto error;
+    memset(next, 0, len);
 
-    frame->buffer->length = (next - frame->buffer->start);
+    frame->buffer->length = ((size_t)(next - frame->buffer->start));
 
 done:
     *state = s;
@@ -1031,8 +1185,18 @@ done:
     return frame;
 
 error:
+
+    /*  On error *input is unchanged and still owned by the caller: the
+     *  frame MUST NOT take the buffer with it. A failure behind a parsed
+     *  frame freed the buffer *input still pointed to. */
+
     if (state)
         *state = OV_WEBSOCKET_PARSER_ERROR;
-    frame = ov_websocket_frame_free(frame);
+
+    if (frame)
+        frame->buffer = NULL;
+
+    new_buffer = ov_buffer_free(new_buffer);
+    frame = frame_free(frame);
     return NULL;
 }

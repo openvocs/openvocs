@@ -51,7 +51,6 @@ rm -rf $RPM_BUILD_ROOT
 %config /etc/openvocs/certificate
 %config /etc/openvocs/ov_mc_alsa
 %config /etc/openvocs/ov_mc_ice_proxy
-%config /etc/openvocs/ov_mc_mixer
 %config /etc/openvocs/ov_mc_vocs
 %config /etc/openvocs/ov_mc_vad
 %config /etc/openvocs/ov_mc_interconnect
@@ -66,6 +65,7 @@ rm -rf $RPM_BUILD_ROOT
 /usr/bin/ov_ldap_test
 /usr/bin/ov_ldap_test_auth
 /usr/bin/ov_ldap_user_import
+/usr/bin/ov_ldap_role_import
 /usr/bin/ov_mc_ice_proxy
 /usr/bin/ov_mc_interconnect
 /usr/bin/ov_mc_mixer
@@ -78,14 +78,13 @@ rm -rf $RPM_BUILD_ROOT
 /usr/bin/ov_stun_server
 /usr/bin/ov_mc_vad
 /usr/bin/ov_mc_socket_debug
+/usr/bin/ov_interconnect_command
 
 /usr/lib/libov_*.so*
 
 /etc/systemd/system/ov_mc_alsa.service
 /etc/systemd/system/ov_mc_ice_proxy.service
 /etc/systemd/system/ov_mc_interconnect.service
-/etc/systemd/system/ov_mc_mixer@.service
-/etc/systemd/system/ov_mc_mixer.target
 /etc/systemd/system/ov_mc.target
 /etc/systemd/system/ov_mc_vocs.service
 /etc/systemd/system/ov_mc_vad.service

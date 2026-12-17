@@ -1,14 +1,26 @@
+#no_admin {
+    color: var(--red);
+    text-align: center;
+    height: 100%;
+    font-size: 3rem;
+    line-height: 3rem;
+    justify-content: center;
+    align-items: center;
+    display: none;
+}
+
 #config_name {
     flex-grow: 2;
     border-right: solid 0.1rem var(--element_art_color);
     margin-right: 0.5rem;
     padding-right: 1rem;
+    line-height: 4rem;
 }
 
 .offline #config_name::after {
     content: "OFFLINE";
     color: var(--red);
-    font-size: 1.2rem;
+    /* font-size: 1.2rem; */
     border: solid 0.1rem var(--red);
     margin-left: 0.5rem;
     padding: 0 0.2rem;

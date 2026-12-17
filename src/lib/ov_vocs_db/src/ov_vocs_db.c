@@ -32,26 +32,25 @@
 
 #include <limits.h>
 
+#include <lber.h>
+#include <ldap.h>
+
 #include <ov_base/ov_config_keys.h>
 #include <ov_base/ov_dict.h>
 #include <ov_base/ov_json.h>
 #include <ov_base/ov_linked_list.h>
 #include <ov_base/ov_list.h>
 #include <ov_base/ov_string.h>
-#include <ov_base/ov_thread_lock.h>
 
 #include <ov_core/ov_event_api.h>
 
 #define OV_VOCS_DB_MAGIC_BYTE 0xdb42
-#define IMPL_DEFAULT_LOCK_USEC 100 * 1000 // 100ms
 #define IMPL_DEFAULT_PASSWORD_LENGTH 32
 
 struct ov_vocs_db {
 
     uint16_t magic_byte;
     ov_vocs_db_config config;
-
-    ov_thread_lock lock;
 
     ov_vocs_db_persistance *persistance;
 
@@ -164,8 +163,8 @@ ov_vocs_db *ov_vocs_db_create(ov_vocs_db_config config) {
 
     ov_vocs_db *self = NULL;
 
-    if (0 == config.timeout.thread_lock_usec)
-        config.timeout.thread_lock_usec = IMPL_DEFAULT_LOCK_USEC;
+    if (0 == config.timeout.ldap_request_usec)
+        config.timeout.ldap_request_usec = 5000000;
 
     if (0 == config.password.length)
         config.password.length = IMPL_DEFAULT_PASSWORD_LENGTH;
@@ -176,9 +175,6 @@ ov_vocs_db *ov_vocs_db_create(ov_vocs_db_config config) {
 
     self->magic_byte = OV_VOCS_DB_MAGIC_BYTE;
     self->config = config;
-
-    if (!ov_thread_lock_init(&self->lock, config.timeout.thread_lock_usec))
-        goto error;
 
     ov_dict_config dict_config = ov_dict_string_key_config(255);
 
@@ -211,20 +207,6 @@ ov_vocs_db *ov_vocs_db_free(ov_vocs_db *self) {
     if (!self || !ov_vocs_db_cast(self))
         return self;
 
-    int i = 0;
-    int max = 100;
-
-    for (i = 0; i < max; i++) {
-
-        if (ov_thread_lock_try_lock(&self->lock))
-            break;
-    }
-
-    if (i == max) {
-        OV_ASSERT(1 == 0);
-        return self;
-    }
-
     vocs_db_clear(self);
 
     self->index.domains = ov_dict_free(self->index.domains);
@@ -232,18 +214,6 @@ ov_vocs_db *ov_vocs_db_free(ov_vocs_db *self) {
     self->index.users = ov_dict_free(self->index.users);
     self->index.roles = ov_dict_free(self->index.roles);
     self->index.loops = ov_dict_free(self->index.loops);
-
-    /* unlock */
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        return self;
-    }
-
-    /* clear lock */
-    if (!ov_thread_lock_clear(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        return self;
-    }
 
     self = ov_data_pointer_free(self);
     return NULL;
@@ -254,8 +224,6 @@ ov_vocs_db *ov_vocs_db_free(ov_vocs_db *self) {
 bool ov_vocs_db_dump(FILE *stream, ov_vocs_db *self) {
 
     if (!stream || !self)
-        goto error;
-    if (!ov_thread_lock_try_lock(&self->lock))
         goto error;
 
     char *str = ov_json_value_to_string(self->data.domains);
@@ -281,11 +249,6 @@ bool ov_vocs_db_dump(FILE *stream, ov_vocs_db *self) {
     fprintf(stream, "\nINDEX loops ----->\n");
     ov_dict_dump(stream, self->index.loops);
 
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
-
     return true;
 error:
     return false;
@@ -301,8 +264,8 @@ ov_vocs_db_config ov_vocs_db_config_from_json(const ov_json_value *value) {
     if (!conf)
         conf = value;
 
-    config.timeout.thread_lock_usec = ov_json_number_get(
-        ov_json_get(conf, "/" OV_KEY_TIMEOUT "/" OV_KEY_THREAD_LOCK_TIMEOUT));
+    config.timeout.ldap_request_usec = ov_json_number_get(
+        ov_json_get(conf, "/" OV_KEY_TIMEOUT "/ldap_request_usec"));
 
     config.password.length = ov_json_number_get(
         ov_json_get(conf, "/" OV_KEY_PASSWORD "/" OV_KEY_LENGTH));
@@ -735,9 +698,6 @@ static ov_json_value *lock_db_get(ov_vocs_db *self, const char *id,
     if (!self || !id || !index)
         goto error;
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     ov_json_value *src = ov_dict_get(index, id);
     if (!src)
         goto done;
@@ -745,8 +705,6 @@ static ov_json_value *lock_db_get(ov_vocs_db *self, const char *id,
     ov_json_value_copy((void **)&cpy, src);
 
 done:
-    if (!ov_thread_lock_unlock(&self->lock))
-        OV_ASSERT(1 == 0);
 
     /* cleanup passwords for export in user domain or project export */
 
@@ -844,9 +802,6 @@ ov_vocs_db_parent ov_vocs_db_get_parent(ov_vocs_db *self,
     if (!self || !id)
         goto error;
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     ov_dict *index = get_index_dict(self, entity);
     if (!index)
         goto done;
@@ -892,11 +847,6 @@ ov_vocs_db_parent ov_vocs_db_get_parent(ov_vocs_db *self,
             result.id = strdup(id);
     }
 done:
-
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 
     return result;
 error:
@@ -947,9 +897,6 @@ ov_json_value *ov_vocs_db_get_entity_domain(ov_vocs_db *self,
 
     ov_dict *index = get_index_dict(self, entity);
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     ov_json_value *src = ov_dict_get(index, id);
     if (!src)
         goto done;
@@ -990,9 +937,6 @@ ov_json_value *ov_vocs_db_get_entity_domain(ov_vocs_db *self,
         ov_json_object_set(out, OV_KEY_PROJECT, ov_json_string(project_id));
 
 done:
-    if (!ov_thread_lock_unlock(&self->lock))
-        OV_ASSERT(1 == 0);
-
     return out;
 error:
     ov_json_value_free(out);
@@ -1011,9 +955,6 @@ ov_json_value *ov_vocs_db_get_entity_key(ov_vocs_db *self,
         goto error;
     ov_dict *index = get_index_dict(self, entity);
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     // never return a password
     if (0 == strcmp(key, OV_KEY_PASSWORD))
         goto done;
@@ -1028,10 +969,6 @@ ov_json_value *ov_vocs_db_get_entity_key(ov_vocs_db *self,
     }
 
 done:
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 
     return result;
 error:
@@ -1100,9 +1037,6 @@ bool ov_vocs_db_delete_entity(ov_vocs_db *self, ov_vocs_db_entity entity,
     if (!self || !id)
         goto error;
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     result = db_delete(self, id, entity);
 
     switch (entity) {
@@ -1148,11 +1082,6 @@ bool ov_vocs_db_delete_entity(ov_vocs_db *self, ov_vocs_db_entity entity,
 
     default:
         result = false;
-    }
-
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
     }
 
     return result;
@@ -1284,9 +1213,6 @@ bool ov_vocs_db_create_entity(ov_vocs_db *self, ov_vocs_db_entity entity,
     if (!self || !id)
         goto error;
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     /* check if id is already in use for the entity type */
 
     ov_dict *dict = get_index_dict(self, entity);
@@ -1343,11 +1269,6 @@ bool ov_vocs_db_create_entity(ov_vocs_db *self, ov_vocs_db_entity entity,
 
 done:
 
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
-
     // ov_vocs_db_persistance_persist(self->persistance);
 
     return result;
@@ -1364,7 +1285,7 @@ struct container_parent {
 };
 
 /*----------------------------------------------------------------------------*/
-
+/*
 static bool user_already_set(const void *key, void *val, void *data) {
 
     if (!key)
@@ -1372,7 +1293,7 @@ static bool user_already_set(const void *key, void *val, void *data) {
     UNUSED(val);
 
     struct container_parent *c = (struct container_parent *)data;
-
+*/
     /*
         Check if the user id is registered in db.
 
@@ -1380,7 +1301,7 @@ static bool user_already_set(const void *key, void *val, void *data) {
         but not part of the parent,
         some other project or domain is using the same id.
     */
-
+/*
     if (ov_dict_is_set(c->db->index.users, key)) {
 
         if (!ov_json_object_get(c->parent, key))
@@ -1391,6 +1312,7 @@ static bool user_already_set(const void *key, void *val, void *data) {
 error:
     return false;
 }
+*/
 
 /*----------------------------------------------------------------------------*/
 
@@ -1408,6 +1330,9 @@ static bool add_user_to_drop(const void *key, void *val, void *data) {
         return true;
     UNUSED(val);
     struct container_users *container = (struct container_users *)data;
+
+    if (0 == ov_string_compare(key, "admin"))
+        return true;
 
     if (ov_json_object_get(container->users, key))
         return true;
@@ -1471,12 +1396,6 @@ static bool update_users(ov_vocs_db *self, ov_json_value *parent,
         data = ov_json_object();
         ov_json_object_set(parent, OV_KEY_USERS, data);
     }
-
-    struct container_parent c =
-        (struct container_parent){.db = self, .parent = data};
-
-    if (!ov_json_object_for_each((ov_json_value *)users, &c, user_already_set))
-        goto error;
 
     if (data && !ov_json_object_for_each(data, self, unindex_users))
         goto error;
@@ -2092,13 +2011,12 @@ bool ov_vocs_db_update_entity_key(ov_vocs_db *self, ov_vocs_db_entity entity,
 
     bool result = false;
 
+    ov_json_value *msg = NULL;
+
     if (!self || !id || !key || !val)
         goto error;
 
     if (0 == strcmp(key, OV_KEY_ID))
-        goto error;
-
-    if (!ov_thread_lock_try_lock(&self->lock))
         goto error;
 
     ov_dict *dict = get_index_dict(self, entity);
@@ -2142,13 +2060,7 @@ bool ov_vocs_db_update_entity_key(ov_vocs_db *self, ov_vocs_db_entity entity,
 
 done:
 
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
-
-    ov_json_value *msg =
-        ov_event_api_message_create("update_db", NULL, 0);
+    msg = ov_event_api_message_create("update_db", NULL, 0);
 
     if (!ov_event_trigger_send(self->config.trigger, "VOCS", msg))
         msg = ov_json_value_free(msg);
@@ -2259,9 +2171,6 @@ bool ov_vocs_db_delete_entity_key(ov_vocs_db *self, ov_vocs_db_entity entity,
     if (0 == strcmp(key, OV_KEY_ID))
         goto error;
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     ov_dict *dict = get_index_dict(self, entity);
 
     ov_json_value *data = ov_dict_get(dict, id);
@@ -2292,11 +2201,6 @@ bool ov_vocs_db_delete_entity_key(ov_vocs_db *self, ov_vocs_db_entity entity,
     }
 
 done:
-
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 
     // ov_vocs_db_persistance_persist(self->persistance);
 
@@ -2678,9 +2582,6 @@ bool ov_vocs_db_verify_entity_item(ov_vocs_db *self, ov_vocs_db_entity entity,
     if (!self || !id || !val)
         goto error;
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     switch (entity) {
 
     case OV_VOCS_DB_DOMAIN:
@@ -2710,11 +2611,6 @@ bool ov_vocs_db_verify_entity_item(ov_vocs_db *self, ov_vocs_db_entity entity,
 
     default:
         break;
-    }
-
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
     }
 
     return result;
@@ -2766,12 +2662,10 @@ bool ov_vocs_db_update_entity_item(ov_vocs_db *self, ov_vocs_db_entity entity,
 
     bool result = false;
 
+    ov_json_value *msg = NULL;
     ov_json_value *out = NULL;
 
     if (!ov_vocs_db_verify_entity_item(self, entity, id, val, errors))
-        goto error;
-
-    if (!ov_thread_lock_try_lock(&self->lock))
         goto error;
 
     ov_dict *dict = get_index_dict(self, entity);
@@ -2828,13 +2722,7 @@ bool ov_vocs_db_update_entity_item(ov_vocs_db *self, ov_vocs_db_entity entity,
 
 done:
 
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
-
-    ov_json_value *msg =
-        ov_event_api_message_create("update_db", NULL, 0);
+    msg = ov_event_api_message_create("update_db", NULL, 0);
 
     if (out) {
 
@@ -2860,9 +2748,6 @@ static bool inject_auth(ov_vocs_db *self, ov_json_value *data) {
 
     bool result = false;
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     ov_log_info("DB inject new auth dataset");
     self->data.domains = ov_json_value_free(self->data.domains);
     self->data.domains = data;
@@ -2871,15 +2756,7 @@ static bool inject_auth(ov_vocs_db *self, ov_json_value *data) {
 
     result = reindex_auth(self);
 
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
-
     return result;
-
-error:
-    return false;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -2889,22 +2766,11 @@ static bool inject_state(ov_vocs_db *self, ov_json_value *data) {
     OV_ASSERT(self);
     OV_ASSERT(data);
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     ov_log_info("DB inject new state dataset");
     self->data.state = ov_json_value_free(self->data.state);
     self->data.state = data;
 
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
-
     return true;
-
-error:
-    return false;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -2936,10 +2802,7 @@ ov_json_value *ov_vocs_db_eject(ov_vocs_db *self, ov_vocs_db_type type) {
 
     if (!self)
         return NULL;
-
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
+    
     switch (type) {
 
     case OV_VOCS_DB_TYPE_AUTH:
@@ -2951,15 +2814,7 @@ ov_json_value *ov_vocs_db_eject(ov_vocs_db *self, ov_vocs_db_type type) {
         break;
     }
 
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
-
     return out;
-
-error:
-    return false;
 }
 
 /*
@@ -2978,9 +2833,6 @@ bool ov_vocs_db_set_password(ov_vocs_db *self, const char *user,
     if (!self || !user || !pass)
         goto error;
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     ov_json_value *data = ov_dict_get(self->index.users, user);
     if (!data)
         goto done;
@@ -2993,10 +2845,6 @@ bool ov_vocs_db_set_password(ov_vocs_db *self, const char *user,
         val = ov_json_value_free(val);
 
 done:
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 
     return result;
 
@@ -3014,11 +2862,6 @@ bool ov_vocs_db_authenticate(ov_vocs_db *self, const char *user,
     if (!self || !user || !pass)
         goto error;
 
-    if (!ov_thread_lock_try_lock(&self->lock)) {
-        ov_log_error("Could not lock to authenticate.");
-        goto error;
-    }
-
     ov_json_value *data = ov_dict_get(self->index.users, user);
     if (!data)
         goto done;
@@ -3029,10 +2872,6 @@ bool ov_vocs_db_authenticate(ov_vocs_db *self, const char *user,
         ov_password_is_valid(pass, ov_json_object_get(data, OV_KEY_PASSWORD));
 
 done:
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 
     return result;
 
@@ -3050,9 +2889,6 @@ bool ov_vocs_db_authorize(ov_vocs_db *self, const char *user,
     if (!self || !user || !role)
         goto error;
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     ov_json_value *user_data = ov_dict_get(self->index.users, user);
     if (!user_data)
         goto done;
@@ -3065,11 +2901,6 @@ bool ov_vocs_db_authorize(ov_vocs_db *self, const char *user,
         result = true;
 
 done:
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
-
     return result;
 
 error:
@@ -3084,9 +2915,6 @@ ov_vocs_permission ov_vocs_db_get_permission(ov_vocs_db *self, const char *role,
     ov_vocs_permission result = OV_VOCS_NONE;
 
     if (!self || !role || !loop)
-        goto error;
-
-    if (!ov_thread_lock_try_lock(&self->lock))
         goto error;
 
     ov_json_value *loop_data = ov_dict_get(self->index.loops, loop);
@@ -3105,11 +2933,6 @@ ov_vocs_permission ov_vocs_db_get_permission(ov_vocs_db *self, const char *role,
     }
 
 done:
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
-
     return result;
 
 error:
@@ -3144,15 +2967,7 @@ bool ov_vocs_db_authorize_domain_admin(ov_vocs_db *self, const char *user,
     if (!self || !user || !id)
         goto error;
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     result = authorize_domain_admin(self, user, id);
-
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 
     return result;
 
@@ -3199,15 +3014,7 @@ bool ov_vocs_db_authorize_project_admin(ov_vocs_db *self, const char *user,
     if (!self || !user || !id)
         goto error;
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     result = authorize_project_admin(self, user, id);
-
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 
     return result;
 
@@ -3223,9 +3030,6 @@ bool ov_vocs_db_add_project_admin(ov_vocs_db *self, const char *project,
     bool result = false;
 
     if (!self || !project || !id)
-        goto error;
-
-    if (!ov_thread_lock_try_lock(&self->lock))
         goto error;
 
     ov_json_value *project_obj = ov_dict_get(self->index.projects, project);
@@ -3252,10 +3056,6 @@ bool ov_vocs_db_add_project_admin(ov_vocs_db *self, const char *project,
     result = ov_json_object_set(users, id, ov_json_null());
 
 done:
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 
     return result;
 
@@ -3271,9 +3071,6 @@ bool ov_vocs_db_add_domain_admin(ov_vocs_db *self, const char *domain,
     bool result = false;
 
     if (!self || !domain || !id)
-        goto error;
-
-    if (!ov_thread_lock_try_lock(&self->lock))
         goto error;
 
     ov_json_value *domain_obj = ov_dict_get(self->index.domains, domain);
@@ -3300,10 +3097,6 @@ bool ov_vocs_db_add_domain_admin(ov_vocs_db *self, const char *domain,
     result = ov_json_object_set(users, id, ov_json_null());
 
 done:
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 
     return result;
 
@@ -3358,18 +3151,10 @@ ov_json_value *ov_vocs_db_get_admin_domains(ov_vocs_db *self,
 
     ov_json_value *out = ov_json_array();
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     struct container_id c =
         (struct container_id){.id = user, .db = self, .out = out};
 
     ov_dict_for_each(self->index.domains, &c, get_admin_domains);
-
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 
     return out;
 
@@ -3451,18 +3236,10 @@ ov_json_value *ov_vocs_db_get_admin_projects(ov_vocs_db *self,
 
     ov_json_value *out = ov_json_object();
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     struct container_id c =
         (struct container_id){.id = user, .db = self, .out = out};
 
     ov_dict_for_each(self->index.projects, &c, get_admin_projects);
-
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 
     return out;
 
@@ -3549,15 +3326,8 @@ ov_json_value *ov_vocs_db_get_user_roles(ov_vocs_db *self, const char *user) {
 
     if (!self || !user)
         goto error;
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
 
     ov_json_value *out = get_user_roles(self, user);
-
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 
     return out;
 
@@ -3651,15 +3421,8 @@ ov_json_value *ov_vocs_db_get_role_loops(ov_vocs_db *self, const char *role) {
 
     if (!self || !role)
         goto error;
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
 
     ov_json_value *out = get_role_loops(self, role);
-
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 
     return out;
 
@@ -3700,17 +3463,10 @@ ov_json_value *ov_vocs_db_get_loops(ov_vocs_db *self) {
 
     if (!self)
         goto error;
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
 
     ov_json_value *out = ov_json_object();
 
     ov_dict_for_each(self->index.loops, out, add_loop_for_loop_export);
-
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 
     return out;
 
@@ -3885,15 +3641,8 @@ ov_json_value *ov_vocs_db_get_user_role_loops(ov_vocs_db *self,
 
     if (!self || !role || !user)
         goto error;
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
 
     ov_json_value *out = get_user_role_loops(self, user, role);
-
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 
     return out;
 
@@ -3972,8 +3721,6 @@ bool ov_vocs_db_set_state(ov_vocs_db *self, const char *user, const char *role,
 
     if (!self || !user || !role || !loop)
         goto error;
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
 
     ov_json_value *obj = get_set_loop(self, user, role, loop);
     if (!obj)
@@ -3986,10 +3733,6 @@ bool ov_vocs_db_set_state(ov_vocs_db *self, const char *user, const char *role,
         val = ov_json_value_free(val);
 
 done:
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 
     return result;
 
@@ -4006,8 +3749,6 @@ ov_vocs_permission ov_vocs_db_get_state(ov_vocs_db *self, const char *user,
 
     if (!self || !user || !role || !loop)
         goto error;
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
 
     ov_json_value *obj = get_loop_settings(self, user, role, loop);
     if (!obj)
@@ -4017,10 +3758,6 @@ ov_vocs_permission ov_vocs_db_get_state(ov_vocs_db *self, const char *user,
     result = ov_vocs_permission_from_json(state);
 
 done:
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 
     return result;
 
@@ -4035,8 +3772,6 @@ ov_socket_configuration ov_vocs_db_get_multicast_group(ov_vocs_db *self,
 
     if (!self || !loop)
         goto error;
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
 
     ov_json_value *l = ov_dict_get(self->index.loops, loop);
     const ov_json_value *mc = ov_json_get(l, "/" OV_KEY_MULTICAST);
@@ -4045,11 +3780,6 @@ ov_socket_configuration ov_vocs_db_get_multicast_group(ov_vocs_db *self,
         ov_socket_configuration_from_json(mc, (ov_socket_configuration){0});
 
     config.type = UDP;
-
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 
     return config;
 
@@ -4067,8 +3797,6 @@ bool ov_vocs_db_set_volume(ov_vocs_db *self, const char *user, const char *role,
         goto error;
     if (!self || !user || !role || !loop)
         goto error;
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
 
     ov_json_value *obj = get_set_loop(self, user, role, loop);
     if (!obj)
@@ -4081,10 +3809,6 @@ bool ov_vocs_db_set_volume(ov_vocs_db *self, const char *user, const char *role,
         val = ov_json_value_free(val);
 
 done:
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 
     return result;
 
@@ -4101,8 +3825,6 @@ uint8_t ov_vocs_db_get_volume(ov_vocs_db *self, const char *user,
 
     if (!self || !user || !role || !loop)
         goto error;
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
 
     ov_json_value *obj = get_loop_settings(self, user, role, loop);
     if (!obj)
@@ -4112,10 +3834,6 @@ uint8_t ov_vocs_db_get_volume(ov_vocs_db *self, const char *user,
     result = ov_json_number_get(vol);
 
 done:
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 
     return result;
 
@@ -4131,8 +3849,6 @@ ov_json_value *ov_vocs_db_get_layout(ov_vocs_db *self, const char *role) {
 
     if (!self || !role)
         goto error;
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
 
     ov_json_value *role_data = ov_dict_get(self->index.roles, role);
     if (!role_data)
@@ -4147,11 +3863,6 @@ ov_json_value *ov_vocs_db_get_layout(ov_vocs_db *self, const char *role) {
     }
 
 done:
-
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 
     return out;
 error:
@@ -4173,9 +3884,6 @@ bool ov_vocs_db_set_layout(ov_vocs_db *self, const char *role,
     if (!ov_json_value_copy((void **)&val, layout))
         goto error;
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     ov_json_value *role_data = ov_dict_get(self->index.roles, role);
     if (!role_data) {
         val = ov_json_value_free(val);
@@ -4188,11 +3896,6 @@ bool ov_vocs_db_set_layout(ov_vocs_db *self, const char *role,
 
 done:
 
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
-
     return result;
 error:
     return false;
@@ -4203,9 +3906,6 @@ error:
 bool ov_vocs_db_check_id_exists(ov_vocs_db *self, const char *id) {
 
     if (!self || !id)
-        goto error;
-
-    if (!ov_thread_lock_try_lock(&self->lock))
         goto error;
 
     bool exists = false;
@@ -4241,10 +3941,6 @@ bool ov_vocs_db_check_id_exists(ov_vocs_db *self, const char *id) {
     }
 
 done:
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 
     return exists;
 error:
@@ -4287,18 +3983,10 @@ bool ov_vocs_db_check_entity_id_exists(ov_vocs_db *self,
     if (!dict)
         goto error;
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     bool exists = false;
 
     if (ov_dict_get(dict, id)) {
         exists = true;
-    }
-
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
     }
 
     return exists;
@@ -4341,9 +4029,6 @@ bool ov_vocs_db_set_keyset_layout(ov_vocs_db *self, const char *domain,
     if (!self || !domain || !name || !layout)
         goto error;
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     ov_json_value *root = ov_dict_get(self->index.domains, domain);
     if (!root)
         goto done;
@@ -4364,11 +4049,6 @@ bool ov_vocs_db_set_keyset_layout(ov_vocs_db *self, const char *domain,
     result = true;
 
 done:
-
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 
     return result;
 error:
@@ -4425,9 +4105,6 @@ ov_json_value *ov_vocs_db_get_keyset_layout(ov_vocs_db *self,
     if (!self || !domain || !name)
         goto error;
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     ov_json_value *root = ov_dict_get(self->index.domains, domain);
     if (!root)
         goto done;
@@ -4448,12 +4125,6 @@ ov_json_value *ov_vocs_db_get_keyset_layout(ov_vocs_db *self,
     }
 
 done:
-
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
-
     return out;
 
 error:
@@ -4501,9 +4172,6 @@ ov_json_value *ov_vocs_db_get_user_data(ov_vocs_db *self, const char *user) {
     if (!self || !user)
         goto error;
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     ov_json_value *root = get_set_user(self, user);
     if (!root)
         goto done;
@@ -4516,12 +4184,6 @@ ov_json_value *ov_vocs_db_get_user_data(ov_vocs_db *self, const char *user) {
     }
 
 done:
-
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
-
 error:
     return out;
 }
@@ -4534,9 +4196,6 @@ bool ov_vocs_db_set_user_data(ov_vocs_db *self, const char *user,
     bool result = false;
 
     if (!self || !user || !data)
-        goto error;
-
-    if (!ov_thread_lock_try_lock(&self->lock))
         goto error;
 
     ov_json_value *root = get_set_user(self, user);
@@ -4555,12 +4214,6 @@ bool ov_vocs_db_set_user_data(ov_vocs_db *self, const char *user,
     result = true;
 
 done:
-
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
-
 error:
     return result;
 }
@@ -4619,9 +4272,6 @@ ov_json_value *ov_vocs_db_get_recorded_loops(ov_vocs_db *self) {
     if (!self)
         goto error;
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     out = ov_json_array();
     if (!out)
         goto done;
@@ -4632,11 +4282,6 @@ ov_json_value *ov_vocs_db_get_recorded_loops(ov_vocs_db *self) {
     }
 
 done:
-
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 
 error:
     return out;
@@ -4649,9 +4294,6 @@ bool ov_vocs_db_set_recorded(ov_vocs_db *self, const char *loop, bool on) {
     bool result = false;
 
     if (!self || !loop)
-        goto error;
-
-    if (!ov_thread_lock_try_lock(&self->lock))
         goto error;
 
     ov_json_value *data = ov_dict_get(self->index.loops, loop);
@@ -4670,11 +4312,6 @@ bool ov_vocs_db_set_recorded(ov_vocs_db *self, const char *loop, bool on) {
         val = ov_json_value_free(val);
 
 done:
-
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 
 error:
     return result;
@@ -4711,17 +4348,10 @@ ov_json_value *ov_vocs_db_get_sip(ov_vocs_db *self) {
     if (!self)
         goto error;
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     array = ov_json_array();
 
     ov_dict_for_each(self->index.loops, array, get_sip_information);
 
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
     return array;
 
 error:
@@ -4736,9 +4366,6 @@ bool ov_vocs_db_sip_allow_callout(ov_vocs_db *self, const char *loop,
     bool result = false;
 
     if (!self || !loop || !role)
-        goto error;
-
-    if (!ov_thread_lock_try_lock(&self->lock))
         goto error;
 
     ov_json_value *data = ov_dict_get(self->index.loops, loop);
@@ -4765,10 +4392,6 @@ bool ov_vocs_db_sip_allow_callout(ov_vocs_db *self, const char *loop,
         result = true;
 
 done:
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 error:
     return result;
 }
@@ -4781,9 +4404,6 @@ bool ov_vocs_db_sip_allow_callend(ov_vocs_db *self, const char *loop,
     bool result = false;
 
     if (!self || !loop || !role)
-        goto error;
-
-    if (!ov_thread_lock_try_lock(&self->lock))
         goto error;
 
     ov_json_value *data = ov_dict_get(self->index.loops, loop);
@@ -4809,10 +4429,7 @@ bool ov_vocs_db_sip_allow_callend(ov_vocs_db *self, const char *loop,
         result = true;
 
 done:
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
+
 error:
     return result;
 }
@@ -4845,17 +4462,10 @@ ov_json_value *ov_vocs_db_get_all_loops(ov_vocs_db *self) {
     if (!self)
         goto error;
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     result = ov_json_object();
 
     ov_dict_for_each(self->index.loops, result, add_loop_to_result);
 
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 error:
     return result;
 }
@@ -4949,17 +4559,10 @@ ov_json_value *ov_vocs_db_get_all_loops_incl_domain(ov_vocs_db *self) {
     if (!self)
         goto error;
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     result = ov_json_object();
 
     ov_dict_for_each(self->index.loops, result, add_loop_and_domain_to_result);
 
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 error:
     return result;
 }
@@ -4973,14 +4576,11 @@ bool ov_vocs_db_remove_permission(ov_vocs_db *self,
     if (!self)
         goto error;
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     ov_json_value *loop = ov_dict_get(self->index.loops, permission.loop);
     if (!loop)
         goto done;
 
-    ov_json_value *sip = ov_json_object_get(loop, "/" OV_KEY_SIP);
+    ov_json_value *sip = ov_json_object_get(loop, OV_KEY_SIP);
     if (!sip)
         goto done;
 
@@ -5010,10 +4610,7 @@ bool ov_vocs_db_remove_permission(ov_vocs_db *self,
     }
 
 done:
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
+
 error:
     return result;
 }
@@ -5025,14 +4622,11 @@ bool ov_vocs_db_add_permission(ov_vocs_db *self, ov_sip_permission permission) {
     if (!self)
         goto error;
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     ov_json_value *loop = ov_dict_get(self->index.loops, permission.loop);
     if (!loop)
         goto done;
 
-    ov_json_value *sip = ov_json_object_get(loop, "/" OV_KEY_SIP);
+    ov_json_value *sip = ov_json_object_get(loop, OV_KEY_SIP);
     if (!sip) {
 
         sip = ov_json_object();
@@ -5113,20 +4707,634 @@ uint32_t ov_vocs_db_get_highest_port(ov_vocs_db *self) {
     if (!self)
         goto error;
 
-    if (!ov_thread_lock_try_lock(&self->lock))
-        goto error;
-
     uint32_t result = 0;
 
     ov_dict_for_each(self->index.loops, &result, get_highest_port);
-
-    if (!ov_thread_lock_unlock(&self->lock)) {
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
 
     return (uint32_t)result;
 
 error:
     return 0;
+}
+
+/*
+ *      ------------------------------------------------------------------------
+ *
+ *      LDAP FUNCTIONS
+ *
+ *      ------------------------------------------------------------------------
+ */
+
+/*----------------------------------------------------------------------------*/
+
+static LDAP *ldap_bind(const char *host, const char *user, const char *pass) {
+
+    int version = LDAP_VERSION3;
+    LDAP *ld = NULL;
+    LDAPMessage *res = NULL;
+    int msgid = 0;
+    int err = 0;
+
+    char *dn = NULL;
+
+    if (!host || !user || !pass)
+        goto error;
+
+    char server[OV_HOST_NAME_MAX] = {0};
+    snprintf(server, OV_HOST_NAME_MAX, "ldap://%s", host);
+
+    struct berval cred =
+        (struct berval){.bv_len = strlen(pass), .bv_val = (char *)pass};
+
+    /* initialize the server */
+
+    err = ldap_initialize(&ld, server);
+
+    if (err != LDAP_SUCCESS) {
+
+        fprintf(stderr, "ldap_initialize(): %s\n", ldap_err2string(err));
+        goto error;
+    }
+
+    err = ldap_set_option(ld, LDAP_OPT_PROTOCOL_VERSION, &version);
+
+    if (err != LDAP_SUCCESS) {
+
+        fprintf(stderr, "ldap_set_option(PROTOCOL_VERSION): %s\n",
+                ldap_err2string(err));
+        goto error;
+    };
+
+    struct timeval timeout = {.tv_sec = 3};
+
+    err = ldap_set_option(ld, LDAP_OPT_NETWORK_TIMEOUT, &timeout);
+    if (err != LDAP_SUCCESS) {
+
+        fprintf(stderr, "ldap_set_option(SIZELIMIT): %s\n",
+                ldap_err2string(err));
+        goto error;
+    };
+
+    printf("binding to server %s:%d as %s\n", host, LDAP_PORT, user);
+
+    if (ldap_sasl_bind(ld, user, LDAP_SASL_SIMPLE, &cred, NULL, NULL, &msgid) !=
+        LDAP_SUCCESS) {
+
+        perror("ldap_sasl_bind");
+    }
+
+    err = ldap_result(ld, msgid, 0, &timeout, &res);
+
+    switch (err) {
+    case -1:
+
+        ldap_get_option(ld, LDAP_OPT_RESULT_CODE, &err);
+        fprintf(stderr, "ldap_result(): %s\n", ldap_err2string(err));
+        goto error;
+
+    case 0:
+
+        fprintf(stderr, "ldap_result(): timeout expired\n");
+        ldap_abandon_ext(ld, msgid, NULL, NULL);
+        goto error;
+
+    default:
+        break;
+    };
+
+    ldap_parse_result(ld, res, &err, &dn, NULL, NULL, NULL, 0);
+    if (err != LDAP_SUCCESS) {
+
+        fprintf(stderr, "ldap_result(): %s\n", ldap_err2string(err));
+        goto error;
+    };
+
+    fprintf(stdout, "authentication success\n");
+
+    return ld;
+error:
+    if (ld)
+        ldap_unbind_ext_s(ld, NULL, NULL);
+    return NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static ov_json_value *ldap_get_users(const char *host, const char *base,
+                              const char *user, const char *pass,
+                              uint64_t timeout_usec) {
+
+    ov_json_value *out = NULL;
+    ov_json_value *username = NULL;
+    ov_json_value *userid = NULL;
+    ov_json_value *val = NULL;
+
+    char *surname = NULL;
+    char *forename = NULL;
+    char *uid = NULL;
+
+    LDAP *ld = NULL;
+    LDAPMessage *res = NULL;
+
+    if (!base || !user || !host || !pass)
+        goto error;
+
+    ov_log_debug("searching users at %s %s", host, base);
+
+    char *filter = "(&(objectClass=posixAccount))";
+
+    char *attrs[4] = {0};
+    attrs[0] = "cn";
+    attrs[1] = "sn";
+    attrs[2] = "uid";
+    attrs[3] = NULL;
+
+    ld = ldap_bind(host, user, pass);
+    if (!ld)
+        goto error;
+
+    int err = 0;
+
+    struct timeval timeout = {.tv_sec = timeout_usec / 1000000,
+                              .tv_usec = timeout_usec % 1000000};
+
+    err = ldap_search_ext_s(ld,                 // LDAP            * ld
+                            base,               // char            * base
+                            LDAP_SCOPE_SUBTREE, // int               scope
+                            filter,             // char            * filter
+                            attrs,              // char            * attrs[]
+                            0,                  // int               attrsonly
+                            NULL,               // LDAPControl    ** serverctrls
+                            NULL,               // LDAPControl    ** clientctrls
+                            &timeout,           // struct timeval  * timeout
+                            0,                  // int               sizelimit
+                            &res                // LDAPMessage    ** res
+    );
+
+    if (err != LDAP_SUCCESS) {
+        fprintf(stderr, "ldap_search_ext_s(): %s\n", ldap_err2string(err));
+        goto error;
+    };
+
+    if (!(ldap_count_entries(ld, res))) {
+        printf("0 entries found.\n");
+        goto error;
+    };
+
+    out = ov_json_object();
+    // char name[1000] = {0};
+
+    // loops through entries, attributes, and values
+    LDAPMessage *entry = ldap_first_entry(ld, res);
+    while ((entry)) {
+        BerElement *ber = NULL;
+
+        char *attribute = ldap_first_attribute(ld, entry, &ber);
+        while ((attribute)) {
+
+            struct berval **vals = ldap_get_values_len(ld, entry, attribute);
+            for (int pos = 0; pos < ldap_count_values_len(vals); pos++) {
+                // printf("%i %s: %s\n", pos, attribute, vals[pos]->bv_val);
+            }
+
+            if (0 == strcmp(attribute, "sn"))
+                surname = strdup(vals[0]->bv_val);
+
+            if (0 == strcmp(attribute, "cn"))
+                forename = strdup(vals[0]->bv_val);
+
+            if (0 == strcmp(attribute, "uid"))
+                uid = strdup(vals[0]->bv_val);
+
+            attribute = ldap_next_attribute(ld, entry, ber);
+            ldap_value_free_len(vals);
+        };
+
+        ber_free(ber, 0);
+
+        LDAPMessage *new_entry = ldap_next_entry(ld, entry);
+        ldap_memfree(entry);
+        entry = new_entry;
+
+        if (uid) {
+
+            userid = ov_json_string(uid);
+            val = ov_json_object();
+
+            if (!ov_json_object_set(val, OV_KEY_ID, userid))
+                goto error;
+
+            userid = NULL;
+
+            if (forename) {
+
+                // snprintf(name, 1000, "%s %s", forename, surname);
+                username = ov_json_string(forename);
+
+                if (!ov_json_object_set(val, OV_KEY_NAME, username))
+                    goto error;
+
+                username = NULL;
+            }
+
+            char *str = ov_json_value_to_string(val);
+            if (!str) {
+
+                val = ov_json_value_free(val);
+
+                ov_log_error("MISSED UID %s %s\n\n", uid, forename);
+
+            } else {
+
+                if (!ov_json_object_set(out, uid, val))
+                    goto error;
+
+                val = NULL;
+            }
+
+            str = ov_data_pointer_free(str);
+        }
+
+        surname = ov_data_pointer_free(surname);
+        forename = ov_data_pointer_free(forename);
+        uid = ov_data_pointer_free(uid);
+    };
+
+    ldap_unbind_ext_s(ld, NULL, NULL);
+
+    return out;
+error:
+    ov_data_pointer_free(surname);
+    ov_data_pointer_free(forename);
+    ov_data_pointer_free(uid);
+    ov_json_value_free(username);
+    ov_json_value_free(userid);
+    ov_json_value_free(val);
+    ov_json_value_free(out);
+    if (ld)
+        ldap_unbind_ext_s(ld, NULL, NULL);
+    return NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static ov_json_value *ldap_get_roles(const char *host, const char *base,
+                              const char *filter_input,
+                              const char *user, const char *pass,
+                              uint64_t timeout_usec) {
+
+    char name[PATH_MAX] = {0};
+    char filter[1024] = {0};
+
+    ov_json_value *out = NULL;
+    ov_json_value *username = NULL;
+    ov_json_value *userid = NULL;
+    ov_json_value *val = NULL;
+
+    LDAP *ld = NULL;
+    LDAPMessage *res = NULL;
+
+    if (!base || !user || !host || !pass)
+        goto error;
+
+    if (NULL == filter_input)
+        filter_input = "*";
+
+    if (filter_input[0] == 0)
+        filter_input = "*";
+
+    ov_log_debug("searching roles at %s %s", host, base);
+
+    snprintf(filter, 1024, "(&(objectClass=%s))", filter_input);
+
+    ov_log_debug("GET ROLES with filter %s", filter);
+
+    char *attrs[3] = {0};
+    attrs[0] = "member";
+    attrs[1] = "cn";
+    attrs[2] = NULL;
+
+    ld = ldap_bind(host, user, pass);
+    if (!ld)
+        goto error;
+
+    int err = 0;
+
+    struct timeval timeout = {.tv_sec = timeout_usec / 1000000,
+                              .tv_usec = timeout_usec % 1000000};
+
+    err = ldap_search_ext_s(ld,                 // LDAP            * ld
+                            base,               // char            * base
+                            LDAP_SCOPE_SUBTREE, // int               scope
+                            filter,             // char            * filter
+                            attrs,              // char            * attrs[]
+                            0,                  // int               attrsonly
+                            NULL,               // LDAPControl    ** serverctrls
+                            NULL,               // LDAPControl    ** clientctrls
+                            &timeout,           // struct timeval  * timeout
+                            0,                  // int               sizelimit
+                            &res                // LDAPMessage    ** res
+    );
+
+    if (err != LDAP_SUCCESS) {
+        fprintf(stderr, "ldap_search_ext_s(): %s\n", ldap_err2string(err));
+        goto error;
+    };
+
+    if (!(ldap_count_entries(ld, res))) {
+        printf("0 entries found.\n");
+        goto error;
+    };
+
+    out = ov_json_object();
+
+    // loops through entries, attributes, and values
+    LDAPMessage *entry = ldap_first_entry(ld, res);
+    while ((entry)) {
+        
+        BerElement *ber = NULL;
+
+        ov_json_value *role = NULL;
+        ov_json_value *users = NULL;
+
+        char *attribute = ldap_first_attribute(ld, entry, &ber);
+        while ((attribute)) {
+
+            struct berval **vals = ldap_get_values_len(ld, entry, attribute);
+
+            if (0 == strcmp(attribute, "cn")){
+
+                role = ov_json_object();
+                ov_json_object_set(out, vals[0]->bv_val, role);
+                users = ov_json_object();
+                ov_json_object_set(role, "users", users);
+                ov_json_object_set(role, "id", ov_json_string(vals[0]->bv_val));
+
+            }
+
+            attribute = ldap_next_attribute(ld, entry, ber);
+            ldap_value_free_len(vals);
+        };
+
+        ber_free(ber, 0);
+
+        attribute = ldap_first_attribute(ld, entry, &ber);
+        while ((attribute)) {
+
+            struct berval **vals = ldap_get_values_len(ld, entry, attribute);
+
+            for (int pos = 0; pos < ldap_count_values_len(vals); pos++) {
+                
+                if (0 == strcmp(attribute, "member")){
+
+                    size_t len = strlen(vals[pos]->bv_val);
+
+                    char *ptr1 = vals[pos]->bv_val;
+                    char *start = memchr(ptr1, '=', len) + 1;
+                    char *end = NULL;
+
+                    if (start){
+
+                        end = memchr(start, ',', len - (start - ptr1));
+                        if (end){
+                            memset(name, 0, PATH_MAX);
+                            snprintf(name, PATH_MAX, "%.*s", (int) (end - start), start);
+                            ov_json_object_set(users, name, ov_json_null());
+                        }
+                    }
+                }
+            }
+
+            attribute = ldap_next_attribute(ld, entry, ber);
+            ldap_value_free_len(vals);
+        };
+
+        ber_free(ber, 0);
+
+        LDAPMessage *new_entry = ldap_next_entry(ld, entry);
+        ldap_memfree(entry);
+        entry = new_entry;
+    };
+
+    ldap_unbind_ext_s(ld, NULL, NULL);
+
+    return out;
+error:
+    ov_json_value_free(username);
+    ov_json_value_free(userid);
+    ov_json_value_free(val);
+    ov_json_value_free(out);
+    if (ld)
+        ldap_unbind_ext_s(ld, NULL, NULL);
+    return NULL;
+}
+
+/*---------------------------------------------------------------------------*/
+
+static bool update_ldap_users(ov_vocs_db *self, 
+    const char *domain, const ov_json_value *users){
+
+    if (!self || !users) goto error;
+
+    ov_log_debug("Updating users for domain %s", domain);
+
+    ov_json_value *d = ov_json_object_get(self->data.domains, domain);
+    if (!d) {
+        ov_log_error("domain not in update object.");
+        goto error;
+    }
+
+    return update_users(self, d, users);
+
+error:
+    return false;
+}
+
+/*---------------------------------------------------------------------------*/
+
+struct update {
+
+    ov_vocs_db *self;
+    ov_list *del;
+    ov_list *add;
+    const ov_json_value *roles;
+    ov_json_value *domain;
+};
+
+/*---------------------------------------------------------------------------*/
+
+static bool update_role_from_ldap(const void *key, void *val, void *data){
+
+    if (!key) return true;
+    struct update *container = (struct update*) data;
+    ov_json_value *value = ov_json_value_cast(val);
+
+    ov_json_value *role = ov_json_object_get(container->roles, key);
+
+    if (role){
+
+        // role found in update, updating role
+
+        ov_json_value *users = ov_json_object_get(role, "users");
+        ov_json_value *copy = NULL;
+        ov_json_value_copy((void**)&copy, users);
+        ov_json_object_set(value, "users", copy);
+        ov_json_object_set(value, "ldap", ov_json_true());
+
+        ov_log_debug("updated users for role %s", key);
+
+    } else {
+
+        if (0 == ov_string_compare((char*)key, "admin"))
+            return true;
+        
+        ov_list_push(container->del, (void*) key);
+    }
+
+    return true;
+}
+
+/*---------------------------------------------------------------------------*/
+
+static bool search_roles_to_add(const void *key, void *val, void *data){
+
+    if (!key) return true;
+    struct update *container = (struct update*) data;
+    UNUSED(val);
+
+    if (!ov_dict_get(container->self->index.roles, key))
+        ov_list_push(container->add, (void*)key);
+
+    return true;
+}
+
+/*---------------------------------------------------------------------------*/
+
+static bool add_new_role_from_ldap(void *key, void *data){
+
+    struct update *container = (struct update*) data;
+
+    ov_json_value *copy = NULL;
+    ov_json_value *role = ov_json_object_get(container->roles, key);
+    if (!role) goto error;
+    ov_json_value_copy((void**)&copy, role);
+
+    ov_json_value *roles = ov_json_object_get(container->domain, "roles");
+    if (!roles){
+        roles = ov_json_object();
+        ov_json_object_set(container->domain, "roles", roles);
+    }
+
+    ov_json_object_set(roles, (char *)key, copy);
+    return true;
+error:
+    return false;
+}
+
+/*---------------------------------------------------------------------------*/
+
+static bool drop_role_not_in_ldap(void *key, void *data){
+
+    struct update *container = (struct update*) data;
+
+    ov_json_value *role = ov_dict_get(container->self->index.roles, key);
+    if (!role) return true;
+
+    ov_json_value *parent = role->parent;
+    if (parent) {
+        ov_json_object_del(parent, key);
+        ov_log_debug("deleting role %s", (char*) key);
+    }
+
+    return true;
+}
+
+/*---------------------------------------------------------------------------*/
+
+static bool update_ldap_roles(ov_vocs_db *self, 
+    const char *domain, 
+    const ov_json_value *roles){
+
+    if (!self || !roles) goto error;
+
+    ov_log_debug("Updating roles for domain %s", domain);
+
+    struct update container = (struct update){
+        .self = self,
+        .del = ov_linked_list_create((ov_list_config){0}),
+        .add = ov_linked_list_create((ov_list_config){0}),
+        .roles = roles,
+        .domain = ov_json_object_get(self->data.domains, domain)
+    };
+
+    ov_dict_for_each(self->index.roles, &container, update_role_from_ldap);
+    ov_json_object_for_each((ov_json_value*)roles, &container, search_roles_to_add);
+
+    ov_list_for_each(container.add, &container, add_new_role_from_ldap);
+    ov_list_for_each(container.del, &container, drop_role_not_in_ldap);
+
+    container.add = ov_list_free(container.add);
+    container.del = ov_list_free(container.del);
+    return true;
+
+error:
+    return false;
+}
+
+/*---------------------------------------------------------------------------*/
+
+bool ov_vocs_db_ldap_import(ov_vocs_db *self, ov_ldap_config config){
+
+    ov_json_value *users = NULL;
+    ov_json_value *roles = NULL;
+
+    if (!self) goto error;
+
+    users = ldap_get_users(config.host, 
+                           config.user_dn_tree, 
+                           config.user, 
+                           config.pass,
+                           self->config.timeout.ldap_request_usec);
+
+    if (!users){
+
+        ov_log_error("failed to import users - abort");
+        goto error;
+
+    }
+
+    if (config.roles) {
+
+        roles = ldap_get_roles(config.host, 
+                           config.role_dn_tree, 
+                           config.filter,
+                           config.user, 
+                           config.pass,
+                           self->config.timeout.ldap_request_usec);
+
+        if (!roles){
+    
+            ov_log_error("failed to import roles - abort");
+            goto error;
+    
+        }
+
+    }
+
+
+    bool result = update_ldap_users(self, config.domain, users);
+    result &= update_ldap_roles(self, config.domain, roles);
+
+    if (result) reindex_auth(self);
+
+    ov_json_value_free(users);
+    ov_json_value_free(roles);
+
+    ov_vocs_db_persistance_save(self->persistance);
+    return result;
+
+error:
+    ov_json_value_free(users);
+    ov_json_value_free(roles);
+    return false;
 }
