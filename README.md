@@ -4,8 +4,6 @@ SPDX-License-Identifier: Apache 2.0
 -->
 
 # **O P E N V O C S ®** 
-##### README v.01.3 - Last Update 2025-07-01 - Status: ***DRAFT***
-
 
 ---
 ## Table of Content
