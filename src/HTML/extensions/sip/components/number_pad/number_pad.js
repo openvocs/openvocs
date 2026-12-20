@@ -56,7 +56,7 @@ export default class ov_SIP_Number_Pad extends HTMLElement {
             this.#loop = new_value;
             let title = this.shadowRoot.querySelector('#loop');
             if (title)
-                title.innerHTML = this.#loop;
+                title.textContent = this.#loop;
         }
     }
 
@@ -80,7 +80,7 @@ export default class ov_SIP_Number_Pad extends HTMLElement {
         await this.#render();
 
         if (this.#loop)
-            this.shadowRoot.querySelector('#loop').innerHTML = this.#loop;
+            this.shadowRoot.querySelector('#loop').textContent = this.#loop;
 
         const callButton = this.shadowRoot.querySelector('#sip-call-button');
         this.#dom.phoneNumberField = this.shadowRoot.querySelector('#sip-phone-number-field');

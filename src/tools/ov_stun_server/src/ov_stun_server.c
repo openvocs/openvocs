@@ -30,26 +30,104 @@
 
 #include <ov_base/ov_utils.h>
 #include <stdlib.h>
+#include <unistd.h>
 
-#include <ov_base/ov_config.h>
+#include <ov_net/ov_config.h>
 #include <ov_base/ov_config_keys.h>
-#include <ov_base/ov_config_log.h>
-#include <ov_base/ov_json.h>
-#include <ov_base/ov_socket.h>
+#include <ov_value/ov_config_log.h>
+#include <ov_value/ov_value.h>
+#include <ov_net/ov_socket.h>
 
 #include <ov_os/ov_os_event_loop.h>
 
-#include <ov_stun/ov_stun_attribute.h>
-#include <ov_stun/ov_stun_binding.h>
-#include <ov_stun/ov_stun_frame.h>
+#include <ov_ice/ov_stun_attribute.h>
+#include <ov_ice/ov_stun_binding.h>
+#include <ov_ice/ov_stun_frame.h>
 
-#define IMPL_MAX_STUN_ATTRIBUTES 5
+#define IMPL_MAX_STUN_ATTRIBUTES STUN_FRAME_ATTRIBUTE_ARRAY_SIZE
 
 #define CONFIG_PATH                                                            \
     OPENVOCS_ROOT                                                              \
     "/src/tools/ov_stun_server/config/default_config.json"
 
 static bool debug = false;
+
+/*----------------------------------------------------------------------------*/
+
+/* port of some IPv4 or IPv6 address, 0 for any other */
+static uint16_t source_port(const struct sockaddr_storage *sa) {
+
+    switch (sa->ss_family) {
+
+    case AF_INET:
+        return ntohs(((const struct sockaddr_in *)sa)->sin_port);
+
+    case AF_INET6:
+        return ntohs(((const struct sockaddr_in6 *)sa)->sin6_port);
+
+    default:
+        return 0;
+    }
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Attributes which have to be understood (below 0x8000), and are not.
+ * The ones of a login are known, but this server asks nobody for one.
+ *
+ * @returns number of types written to unknown */
+static size_t get_unknown(uint8_t *const attr[], size_t size,
+                          uint16_t unknown[OV_STUN_UNKNOWN_ATTRIBUTES_MAX]) {
+
+    size_t count = 0;
+
+    for (size_t i = 0; (i < size) && attr[i] &&
+                       (count < OV_STUN_UNKNOWN_ATTRIBUTES_MAX);
+         i++) {
+
+        const uint16_t type = ov_stun_attribute_get_type(attr[i], 4);
+
+        switch (type) {
+
+        case STUN_USERNAME:
+        case STUN_MESSAGE_INTEGRITY:
+        case STUN_REALM:
+        case STUN_NONCE:
+            break;
+
+        default:
+            if (type < 0x8000)
+                unknown[count++] = type;
+        }
+    }
+
+    return count;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Make the request in buffer (of length in) an error response 420, which lists
+ * the unknown attributes. @returns its length, 0 on error */
+static size_t refuse_unknown(uint8_t *buffer, size_t size, size_t in,
+                             uint16_t unknown[], size_t count) {
+
+    uint8_t *next = NULL;
+
+    if (!ov_stun_frame_set_error_response(buffer, in) ||
+        !ov_stun_error_code_set_unknown_attribute(buffer + 20, size - 20,
+                                                  &next) ||
+        !ov_stun_unknown_attributes_encode(next, size - (next - buffer), &next,
+                                           unknown, count))
+        return 0;
+
+    const size_t out = next - buffer;
+
+    if (!ov_stun_frame_set_length(buffer, size, out - 20) ||
+        !ov_stun_add_fingerprint(buffer, size, next, NULL))
+        return 0;
+
+    return out + ov_stun_fingerprint_encoding_length();
+}
 
 /*----------------------------------------------------------------------------*/
 
@@ -85,6 +163,14 @@ static bool process_stun(int socket, uint8_t events, void *userdata) {
     if (in < 0)
         goto done;
 
+    /* A datagram from port 0 is no request of anybody: there is no one
+     * to answer at port 0 (and no address of IPv4 or IPv6 neither). */
+    if ((sa_len > sizeof(sa)) || (0 == source_port(&sa))) {
+
+        error = "invalid source address";
+        goto done;
+    }
+
     // ignore any non stun io
     if (!ov_stun_frame_is_valid(buffer, in)) {
 
@@ -106,34 +192,10 @@ static bool process_stun(int socket, uint8_t events, void *userdata) {
         goto done;
     }
 
-    // check we received no more attributes as supported
     if (!ov_stun_frame_slice(buffer, in, attr, IMPL_MAX_STUN_ATTRIBUTES)) {
 
         error = "attributes failed";
         goto done;
-    }
-
-    uint16_t type = 0;
-
-    // we only support a fingerprint as attribute
-    for (size_t i = 0; i < IMPL_MAX_STUN_ATTRIBUTES; i++) {
-
-        if (attr[i] == NULL)
-            break;
-
-        type = ov_stun_attribute_get_type(attr[i], 4);
-
-        switch (type) {
-
-        case STUN_SOFTWARE:
-        case STUN_FINGERPRINT:
-            break;
-
-        default:
-
-            error = "unsupported attributes";
-            goto done;
-        }
     }
 
     // fingerprint is optinal
@@ -141,6 +203,20 @@ static bool process_stun(int socket, uint8_t events, void *userdata) {
                                    false)) {
 
         error = "fingerprint failed";
+        goto done;
+    }
+
+    uint16_t unknown[OV_STUN_UNKNOWN_ATTRIBUTES_MAX] = {0};
+    const size_t count = get_unknown(attr, IMPL_MAX_STUN_ATTRIBUTES, unknown);
+
+    if (0 < count) {
+
+        error = "unknown attributes";
+        const size_t length = refuse_unknown(buffer, size, in, unknown, count);
+
+        if (0 < length)
+            send = sendto(socket, buffer, length, 0,
+                          (const struct sockaddr *)&sa, sa_len);
         goto done;
     }
 
@@ -191,8 +267,7 @@ static bool process_stun(int socket, uint8_t events, void *userdata) {
     // just to be sure, we nullify the rest of the buffer
     memset(buffer + out, 0, size - out);
 
-    send = sendto(socket, buffer, out, 0, (const struct sockaddr *)&sa,
-                  sizeof(struct sockaddr_storage));
+    send = sendto(socket, buffer, out, 0, (const struct sockaddr *)&sa, sa_len);
 
     /*
      *  We do ignore if we actually send the reponse or not,
@@ -251,17 +326,15 @@ static int open_socket(ov_event_loop *loop, ov_socket_configuration config) {
 
 done:
 
-    if (debug) {
+    // the start fails then, it MUST be told why
+    if (-1 == socket) {
 
-        if (-1 == socket) {
+        ov_log_error("STUN error open socket %s:%i\n", config.host,
+                     config.port);
 
-            ov_log_error("STUN error open socket %s:%i\n", config.host,
-                         config.port);
+    } else if (debug) {
 
-        } else {
-
-            ov_log_info("STUN open socket %s:%i\n", config.host, config.port);
-        }
+        ov_log_info("STUN open socket %s:%i\n", config.host, config.port);
     }
 
     return socket;
@@ -269,43 +342,93 @@ done:
 
 /*----------------------------------------------------------------------------*/
 
-static bool open_array_socket(void *item, void *data) {
+static bool open_array_socket(size_t index, ov_value *item, void *data) {
+    (void)index;
 
-    ov_json_value *val = ov_json_value_cast(item);
+    ov_value *val = ov_value_cast(item);
     ov_event_loop *loop = ov_event_loop_cast(data);
     if (!item || !loop)
         return false;
 
-    ov_socket_configuration config = ov_socket_configuration_from_json(
-        val, (ov_socket_configuration){.type = UDP});
+    /* Some entry without host was opened at the empty host, which is
+     * any address of the host, some entry without port at some port the
+     * kernel chose - and some entry which could not be opened was
+     * ignored. */
 
-    open_socket(loop, config);
+    ov_socket_configuration config = ov_socket_configuration_from_value(
+        val, (ov_socket_configuration){.host = "localhost", .type = UDP});
+
+    if ((UDP != config.type) || (0 == config.port)) {
+        ov_log_error("STUN socket of the config without UDP port");
+        return false;
+    }
+
+    return (-1 != open_socket(loop, config));
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool port_from_value(const ov_value *value, uint16_t *port) {
+
+    if (!ov_value_is_number(value) || !port)
+        return false;
+
+    double number = ov_value_get_number(value);
+
+    if (!(number >= 1) || !(number <= UINT16_MAX))
+        return false;
+
+    // in range now, the conversion is defined
+    if (number != (double)(uint16_t)number)
+        return false;
+
+    *port = (uint16_t)number;
     return true;
 }
 
 /*----------------------------------------------------------------------------*/
 
-static bool start_ports(ov_event_loop *loop, ov_json_value *jconfig) {
+static bool start_ports(ov_event_loop *loop, ov_value *jconfig) {
 
     if (!loop || !jconfig)
         goto error;
 
-    const ov_json_value *stun = ov_json_object_get(jconfig, OV_KEY_STUN);
+    const ov_value *stun = ov_value_object_get(jconfig, OV_KEY_STUN);
 
-    ov_socket_configuration config = ov_socket_configuration_from_json(
-        ov_json_object_get(stun, OV_KEY_SOCKET),
+    ov_socket_configuration config = ov_socket_configuration_from_value(
+        ov_value_object_get(stun, OV_KEY_SOCKET),
         (ov_socket_configuration){
             .host = "localhost", .type = UDP, .port = 3478});
 
-    if (ov_json_get(stun, "/range")) {
+    if (UDP != config.type) {
+        ov_log_error("STUN socket type is not UDP");
+        goto error;
+    }
 
-        uint64_t start = ov_json_number_get(ov_json_get(stun, "/range/start"));
-        uint64_t end = ov_json_number_get(ov_json_get(stun, "/range/end"));
+    if (ov_value_pointer_get(stun, "/range")) {
 
-        for (uint64_t i = start; i <= end; i++) {
+        uint16_t start = 0;
+        uint16_t end = 0;
+
+        /* Some value which was no port (e.g. -1, 70000 or 1e12) was
+         * converted to uint64_t (undefined for negative ones), the loop
+         * ran up to it, port by port truncated to 16 bit. A port which
+         * could not be opened was ignored. */
+        if (!port_from_value(ov_value_pointer_get(stun, "/range/start"), &start) ||
+            !port_from_value(ov_value_pointer_get(stun, "/range/end"), &end) ||
+            (start > end)) {
+
+            ov_log_error("STUN range invalid: start and end MUST be ports "
+                         "1 ... 65535, start not above end");
+            goto error;
+        }
+
+        for (uint32_t i = start; i <= end; i++) {
 
             config.port = i;
-            open_socket(loop, config);
+
+            if (-1 == open_socket(loop, config))
+                goto error;
         }
 
     } else if (-1 == open_socket(loop, config)) {
@@ -313,10 +436,10 @@ static bool start_ports(ov_event_loop *loop, ov_json_value *jconfig) {
         goto error;
     }
 
-    ov_json_value const *array = ov_json_get(stun, "/" OV_KEY_SOCKETS);
+    ov_value const *array = ov_value_pointer_get(stun, "/" OV_KEY_SOCKETS);
 
-    if (array)
-        ov_json_array_for_each((ov_json_value *)array, loop, open_array_socket);
+    if (array && !ov_value_array_for_each(array, loop, open_array_socket))
+        goto error;
 
     return true;
 
@@ -328,11 +451,18 @@ error:
 
 int main(int argc, char **argv) {
 
-    ov_json_value *config = NULL;
+    ov_value *config = NULL;
 
     ov_event_loop *loop = NULL;
 
     const char *path = ov_config_path_from_command_line(argc, argv);
+
+    // -v: the version was all that was asked for
+    if (path == VERSION_REQUEST_ONLY)
+        return EXIT_SUCCESS;
+
+    if (path == OV_CONFIG_ARGS_INVALID)
+        goto error;
 
     if (!path)
         path = CONFIG_PATH;
@@ -341,10 +471,10 @@ int main(int argc, char **argv) {
     if (!config)
         goto error;
 
-    if (!ov_config_log_from_json(config))
+    if (!ov_config_log_from_value(config))
         goto error;
 
-    if (ov_json_is_true(ov_json_get(config, "/stun/debug")))
+    if (ov_value_is_true(ov_value_pointer_get(config, "/stun/debug")))
         debug = true;
 
     uint32_t max_sockets =
@@ -358,18 +488,22 @@ int main(int argc, char **argv) {
     if (!loop)
         goto error;
 
+    // SIGINT / SIGTERM stop the loop, the sockets are closed
+    if (!ov_event_loop_setup_signals(loop))
+        goto error;
+
     if (!start_ports(loop, config))
         goto error;
 
     /*  Run event loop */
     loop->run(loop, OV_RUN_MAX);
 
-    ov_json_value_free(config);
+    ov_value_free(config);
     ov_event_loop_free(loop);
     return EXIT_SUCCESS;
 
 error:
-    ov_json_value_free(config);
+    ov_value_free(config);
     ov_event_loop_free(loop);
     return EXIT_FAILURE;
 }

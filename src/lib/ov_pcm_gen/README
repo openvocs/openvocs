@@ -1,3 +1,2 @@
-ov_pcm16s
-
-Generating/Manipulating PCM16s raw audio data
+ov_pcm_gen generates PCM16s audio frames: sinus waves, white noise, or the
+content of a file. See include/ov_pcm_gen.h.

@@ -1,0 +1,62 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    if ! getent group openvocs >/dev/null 2>&1; then
+        addgroup --system openvocs >/dev/null 2>&1 || groupadd --system openvocs
+    fi
+    if ! getent passwd openvocs >/dev/null 2>&1; then
+        adduser --system --ingroup openvocs --no-create-home --home /nonexistent \
+            --shell /usr/sbin/nologin openvocs >/dev/null 2>&1 || \
+            useradd --system --gid openvocs --no-create-home --home-dir /nonexistent \
+            --shell /usr/sbin/nologin openvocs
+    fi
+
+    if [ ! -L /var/lib/openvocs ]; then
+        install -d -m 0750 -o openvocs -g openvocs /var/lib/openvocs
+        # the directory is the one of openvocs: whatever is at ./sessions may be
+        # swapped for a link meanwhile, so it is changed to and set as "."
+        (
+            cd -P -- /var/lib/openvocs &&
+            BASE="$(pwd -P)" &&
+            { mkdir ./sessions 2>/dev/null || true; } &&
+            cd -P -- ./sessions &&
+            [ "$(pwd -P)" = "$BASE/sessions" ] &&
+            chown openvocs:openvocs . &&
+            chmod 0700 .
+        ) || echo "/var/lib/openvocs/sessions is no directory of its own" \
+            "(a link?), it is left as it is" >&2
+    fi
+    if [ ! -L /var/log/openvocs ]; then
+        install -d -m 0750 -o openvocs -g openvocs /var/log/openvocs
+    fi
+
+    # up to 4.0.3 it was config.json, the units name config.yaml (JSON is YAML)
+    # root runs ov_config.sh, the services must not be able to replace it
+    # (see fix_ownership within)
+    if [ -d /etc/openvocs ] && [ ! -L /etc/openvocs ]; then
+        (
+            cd -P -- /etc/openvocs
+            if [ -f ./config.json ] && [ ! -L ./config.json ] &&
+                [ ! -e ./config.yaml ] && [ ! -L ./config.yaml ]; then
+                mv -T ./config.json ./config.yaml
+            fi
+            chown -h root:openvocs .
+            chmod 1775 .
+            if [ -f ./ov_config.sh ] && [ ! -L ./ov_config.sh ]; then
+                chown -h root:root ./ov_config.sh
+                chmod 0755 ./ov_config.sh
+            fi
+        )
+    fi
+
+    ldconfig
+
+    # up to 4.5.4 the units were in /etc/systemd/system: the links of an
+    # enabled one point there (it does not fail)
+    /usr/lib/openvocs/ov_relink_units.sh openvocs.target || true
+
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload || true
+    fi
+fi

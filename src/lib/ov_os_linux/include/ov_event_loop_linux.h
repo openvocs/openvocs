@@ -46,9 +46,8 @@
         As it is, it stands to reason whether the adaptions actually really pay
         off.
 
-        BEWARE: Just as the default implementation, this event loop is
-
-                NOT THREAD SAFE!
+        Thread-safe for callback/timer registration, unregistration, and stop()
+        from non-loop threads (dispatch remains single-threaded).
 
         ------------------------------------------------------------------------
 */
@@ -57,10 +56,10 @@
 #ifndef ov_event_loop_linux_h
 #define ov_event_loop_linux_h
 
-#include <ov_base/ov_event_loop.h>
+#include <ov_net/ov_event_loop.h>
 
 ov_event_loop *ov_event_loop_linux(ov_event_loop_config config);
 
-#endif /* ov_event_loop_h */
+#endif /* ov_event_loop_linux_h */
 
 #endif /* linux */

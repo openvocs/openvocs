@@ -60,12 +60,13 @@
 
 typedef struct ov_node ov_node;
 
+/** Intrusive doubly-linked list node header. */
 struct ov_node {
 
-    uint16_t type; /* free slot for custom type casts */
+    uint16_t type; /**< Free slot for custom type identification/casts. */
 
-    ov_node *next;
-    ov_node *prev;
+    ov_node *next; /**< Pointer to the next node in the list, or NULL. */
+    ov_node *prev; /**< Pointer to the previous node in the list, or NULL. */
 };
 
 /*
@@ -129,9 +130,11 @@ void *ov_node_get(void *head, uint64_t pos);
         Nonetheless it is a pretty convinient function to set some element
         at pos out of some custom lists based on ov_node inheritance.
 
-        If the pos is greater as the item count, the function will fail.
+        The item is inserted in front of the item at pos, it does not
+        replace it. pos == item count + 1 appends the item, a greater pos
+        fails.
 
-        @NOTE may change head if pos == 1
+        @note may change head if pos == 1
 
         @param head     head of the list
         @param pos      pos of the item (first == one)
@@ -199,7 +202,7 @@ bool ov_node_is_included(const void *head, const void *node);
 
 /**
         Removes a node it it is included in a list.
-        @NOTE may change head if node == head
+        @note may change head if node == head
 
         @param head     start of the search
         @param node     node to search
@@ -210,7 +213,7 @@ bool ov_node_remove_if_included(void **head, void *node);
 
 /**
         Push a node at the end of some list.
-        @NOTE may change head if head is empty
+        @note may change head if head is empty
 
         @param head     start of the list
         @param node     node to push
@@ -221,9 +224,9 @@ bool ov_node_push(void **head, void *node);
 
 /**
         Pop a node from the top of the list
-        @NOTE may change head if head is empty
+        @note may change head if head is empty
 
-        @NOTE head MUST be the start of the list,
+        @note head MUST be the start of the list,
         otherwise the list may become unusable.
 
         @param head     start of the list
@@ -234,7 +237,7 @@ void *ov_node_pop(void **head);
 
 /**
         Push a node to the start of a list
-        @NOTE changes head
+        @note changes head
 
         @param head     start of the list
         @param node     node to push
@@ -245,9 +248,9 @@ bool ov_node_push_front(void **head, void *node);
 
 /**
         Pop a node from the top of the list
-        @NOTE may change head if head is empty
+        @note may change head if head is empty
 
-        @NOTE head MUST be the start of the list,
+        @note head MUST be the start of the list,
         otherwise the list may become unusable.
 
         @param head     start of the list
@@ -258,7 +261,7 @@ void *ov_node_pop_first(void **head);
 
 /**
         Push a node to the end of a list
-        @NOTE may change head
+        @note may change head
 
         @param head     start of the list
         @param node     node to push
@@ -269,9 +272,9 @@ bool ov_node_push_last(void **head, void *node);
 
 /**
         Pop a node from the end of the list
-        @NOTE may change head if head is empty
+        @note may change head if head is empty
 
-        @NOTE head MUST be the start of the list,
+        @note head MUST be the start of the list,
         otherwise the list may become unusable.
 
         @param head     start of the list
@@ -289,8 +292,8 @@ void *ov_node_pop_last(void **head);
 
         @returns        true on success
 
-        @NOTE           on error the the list will be unchanged.
-        @NOTE           this functions checks if next is part of
+        @note           on error the the list will be unchanged.
+        @note           this functions checks if next is part of
                         list at head before doing any changes.
 */
 bool ov_node_insert_before(void **head, void *node, void *next);
@@ -306,8 +309,8 @@ bool ov_node_insert_before(void **head, void *node, void *next);
 
         @returns        true on success
 
-        @NOTE           on error the the list will be unchanged.
-        @NOTE           this functions checks if prev is part of
+        @note           on error the the list will be unchanged.
+        @note           this functions checks if prev is part of
                         list at head before doing any changes.
 */
 bool ov_node_insert_after(void **head, void *node, void *prev);

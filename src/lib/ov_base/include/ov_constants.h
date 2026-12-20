@@ -19,7 +19,7 @@
 
         ------------------------------------------------------------------------
 *//**
-
+        @file           ov_constants.h
         @author         Michael J. Beer
 
         Global compile time constants.
@@ -51,7 +51,7 @@
 
 #ifndef OV_MAX_FRAME_LENGTH_MS
 
-#define OV_MAX_FRAME_LENGTH_MS 20
+#define OV_MAX_FRAME_LENGTH_MS 20 /**< Compile-time constant: max frame length ms. */
 
 #endif
 
@@ -59,7 +59,7 @@
 
 #ifndef OV_DEFAULT_FRAME_LENGTH_MS
 
-#define OV_DEFAULT_FRAME_LENGTH_MS 20
+#define OV_DEFAULT_FRAME_LENGTH_MS 20 /**< Compile-time constant: default frame length ms. */
 
 #endif
 
@@ -67,7 +67,7 @@
 
 #ifndef OV_MAX_CSRCS
 
-#define OV_MAX_CSRCS 15
+#define OV_MAX_CSRCS 15 /**< Compile-time constant: max csrcs. */
 
 #endif
 
@@ -75,11 +75,13 @@
 
 #ifndef OV_UDP_PAYLOAD_OCTETS
 
-/* RFC  1122 requires a MINIMUM of 576 octets for the EMTU_R.
+/**
+ * Maximum supported UDP payload length in octets.
+ * RFC 1122 requires a MINIMUM of 576 octets for the EMTU_R.
  * 576 minus the UDP header is the MINIMUM supported payload size.
  * However, over ethernet, the MTU is up to 1500 (dep. on the flavor),
- * thus over ethernet, we might encounter UDP datagrams of of up to 1500 octets.
- * Let's play it safe and assume 2k = 2048
+ * thus over ethernet, we might encounter UDP datagrams of up to 1500 octets.
+ * Let's play it safe and assume 2k = 2048.
  */
 #define OV_UDP_PAYLOAD_OCTETS 2048
 
@@ -101,7 +103,7 @@
 
 #ifndef OV_DEFAULT_CACHE_SIZE
 
-#define OV_DEFAULT_CACHE_SIZE 50
+#define OV_DEFAULT_CACHE_SIZE 50 /**< Compile-time constant: default cache size. */
 
 #endif
 
@@ -116,7 +118,7 @@
  */
 #ifndef OV_HOST_NAME_MAX
 
-#define OV_HOST_NAME_MAX 255
+#define OV_HOST_NAME_MAX 255 /**< Compile-time constant: host name max. */
 
 #endif
 
@@ -124,7 +126,7 @@
 
 #ifndef OV_DEFAULT_USER
 
-#define OV_DEFAULT_USER "unspecified"
+#define OV_DEFAULT_USER "unspecified" /**< Compile-time constant: default user. */
 
 #endif
 
@@ -132,7 +134,7 @@
 
 #ifndef OV_DEFAULT_RECORDER_REPOSITORY_ROOT_PATH
 
-#define OV_DEFAULT_RECORDER_REPOSITORY_ROOT_PATH "/tmp"
+#define OV_DEFAULT_RECORDER_REPOSITORY_ROOT_PATH "/tmp" /**< Compile-time constant: default recorder repository root path. */
 
 #endif
 
@@ -140,7 +142,7 @@
 
 #ifndef OV_DEFAULT_NUM_THREADS
 
-#define OV_DEFAULT_NUM_THREADS 4
+#define OV_DEFAULT_NUM_THREADS 4 /**< Compile-time constant: default num threads. */
 
 #endif
 
@@ -148,7 +150,7 @@
 
 #ifndef OV_DEFAULT_LOCK_TIMEOUT_MSECS
 
-#define OV_DEFAULT_LOCK_TIMEOUT_MSECS 500
+#define OV_DEFAULT_LOCK_TIMEOUT_MSECS 500 /**< Compile-time constant: default lock timeout msecs. */
 
 #endif
 
@@ -156,7 +158,7 @@
 
 #ifndef OV_DEFAULT_REQUEST_TIMEOUT_MSECS
 
-#define OV_DEFAULT_REQUEST_TIMEOUT_MSECS (3 * 1000)
+#define OV_DEFAULT_REQUEST_TIMEOUT_MSECS (3 * 1000) /**< Compile-time constant: default request timeout msecs. */
 
 #endif
 
@@ -168,7 +170,7 @@
  */
 #ifndef OV_MAX_NUM_ACTIVE_REQUESTS
 
-#define OV_MAX_NUM_ACTIVE_REQUESTS 50
+#define OV_MAX_NUM_ACTIVE_REQUESTS 50 /**< Compile-time constant: max num active requests. */
 
 #endif
 
@@ -176,7 +178,7 @@
 
 #ifndef OV_DEFAULT_RECONNECT_INTERVAL_SECS
 
-#define OV_DEFAULT_RECONNECT_INTERVAL_SECS 10
+#define OV_DEFAULT_RECONNECT_INTERVAL_SECS 10 /**< Compile-time constant: default reconnect interval secs. */
 
 #endif
 
@@ -188,7 +190,7 @@
  */
 #ifndef OV_DEFAULT_MAX_NUM_TRANSLATIONS
 
-#define OV_DEFAULT_MAX_NUM_TRANSLATIONS OV_MAX_CSRCS
+#define OV_DEFAULT_MAX_NUM_TRANSLATIONS OV_MAX_CSRCS /**< Compile-time constant: default max num translations. */
 
 #endif
 
@@ -196,7 +198,7 @@
 
 #ifndef OV_MAX_TALKERS_PER_LOOP
 
-#define OV_MAX_TALKERS_PER_LOOP OV_MAX_CSRCS
+#define OV_MAX_TALKERS_PER_LOOP OV_MAX_CSRCS /**< Compile-time constant: max talkers per loop. */
 
 #endif
 
@@ -204,7 +206,7 @@
 
 #ifndef OV_MAX_LISTENERS_PER_LOOP
 
-#define OV_MAX_LISTENERS_PER_LOOP OV_MAX_CSRCS
+#define OV_MAX_LISTENERS_PER_LOOP OV_MAX_CSRCS /**< Compile-time constant: max listeners per loop. */
 
 #endif
 
@@ -212,7 +214,7 @@
 
 #ifndef OV_MAX_RECORDINGS_PER_LOOP
 
-#define OV_MAX_RECORDINGS_PER_LOOP OV_MAX_CSRCS
+#define OV_MAX_RECORDINGS_PER_LOOP OV_MAX_CSRCS /**< Compile-time constant: max recordings per loop. */
 
 #endif
 
@@ -220,7 +222,7 @@
 
 #ifndef OV_MAX_PLAYBACKS_PER_LOOP
 
-#define OV_MAX_PLAYBACKS_PER_LOOP OV_MAX_CSRCS
+#define OV_MAX_PLAYBACKS_PER_LOOP OV_MAX_CSRCS /**< Compile-time constant: max playbacks per loop. */
 
 #endif
 
@@ -228,7 +230,7 @@
 
 #ifndef OV_DEFAULT_SSID
 
-#define OV_DEFAULT_SSID 123456789
+#define OV_DEFAULT_SSID 123456789 /**< Compile-time constant: default ssid. */
 
 #endif
 
@@ -236,7 +238,7 @@
 
 #ifndef OV_DEFAULT_EC_FRAMES_PER_SSID
 
-#define OV_DEFAULT_EC_FRAMES_PER_SSID 3
+#define OV_DEFAULT_EC_FRAMES_PER_SSID 3 /**< Compile-time constant: default ec frames per ssid. */
 
 #endif
 
@@ -244,7 +246,7 @@
 
 #ifndef OV_DEFAULT_CONFIG_DIRECTORY
 
-#define OV_DEFAULT_CONFIG_DIRECTORY "/etc/openvocs"
+#define OV_DEFAULT_CONFIG_DIRECTORY "/etc/openvocs" /**< Compile-time constant: default config directory. */
 
 #endif
 
@@ -252,7 +254,7 @@
 
 #ifndef OV_DEFAULT_LOG_DIRECTORY
 
-#define OV_DEFAULT_LOG_DIRECTORY "/tmp"
+#define OV_DEFAULT_LOG_DIRECTORY "/tmp" /**< Compile-time constant: default log directory. */
 
 #endif
 
@@ -260,7 +262,7 @@
 
 #ifndef OV_DEFAULT_LOG_LEVEL_STRING
 
-#define OV_DEFAULT_LOG_LEVEL_STRING "info"
+#define OV_DEFAULT_LOG_LEVEL_STRING "info" /**< Compile-time constant: default log level string. */
 
 #endif
 
@@ -268,7 +270,7 @@
 
 #ifndef OV_DEFAULT_LOG_MAX_NUM_FILES
 
-#define OV_DEFAULT_LOG_MAX_NUM_FILES 5
+#define OV_DEFAULT_LOG_MAX_NUM_FILES 5 /**< Compile-time constant: default log max num files. */
 
 #endif
 
@@ -276,7 +278,7 @@
 
 #ifndef OV_DEFAULT_LOG_MESSAGES_PER_FILE
 
-#define OV_DEFAULT_LOG_MESSAGES_PER_FILE 10000
+#define OV_DEFAULT_LOG_MESSAGES_PER_FILE 10000 /**< Compile-time constant: default log messages per file. */
 
 #endif
 
@@ -284,7 +286,7 @@
 
 #ifndef OV_PATH_DELIMITER
 
-#define OV_PATH_DELIMITER '/'
+#define OV_PATH_DELIMITER '/' /**< Compile-time constant: path delimiter. */
 
 #endif
 
@@ -292,7 +294,7 @@
 
 #ifndef OV_MAX_SAMPLERATE_HZ
 
-#define OV_MAX_SAMPLERATE_HZ 48000
+#define OV_MAX_SAMPLERATE_HZ 48000 /**< Compile-time constant: max samplerate hz. */
 
 #endif
 
@@ -300,7 +302,7 @@
 
 #ifndef OV_DEFAULT_SAMPLERATE
 
-#define OV_DEFAULT_SAMPLERATE 48000
+#define OV_DEFAULT_SAMPLERATE 48000 /**< Compile-time constant: default samplerate. */
 
 #endif
 
@@ -308,7 +310,7 @@
 
 #ifndef OV_DEFAULT_CODEC
 
-#define OV_DEFAULT_CODEC "opus"
+#define OV_DEFAULT_CODEC "opus" /**< Compile-time constant: default codec. */
 
 #endif
 
@@ -316,7 +318,7 @@
 
 #ifndef OV_DEFAULT_COMFORT_NOISE_LEVEL_DB
 
-#define OV_DEFAULT_COMFORT_NOISE_LEVEL_DB ((int16_t) - 50.0)
+#define OV_DEFAULT_COMFORT_NOISE_LEVEL_DB ((int16_t) - 50.0) /**< Compile-time constant: default comfort noise level db. */
 
 #endif
 
@@ -324,7 +326,7 @@
 
 #ifndef OV_DEFAULT_NORMALIZE_INPUT
 
-#define OV_DEFAULT_NORMALIZE_INPUT true
+#define OV_DEFAULT_NORMALIZE_INPUT true /**< Compile-time constant: default normalize input. */
 
 #endif
 
@@ -332,7 +334,7 @@
 
 #ifndef OV_DEFAULT_RTP_PORT
 
-#define OV_DEFAULT_RTP_PORT 12345
+#define OV_DEFAULT_RTP_PORT 12345 /**< Compile-time constant: default rtp port. */
 
 #endif
 
@@ -340,7 +342,7 @@
 
 #ifndef OV_DEFAULT_KEEPALIVE_RTP_FRAMES
 
-#define OV_DEFAULT_KEEPALIVE_RTP_FRAMES true
+#define OV_DEFAULT_KEEPALIVE_RTP_FRAMES true /**< Compile-time constant: default keepalive rtp frames. */
 
 #endif
 
@@ -356,7 +358,7 @@
  */
 #ifndef OV_DEFAULT_RTP_REPETITIONS_START_FRAME
 
-#define OV_DEFAULT_RTP_REPETITIONS_START_FRAME 5
+#define OV_DEFAULT_RTP_REPETITIONS_START_FRAME 5 /**< Compile-time constant: default rtp repetitions start frame. */
 
 #endif
 
@@ -364,7 +366,7 @@
 
 #ifndef OV_DEFAULT_OCTETS_PER_SAMPLE
 
-#define OV_DEFAULT_OCTETS_PER_SAMPLE 2
+#define OV_DEFAULT_OCTETS_PER_SAMPLE 2 /**< Compile-time constant: default octets per sample. */
 
 #endif
 
@@ -372,7 +374,7 @@
 
 #ifndef OV_DEFAULT_PAYLOAD_TYPE
 
-#define OV_DEFAULT_PAYLOAD_TYPE 96
+#define OV_DEFAULT_PAYLOAD_TYPE 96 /**< Compile-time constant: default payload type. */
 
 #endif
 
@@ -383,7 +385,7 @@
  */
 #ifndef OV_MAX_FLOAT_DELTA
 
-#define OV_MAX_FLOAT_DELTA 0.0000000000001
+#define OV_MAX_FLOAT_DELTA 0.0000000000001 /**< Compile-time constant: max float delta. */
 
 #endif
 
@@ -401,7 +403,7 @@
  */
 #ifndef OV_DEFAULT_POWERLEVEL_DENSITY_THRESHOLD_DB
 
-#define OV_DEFAULT_POWERLEVEL_DENSITY_THRESHOLD_DB ((double)-50.0)
+#define OV_DEFAULT_POWERLEVEL_DENSITY_THRESHOLD_DB ((double)-50.0) /**< Compile-time constant: default powerlevel density threshold db. */
 
 #endif
 
@@ -413,7 +415,7 @@
 // Voice does not contain frequencies higher than 10kHz, thus normal voice
 // cannot contain more than 10 zero crossings per 1msec.
 // the unit is 'per sample'
-#define OV_DEFAULT_ZERO_CROSSINGS_RATE_THRESHOLD_HZ 10000
+#define OV_DEFAULT_ZERO_CROSSINGS_RATE_THRESHOLD_HZ 10000 /**< Compile-time constant: default zero crossings rate threshold hz. */
 
 #endif
 
@@ -421,15 +423,7 @@
 
 #ifndef OV_MAX_BACKTRACE_DEPTH
 
-#define OV_MAX_BACKTRACE_DEPTH 300
-
-#endif
-
-/*----------------------------------------------------------------------------*/
-
-#ifndef OV_DEFAULT_VM_TIMER_INTERVAL_USECS
-
-#define OV_DEFAULT_VM_TIMER_INTERVAL_USECS (1 * 1000 * 1000)
+#define OV_MAX_BACKTRACE_DEPTH 300 /**< Compile-time constant: max backtrace depth. */
 
 #endif
 
@@ -437,7 +431,7 @@
 
 #ifndef OV_DEFAULT_SIP_NUM_HEADER
 
-#define OV_DEFAULT_SIP_NUM_HEADER 15
+#define OV_DEFAULT_SIP_NUM_HEADER 15 /**< Compile-time constant: default sip num header. */
 
 #endif
 
@@ -445,7 +439,7 @@
 
 #ifndef OV_DEFAULT_SIP_CSEQ
 
-#define OV_DEFAULT_SIP_CSEQ 10
+#define OV_DEFAULT_SIP_CSEQ 10 /**< Compile-time constant: default sip cseq. */
 
 #endif
 
@@ -453,7 +447,7 @@
 
 #ifndef OV_MAX_ANALOG_SSRC
 
-#define OV_MAX_ANALOG_SSRC 66000
+#define OV_MAX_ANALOG_SSRC 66000 /**< Compile-time constant: max analog ssrc. */
 
 #endif
 
@@ -472,24 +466,30 @@
  *                           DERIVED CONSTANTS
  ****************************************************************************/
 
+/** Compile-time constant: default lock timeout in microseconds. */
 #define OV_DEFAULT_LOCK_TIMEOUT_USECS (1000 * OV_DEFAULT_LOCK_TIMEOUT_MSECS)
 
+/** Compile-time constant: default log level. */
 #define OV_DEFAULT_LOG_LEVEL                                                   \
     ov_log_level_from_string(OV_DEFAULT_LOG_LEVEL_STRING)
 
 /*----------------------------------------------------------------------------*/
 
+/** Compile-time constant: max frame length samples. */
 #define OV_MAX_FRAME_LENGTH_SAMPLES                                            \
     (OV_MAX_SAMPLERATE_HZ * OV_MAX_FRAME_LENGTH_MS / 1000)
 
+/** Compile-time constant: max frame length bytes. */
 #define OV_MAX_FRAME_LENGTH_BYTES                                              \
     (OV_MAX_FRAME_LENGTH_SAMPLES * sizeof(int16_t))
 
+/** Compile-time constant: default frame length samples. */
 #define OV_DEFAULT_FRAME_LENGTH_SAMPLES                                        \
     (OV_DEFAULT_SAMPLERATE * OV_DEFAULT_FRAME_LENGTH_MS / 1000)
 
 /*----------------------------------------------------------------------------*/
 
+/** Compile-time constant: internal codec. */
 #define OV_INTERNAL_CODEC                                                      \
     "{"                                                                        \
     "\"sample_rate_hz\": " TO_STR(OV_DEFAULT_SAMPLERATE) ","                   \

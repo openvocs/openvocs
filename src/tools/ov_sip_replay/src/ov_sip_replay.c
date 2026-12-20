@@ -23,11 +23,14 @@
 
         ------------------------------------------------------------------------
 */
+#include <errno.h>
 #include <ov_base/ov_buffer.h>
-#include <ov_base/ov_socket.h>
+#include <ov_net/ov_socket.h>
 #include <ov_base/ov_utils.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 /*----------------------------------------------------------------------------*/
 
@@ -62,10 +65,13 @@ static int print_timestamp_nocheck(FILE *msg_out) {
         return -1;
     }
 
-    return fprintf(msg_out, "%s.%.6ldZ", time_str, ts.tv_nsec);
+    return fprintf(msg_out, "%s.%.6ldZ", time_str, ts.tv_nsec / 1000);
 }
 
 /*----------------------------------------------------------------------------*/
+
+static void print_to(FILE *out, char const *msg, ...)
+    __attribute__((format(printf, 2, 3)));
 
 static void print_to(FILE *out, char const *msg, ...) {
 
@@ -111,15 +117,24 @@ static char const *state_to_str(State state) {
 
 /*----------------------------------------------------------------------------*/
 
-static unsigned char get_char(FILE *input) {
+/* End of the input reached. The program exited at EOF (with success
+ * even for a read error) and did not send the message read so far. */
+static bool input_eof = false;
+
+static int get_char(FILE *input) {
     int i = fgetc(input);
 
-    if ((i < 0) || (i == EOF)) {
-        printerr("During reading: Error or EOF occured\n");
-        exit(EXIT_SUCCESS);
-    } else {
-        return (unsigned char)i;
+    if (EOF == i) {
+
+        if (ferror(input)) {
+            printerr("During reading: %s\n", strerror(errno));
+            exit(EXIT_FAILURE);
+        }
+
+        input_eof = true;
     }
+
+    return i;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -139,20 +154,22 @@ static size_t read_line(FILE *input) {
     // in here, always points to the NEXT slot to write to
     size_t i = 0;
 
-    char c = get_char(input);
-    while (c != 0) {
-        line[i++] = c;
+    int c = get_char(input);
+    while ((c != 0) && (c != EOF)) {
+
+        /* One slot is kept for the terminal zero: a line of exactly
+         * max_line_len chars wrote the zero behind the buffer */
+        if (i + 1 >= max_line_len) {
+            printerr("Line way too long - surpassing maximum chars of %zu\n",
+                     max_line_len - 1);
+            exit(EXIT_FAILURE);
+        }
+
+        line[i++] = (unsigned char)c;
         if (c == LF) {
             break;
         } else {
             c = get_char(input);
-        }
-
-        if (i >= max_line_len) {
-            printerr(
-                "Line way too long %zu chars - surpasing maximum chars of %zu",
-                i, max_line_len);
-            abort();
         }
     };
 
@@ -166,7 +183,7 @@ static size_t read_line(FILE *input) {
 
 /*----------------------------------------------------------------------------*/
 
-static State line_to_state() {
+static State line_to_state(void) {
     bool digits_found = false;
 
     size_t i = 0;
@@ -223,11 +240,17 @@ static State line_to_state() {
 
 /*----------------------------------------------------------------------------*/
 
+/* The line which ended a message is the first one of the next header, it is
+ * still in the line buffer. It was read over: of two messages received one after
+ * the other the second one was lost. */
+static bool line_pending = false;
+
 static State skip_header(FILE *input) {
     State state = INVALID;
 
-    while (true) {
-        size_t len = read_line(input);
+    while (line_pending || !input_eof) {
+        size_t len = line_pending ? line_len : read_line(input);
+        line_pending = false;
 
         // Check if we can skip the line - We can skip anything that does not
         // end in CR LF
@@ -244,7 +267,7 @@ static State skip_header(FILE *input) {
         line_len = 0;
     }
 
-    return state;
+    return INVALID;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -253,6 +276,11 @@ static ov_buffer *get_next_message(FILE *input, char *first_line) {
 
     State state = INVALID;
     while (state != state_to_replay) {
+
+        // all messages read
+        if (input_eof && !line_pending)
+            return 0;
+
         state = skip_header(input);
 
         printerr("get_next_message: Got a %s message\n", state_to_str(state));
@@ -261,31 +289,43 @@ static ov_buffer *get_next_message(FILE *input, char *first_line) {
     // Now the next line is already in the line - buffer
     printerr("get_next_message: Creating message to send...\n\n\n");
 
-    size_t total_len = 0;
-    char message[1000 * 1000] = {
-        0}; // That's one MB, should suffice for a SIP message
+    /* The message was collected in an array of 1 MB on the stack without
+     * any check of its size: a longer one overflowed the stack. */
+    ov_buffer *buf = ov_buffer_create(4096);
 
-    char *write_ptr = message;
+    if (!buf) {
+        printerr("Out of memory\n");
+        exit(EXIT_FAILURE);
+    }
 
     if (0 != first_line) {
         memcpy(first_line, line, line_len);
+        first_line[line_len] = 0;
     }
 
     while ((line_len > 1) && (CR == line[line_len - 2]) &&
            (LF == line[line_len - 1])) {
-        memcpy(write_ptr, line, line_len);
-        write_ptr += line_len;
-        total_len += line_len;
+
+        if (!ov_buffer_push(buf, line, line_len)) {
+            printerr("Out of memory\n");
+            exit(EXIT_FAILURE);
+        }
 
         line[0] = 0;
         line_len = 0;
 
+        // the last message of the input ends at EOF
+        if (input_eof)
+            break;
+
         read_line(input);
+        line_pending = (0 < line_len);
     }
 
-    ov_buffer *buf = ov_buffer_create(total_len);
-    memcpy(buf->start, message, total_len);
-    buf->length = total_len;
+    // (only the one which ended the loop, the others are within the message)
+    if ((line_len > 1) && (CR == line[line_len - 2]) &&
+        (LF == line[line_len - 1]))
+        line_pending = false;
 
     return buf;
 }
@@ -308,30 +348,41 @@ int main(int argc, char *argv[]) {
         .type = TCP,
     };
 
-    if (argc < 3) {
+    bool help = (argc > 1) && ((0 == strcmp(argv[1], "-h")) ||
+                               (0 == strcmp(argv[1], "--help")));
+
+    /* Accepted: IP PORT, INPUT-FILE IP PORT or INPUT-FILE IP PORT -k.
+     * Others were taken anyhow, e.g. -x as -k, -k with less arguments
+     * ignored, more arguments ignored. */
+    bool invalid = (argc < 3) || (argc > 5) ||
+                   ((argc == 5) && (0 != strcmp(argv[4], "-k")));
+
+    if (help || invalid) {
+
+        FILE *out = help ? stdout : stderr;
+
         fprintf(
-            stderr,
+            out,
             "\n\n\n"
             "Replay a a SIP serde log.\n Reads in such a log, recreates the "
             "SIP requests logged and sends them to a TCP destination. "
             "Waits %" PRIu32 " seconds between two SIP requests\n\n\n",
             delay_secs);
 
-        fprintf(stderr, " USAGE:\n\n");
-        fprintf(stderr, "    %s [INPUT-FILE] IP PORT\n\n", argv[0]);
-        fprintf(stderr, "    %s INPUT-FILE IP PORT -k\n\n", argv[0]);
-        fprintf(stderr,
-                "    INPUT-FILE the file to read log from. If not given, STDIN "
-                "is used\n");
-        fprintf(
-            stderr,
-            "    -k wait for key being pressed before sending next message\n");
-        fprintf(stderr, "    IP / PORT TCP server socket to connect to\n");
+        fprintf(out, " USAGE:\n\n");
+        fprintf(out, "    %s [INPUT-FILE] IP PORT\n\n", argv[0]);
+        fprintf(out, "    %s INPUT-FILE IP PORT -k\n\n", argv[0]);
+        fprintf(out,
+                "    INPUT-FILE the file to read log from. If not given or "
+                "-, STDIN is used\n");
+        fprintf(out, "    -k wait for key being pressed before sending next "
+                     "message\n");
+        fprintf(out, "    IP / PORT TCP server socket to connect to\n");
 
-        exit(EXIT_FAILURE);
+        exit(help ? EXIT_SUCCESS : EXIT_FAILURE);
 
     } else {
-        if ((argc > 4) && ('-' == argv[4][0]) && ('k' == argv[4][1])) {
+        if (argc > 4) {
             wait_for_key_pressed = true;
         }
 
@@ -342,17 +393,39 @@ int main(int argc, char *argv[]) {
     }
 
     if (0 == input) {
-        printerr("Could not open %s\n", input_file);
+        printerr("Could not open %s: %s\n", input_file, strerror(errno));
         exit(EXIT_FAILURE);
     }
 
-    if (argc == 3) {
-        strncpy(server.host, argv[1], sizeof(server.host));
-        server.port = atoi(argv[2]);
-    } else {
-        strncpy(server.host, argv[2], sizeof(server.host));
-        server.port = atoi(argv[3]);
+    // the key pressed would be read from the log
+    if (wait_for_key_pressed && (stdin == input)) {
+        printerr("-k needs some INPUT-FILE, not STDIN\n");
+        exit(EXIT_FAILURE);
     }
+
+    char const *host = (argc == 3) ? argv[1] : argv[2];
+    char const *port = (argc == 3) ? argv[2] : argv[3];
+
+    // a host too long was not terminated
+    if (strlen(host) >= sizeof(server.host)) {
+        printerr("Host too long: %s\n", host);
+        exit(EXIT_FAILURE);
+    }
+
+    strncpy(server.host, host, sizeof(server.host) - 1);
+
+    // atoi took e.g. "abc" as 0 and 70000 as 4464
+    char *end = NULL;
+    errno = 0;
+    unsigned long port_number = strtoul(port, &end, 10);
+
+    if ((0 != errno) || (end == port) || (0 != *end) || ('-' == port[0]) ||
+        (0 == port_number) || (port_number > UINT16_MAX)) {
+        printerr("Invalid port: %s\n", port);
+        exit(EXIT_FAILURE);
+    }
+
+    server.port = (uint16_t)port_number;
 
     ov_socket_error serr = {0};
     int send_fd = ov_socket_create(server, true, &serr);
@@ -381,7 +454,7 @@ int main(int argc, char *argv[]) {
         if (wait_for_key_pressed) {
             getc(stdin);
         } else {
-            usleep(delay_secs * 1000 * 1000);
+            sleep(delay_secs);
         }
 
         print("Sending '%s'\n", first_line);
@@ -392,21 +465,33 @@ int main(int argc, char *argv[]) {
         void *to_write = message->start;
 
         while (to_write_len > 0) {
-            written = write(send_fd, to_write, to_write_len);
+
+            // a peer which closed the connection killed us with SIGPIPE
+            written = send(send_fd, to_write, to_write_len, MSG_NOSIGNAL);
 
             if (written > -1) {
+
+                /* The rest to go was printed, after it was advanced, with
+                 * write between buffered prints: what was sent */
+                fprintf(stdout, "---\n");
+                fwrite(to_write, 1, (size_t)written, stdout);
+                fprintf(stdout, "---\n");
+                fflush(stdout);
+
                 to_write = to_write + (size_t)written;
                 to_write_len -= (size_t)written;
                 printerr("Wrote %zd bytes - %zu to go...\n", written,
                          to_write_len);
 
-                fprintf(stdout, "---\n");
-                write(fileno(stdout), to_write, to_write_len);
-                fprintf(stdout, "---\n");
+            } else if (EINTR != errno) {
 
-            } else {
+                // the next messages went nowhere and we exited with success
                 printerr("Could not write: %s\n", strerror(errno));
-                break;
+                message = ov_buffer_free(message);
+                close(send_fd);
+                if (stdin != input)
+                    fclose(input);
+                exit(EXIT_FAILURE);
             }
         }
 
@@ -414,7 +499,10 @@ int main(int argc, char *argv[]) {
         message = get_next_message(input, first_line);
     }
 
-    fclose(input);
+    close(send_fd);
+
+    if (stdin != input)
+        fclose(input);
     input = 0;
 
     return EXIT_SUCCESS;

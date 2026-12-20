@@ -1,0 +1,9 @@
+5{"event":"register","uuid":"1","parameter":{"type":"vocs","name":"host1"}}
+2{"event":"db_create","uuid":"1","parameter":{"type":"loop","id":"l9","scope":{"type":"project","id":"project@localhost"}}}
+2{"event":"db_update_key","uuid":"1","parameter":{"type":"loop","id":"l9","key":"name","data":"x"}}
+2{"event":"db_get","uuid":"1","parameter":{"type":"project","id":"project@localhost"}}
+2{"event":"db_update","uuid":"1","parameter":{"type":"role","id":"role1","data":{"id":"role1","users":{"user1":null}}}}
+2{"event":"db_verify","uuid":"1","parameter":{"type":"project","id":"project@localhost","data":{}}}
+2{"event":"db_delete","uuid":"1","parameter":{"type":"loop","id":"l9"}}
+3{"event":"db_create","uuid":"1","parameter":{"type":"user","id":"u9","scope":{"type":"project","id":"project@localhost"}}}
+t

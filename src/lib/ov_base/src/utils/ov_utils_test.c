@@ -93,7 +93,7 @@ finish:
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_free() {
+static int test_ov_free(void) {
 
     testrun(0 == ov_free(0));
 
@@ -109,7 +109,7 @@ static int test_ov_free() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_utils_add_to_array() {
+int test_ov_utils_add_to_array(void) {
 
     srandom(time(0));
 
@@ -172,7 +172,7 @@ int test_ov_utils_add_to_array() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_utils_del_from_array() {
+int test_ov_utils_del_from_array(void) {
 
     srandom(time(0));
 
@@ -233,7 +233,7 @@ int test_ov_utils_del_from_array() {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_utils_is_in_array() {
+static int test_ov_utils_is_in_array(void) {
 
     testrun(!ov_utils_is_in_array(0, 0, 0));
 
@@ -266,5 +266,67 @@ static int test_ov_utils_is_in_array() {
 
 /*----------------------------------------------------------------------------*/
 
+static int test_ov_utils_init_random_generator(void) {
+
+    /* The seed is not the time in seconds: seeding twice within the same
+     * second gives different sequences of random(). */
+
+    long one[4] = {0};
+    long two[4] = {0};
+
+    testrun(ov_utils_init_random_generator());
+    for (size_t i = 0; i < 4; i++)
+        one[i] = random();
+
+    testrun(ov_utils_init_random_generator());
+    for (size_t i = 0; i < 4; i++)
+        two[i] = random();
+
+    testrun(0 != memcmp(one, two, sizeof(one)));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int check_cond_valid_message(void) {
+
+    /* The message is not the format of the log: a % within it must not
+     * read arguments which are not given. */
+
+    ov_result result = {0};
+
+    testrun(ov_cond_valid_internal(__FILE__, OV_LOG_ERR, __FUNCTION__,
+                                   __LINE__, &result, true, 1,
+                                   "%s %s %s %n"));
+    testrun(0 == result.message);
+
+    testrun(!ov_cond_valid_internal(__FILE__, OV_LOG_ERR, __FUNCTION__,
+                                    __LINE__, &result, false, 1,
+                                    "%s %s %s %s %s %s %s %s %n"));
+    testrun(1 == result.error_code);
+    testrun(0 == strcmp(result.message, "%s %s %s %s %s %s %s %s %n"));
+    ov_result_clear(&result);
+
+    testrun(!ov_cond_valid_internal(__FILE__, OV_LOG_ERR, __FUNCTION__,
+                                    __LINE__, 0, false, 1, 0));
+
+    // the same for a pointer, without a message as well
+    testrun(ov_ptr_valid_internal(__FILE__, OV_LOG_ERR, __FUNCTION__, __LINE__,
+                                  &result, &result, 1, 0));
+    testrun(!ov_ptr_valid_internal(__FILE__, OV_LOG_ERR, __FUNCTION__, __LINE__,
+                                   0, 0, 1, 0));
+    testrun(!ov_ptr_valid_internal(__FILE__, OV_LOG_ERR, __FUNCTION__, __LINE__,
+                                   &result, 0, 1, "%s %n"));
+    testrun(1 == result.error_code);
+    testrun(0 == strcmp(result.message, "%s %n"));
+    ov_result_clear(&result);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 OV_TEST_RUN("ov_utils", test_ov_free, test_ov_utils_add_to_array,
-            test_ov_utils_del_from_array, test_ov_utils_is_in_array);
+            test_ov_utils_del_from_array, test_ov_utils_is_in_array,
+            test_ov_utils_init_random_generator, check_cond_valid_message);

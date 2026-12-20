@@ -1,0 +1,10 @@
+---
+doc: 1
+items:
+  - alpha
+  - beta
+---
+doc: 2
+flag: false
+empty: null
+...

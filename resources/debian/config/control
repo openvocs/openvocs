@@ -1,0 +1,9 @@
+Package: openvocs-config
+Version: @OV_VERSION@-@OV_BUILD_ID@
+Architecture: all
+Maintainer: Internal Pointers <info@openvocs.org>
+Section: oldlibs
+Description: Transitional package, it may be removed.
+ ov_config.sh is part of openvocs-common now, the files it starts with are
+ part of openvocs-cc and openvocs-vocs.
+Depends: openvocs (= @OV_VERSION@-@OV_BUILD_ID@)

@@ -19,120 +19,49 @@
 
         ------------------------------------------------------------------------
 *//**
-        @file           ov_ice_core_dtls_filter.c
+        @file           ov_ice_dtls_filter.c
         @author         Markus
-
-        @date           2024-09-11
-
 
         ------------------------------------------------------------------------
 */
 #include "../include/ov_ice_dtls_filter.h"
 
-#include <ov_base/ov_utils.h>
-
-#include <openssl/bio.h>
-#include <openssl/err.h>
-#include <openssl/ssl.h>
-
-static BIO_METHOD *ov_ice_dtls_filter_methods = NULL;
-
-/*----------------------------------------------------------------------------*/
-
-static long dtls_bio_ctrl(BIO *bio, int cmd, long num, void *ptr) {
-
-    UNUSED(bio);
-    UNUSED(num);
-    UNUSED(ptr);
-
-    switch (cmd) {
-    case BIO_CTRL_FLUSH:
-        return 1;
-    case BIO_CTRL_WPENDING:
-    case BIO_CTRL_PENDING:
-        return 0L;
-    default:
-        break;
-    }
-
-    return 0;
-}
-
-/*----------------------------------------------------------------------------*/
+#include <errno.h>
+#include <ov_encryption/ov_dtls.h>
 
 static int dtls_bio_write(BIO *bio, const char *in, int size) {
 
-    if (size <= 0)
-        goto error;
+    if (size <= 0 || !bio || !in)
+        return -1;
 
     ov_ice_pair *pair = ov_ice_pair_cast(BIO_get_data(bio));
+    if (!pair)
+        return -1;
 
-    return ov_ice_pair_send(pair, (const uint8_t *)in, size);
-error:
-    return -1;
+    /* The error of the send itself decides whether the write is to be
+     * repeated. ov_ice_pair_send fails without a system call as well (no
+     * candidate, no address): errno is cleared before, so the errno of
+     * whatever was called earlier (EAGAIN of the last read of the event
+     * loop) is not taken for it. */
+
+    errno = 0;
+    int result = (int)ov_ice_pair_send(pair, (const uint8_t *)in, (size_t)size);
+    int error = (result < 0) ? errno : 0;
+
+    return ov_dtls_bio_write_result_error(bio, result, error);
 }
 
-/*----------------------------------------------------------------------------*/
+static ov_dtls_bio_filter g_ice_dtls_filter =
+    OV_DTLS_BIO_FILTER_INIT("ICE DTLS writer", dtls_bio_write);
 
-static int dtls_bio_create(BIO *bio) {
-
-    BIO_set_init(bio, 1);
-    BIO_set_data(bio, NULL);
-    BIO_set_shutdown(bio, 0);
-    return 1;
+bool ov_ice_dtls_filter_init(void) {
+    return ov_dtls_bio_filter_init(&g_ice_dtls_filter);
 }
 
-/*----------------------------------------------------------------------------*/
-
-static int dtls_bio_free(BIO *bio) {
-
-    if (bio == NULL) {
-        return 0;
-    }
-
-    BIO_set_data(bio, NULL);
-    return 1;
+void ov_ice_dtls_filter_deinit(void) {
+    ov_dtls_bio_filter_deinit(&g_ice_dtls_filter);
 }
-
-/*----------------------------------------------------------------------------*/
-
-bool ov_ice_dtls_filter_init() {
-
-    ov_ice_dtls_filter_methods = BIO_meth_new(BIO_TYPE_BIO, "DTLS writer");
-    if (!ov_ice_dtls_filter_methods) {
-        goto error;
-    }
-    BIO_meth_set_write(ov_ice_dtls_filter_methods, dtls_bio_write);
-    BIO_meth_set_ctrl(ov_ice_dtls_filter_methods, dtls_bio_ctrl);
-    BIO_meth_set_create(ov_ice_dtls_filter_methods, dtls_bio_create);
-    BIO_meth_set_destroy(ov_ice_dtls_filter_methods, dtls_bio_free);
-
-    return true;
-error:
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-void ov_ice_dtls_filter_deinit() {
-
-    if (ov_ice_dtls_filter_methods) {
-        BIO_meth_free(ov_ice_dtls_filter_methods);
-        ov_ice_dtls_filter_methods = NULL;
-    }
-
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
 
 BIO *ov_ice_dtls_filter_pair_bio_create(ov_ice_pair *pair) {
-
-    BIO *bio = BIO_new(ov_ice_dtls_filter_methods);
-    if (bio == NULL) {
-        return NULL;
-    }
-
-    BIO_set_data(bio, pair);
-    return bio;
+    return ov_dtls_bio_filter_create_bio(&g_ice_dtls_filter, pair);
 }

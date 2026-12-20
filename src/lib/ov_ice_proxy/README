@@ -1,1 +1,36 @@
-Implementation of generic and different ICE proxy types. 
+ov_ice_proxy is the media proxy of vocs (service ov_cc_ice_proxy): it is the
+ICE peer of the browsers, terminates DTLS-SRTP, and forwards plain RTP
+between each browser session and the internal network of the mixers.
+
+ov_ice_proxy_generic         the interface of a proxy, with two
+                             implementations:
+ov_ice_proxy_multiplexing    one UDP port for all sessions (the default):
+                             ICE, STUN checks and DTLS-SRTP of its own
+                             (ov_ice_proxy_mux_stun.c, ov_ice_proxy_mux_dtls.c,
+                             ov_ice_proxy_mux_sdp.c)
+ov_ice_proxy_dynamic         a port for each session, on top of ov_ice
+ov_ice_proxy_vocs            sessions of vocs: the external (ICE) side and
+                             the internal RTP socket of each session
+ov_ice_proxy_vocs_app,       the signaling with ov_cc_vocs (sessions,
+ov_ice_proxy_vocs_msg        candidates, talk) and the daemon
+ov_ice_proxy_vocs_daemon
+ov_ice_proxy_generic_dtls_*  DTLS context and cookies of the proxy
+
+Which ICE stack to use: ov_ice_proxy for the media of vocs clients, ov_ice
+for a service which is an ICE agent itself (see ov_ice/README).
+
+The internal RTP socket of a session is not authenticated, by design: the
+proxy does not know the addresses of the mixers, so whatever RTP arrives
+there, from whichever sender, is forwarded to the browser of the session.
+Its host MUST be an address of the loopback or of a trusted internal network
+only, never one reachable from outside.
+
+The multiplexing proxy is a second ICE/STUN/DTLS stack besides ov_ice: a
+security fix of ICE, STUN or DTLS logic MUST be checked in both. The list of
+the parallel files is in ov_ice/README.
+
+SSRC of the peer: an SSRC in use within the session is not taken for a
+stream (an a=ssrc with it is ignored with a warning), as in ov_ice. Unlike
+ov_ice, an SSRC learned from the media is kept in local.policy as well,
+which is the entry within libsrtp (see "SSRC of the peer" in
+ov_ice/README).

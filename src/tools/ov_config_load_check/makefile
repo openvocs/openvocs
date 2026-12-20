@@ -38,6 +38,8 @@ OV_FLAGS       =
 OV_LIBS        = $(OV_STATIC_LIBS)
 
 OV_LIBS       += -L$(OV_LIBDIR)
+OV_LIBS       += -l ov_net$(OV_EDITION)
+OV_LIBS       += -l ov_value$(OV_EDITION)
 OV_LIBS       += -l ov_base$(OV_EDITION)
 
 

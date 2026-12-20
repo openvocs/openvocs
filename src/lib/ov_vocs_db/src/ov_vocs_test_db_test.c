@@ -38,14 +38,14 @@
  *      ------------------------------------------------------------------------
  */
 
-int test_ov_vocs_test_db_create() {
+int test_ov_vocs_test_db_create(void) {
 
     ov_vocs_db *db = ov_vocs_test_db_create();
     testrun(db);
 
     /*
-        ov_json_value *out = ov_vocs_db_eject(db, OV_VOCS_DB_TYPE_AUTH);
-        char *str = ov_json_value_to_string(out);
+        ov_value *out = ov_vocs_db_eject(db, OV_VOCS_DB_TYPE_AUTH);
+        char *str = ov_value_json_encode(out);
         fprintf(stdout, "%s\n", str);
         str = ov_data_pointer_free(str);
     */
@@ -104,7 +104,7 @@ int test_ov_vocs_test_db_create() {
  *      ------------------------------------------------------------------------
  */
 
-int all_tests() {
+int all_tests(void) {
 
     testrun_init();
     testrun_test(test_ov_vocs_test_db_create);

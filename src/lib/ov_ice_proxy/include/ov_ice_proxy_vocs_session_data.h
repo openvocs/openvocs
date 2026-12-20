@@ -31,18 +31,19 @@
 #define ov_ice_proxy_vocs_session_data_h
 
 #include <ov_base/ov_id.h>
-#include <ov_base/ov_json.h>
-#include <ov_base/ov_sdp.h>
-#include <ov_base/ov_socket.h>
+#include <ov_value/ov_value.h>
+#include <ov_sdp/ov_sdp.h>
+#include <ov_net/ov_socket.h>
 
 /*----------------------------------------------------------------------------*/
 
+/** Metadata and SDP description returned when creating a VOCS ICE proxy session. */
 typedef struct ov_ice_proxy_vocs_session_data {
 
-    ov_id uuid;
-    uint32_t ssrc;
-    ov_sdp_session *desc;
-    ov_socket_data proxy;
+    ov_id uuid;           /**< Unique session identifier. */
+    uint32_t ssrc;        /**< Local RTP SSRC assigned to the session stream. */
+    ov_sdp_session *desc; /**< Generated local SDP session description. */
+    ov_socket_data proxy; /**< Internal proxy socket address allocated for the session. */
 
 } ov_ice_proxy_vocs_session_data;
 
@@ -54,17 +55,20 @@ typedef struct ov_ice_proxy_vocs_session_data {
  *      ------------------------------------------------------------------------
  */
 
+/** Free owned fields of self and return a zeroed ov_ice_proxy_vocs_session_data. */
 ov_ice_proxy_vocs_session_data
 ov_ice_proxy_vocs_session_data_clear(ov_ice_proxy_vocs_session_data *self);
 
 /*---------------------------------------------------------------------------*/
 
-ov_json_value *ov_ice_proxy_vocs_session_data_description_to_json(
+/** Serialize the SDP description field of data into an ov_value object. */
+ov_value *ov_ice_proxy_vocs_session_data_description_to_value(
     const ov_ice_proxy_vocs_session_data *data);
 
 /*---------------------------------------------------------------------------*/
 
-ov_json_value *ov_ice_proxy_vocs_session_data_to_json(
+/** Serialize a complete ov_ice_proxy_vocs_session_data structure into an ov_value object. */
+ov_value *ov_ice_proxy_vocs_session_data_to_value(
     const ov_ice_proxy_vocs_session_data *data);
 
 /*

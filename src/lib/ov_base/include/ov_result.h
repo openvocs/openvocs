@@ -36,23 +36,27 @@
 
 /*----------------------------------------------------------------------------*/
 
+/** Operation result containing an error code and optional diagnostic message. */
 typedef struct ov_result {
 
-    uint64_t error_code; /* See ov_error_codes.h for possible values */
-    char *message;       /* If error_code == OV_ERROR_NOERROR, must be 0. */
+    uint64_t error_code; /**< Error code (see ov_error_codes.h; OV_ERROR_NOERROR on success). */
+    char *message;       /**< Optional heap-allocated error message (NULL if error_code == OV_ERROR_NOERROR). */
 
 } ov_result;
 
 /*----------------------------------------------------------------------------*/
 
+/** Set error_code and copy message into result. */
 bool ov_result_set(ov_result *result, int error_code, char const *message);
 
 /*----------------------------------------------------------------------------*/
 
+/** Return the error message string for result, or a default string if unset. */
 char const *ov_result_get_message(ov_result const result);
 
 /*----------------------------------------------------------------------------*/
 
+/** Free any stored message and reset result to OV_ERROR_NOERROR. */
 bool ov_result_clear(ov_result *result);
 
 /*----------------------------------------------------------------------------*/

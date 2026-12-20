@@ -29,7 +29,7 @@ include $(OPENVOCS_ROOT)/makefiles/makefile_const.mk
 #-----------------------------------------------------------------------------
 
 L_TEST_SOURCES       = $(wildcard src/*_test.c)
-L_HEADERS            = $(wildcard **/**/*.h **/*.h *.h)
+L_HEADERS            = $(wildcard include/*.h)
 L_SOURCES_C          = $(wildcard **/**/*.c **/*.c *.c)
 L_SOURCES            = $(filter-out $(L_TEST_SOURCES), $(L_SOURCES_C))
 
@@ -51,6 +51,9 @@ OV_LIBS       += -L$(OV_LIBDIR)
 
 OV_LIBS       += -l ov_arch$(OV_EDITION)
 OV_LIBS       += -l ov_log$(OV_EDITION)
+OV_LIBS       += -l ov_rtp$(OV_EDITION)
+OV_LIBS       += -l ov_net$(OV_EDITION)
+OV_LIBS       += -l ov_value$(OV_EDITION)
 OV_LIBS       += -l ov_base$(OV_EDITION)
 OV_LIBS       += -l ov_pcm16s$(OV_EDITION)
 OV_LIBS       += -l ov_codec$(OV_EDITION)

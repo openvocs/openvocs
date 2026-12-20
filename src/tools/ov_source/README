@@ -6,7 +6,7 @@ This is a little commandline tool to generate source header, source as well as s
 
 It may be used within a project folder e.g. ov_base to generate some new functional unit e.g. ov_rtp using:
 
-	ov_source_file ov_rtp
+	ov_source ov_rtp
 
 to generate
 
@@ -16,7 +16,7 @@ to generate
 
 A second use case is to generate some new project folder e.g. ov_rtp under lib using:
 
-	ov_source_file -p ov_rtp -d ./lib
+	ov_source -p ov_rtp -d ./lib
 
 to generate
 
@@ -26,14 +26,18 @@ to generate
 	lib/ov_rtp/src/ov_rtp_test.c
 	lib/ov_rtp/makefile
 	lib/ov_rtp/copyright/copyright
-	lib/ov_rtp/copyright/licence.txt
+	lib/ov_rtp/copyright/license.txt
+
+The name must be a C identifier (letters, digits and _). Nothing is written
+if one of the files exists already.
 
 -----------------------------------------------------------------------
 
-ov_source has some general build in flags, which MAY not be overriden:
+ov_source has some general build in flags, which can not be overriden
+(-o, -x and -w are ignored with a warning):
 
 url: "https://openvocs.org";
-owner: "German Aerospace Center DLR e.V. (GSOC)";
+owner: "Spacecomms GmbH";
 note: "This file is part of the openvocs project. https://openvocs.org";
 
 Some default parameter may be overriden using the commandline

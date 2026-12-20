@@ -1,0 +1,79 @@
+# Cases of yaml-test-suite ov_value fails, see README.md.
+#
+#       <case> <why>
+#
+# ov_value reads the YAML of configurations and messages: block and flow
+# collections, all scalar styles, anchors and aliases, merge keys, the tags
+# of the core schema. It refuses what it does not support (explicit keys,
+# complex keys, local tags, ...) and never reads it as another value.
+#
+# A case which passes is reported: remove it. A new failure is fixed, not
+# added here.
+
+26DV         refused: Unexpected indentation in block mapping
+2JQS         refused: Duplicate mapping key ''
+2XXW         refused: Unsupported YAML tag '!!set'
+35KP         refused: Explicit mapping keys ('? ') are not supported
+4FJ6         refused: Expected ',' or ']' in flow sequence
+52DL         refused: Unsupported YAML tag '!'
+565N         refused: Unsupported YAML tag '!!binary'
+5TYM         refused: Unsupported YAML tag '!m!light'
+5WE3         refused: Explicit mapping keys ('? ') are not supported
+6BFJ         refused: A tag or an anchor is not supported here
+6CA3         refused: Tab characters are forbidden for block indentation
+6CK3         refused: Unsupported YAML tag '!local'
+6M2F         refused: Explicit mapping keys ('? ') are not supported
+6PBE         refused: Explicit mapping keys ('? ') are not supported
+6WLZ         refused: Unsupported YAML tag '!foo'
+74H7         refused: Incompatible tag on mapping
+7BMT         refused: A tag or an anchor is not supported here
+7FWL         refused: Unsupported YAML tag '!<tag:yaml.org'
+7W2P         refused: Explicit mapping keys ('? ') are not supported
+8MK2         refused: Unsupported YAML tag '!'
+9KAX         refused: A tag or an anchor is not supported here
+9MMW         refused: Expected ',' or ']' in flow sequence
+9WXW         refused: Unsupported YAML tag '!foo'
+A2M4         refused: Explicit mapping keys ('? ') are not supported
+BU8L         refused: A tag or an anchor is not supported here
+C4HZ         refused: Unsupported YAML tag '!shape'
+CC74         refused: Unsupported YAML tag '!e!foo'
+CN3R         refused: Expected ',' or ']' in flow sequence
+CT4Q         refused: Explicit mapping keys ('? ') are not supported
+CUP7         refused: Unsupported YAML tag '!local'
+DFF7         refused: Explicit mapping keys ('? ') are not supported
+DK95/00      refused: Tab characters are forbidden for block indentation
+E76Z         refused: Expected mapping entry in block mapping
+FH7J         refused: Incompatible tag on sequence
+FRK4         refused: Explicit mapping keys ('? ') are not supported
+GH63         refused: Explicit mapping keys ('? ') are not supported
+HMQ5         refused: Incompatible tag on mapping
+J7PZ         refused: Unsupported YAML tag '!!omap'
+JTV5         refused: Explicit mapping keys ('? ') are not supported
+KK5P         refused: Explicit mapping keys ('? ') are not supported
+L94M         refused: Explicit mapping keys ('? ') are not supported
+LX3P         refused: Trailing content after flow sequence
+M5C3         refused: Unsupported YAML tag '!foo'
+M2N8/00      refused: Explicit mapping keys ('? ') are not supported
+M2N8/01      refused: Explicit mapping keys ('? ') are not supported
+M5DY         refused: Explicit mapping keys ('? ') are not supported
+P76L         refused: Invalid !!int scalar
+PW8X         refused: Explicit mapping keys ('? ') are not supported
+Q5MG         refused: Tab characters are forbidden for block indentation
+Q9WF         refused: Trailing content after flow mapping
+RR7F         refused: Expected mapping entry in block mapping
+RZP5         refused: Expected mapping entry in block mapping
+S4JQ         refused: Unsupported YAML tag '!'
+S9E8         refused: Explicit mapping keys ('? ') are not supported
+SBG9         refused: Expected ':' in flow mapping
+U3C3         refused: Unsupported YAML tag '!yaml!str'
+U3XV         refused: A tag or an anchor is not supported here
+UGM3         refused: Unsupported YAML tag '!<tag:clarkevans.com'
+UKK6/02      refused: Unsupported YAML tag '!'
+V9D5         refused: Explicit mapping keys ('? ') are not supported
+WZ62         refused: A tag or an anchor is not supported here
+X38W         refused: A tag or an anchor is not supported here
+X8DW         refused: Explicit mapping keys ('? ') are not supported
+XW4D         refused: Expected mapping entry in block mapping
+Z67P         refused: Unsupported YAML tag '!foo'
+Z9M4         refused: Unsupported YAML tag '!e!foo'
+ZWK4         refused: Expected mapping entry in block mapping

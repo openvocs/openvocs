@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- header comment -->
+<?pi target-data?>
+<ns:root xmlns="urn:default" xmlns:ns="urn:ns" attr="a &amp; b &#x41;">
+  <item id="1">hello <![CDATA[<world>]]></item>
+  <empty/>
+</ns:root>

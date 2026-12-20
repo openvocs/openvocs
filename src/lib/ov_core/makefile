@@ -24,10 +24,9 @@
 #
 #       ------------------------------------------------------------------------
 
-include $(OPENVOCS_ROOT)/makefiles/makefile_const.mk
 
 L_TEST_SOURCES = $(wildcard **/**/*_test.c **/*_test.c *_test.c)
-L_HEADERS      = $(wildcard **/**/*.h **/*.h *.h)
+L_HEADERS      = $(wildcard include/*.h)
 L_SOURCES_C    = $(wildcard **/**/*.c **/*.c *.c)
 L_SOURCES      = $(filter-out $(L_TEST_SOURCES), $(L_SOURCES_C))
 
@@ -35,23 +34,33 @@ include $(OPENVOCS_ROOT)/makefiles/makefile_const.mk
 
 #-----------------------------------------------------------------------------
 
+OV_FLAGS       += $(OV_LDAP_CFLAGS)
 OV_FLAGS       += `pkg-config --cflags openssl`
 
 #-----------------------------------------------------------------------------
 
 OV_LIBS        = -L$(OV_LIBDIR)
-OV_LIBS       += -l ov_arch$(OV_EDITION)
+
 OV_LIBS       += -l ov_log$(OV_EDITION)
+OV_TEST_LIBS  += -l ov_test$(OV_EDITION)
 OV_LIBS       += -l ov_base$(OV_EDITION)
-OV_LIBS       += -l ov_test$(OV_EDITION)
-OV_LIBS       += -l ov_format$(OV_EDITION)
-OV_LIBS       += -l ov_encryption$(OV_EDITION)
-OV_LIBS       += -l ov_stun$(OV_EDITION)
+OV_LIBS       += -l ov_arch$(OV_EDITION)
+OV_LIBS       += -l ov_value$(OV_EDITION)
+OV_LIBS       += -l ov_net$(OV_EDITION)
+OV_LIBS       += -l ov_io$(OV_EDITION)
+OV_LIBS       += -l ov_ldap$(OV_EDITION)
+OV_LIBS       += -l ov_vocs_db$(OV_EDITION)
+OV_LIBS       += -l ov_auth$(OV_EDITION)
+OV_LIBS       += -l ov_license$(OV_EDITION)
+OV_LIBS       += -l ov_app$(OV_EDITION)
+OV_LIBS       += -l ov_worm$(OV_EDITION)
 
 OV_LIBS       += -l m
 OV_LIBS       += -pthread
 
 OV_LIBS       += `pkg-config --libs openssl`
+OV_LIBS       += $(OV_LDAP_LIBS)
+
 
 #-----------------------------------------------------------------------------
 

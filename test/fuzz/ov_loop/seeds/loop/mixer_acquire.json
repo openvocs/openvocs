@@ -1,0 +1,1 @@
+{"event":"acquire","parameter":{"name":"alice","socket":{"host":"127.0.0.1","port":1234,"type":"UDP"},"ssrc":1,"payload_type":100}}

@@ -30,51 +30,54 @@
 #ifndef ov_ice_server_h
 #define ov_ice_server_h
 
+/** Forward declaration of a STUN/TURN server descriptor. */
 typedef struct ov_ice_server ov_ice_server;
 
-#include <ov_base/ov_event_loop.h>
+#include <ov_net/ov_event_loop.h>
 #include <ov_base/ov_node.h>
-#include <ov_base/ov_socket.h>
+#include <ov_net/ov_socket.h>
 
 #include "ov_ice_definitions.h"
 
 /*----------------------------------------------------------------------------*/
 
+/** Protocol type of an ICE server (STUN or TURN). */
 typedef enum {
 
-    OV_ICE_STUN_SERVER = 0,
-    OV_ICE_TURN_SERVER = 1
+    OV_ICE_STUN_SERVER = 0, /**< STUN server for server-reflexive gathering. */
+    OV_ICE_TURN_SERVER = 1  /**< TURN server for relayed candidate allocation. */
 
 } ov_ice_server_type;
 
 /*----------------------------------------------------------------------------*/
 
+/** Configuration and runtime state of a STUN or TURN server. */
 struct ov_ice_server {
 
-    ov_node node;
-    ov_ice_server_type type;
-    ov_event_loop *loop;
+    ov_node node;            /**< Intrusive list node for linking servers. */
+    ov_ice_server_type type; /**< Server type (STUN or TURN). */
+    ov_event_loop *loop;     /**< Event loop associated with server timers. */
 
-    ov_socket_configuration socket;
-
-    struct {
-
-        char user[OV_ICE_STUN_USER_MAX];
-        char pass[OV_ICE_STUN_PASS_MAX];
-
-    } auth;
+    ov_socket_configuration socket; /**< Server address, port, and transport configuration. */
 
     struct {
 
-        uint64_t keepalive_time_usecs;
+        char user[OV_ICE_STUN_USER_MAX]; /**< Authentication username. */
+        char pass[OV_ICE_STUN_PASS_MAX]; /**< Authentication password. */
 
-    } limits;
+    } auth; /**< TURN/STUN authentication credentials. */
 
     struct {
 
-        uint32_t keepalive;
+        uint64_t keepalive_time_usecs; /**< Keepalive interval in microseconds. */
 
-    } timer;
+    } limits; /**< Server timing limits. */
+
+    struct {
+
+        uint32_t keepalive; /**< Event loop timer ID for server keepalives. */
+
+    } timer; /**< Event loop timer IDs. */
 };
 
 /*
@@ -85,24 +88,31 @@ struct ov_ice_server {
  *      ------------------------------------------------------------------------
  */
 
+/** Allocate and initialize a new ov_ice_server bound to loop. */
 ov_ice_server *ov_ice_server_create(ov_event_loop *loop);
+/** Cast a generic pointer to ov_ice_server after verifying magic bytes. */
 ov_ice_server *ov_ice_server_cast(const void *data);
+/** Free an ov_ice_server instance. */
 void *ov_ice_server_free(void *self);
 
 /*----------------------------------------------------------------------------*/
 
-ov_json_value *ov_ice_server_config_to_json(const ov_ice_server *config);
+/** Serialize an ov_ice_server configuration to an ov_value object. */
+ov_value *ov_ice_server_config_to_value(const ov_ice_server *config);
 
 /*----------------------------------------------------------------------------*/
 
-ov_ice_server ov_ice_server_config_from_json(ov_json_value *value);
+/** Parse an ov_ice_server configuration from an ov_value object. */
+ov_ice_server ov_ice_server_config_from_value(ov_value *value);
 
 /*----------------------------------------------------------------------------*/
 
+/** Parse an ov_ice_server_type from a string ("stun" or "turn"). */
 ov_ice_server_type ov_ice_server_type_from_string(const char *string);
 
 /*----------------------------------------------------------------------------*/
 
+/** Convert an ov_ice_server_type to its string representation. */
 const char *ov_ice_server_type_to_string(ov_ice_server_type type);
 
 #endif /* ov_ice_server_h */

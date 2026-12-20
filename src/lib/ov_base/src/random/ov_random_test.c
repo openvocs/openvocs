@@ -90,7 +90,7 @@
 static size_t inside_unit_circle = 0;
 static size_t total_number_of_points = 0;
 
-static void reset_circle_counters() {
+static void reset_circle_counters(void) {
     inside_unit_circle = 0;
     total_number_of_points = 0;
 }
@@ -134,7 +134,7 @@ static bool check_in_or_out_of_circle(uint64_t x, uint64_t y,
 
 /*----------------------------------------------------------------------------*/
 
-static double calc_pi() {
+static double calc_pi(void) {
 
     double pi_approx = inside_unit_circle;
     double total_number_of_pairs = total_number_of_points;
@@ -170,7 +170,7 @@ static bool pi_is_close_enough(double pi_approx, double max_error) {
  *      ------------------------------------------------------------------------
  */
 
-int test_ov_random_bytes() {
+int test_ov_random_bytes(void) {
 
     size_t size = 1000000;
     uint8_t buffer[size];
@@ -235,7 +235,7 @@ int test_ov_random_bytes() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_random_bytes_with_zeros() {
+int test_ov_random_bytes_with_zeros(void) {
 
     size_t size = 1000000;
     uint8_t buffer[size];
@@ -271,14 +271,15 @@ int test_ov_random_bytes_with_zeros() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_random_string() {
+int test_ov_random_string(void) {
 
     char *buffer1 = 0;
     char *buffer2 = 0;
 
     int i, k = 0;
     int testValues = 200;
-    int bufferLength = 10;
+    // 9 of 6 characters are the same by chance from time to time
+    int bufferLength = 33;
 
     char *array[testValues];
     memset(array, 0, testValues);
@@ -363,7 +364,7 @@ int test_ov_random_string() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_random_uint32() {
+int test_ov_random_uint32(void) {
 
     // check randomness
     uint32_t array[10000];
@@ -374,7 +375,6 @@ int test_ov_random_uint32() {
 
     for (size_t i = 0; i < len; i++) {
 
-        usleep(1000);
         array[i] = ov_random_uint32();
 
         for (size_t n = 0; n < i; n++) {
@@ -402,7 +402,7 @@ int test_ov_random_uint32() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_random_uint64() {
+int test_ov_random_uint64(void) {
 
     // check randomness
     uint64_t array[10000];
@@ -413,7 +413,6 @@ int test_ov_random_uint64() {
 
     for (size_t i = 0; i < len; i++) {
 
-        usleep(10);
         array[i] = ov_random_uint64();
 
         for (size_t n = 0; n < i; n++) {
@@ -444,7 +443,7 @@ int test_ov_random_uint64() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_random_range() {
+int test_ov_random_range(void) {
 
     uint64_t out = ov_random_range(0, 0);
     testrun(out > 0);
@@ -499,7 +498,7 @@ int test_ov_random_range() {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_random_gaussian() {
+static int test_ov_random_gaussian(void) {
 
     testrun(!ov_random_gaussian(0, 0));
 
@@ -561,6 +560,82 @@ static int test_ov_random_gaussian() {
 
 /*----------------------------------------------------------------------------*/
 
+int test_ov_random_range_distribution(void) {
+
+    // both bounds are inclusive and reachable, also for min 0
+    bool seen[16] = {false};
+    for (size_t i = 0; i < 10000; ++i) {
+        uint64_t out = ov_random_range(0, 15);
+        testrun(out <= 15);
+        seen[out] = true;
+    }
+    for (size_t i = 0; i < 16; ++i) {
+        testrun(seen[i]);
+    }
+
+    bool seen_min = false;
+    bool seen_max = false;
+    for (size_t i = 0; i < 1000; ++i) {
+        uint64_t out = ov_random_range(1, 2);
+        testrun((1 == out) || (2 == out));
+        seen_min = seen_min || (1 == out);
+        seen_max = seen_max || (2 == out);
+    }
+    testrun(seen_min && seen_max);
+
+    // uniform: each of 10 buckets within 10 % of the expected count
+    size_t buckets[10] = {0};
+    const size_t draws = 200000;
+    for (size_t i = 0; i < draws; ++i) {
+        buckets[ov_random_range(0, 9)]++;
+    }
+    for (size_t i = 0; i < 10; ++i) {
+        testrun(buckets[i] > draws / 10 * 9 / 10);
+        testrun(buckets[i] < draws / 10 * 11 / 10);
+    }
+
+    // full range
+    testrun(UINT64_MAX >= ov_random_range(0, UINT64_MAX));
+    testrun(0 == ov_random_range(2, 1));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_ov_random_string_small_alphabets(void) {
+
+    char buffer[101] = {0};
+    char *ptr = buffer;
+
+    // single character alphabet (index stays within bounds)
+    testrun(ov_random_string(&ptr, sizeof(buffer), "x"));
+    for (size_t i = 0; i < sizeof(buffer) - 1; ++i) {
+        testrun('x' == buffer[i]);
+    }
+    testrun(0 == buffer[100]);
+
+    // both characters of a two character alphabet are used
+    testrun(ov_random_string(&ptr, sizeof(buffer), "ab"));
+    testrun(NULL != strchr(buffer, 'a'));
+    testrun(NULL != strchr(buffer, 'b'));
+
+    // the last alphabet character is used
+    bool seen_last = false;
+    for (size_t i = 0; (i < 100) && !seen_last; ++i) {
+        testrun(ov_random_string(&ptr, sizeof(buffer), "0123456789abcdef"));
+        seen_last = (NULL != strchr(buffer, 'f'));
+    }
+    testrun(seen_last);
+
+    testrun(!ov_random_string(&ptr, sizeof(buffer), ""));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 OV_TEST_RUN("ov_random", test_ov_random_bytes_with_zeros, test_ov_random_bytes,
             test_ov_random_string, test_ov_random_uint32, test_ov_random_uint64,
-            test_ov_random_range, test_ov_random_gaussian);
+            test_ov_random_range, test_ov_random_range_distribution,
+            test_ov_random_string_small_alphabets, test_ov_random_gaussian);

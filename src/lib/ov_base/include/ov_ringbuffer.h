@@ -46,9 +46,10 @@ typedef struct ov_ringbuffer_statistics_struct ov_ringbuffer_statistics;
 
 /*---------------------------------------------------------------------------*/
 
+/** Ring buffer interface holding a fixed-capacity circular sequence of elements. */
 struct ov_ringbuffer_struct {
 
-    uint32_t magic_bytes;
+    uint32_t magic_bytes; /**< Magic bytes identifying the ring buffer instance. */
 
     /**
      * Returns the max number of elements this buffer may hold before
@@ -67,17 +68,21 @@ struct ov_ringbuffer_struct {
      * Prefer ov_ringbuffer_insert() ...
      */
     bool (*insert)(ov_ringbuffer *self, void *element);
+    /** Remove and free all elements currently stored in the ring buffer. */
     bool (*clear)(ov_ringbuffer *self);
+    /** Free the ring buffer and all contained elements. */
     ov_ringbuffer *(*free)(ov_ringbuffer *self);
+    /** Return insertion and drop statistics for the ring buffer. */
     ov_ringbuffer_statistics (*get_statistics)(const ov_ringbuffer *self);
 };
 
 /*---------------------------------------------------------------------------*/
 
+/** Statistics counters tracked by an ov_ringbuffer. */
 struct ov_ringbuffer_statistics_struct {
 
-    uint64_t elements_inserted;
-    uint64_t elements_dropped;
+    uint64_t elements_inserted; /**< Total number of elements inserted. */
+    uint64_t elements_dropped;  /**< Total number of elements dropped due to overflow. */
 };
 
 /*---------------------------------------------------------------------------*/
@@ -92,8 +97,9 @@ struct ov_ringbuffer_statistics_struct {
         The first one is 'additional_arg'.
 
         @param capacity                 Max. number of elements to be contained
-        @param free_element        Function to free an element placed in
+        @param free_element             Function to free an element placed in
                                         the buffer
+        @param additional_arg           User context passed as first argument to free_element
  */
 ov_ringbuffer *ov_ringbuffer_create(size_t capacity,
                                     void (*free_element)(void *additional_arg,
@@ -102,18 +108,30 @@ ov_ringbuffer *ov_ringbuffer_create(size_t capacity,
 
 /*----------------------------------------------------------------------------*/
 
+/** Free a ringbuffer instance and return NULL on success. */
 ov_ringbuffer *ov_ringbuffer_free(ov_ringbuffer *self);
 
 /*----------------------------------------------------------------------------*/
 
+/** Insert a non-NULL element into the ringbuffer, overwriting the oldest if full. */
 bool ov_ringbuffer_insert(ov_ringbuffer *self, void *element);
 
 /*----------------------------------------------------------------------------*/
 
+/** Remove and return the oldest element from the ringbuffer, or NULL if empty. */
 void *ov_ringbuffer_pop(ov_ringbuffer *self);
 
 /*----------------------------------------------------------------------------*/
 
+/**
+ * Returns true if the ringbuffer is currently at full capacity (a subsequent
+ * insert would overwrite the oldest element).
+ */
+bool ov_ringbuffer_is_full(const ov_ringbuffer *self);
+
+/*----------------------------------------------------------------------------*/
+
+/** Enable internal object caching for ringbuffer instances up to capacity. */
 void ov_ringbuffer_enable_caching(size_t capacity);
 
 /*----------------------------------------------------------------------------*/

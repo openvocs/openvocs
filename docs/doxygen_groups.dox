@@ -1,0 +1,120 @@
+/**
+ * @defgroup ov_arch ov_arch
+ * @brief Architecture, platform portability, and test-runner primitives.
+ *
+ * @defgroup ov_base ov_base
+ * @brief Core data structures, containers, strings, buffers, and utilities.
+ *
+ * @defgroup ov_buffer ov_buffer
+ * @ingroup ov_base
+ * @brief Byte buffer primitives.
+ *
+ * @defgroup ov_cache ov_cache
+ * @ingroup ov_base
+ * @brief Object caching utilities.
+ *
+ * @defgroup ov_config_keys ov_config_keys
+ * @ingroup ov_base
+ * @brief Standard configuration and event key definitions.
+ *
+ * @defgroup ov_error_codes ov_error_codes
+ * @ingroup ov_base
+ * @brief Standard error codes and descriptions.
+ *
+ * @defgroup ov_hashtable ov_hashtable
+ * @ingroup ov_base
+ * @brief Hash table implementation.
+ *
+ * @defgroup ov_node ov_node
+ * @ingroup ov_base
+ * @brief Doubly-linked node list helpers.
+ *
+ * @defgroup ov_random ov_random
+ * @ingroup ov_base
+ * @brief Cryptographically secure random helpers.
+ *
+ * @defgroup ov_ringbuffer ov_ringbuffer
+ * @ingroup ov_base
+ * @brief Ring buffer implementation.
+ *
+ * @defgroup ov_uri ov_uri
+ * @ingroup ov_base
+ * @brief URI parsing helpers.
+ *
+ * @defgroup ov_codec ov_codec
+ * @brief Audio codecs (Opus, G.711, AMR-WB, MP3, PCM, Raw) and codec factory.
+ *
+ * @defgroup ov_mp3 ov_mp3
+ * @brief MP3 encoder and decoder (MPEG 1, 2 and 2.5, layer III).
+ *
+ * @defgroup ov_amr_wb ov_amr_wb
+ * @brief AMR-WB encoder and decoder (G.722.2).
+ *
+ * @defgroup ov_auth ov_auth
+ * @brief Password hashes and throttling of failed logins.
+ *
+ * @defgroup ov_loop ov_loop
+ * @brief Voice loops: their data, messages to mixers, registry of mixers.
+ *
+ * @defgroup ov_worm ov_worm
+ * @brief Audit log: entries are encrypted, chained, and never changed.
+ *
+ * @defgroup ov_encryption ov_encryption
+ * @brief Cryptography, hashing, HMAC, DTLS, and post-quantum TLS helpers.
+ *
+ * @defgroup ov_hash ov_hash
+ * @ingroup ov_encryption
+ * @brief Cryptographic hash wrappers.
+ *
+ * @defgroup ov_hmac ov_hmac
+ * @ingroup ov_encryption
+ * @brief HMAC wrappers.
+ *
+ * @defgroup ov_ice ov_ice
+ * @brief ICE, STUN, and TURN protocol implementation.
+ *
+ * @defgroup ov_stun ov_stun
+ * @ingroup ov_ice
+ * @brief STUN frame and attribute codecs.
+ *
+ * @defgroup ov_ldap ov_ldap
+ * @brief LDAP authentication and directory importer.
+ *
+ * @defgroup ov_net ov_net
+ * @brief Networking, sockets, event loops, and worker thread pools.
+ *
+ * @defgroup ov_event_loop ov_event_loop
+ * @ingroup ov_net
+ * @brief Event loop interface and implementations.
+ *
+ * @defgroup ov_event_loop_poll ov_event_loop_poll
+ * @ingroup ov_event_loop
+ * @brief Poll-based event loop backend.
+ *
+ * @defgroup ov_event_loop_test_interface ov_event_loop_test_interface
+ * @ingroup ov_event_loop
+ * @brief Event loop interface test suite.
+ *
+ * @defgroup ov_socket ov_socket
+ * @ingroup ov_net
+ * @brief Socket creation, addressing, and I/O helpers.
+ *
+ * @defgroup ov_rtp ov_rtp
+ * @brief RTP frame and stream handling.
+ *
+ * @defgroup ov_sdp ov_sdp
+ * @brief Session Description Protocol (SDP) parser and generator.
+ *
+ * @defgroup ov_sdp_attribute ov_sdp_attribute
+ * @ingroup ov_sdp
+ * @brief SDP attribute manipulation helpers.
+ *
+ * @defgroup ov_source_file ov_source_file
+ * @brief Source file, module scaffold, and license/copyright header generator.
+ *
+ * @defgroup ov_value ov_value
+ * @brief Generic structured value tree with JSON, YAML, TOML, and CBOR codecs.
+ *
+ * @defgroup ov_xml ov_xml
+ * @brief XML parser and DOM tree.
+ */

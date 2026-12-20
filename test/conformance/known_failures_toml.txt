@@ -1,0 +1,10 @@
+# Cases of toml-test (TOML 1.0.0) ov_value fails, see README.md.
+#
+#       <case> <why>
+#
+# A case which passes is reported: remove it. A new failure is fixed, not
+# added here.
+
+valid/key/quoted-unicode     refused: U+0000 in a TOML key is not supported
+valid/string/quoted-unicode   refused: U+0000 in a TOML string is not supported (C strings)
+valid/string/unicode-escape   refused: U+0000 in a TOML string is not supported (C strings)

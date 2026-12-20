@@ -27,48 +27,88 @@
 
         ------------------------------------------------------------------------
 */
+#include <ov_arch/ov_arch_memory.h>
 #include <ov_base/ov_convert.h>
-#include <ov_core/ov_password.h>
+#include <ov_auth/ov_password.h>
 
 #include <getopt.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <string.h>
+#include <termios.h>
+#include <unistd.h>
 
-static void print_usage() {
+static void print_usage(void) {
 
     fprintf(stdout, "\n");
-    fprintf(stdout,
-            "Generate a salted password hash with either of PKDS2 or scrypt\n");
+    fprintf(
+        stdout,
+        "Generate a salted password hash with either of PBKDF2 or scrypt\n");
     fprintf(stdout, "\n");
     fprintf(stdout, "USAGE              [OPTIONS]... [PASSWORD]\n");
     fprintf(stdout, "\n");
-    fprintf(stdout,
-            "               -w,     --workfactor    scrypt workfactor to "
-            "use\n");
+    fprintf(stdout, "               -w,     --workfactor    scrypt workfactor "
+                    "(power of 2) or PBKDF2 iterations\n");
     fprintf(stdout,
             "               -b,     --blocksize     scrypt blocksize to use\n");
     fprintf(stdout,
             "               -p,     --parallel      scrypt parallel to use\n");
+    fprintf(stdout, "               -l,     --length        length of hash and "
+                    "salt in bytes\n");
     fprintf(stdout, "               -h,     --help          print this help\n");
     fprintf(stdout, "\n");
     fprintf(stdout, "\n");
     fprintf(stdout,
-            "This tool may generate salted password with scrypt, \n"
-            "whenever some option is set, or defaults to PKDS2 if no option is "
-            "used.\n");
+            "This tool generates a salted password hash with scrypt, \n"
+            "whenever blocksize or parallel is set, or defaults to PBKDF2.\n"
+            "\n"
+            "Without PASSWORD the password is read from the first line of\n"
+            "stdin. This keeps it out of the process list, e.g.\n"
+            "\n"
+            "       ov_password < file_with_password\n");
 
     return;
 }
 
 /*----------------------------------------------------------------------------*/
 
-bool read_user_input(int argc, char *argv[], ov_password_hash_parameter *params,
-                     char **password, size_t *length) {
+typedef enum { INPUT_ERROR = 0, INPUT_OK, INPUT_HELP } input_result;
+
+/*----------------------------------------------------------------------------*/
+
+static bool option_number(const char *name, const char *arg, uint64_t max,
+                          uint64_t *out) {
+
+    /* A value which is no number, or out of range, was ignored before and
+     * the default used without telling anybody. */
+
+    uint64_t nbr = 0;
+
+    if (!arg || !ov_convert_string_to_uint64(arg, strlen(arg), &nbr) ||
+        (nbr > max)) {
+
+        fprintf(stderr, "invalid value for %s: '%s'\n", name, arg ? arg : "");
+        return false;
+    }
+
+    *out = nbr;
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static input_result read_user_input(int argc, char *argv[],
+                                    ov_password_hash_parameter *params,
+                                    char **password, size_t *length) {
 
     int c = 0;
     int option_index = 0;
+    uint64_t nbr = 0;
 
-    uint16_t len = 0;
+    size_t len = 0;
+
+    /* parsing again (e.g. in tests) needs a reset of getopt */
+    optind = 0;
 
     while (1) {
 
@@ -85,7 +125,7 @@ bool read_user_input(int argc, char *argv[], ov_password_hash_parameter *params,
 
         /* getopt_long stores the option index here. */
 
-        c = getopt_long(argc, argv, "p:w:b:l:?h", long_options, &option_index);
+        c = getopt_long(argc, argv, "p:w:b:l:h", long_options, &option_index);
 
         /* Detect the end of the options. */
         if (c == -1)
@@ -93,46 +133,36 @@ bool read_user_input(int argc, char *argv[], ov_password_hash_parameter *params,
 
         switch (c) {
 
-        case 0:
-
-            printf("option %s", long_options[option_index].name);
-            if (optarg)
-                printf(" with arg %s", optarg);
-            printf("\n");
-            *password = optarg;
-            break;
-
         case 'h':
             print_usage();
-            goto error;
-            break;
-
-        case '?':
-            print_usage();
-            goto error;
-            break;
+            return INPUT_HELP;
 
         case 'p':
-            ov_convert_string_to_uint16(optarg, strlen(optarg),
-                                        &params->parallel);
+            if (!option_number("parallel", optarg, UINT16_MAX, &nbr))
+                goto error;
+            params->parallel = (uint16_t)nbr;
             break;
 
         case 'l':
-            ov_convert_string_to_uint16(optarg, strlen(optarg), &len);
+            if (!option_number("length", optarg, UINT16_MAX, &nbr))
+                goto error;
+            len = nbr;
             break;
 
         case 'w':
-            ov_convert_string_to_uint16(optarg, strlen(optarg),
-                                        &params->workfactor);
+            if (!option_number("workfactor", optarg, UINT32_MAX, &nbr))
+                goto error;
+            params->workfactor = (uint32_t)nbr;
             break;
 
         case 'b':
-            ov_convert_string_to_uint16(optarg, strlen(optarg),
-                                        &params->blocksize);
+            if (!option_number("blocksize", optarg, UINT16_MAX, &nbr))
+                goto error;
+            params->blocksize = (uint16_t)nbr;
             break;
 
         default:
-            print_usage();
+            // getopt said what it did not understand
             goto error;
         }
     }
@@ -141,11 +171,65 @@ bool read_user_input(int argc, char *argv[], ov_password_hash_parameter *params,
         *password = argv[optind++];
     }
 
+    // e.g. a password with a blank, but without quotes
+    if (optind < argc) {
+        fprintf(stderr, "unexpected argument '%s'\n", argv[optind]);
+        goto error;
+    }
+
     *length = len;
 
-    return true;
+    return INPUT_OK;
 error:
-    return false;
+    fprintf(stderr, "use -h for help\n");
+    return INPUT_ERROR;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static char *read_password(FILE *in) {
+
+    /* The first line of in, without line end. Not echoed on a terminal. */
+
+    char *line = NULL;
+    size_t size = 0;
+
+    struct termios old = {0};
+    bool terminal = isatty(fileno(in)) && (0 == tcgetattr(fileno(in), &old));
+
+    if (terminal) {
+
+        struct termios silent = old;
+        silent.c_lflag &= ~(tcflag_t)ECHO;
+        tcsetattr(fileno(in), TCSAFLUSH, &silent);
+        fprintf(stderr, "password: ");
+    }
+
+    ssize_t got = getline(&line, &size, in);
+
+    if (terminal) {
+        tcsetattr(fileno(in), TCSAFLUSH, &old);
+        fprintf(stderr, "\n");
+    }
+
+    if (got < 0)
+        goto error;
+
+    while ((got > 0) && (('\n' == line[got - 1]) || ('\r' == line[got - 1]))) {
+        line[--got] = 0;
+    }
+
+    // a zero byte would cut the password short without notice
+    if ((size_t)got != strlen(line))
+        goto error;
+
+    return line;
+error:
+    if (line) {
+        ov_arch_explicit_bzero(line, size);
+        free(line);
+    }
+    return NULL;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -154,30 +238,75 @@ int main(int argc, char *argv[]) {
 
     ov_password_hash_parameter params = {0};
     char *password = NULL;
-    char *encryption = "PKDS2";
+    char *password_read = NULL;
+    char *encryption = "PBKDF2";
     size_t length = 0;
 
-    if (!read_user_input(argc, argv, &params, &password, &length))
-        goto error;
+    ov_value *hashed = NULL;
+    char *str = NULL;
 
-    if ((0 != params.workfactor) || (0 != params.blocksize) ||
-        (0 != params.parallel))
+    switch (read_user_input(argc, argv, &params, &password, &length)) {
+
+    case INPUT_HELP:
+        return EXIT_SUCCESS;
+
+    case INPUT_OK:
+        break;
+
+    default:
+        goto error;
+    }
+
+    if (!password) {
+
+        password_read = read_password(stdin);
+        password = password_read;
+
+        if (!password) {
+            fprintf(stderr, "no password given, none read from stdin\n");
+            goto error;
+        }
+    }
+
+    if (0 == password[0]) {
+        fprintf(stderr, "empty password refused\n");
+        goto error;
+    }
+
+    // as ov_password_hash decides
+    if ((0 != params.blocksize) || (0 != params.parallel))
         encryption = "scrypt";
 
     fprintf(stdout,
             "... using %s encryption\n"
             "    parallel   : %" PRIu16 "\n"
-            "    workfactor : %" PRIu16 "\n"
+            "    workfactor : %" PRIu32 "\n"
             "    blocksize  : %" PRIu16 "\n",
             encryption, params.parallel, params.workfactor, params.blocksize);
 
-    ov_json_value *hashed = ov_password_hash(password, params, length);
-    char *str = ov_json_value_to_string(hashed);
+    hashed = ov_password_hash(password, params, length);
+    str = ov_value_json_encode(hashed);
+
+    if (!str) {
+        fprintf(stderr, "failed to hash the password - invalid parameters?\n");
+        goto error;
+    }
+
     fprintf(stdout, "\nsalted password:\n%s\n", str);
     str = ov_data_pointer_free(str);
-    hashed = ov_json_value_free(hashed);
+    hashed = ov_value_free(hashed);
+
+    if (password_read) {
+        ov_arch_explicit_bzero(password_read, strlen(password_read));
+        free(password_read);
+    }
 
     return EXIT_SUCCESS;
 error:
+    ov_value_free(hashed);
+    if (password_read) {
+        ov_arch_explicit_bzero(password_read, strlen(password_read));
+        free(password_read);
+    }
     return EXIT_FAILURE;
 }

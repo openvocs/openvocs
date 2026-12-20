@@ -30,16 +30,17 @@
 #ifndef ov_vocs_permission_h
 #define ov_vocs_permission_h
 
-#include <ov_base/ov_json.h>
+#include <ov_value/ov_value.h>
 #include <stdbool.h>
 
 /*----------------------------------------------------------------------------*/
 
+/** Audio loop access permission level. */
 typedef enum ov_vocs_permission {
 
-    OV_VOCS_NONE = 0,
-    OV_VOCS_RECV = 1,
-    OV_VOCS_SEND = 2
+    OV_VOCS_NONE = 0, /**< No access to the loop */
+    OV_VOCS_RECV = 1, /**< Receive (listen) permission on the loop */
+    OV_VOCS_SEND = 2  /**< Send (talk) and receive permission on the loop */
 
 } ov_vocs_permission;
 
@@ -51,22 +52,23 @@ typedef enum ov_vocs_permission {
  *      ------------------------------------------------------------------------
  */
 
-/* returns the standard strings for ov_vocs [none,recv,send] */
+/** Return the standard string representation ("none", "recv", or "send") for self. */
 const char *ov_vocs_permission_to_string(ov_vocs_permission self);
 
 /*----------------------------------------------------------------------------*/
 
-/* parses the standard strings for ov_vocs [none,recv,send] */
+/** Parse a standard permission string ("none", "recv", or "send") into ov_vocs_permission. */
 ov_vocs_permission ov_vocs_permission_from_string(const char *str);
 
 /*----------------------------------------------------------------------------*/
 
-/* Test if the permission to check is allowed by reference */
+/** Return true if permission level check is allowed by reference. */
 bool ov_vocs_permission_granted(ov_vocs_permission reference,
                                 ov_vocs_permission check);
 
 /*----------------------------------------------------------------------------*/
 
-ov_vocs_permission ov_vocs_permission_from_json(const ov_json_value *val);
+/** Parse an ov_vocs_permission from a string ov_value (returns OV_VOCS_NONE otherwise). */
+ov_vocs_permission ov_vocs_permission_from_value(const ov_value *val);
 
 #endif /* ov_vocs_permission_h */

@@ -71,14 +71,28 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-ov_vocs_permission ov_vocs_permission_from_json(const ov_json_value *val) {
+ov_vocs_permission ov_vocs_permission_from_value(const ov_value *val) {
 
-    return ov_vocs_permission_from_string(ov_json_string_get(val));
+    return ov_vocs_permission_from_string(ov_value_get_string(val));
 }
 /*----------------------------------------------------------------------------*/
 
 bool ov_vocs_permission_granted(ov_vocs_permission reference,
                                 ov_vocs_permission check) {
+
+    /* A value outside of the enum was granted (the switch had no default),
+     * e.g. a check of 3 or -1 passed for any reference. */
+
+    switch (reference) {
+
+    case OV_VOCS_NONE:
+    case OV_VOCS_RECV:
+    case OV_VOCS_SEND:
+        break;
+
+    default:
+        goto error;
+    }
 
     switch (check) {
 
@@ -98,6 +112,9 @@ bool ov_vocs_permission_granted(ov_vocs_permission reference,
             goto error;
 
         break;
+
+    default:
+        goto error;
     }
 
     return true;

@@ -31,19 +31,38 @@
 #define ov_vad_app_h
 
 #include "ov_vad_core.h"
-#include <ov_base/ov_socket.h>
-#include <ov_core/ov_io.h>
+#include <ov_net/ov_socket.h>
+#include <ov_io/ov_io.h>
 
+/** Opaque VAD service application handle connecting ov_vad_core to the manager. */
 typedef struct ov_vad_app ov_vad_app;
 
+/** Configuration for ov_vad_app_create(). */
 typedef struct ov_vad_app_config {
 
-    ov_event_loop *loop;
-    ov_io *io;
+    ov_event_loop *loop; /**< Event loop driving timers and sockets (required). */
+    ov_io *io;           /**< TLS/TCP IO multiplexer (required). */
 
-    ov_socket_configuration manager;
+    ov_io_socket_config cc; /**< Optional control-channel socket configuration. */
 
-    ov_vad_core_config core;
+    ov_socket_configuration manager; /**< Manager endpoint to connect to (required). */
+
+    /** Config "plaintext": a login over TCP at a host other than a loopback
+     * address is accepted (see ov_peer_login_socket_allowed). */
+    bool plaintext;
+
+    /**
+     * Manager login credentials file ("login" : { "path" : ... }).
+     * Required, along with the manager socket; ov_vad_app_create() fails if
+     * omitted or unreadable.
+     */
+    struct {
+
+        char path[PATH_MAX]; /**< Path to password file (relative to workdir or absolute). */
+
+    } login; /**< Manager login credentials configuration. */
+
+    ov_vad_core_config core; /**< Underlying VAD core configuration. */
 
 } ov_vad_app_config;
 
@@ -55,10 +74,20 @@ typedef struct ov_vad_app_config {
  *      ------------------------------------------------------------------------
  */
 
+/** Create and start a new ov_vad_app instance, or return NULL on error. */
 ov_vad_app *ov_vad_app_create(ov_vad_app_config config);
+/**
+ * Stop and free an ov_vad_app instance (NULL is safe).
+ *
+ * @return NULL if freed, else self, which is not freed: self is no
+ * ov_vad_app (NULL included), or it was called from within the VAD
+ * callback of its core (@see ov_vad_core_free).
+ */
 ov_vad_app *ov_vad_app_free(ov_vad_app *self);
+/** Cast an untyped pointer to ov_vad_app if magic bytes match. */
 ov_vad_app *ov_vad_app_cast(const void *data);
 
-ov_vad_app_config ov_vad_app_config_from_json(const ov_json_value *v);
+/** Parse an ov_vad_app_config from a configuration ov_value object. */
+ov_vad_app_config ov_vad_app_config_from_value(const ov_value *v);
 
 #endif /* ov_vad_app_h */

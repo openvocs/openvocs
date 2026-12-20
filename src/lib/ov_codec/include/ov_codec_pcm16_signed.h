@@ -39,8 +39,13 @@ Copyright   2017        German Aerospace Center DLR e.V.,
  *  FUNCTIONS
  ******************************************************************************/
 
-const char *ov_codec_pcm16_signed_id();
+/** Return the codec identifier string for the 16-bit signed PCM codec. */
+const char *ov_codec_pcm16_signed_id(void);
 
+/**
+ * Install the 16-bit signed PCM codec generator into @p factory (or the global
+ * factory if NULL) and return any previously installed generator under that ID.
+ */
 ov_codec_generator ov_codec_pcm16_signed_install(ov_codec_factory *factory);
 
 #endif /* ov_codec_raw_h */

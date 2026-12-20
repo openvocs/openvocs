@@ -1,0 +1,2 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<a>text1<b>bold</b>text2<![CDATA[cd]]><!--c--><?p d?><c x="&#x9;&#xA;&#xD;&apos;&quot;"/></a>

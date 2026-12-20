@@ -1,0 +1,2 @@
+usr/bin/ov_cc_ice_proxy
+usr/lib/systemd/system/ov_cc_ice_proxy.service

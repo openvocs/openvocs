@@ -23,7 +23,8 @@ Copyright   2018        German Aerospace Center DLR e.V.,
      \author             Michael J. Beer, DLR/GSOC <michael.beer@dlr.de>
      \date               2018-06-05
 
-     \ingroup            Implements G711 A-law and u-law
+     @ingroup        ov_codec
+     @brief          Implements G711 A-law and u-law
 
  **/
 
@@ -35,8 +36,13 @@ Copyright   2018        German Aerospace Center DLR e.V.,
  *  FUNCTIONS
  ******************************************************************************/
 
-const char *ov_codec_g711_id();
+/** Return the codec identifier string for the G.711 codec. */
+const char *ov_codec_g711_id(void);
 
+/**
+ * Install the G.711 codec generator into @p factory (or the global factory if
+ * NULL) and return any previously installed generator under that ID.
+ */
 ov_codec_generator ov_codec_g711_install(ov_codec_factory *factory);
 
 #endif /* ov_codec_raw_h */

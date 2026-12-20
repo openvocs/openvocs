@@ -23,7 +23,7 @@ Copyright   2018        German Aerospace Center DLR e.V.,
      \author             Michael J. Beer, DLR/GSOC <michael.beer@dlr.de>
      \date               2018-01-19
 
-     \ingroup            empty
+     @ingroup        ov_base
 
      \brief              empty
 
@@ -46,12 +46,20 @@ Copyright   2018        German Aerospace Center DLR e.V.,
  *
  ******************************************************************************/
 
+/** Mutex and condition-variable lock with timeout and wait/notify support. */
 struct ov_thread_lock_struct {
 
-    const uint8_t lock_type;
-    pthread_mutex_t mutex;
-    pthread_cond_t cond;
-    struct timespec timeout;
+    const uint8_t lock_type; /**< Internal lock type identifier. */
+    pthread_mutex_t mutex;   /**< Underlying POSIX mutex. */
+    pthread_cond_t cond;     /**< Underlying POSIX condition variable. */
+    struct timespec timeout; /**< Relative timeout duration for timed lock/wait operations. */
+
+#if defined(__APPLE__)
+    /** The thread which holds the lock, or 0. There is no
+     * pthread_mutex_timedlock on macOS, and pthread_mutex_trylock does not
+     * tell whether the lock is held by the calling thread. */
+    _Atomic(pthread_t) owner;
+#endif
 };
 
 typedef struct ov_thread_lock_struct ov_thread_lock;
@@ -74,9 +82,28 @@ bool ov_thread_lock_init(ov_thread_lock *lock, uint64_t timeout_usecs);
 bool ov_thread_lock_clear(ov_thread_lock *lock);
 
 /**
+ * Waits up to the timeout given to ov_thread_lock_init() for the lock.
+ *
+ * For what may be skipped when the lock is busy - a timer which comes again,
+ * a frame of audio. A caller which needs the lock uses ov_thread_lock_lock():
+ * a timeout here is no error of the caller, the work is just not done.
+ *
  * @return true if acquisition was successful.
  */
 bool ov_thread_lock_try_lock(ov_thread_lock *lock);
+
+/**
+ * Waits for the lock as long as it takes.
+ *
+ * Each timeout given to ov_thread_lock_init() which passed logs a warning
+ * (some other thread holds the lock that long: a deadlock?), then it goes on
+ * waiting. Unlike ov_thread_lock_try_lock(), a busy lock never makes the
+ * caller fail: what must be done under the lock is done.
+ *
+ * @return false only for a misuse: no lock, or the lock already held by the
+ *         calling thread (which would wait for itself forever).
+ */
+bool ov_thread_lock_lock(ov_thread_lock *lock);
 
 /**
  * Unlocks a lock.
@@ -90,13 +117,17 @@ bool ov_thread_lock_unlock(ov_thread_lock *lock);
  *
  * In order to perform a wait, you need to lock the lock first.
  *
- * Unless an error occurs, the lock will be locked by the caller after return.
- * The lock will not be locked if the wait returns due to timeout having been
- * surpassed.
+ * While waiting, the lock is available for locking again.
+ * A different thread might then lock the lock and perform an
+ * ov_thread_lock_notify().
  *
- * Upon calling wait, the lock will become available for locking again.
- * A different thread might then  lock the lock and perform an
- * an ov_thread_lock_notify().
+ * The lock is locked by the caller again after return, whatever is
+ * returned: after a notification as well as after the timeout. The caller
+ * MUST unlock it in both cases.
+ *
+ * @return true if notified, false if the timeout has passed without a
+ *         notification (or lock is a null pointer, the only case in which
+ *         nothing is locked).
  */
 bool ov_thread_lock_wait(ov_thread_lock *lock);
 
@@ -105,6 +136,11 @@ bool ov_thread_lock_wait(ov_thread_lock *lock);
  * The lock needs not to be locked to notify.
  */
 bool ov_thread_lock_notify(ov_thread_lock *lock);
+
+/**
+ * Wakes all threads waiting on the lock's condition variable.
+ */
+bool ov_thread_lock_notify_all(ov_thread_lock *lock);
 
 /*---------------------------------------------------------------------------*/
 #endif /* ov_thread_lock.h */

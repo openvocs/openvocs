@@ -1,0 +1,30 @@
+# Code owners for core libraries, security boundaries, and CI configuration.
+# See CONTRIBUTING.md for merge request approval rules.
+
+/src/lib/ov_arch/        @mtoepfer
+/src/lib/ov_base/        @mtoepfer
+/src/lib/ov_value/       @mtoepfer
+/src/lib/ov_xml/         @mtoepfer
+/src/lib/ov_net/         @mtoepfer
+/src/lib/ov_encryption/  @mtoepfer
+/src/lib/ov_format/      @mtoepfer
+/src/lib/ov_http/        @mtoepfer
+/src/lib/ov_sip/         @mtoepfer
+/src/lib/ov_io/          @mtoepfer
+/src/lib/ov_media/       @mtoepfer
+/src/lib/ov_mp3/         @mtoepfer
+/src/lib/ov_amr_wb/      @mtoepfer
+/src/lib/ov_auth/        @mtoepfer
+/src/lib/ov_loop/        @mtoepfer
+/src/lib/ov_worm/        @mtoepfer
+/src/lib/ov_ice/         @mtoepfer
+/src/lib/ov_ice_proxy/   @mtoepfer
+/src/lib/ov_interconnect/ @mtoepfer
+/src/lib/ov_ldap/        @mtoepfer
+/src/lib/ov_webauthn/    @mtoepfer
+/src/lib/ov_vocs_db/     @mtoepfer
+/src/lib/ov_app/         @mtoepfer
+/src/service/ov_mfa/     @mtoepfer
+/makefiles/              @mtoepfer
+/scripts/ci.sh           @mtoepfer
+/.gitlab-ci.yml          @mtoepfer

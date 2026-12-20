@@ -1,0 +1,14 @@
+1{"event":"broker_login","uuid":"1","parameter":{"password":"secret"}}
+1{"event":"register","uuid":"1","parameter":{"uuid":"11111111-1111-1111-1111-111111111111","type":"audio"}}
+aA
+1{"event":"acquire","uuid":"$","response":{}}
+jAloop1
+1{"event":"join","uuid":"$","response":{}}
+vAloop1
+1{"event":"volume","uuid":"$","response":{}}
+sA
+1{"event":"state","uuid":"$","response":{"a":1}}
+lAloop1
+1{"event":"leave","uuid":"$","response":{}}
+rA
+1{"event":"release","uuid":"$","response":{}}

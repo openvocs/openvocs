@@ -33,6 +33,7 @@
 #include "ov_ice_proxy_generic.h"
 #include <ov_ice/ov_ice.h>
 
+/** Convert an ov_ice_proxy_generic_config into an ov_ice_config for the core ICE engine. */
 ov_ice_config ov_ice_config_from_generic(ov_ice_proxy_generic_config c);
 
 #endif /* ov_ice_core_config_from_generic_h */

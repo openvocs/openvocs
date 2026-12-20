@@ -25,14 +25,14 @@
         ------------------------------------------------------------------------
 */
 
-#include "ov_error_codes.h"
+#include "../../include/ov_error_codes.h"
 #include "ov_result.c"
 
 #include <ov_test/ov_test.h>
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_result_set() {
+static int test_ov_result_set(void) {
 
     ov_result result = {0};
 
@@ -65,7 +65,7 @@ static int test_ov_result_set() {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_result_get_message() {
+static int test_ov_result_get_message(void) {
 
     ov_result result = {0};
 
@@ -86,7 +86,7 @@ static int test_ov_result_get_message() {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_result_clear() {
+static int test_ov_result_clear(void) {
 
     testrun(!ov_result_clear(0));
 

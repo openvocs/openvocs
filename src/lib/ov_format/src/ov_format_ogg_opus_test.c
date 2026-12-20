@@ -27,12 +27,13 @@
 /*----------------------------------------------------------------------------*/
 
 #include "ov_format_ogg_opus.c"
+#include <ov_base/ov_crc32.h>
 #include <ov_base/ov_registered_cache.h>
 #include <ov_test/ov_test.h>
 
 /*----------------------------------------------------------------------------*/
 
-static int initialize() {
+static int initialize(void) {
 
     testrun(ov_format_registry_register_default(0));
     return testrun_log_success();
@@ -40,7 +41,7 @@ static int initialize() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_id_header() {
+int test_id_header(void) {
 
     uint8_t buf[100];
 
@@ -189,7 +190,7 @@ static bool comment_headers_equal(const CommentHeader h1,
 
 /*----------------------------------------------------------------------------*/
 
-int test_comment_header() {
+int test_comment_header(void) {
 
     char const *comm1 = "COMMENT";
     char const *comm2 = "Another comment";
@@ -328,7 +329,7 @@ int test_comment_header() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_format_ogg_opus_create() {
+int test_ov_format_ogg_opus_create(void) {
 
     ov_format *fmt = ov_format_open("/tmp/ogg_opus.ogg", OV_WRITE);
     // ov_format *fmt = ov_format_from_memory(0, 64, OV_WRITE);
@@ -402,7 +403,7 @@ static ov_format *ogg_opus_format_int(ov_format *lower_format,
 
 /*----------------------------------------------------------------------------*/
 
-int test_impl_write_chunk() {
+int test_impl_write_chunk(void) {
 
     testrun(0 > impl_write_chunk(0, 0, 0));
 
@@ -447,7 +448,7 @@ static bool comment_is(ov_format *f, char const *comment_key,
 
 /*----------------------------------------------------------------------------*/
 
-int test_impl_next_chunk() {
+int test_impl_next_chunk(void) {
 
     ov_buffer *data =
         ov_buffer_from_string("abra kadabra dreimal schwarzer Kater");
@@ -476,7 +477,7 @@ int test_impl_next_chunk() {
     testrun(chunk.length == data->length);
     testrun(0 == strcmp((char const *)chunk.start, (char const *)data->start));
 
-    chunk.start = ov_free(chunk.start);
+    // the chunk is of the format: valid until the next one is read
 
     data = ov_buffer_free(data);
     testrun(0 == data);
@@ -531,7 +532,7 @@ int test_impl_next_chunk() {
     testrun(chunk.length == data->length);
     testrun(0 == strcmp((char const *)chunk.start, (char const *)data->start));
 
-    chunk.start = ov_free(chunk.start);
+    // the chunk is of the format: valid until the next one is read
 
     data = ov_buffer_free(data);
     testrun(0 == data);
@@ -623,7 +624,7 @@ int test_impl_next_chunk() {
     testrun(chunk.length == data->length);
     testrun(0 == strcmp((char const *)chunk.start, (char const *)data->start));
 
-    chunk.start = ov_free(chunk.start);
+    // the chunk is of the format: valid until the next one is read
 
     data = ov_buffer_free(data);
     testrun(0 == data);
@@ -958,7 +959,7 @@ int test_impl_next_chunk() {
     testrun(chunk.length == data->length);
     testrun(0 == strcmp((char const *)chunk.start, (char const *)data->start));
 
-    chunk.start = ov_free(chunk.start);
+    // the chunk is of the format: valid until the next one is read
 
     data = ov_buffer_free(data);
     testrun(0 == data);
@@ -971,7 +972,7 @@ int test_impl_next_chunk() {
 
 /*----------------------------------------------------------------------------*/
 
-static int tear_down() {
+static int tear_down(void) {
 
     ov_format_registry_clear(0);
     ov_registered_cache_free_all();
@@ -980,8 +981,689 @@ static int tear_down() {
 
 /*----------------------------------------------------------------------------*/
 
-OV_TEST_RUN("ov_format_ogg_opus", initialize, test_id_header,
-            test_comment_header, test_ov_format_ogg_opus_create,
+/* An OGG Opus stream with one comment and one chunk, written into memory */
+static ov_buffer *opus_stream(ov_format_ogg_opus_options *options,
+                              char const *key, char const *value) {
+
+    ov_format_ogg_options ogg_options = {
+        .chunk_length_ms = 20,
+        .samplerate_hz = 48000,
+        .stream_serial = 0x205c8959,
+    };
+
+    ov_format *mem = ov_format_from_memory(0, 128, OV_WRITE);
+    ov_format *ogg = ov_format_as(mem, "ogg", &ogg_options, 0);
+    ov_format *opus = ov_format_as(ogg, "ogg/opus", options, 0);
+
+    if (0 == opus)
+        return 0;
+
+    if (!ov_format_ogg_opus_comment_set(opus, key, value))
+        return 0;
+
+    ov_buffer chunk = {.start = (uint8_t *)"audio", .length = 5};
+
+    if (5 != ov_format_payload_write_chunk(opus, &chunk))
+        return 0;
+
+    opus = ov_format_close_non_recursive(opus);
+    ogg = ov_format_close_non_recursive(ogg);
+
+    ov_buffer written = ov_format_get_memory(mem);
+
+    ov_buffer *stream = ov_buffer_create(written.length);
+    memcpy(stream->start, written.start, written.length);
+    stream->length = written.length;
+
+    mem = ov_format_close(mem);
+
+    return stream;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Set the checksum of the page `within` is in */
+static void set_page_checksum(uint8_t *within) {
+
+    uint8_t *page = within;
+
+    while (0 != memcmp(page, "OggS", 4))
+        --page;
+
+    size_t octets = 27 + page[26];
+
+    for (size_t i = 0; i < page[26]; ++i)
+        octets += page[27 + i];
+
+    memset(page + 22, 0, 4);
+
+    uint32_t crc32 = OV_H32TOLE(ov_crc32_ogg(0, page, octets));
+    memcpy(page + 22, &crc32, 4);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static uint8_t *find_octets(ov_buffer *stream, char const *octets) {
+
+    size_t len = strlen(octets);
+
+    for (size_t i = 0; i + len <= stream->length; ++i) {
+
+        if (0 == memcmp(stream->start + i, octets, len))
+            return stream->start + i;
+    }
+
+    return 0;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_headers_from_outside(void) {
+
+    testrun(ov_format_ogg_install(0));
+    testrun(ov_format_ogg_opus_install(0));
+
+    /* The gain was written as 0 and read as 0, whatever it was. */
+
+    ov_format_ogg_opus_options options = {
+        .preskip_samples = 100,
+        .output_gain_db = -3.25,
+        .samplerate_hz = 16000,
+    };
+
+    ov_buffer *stream = opus_stream(&options, "key", "value");
+    testrun(0 != stream);
+
+    ov_format *opus = ov_format_ogg_opus_create(
+        ov_format_from_memory(stream->start, stream->length, OV_READ), 0);
+    testrun(0 != opus);
+
+    OggOpus const *data = as_ogg_opus(ov_format_get_custom_data(opus));
+    testrun(0 != data);
+    testrun(-3.25 == data->id.options.output_gain_db);
+    testrun(100 == data->id.options.preskip_samples);
+    testrun(16000 == data->id.options.samplerate_hz);
+
+    testrun(0 == strcmp("value", ov_format_ogg_opus_comment(opus, "key")));
+
+    ov_buffer chunk = ov_format_payload_read_chunk_nocopy(opus, 0);
+    testrun(5 == chunk.length);
+    testrun(0 == memcmp(chunk.start, "audio", 5));
+
+    opus = ov_format_close(opus);
+
+    testrun(0xfcc0 == to_q7_8(-3.25));
+    testrun(0x0080 == to_q7_8(0.5));
+    testrun(0x7fff == to_q7_8(1000));
+    testrun(0x8000 == to_q7_8(-1000));
+    testrun(0 == to_q7_8(NAN));
+    testrun(0.5 == from_q_7_8(0x0080));
+    testrun(-0.5 == from_q_7_8(0xff80));
+
+    /* What is no OGG Opus format: refused, the magic bytes must be the
+     * ones of OGG Opus */
+
+    ov_format *mem =
+        ov_format_from_memory(stream->start, stream->length, OV_READ);
+    testrun(0 == ov_format_ogg_opus_comment(mem, "key"));
+    mem = ov_format_close(mem);
+
+    /* The number of comments is 2^32 - 1: no 8 octets are allocated for
+     * each of them up front. */
+
+    uint8_t *comment = find_octets(stream, "key=value");
+    testrun(0 != comment);
+
+    uint8_t *num_comments = comment - 8;
+    testrun(1 == num_comments[0]);
+
+    memset(num_comments, 0xff, 4);
+    set_page_checksum(comment);
+
+    // what could not be wrapped still is ours
+    mem = ov_format_from_memory(stream->start, stream->length, OV_READ);
+    opus = ov_format_ogg_opus_create(mem, 0);
+    testrun(0 == opus);
+    mem = ov_format_close(mem);
+
+    /* A comment of 0 octets is a string: the header is valid, and nothing
+     * behind it is read to find one. */
+
+    memset(num_comments, 0, 4);
+    num_comments[0] = 1;
+    memset(comment - 4, 0, 4);
+    set_page_checksum(comment);
+
+    mem = ov_format_from_memory(stream->start, stream->length, OV_READ);
+    opus = ov_format_ogg_opus_create(mem, 0);
+    testrun(0 != opus);
+
+    testrun(0 == ov_format_ogg_opus_comment(opus, "key"));
+
+    data = as_ogg_opus(ov_format_get_custom_data(opus));
+    testrun(1 == data->comments.num_comments);
+    testrun(0 == data->comments.comments[0][0]);
+
+    chunk = ov_format_payload_read_chunk_nocopy(opus, 0);
+    testrun(5 == chunk.length);
+    testrun(0 == memcmp(chunk.start, "audio", 5));
+
+    opus = ov_format_close(opus);
+
+    /* A comment longer than what is there */
+
+    comment[-1] = 0x10;
+    set_page_checksum(comment);
+
+    // what could not be wrapped still is ours
+    mem = ov_format_from_memory(stream->start, stream->length, OV_READ);
+    opus = ov_format_ogg_opus_create(mem, 0);
+    testrun(0 == opus);
+    mem = ov_format_close(mem);
+
+    stream = ov_buffer_free(stream);
+
+    ov_format_registry_clear(0);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Packets written as an OGG stream into memory, each one on a page of its
+ * own */
+static ov_buffer *ogg_packets(uint32_t serial, ov_buffer const *packets) {
+
+    ov_format_ogg_options ogg_options = {
+        .chunk_length_ms = 20,
+        .samplerate_hz = 48000,
+        .stream_serial = serial,
+    };
+
+    ov_format *mem = ov_format_from_memory(0, 128, OV_WRITE);
+    ov_format *ogg = ov_format_as(mem, "ogg", &ogg_options, 0);
+
+    for (; 0 != packets->start; ++packets) {
+
+        if (((ssize_t)packets->length !=
+             ov_format_payload_write_chunk(ogg, packets)) ||
+            (!ov_format_ogg_new_page(ogg, -1))) {
+            return 0;
+        }
+    }
+
+    ogg = ov_format_close_non_recursive(ogg);
+
+    ov_buffer written = ov_format_get_memory(mem);
+
+    ov_buffer *stream = ov_buffer_create(written.length);
+    memcpy(stream->start, written.start, written.length);
+    stream->length = written.length;
+
+    mem = ov_format_close(mem);
+
+    return stream;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static ov_format *read_opus(ov_buffer *stream) {
+
+    ov_format *mem =
+        ov_format_from_memory(stream->start, stream->length, OV_READ);
+    ov_format *opus = ov_format_ogg_opus_create(mem, 0);
+
+    // what could not be wrapped still is ours
+    if (0 == opus) {
+        mem = ov_format_close(mem);
+    }
+
+    return opus;
+}
+
+/*----------------------------------------------------------------------------*/
+
+#define PACKET(octets)                                                         \
+    (ov_buffer) { .start = (uint8_t *)(octets), .length = sizeof(octets) - 1 }
+
+static uint8_t const OPUS_HEAD[] = "OpusHead\x01\x01\x38\x01\x80\xbb\0\0\0\0\0";
+static uint8_t const OPUS_TAGS[] = "OpusTags\x01\0\0\0v\x01\0\0\0\x03\0\0\0k=v";
+
+/* The serial of files written by older versions (all had the same): the
+ * checks behind the first one use it, so only what they check differs */
+#define SERIAL_OF_OLD 0x205c8959
+
+/* part 0: a serial of somebody else, part 1: headers of one packet each */
+static int check_headers(int part) {
+
+    testrun(ov_format_ogg_install(0));
+    testrun(ov_format_ogg_opus_install(0));
+
+    // A file of somebody else: another serial, read as well
+
+    ov_buffer packets[] = {PACKET(OPUS_HEAD), PACKET(OPUS_TAGS),
+                           PACKET("\xf8" "audio"), {0}};
+
+    ov_buffer *stream =
+        ogg_packets((0 == part) ? 0x12345678 : SERIAL_OF_OLD, packets);
+    testrun(0 != stream);
+
+    ov_format *opus = read_opus(stream);
+    testrun(0 != opus);
+    testrun(0 == strcmp("v", ov_format_ogg_opus_comment(opus, "k")));
+
+    // keys are case insensitive
+    if (0 == part) {
+        testrun(0 == strcmp("v", ov_format_ogg_opus_comment(opus, "K")));
+    }
+
+    ov_buffer chunk = ov_format_payload_read_chunk_nocopy(opus, 0);
+    testrun(6 == chunk.length);
+
+    // the pre-skip: 0x138 = 312
+    ov_format_ogg_opus_options options = {0};
+    testrun(ov_format_ogg_opus_get_header(opus, &options));
+    testrun(312 == options.preskip_samples);
+    testrun(48000 == options.samplerate_hz);
+    testrun(!ov_format_ogg_opus_get_header(opus, 0));
+    testrun(!ov_format_ogg_opus_get_header(0, &options));
+
+    opus = ov_format_close(opus);
+    stream = ov_buffer_free(stream);
+
+    if (0 == part)
+        goto finish;
+
+    /* An ID header with octets behind its 19: they are not the start of
+     * the comment header */
+
+    packets[0] = PACKET("OpusHead\x01\x01\x38\x01\x80\xbb\0\0\0\0\0xx");
+    stream = ogg_packets(SERIAL_OF_OLD, packets);
+
+    opus = read_opus(stream);
+    testrun(0 != opus);
+    testrun(0 == strcmp("v", ov_format_ogg_opus_comment(opus, "k")));
+    opus = ov_format_close(opus);
+    stream = ov_buffer_free(stream);
+
+    // Versions 1 to 15 (major version 0): all of them are read
+    packets[0] = PACKET("OpusHead\x0f\x01\x38\x01\x80\xbb\0\0\0\0\0");
+    stream = ogg_packets(SERIAL_OF_OLD, packets);
+    opus = read_opus(stream);
+    testrun(0 != opus);
+    opus = ov_format_close(opus);
+    stream = ov_buffer_free(stream);
+
+    // major version 1
+    packets[0] = PACKET("OpusHead\x10\x01\x38\x01\x80\xbb\0\0\0\0\0");
+    stream = ogg_packets(SERIAL_OF_OLD, packets);
+    testrun(0 == read_opus(stream));
+    stream = ov_buffer_free(stream);
+
+    // version 0
+    packets[0] = PACKET("OpusHead\x00\x01\x38\x01\x80\xbb\0\0\0\0\0");
+    stream = ogg_packets(SERIAL_OF_OLD, packets);
+    testrun(0 == read_opus(stream));
+    stream = ov_buffer_free(stream);
+
+    // stereo is refused: nobody decodes it
+    packets[0] = PACKET("OpusHead\x01\x02\x38\x01\x80\xbb\0\0\0\0\0");
+    stream = ogg_packets(SERIAL_OF_OLD, packets);
+    testrun(0 == read_opus(stream));
+    stream = ov_buffer_free(stream);
+
+    /* A comment longer than the comment header: refused, the audio packet
+     * behind is not taken as its text */
+
+    packets[0] = PACKET(OPUS_HEAD);
+    packets[1] = PACKET("OpusTags\x01\0\0\0v\x01\0\0\0\x08\0\0\0k=v");
+    packets[2] = PACKET("\xf8 some audio");
+    stream = ogg_packets(SERIAL_OF_OLD, packets);
+    testrun(0 == read_opus(stream));
+    stream = ov_buffer_free(stream);
+
+    // a vendor longer than the comment header
+    packets[1] = PACKET("OpusTags\xff\0\0\0v");
+    stream = ogg_packets(SERIAL_OF_OLD, packets);
+    testrun(0 == read_opus(stream));
+    stream = ov_buffer_free(stream);
+
+    // more comments than fit
+    packets[1] = PACKET("OpusTags\x01\0\0\0v\x10\0\0\0\x03\0\0\0k=v");
+    stream = ogg_packets(SERIAL_OF_OLD, packets);
+    testrun(0 == read_opus(stream));
+    stream = ov_buffer_free(stream);
+
+    // the comment header within the ID header packet
+    packets[0] = PACKET("OpusHead\x01\x01\x38\x01\x80\xbb\0\0\0\0\0"
+                        "OpusTags\x01\0\0\0v\0\0\0\0");
+    packets[1] = PACKET("\xf8 some audio");
+    packets[2] = (ov_buffer){0};
+    stream = ogg_packets(SERIAL_OF_OLD, packets);
+    testrun(0 == read_opus(stream));
+    stream = ov_buffer_free(stream);
+
+finish:
+
+    ov_format_registry_clear(0);
+
+    return testrun_log_success();
+}
+
+static int check_foreign_serial(void) { return check_headers(0); }
+static int check_headers_one_packet_each(void) { return check_headers(1); }
+
+/*----------------------------------------------------------------------------*/
+
+static int check_writing(void) {
+
+    testrun(ov_format_ogg_install(0));
+    testrun(ov_format_ogg_opus_install(0));
+
+    /* Closed without audio: both headers are written, not the ID header
+     * only, so the file can be read */
+
+    ov_format *mem = ov_format_from_memory(0, 128, OV_WRITE);
+    ov_format *opus = ov_format_ogg_opus_create(mem, 0);
+    testrun(0 != opus);
+
+    // Nothing written yet: whoever cannot use the format gets nothing
+    testrun(0 == ov_format_get_memory(mem).length);
+
+    // keys with '=' are refused, they are another key for whoever reads
+    testrun(!ov_format_ogg_opus_comment_set(opus, "a=b", "c"));
+    testrun(!ov_format_ogg_opus_comment_set(opus, "", "c"));
+    testrun(ov_format_ogg_opus_comment_set(opus, "TITLE", "nothing"));
+
+    ov_format_ogg_opus_options written = {0};
+    testrun(ov_format_ogg_opus_get_header(opus, &written));
+    testrun(OV_OGG_OPUS_PRESKIP_SAMPLES == written.preskip_samples);
+
+    opus = ov_format_close(opus);
+
+    // the headers are written when the format is readied
+    ov_buffer *stream = 0;
+    ov_buffer memory = {0};
+
+    mem = ov_format_from_memory(0, 128, OV_WRITE);
+    opus = ov_format_ogg_opus_create(mem, 0);
+    testrun(ov_format_ogg_opus_comment_set(opus, "TITLE", "nothing"));
+
+    memory = ov_format_get_memory(opus);
+    testrun(0 < memory.length);
+
+    stream = ov_buffer_create(memory.length);
+    memcpy(stream->start, memory.start, memory.length);
+    stream->length = memory.length;
+
+    uint32_t serial_1 = decode32(&(uint8_t const *){stream->start + 14});
+
+    opus = ov_format_close(opus);
+
+    ov_format *read = read_opus(stream);
+    testrun(0 != read);
+    testrun(0 == strcmp("nothing", ov_format_ogg_opus_comment(read, "title")));
+    testrun(0 == ov_format_payload_read_chunk_nocopy(read, 0).start);
+    read = ov_format_close(read);
+
+    stream = ov_buffer_free(stream);
+
+    /* Each stream gets a serial of its own, not 0x205c8959 for each: two
+     * recordings chained into one file differ */
+
+    mem = ov_format_from_memory(0, 128, OV_WRITE);
+    opus = ov_format_ogg_opus_create(mem, 0);
+    memory = ov_format_get_memory(opus);
+    testrun(27 < memory.length);
+
+    uint32_t serial_2 = decode32(&(uint8_t const *){memory.start + 14});
+    testrun(serial_1 != serial_2);
+    testrun(0x205c8959 != serial_2);
+
+    opus = ov_format_close(opus);
+
+    ov_format_registry_clear(0);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_chained_stream_has_headers(void) {
+
+    testrun(ov_format_ogg_install(0));
+    testrun(ov_format_ogg_opus_install(0));
+
+    /* A new stream of the OGG format below got the audio packets only:
+     * each stream of a chain starts with ID and comment header (RFC 7845,
+     * 3) */
+
+    ov_format *mem = ov_format_from_memory(0, 128, OV_WRITE);
+    ov_format *ogg = ov_format_as(mem, "ogg", 0, 0);
+    ov_format *opus = ov_format_as(ogg, "ogg/opus", 0, 0);
+    testrun(0 != opus);
+
+    ov_buffer packet = PACKET("\xf8x");
+
+    testrun((ssize_t)packet.length == ov_format_payload_write_chunk(opus, &packet));
+    testrun(ov_format_ogg_new_stream(ogg, 77));
+    testrun((ssize_t)packet.length == ov_format_payload_write_chunk(opus, &packet));
+
+    // and once more with the same serial: a stream is a stream
+    testrun(ov_format_ogg_new_stream(ogg, 77));
+    testrun((ssize_t)packet.length == ov_format_payload_write_chunk(opus, &packet));
+
+    opus = ov_format_close_non_recursive(opus);
+    ogg = ov_format_close_non_recursive(ogg);
+
+    ov_buffer memory = ov_format_get_memory(mem);
+
+    // each stream: ID header, comment header, audio
+    char const *expected[] = {"OpusHead", "OpusTags", "\xf8x",
+                              "OpusHead", "OpusTags", "\xf8x",
+                              "OpusHead", "OpusTags", "\xf8x"};
+    uint8_t const *page = memory.start;
+    size_t num_pages = 0;
+
+    while ((page + 27 <= memory.start + memory.length) && (num_pages < 9)) {
+
+        size_t octets = 27 + page[26];
+        for (size_t i = 0; i < page[26]; ++i) {
+            octets += page[27 + i];
+        }
+
+        char const *content = (char const *)page + 27 + page[26];
+        testrun(0 == memcmp(expected[num_pages], content,
+                            strlen(expected[num_pages])));
+
+        uint32_t serial = decode32(&(uint8_t const *){page + 14});
+        if (2 < num_pages) {
+            testrun(77 == serial);
+        }
+
+        // the first page of a stream is its BOS page
+        testrun((0 == num_pages % 3) == (0 != (page[5] & 0x02)));
+
+        ++num_pages;
+        page += octets;
+    }
+
+    testrun(9 == num_pages);
+    testrun(page == memory.start + memory.length);
+
+    mem = ov_format_close(mem);
+
+    ov_format_registry_clear(0);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_granule_positions(void) {
+
+    testrun(ov_format_ogg_install(0));
+    testrun(ov_format_ogg_opus_install(0));
+
+    ov_format *mem = ov_format_from_memory(0, 128, OV_WRITE);
+    ov_format *ogg = ov_format_as(mem, "ogg", 0, 0);
+    ov_format *opus = ov_format_as(ogg, "ogg/opus", 0, 0);
+    testrun(0 != opus);
+
+    ov_buffer packets[] = {
+        PACKET("\xf8x"),         // CELT 20 ms, 1 frame: 960
+        PACKET("\x80x"),         // CELT 2.5 ms, 1 frame: 120
+        PACKET("\x01x"),         // SILK 10 ms, 2 frames: 960
+        PACKET("\x1b\x03x"),     // SILK 60 ms, 3 frames: > 120 ms: 0
+        PACKET("\x03\x03xxx"),   // SILK 10 ms, 3 frames: 1440
+        PACKET("\x6a\x00"),      // Hybrid 20 ms, 2 frames: 1920
+        PACKET("\xfb\x06xxxxx"), // CELT 20 ms, 6 frames: 5760
+        PACKET("\x03"),          // code 3 without frame count: 0
+    };
+
+    for (size_t i = 0; i < sizeof(packets) / sizeof(packets[0]); ++i) {
+        testrun((ssize_t)packets[i].length ==
+                ov_format_payload_write_chunk(opus, &packets[i]));
+    }
+
+    opus = ov_format_close_non_recursive(opus);
+    ogg = ov_format_close_non_recursive(ogg);
+
+    ov_buffer memory = ov_format_get_memory(mem);
+
+    // the pages: ID header, comment header, audio
+    uint8_t const *page = memory.start;
+    size_t num_pages = 0;
+    int64_t granules[8] = {0};
+
+    while ((page < memory.start + memory.length) && (num_pages < 8)) {
+
+        uint64_t granule = 0;
+        memcpy(&granule, page + 6, 8);
+        granules[num_pages++] = (int64_t)OV_LE64TOH(granule);
+
+        size_t octets = 27 + page[26];
+        for (size_t i = 0; i < page[26]; ++i) {
+            octets += page[27 + i];
+        }
+
+        page += octets;
+    }
+
+    testrun(3 == num_pages);
+    testrun(0 == granules[0]);
+    testrun(0 == granules[1]);
+    testrun(960 + 120 + 960 + 1440 + 1920 + 5760 == granules[2]);
+
+    mem = ov_format_close(mem);
+
+    ov_format_registry_clear(0);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A format which refuses the first writes, then passes them on */
+
+static size_t flaky_writes_to_fail = 0;
+static size_t flaky_octets_passed = 0;
+
+static ssize_t flaky_write_chunk(ov_format *f, ov_buffer const *chunk,
+                                 void *data) {
+
+    UNUSED(data);
+
+    if (0 < flaky_writes_to_fail) {
+        --flaky_writes_to_fail;
+        return -1;
+    }
+
+    ssize_t written = ov_format_payload_write_chunk(f, chunk);
+
+    if (0 < written) {
+        flaky_octets_passed += (size_t)written;
+    }
+
+    return written;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_header_failure_stays(int fail_at) {
+
+    testrun(ov_format_ogg_install(0));
+    testrun(ov_format_ogg_opus_install(0));
+
+    /* The page of a header cannot be written: the header was written again
+     * with the next write, on a page which is not the first of the stream
+     * (the OGG layer dropped the page it could not write). Now the failure
+     * stays, nothing is written behind it. */
+
+    ov_format_handler flaky_handler = {
+        .write_chunk = flaky_write_chunk,
+    };
+
+    ov_format *mem = ov_format_from_memory(0, 128, OV_WRITE);
+    ov_format *flaky = ov_format_wrap(mem, "flaky", &flaky_handler, 0);
+    testrun(0 != flaky);
+
+    ov_format *ogg = ov_format_as(flaky, "ogg", 0, 0);
+    testrun(0 != ogg);
+
+    ov_format *opus = ov_format_as(ogg, "ogg/opus", 0, 0);
+    testrun(0 != opus);
+
+    /* Each page is 2 writes (header, content). fail_at 0: the page of the
+     * ID header, 2: the one of the comment header */
+
+    ov_buffer audio = {.start = (uint8_t *)"\xf8" "audio", .length = 6};
+
+    if (0 < fail_at) {
+
+        // lets the ID header pass, fails the comment header
+        flaky_writes_to_fail = 0;
+        flaky_octets_passed = 0;
+        OggOpus *data = as_ogg_opus_mut(ov_format_get_custom_data(opus));
+        testrun(0 != data);
+        testrun(serialize_id_header(ogg, data));
+        testrun(0 < flaky_octets_passed);
+    }
+
+    size_t passed_before = flaky_octets_passed;
+
+    flaky_writes_to_fail = 1;
+    testrun(-1 == ov_format_payload_write_chunk(opus, &audio));
+    testrun(0 == flaky_writes_to_fail);
+
+    // the lower layer works again: nothing is written nevertheless
+    testrun(-1 == ov_format_payload_write_chunk(opus, &audio));
+    testrun(-1 == ov_format_payload_write_chunk(opus, &audio));
+    testrun(passed_before == flaky_octets_passed);
+
+    bool ok = true;
+    testrun(0 == ov_format_close_checked(opus, &ok));
+    testrun(!ok);
+
+    ov_format_registry_clear(0);
+
+    return testrun_log_success();
+}
+
+static int check_id_header_failure_stays(void) {
+    return check_header_failure_stays(0);
+}
+
+static int check_comment_header_failure_stays(void) {
+    return check_header_failure_stays(2);
+}
+
+/*----------------------------------------------------------------------------*/
+
+OV_TEST_RUN("ov_format_ogg_opus", initialize, check_chained_stream_has_headers, check_foreign_serial, check_id_header_failure_stays, check_comment_header_failure_stays,
+            check_headers_one_packet_each,
+            check_writing, check_granule_positions, check_headers_from_outside,
+            test_id_header, test_comment_header, test_ov_format_ogg_opus_create,
             test_impl_write_chunk, test_impl_next_chunk, tear_down);
 
 /*----------------------------------------------------------------------------*/

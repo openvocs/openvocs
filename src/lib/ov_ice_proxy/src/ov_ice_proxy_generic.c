@@ -28,6 +28,8 @@
         ------------------------------------------------------------------------
 */
 #include "../include/ov_ice_proxy_generic.h"
+#include <ov_base/ov_utils.h>
+#include <math.h>
 
 ov_ice_proxy_generic *ov_ice_proxy_generic_free(ov_ice_proxy_generic *self) {
 
@@ -44,7 +46,7 @@ ov_ice_proxy_generic *ov_ice_proxy_generic_cast(const void *data) {
     if (!data)
         return NULL;
 
-    if (*(uint16_t *)data != OV_ICE_PROXY_GENERIC_MAGIC_BYTES)
+    if (ov_magic_u16(data) != OV_ICE_PROXY_GENERIC_MAGIC_BYTES)
         return NULL;
 
     return (ov_ice_proxy_generic *)data;
@@ -127,57 +129,95 @@ ssize_t ov_ice_proxy_generic_stream_send(ov_ice_proxy_generic *self,
 
 /*----------------------------------------------------------------------------*/
 
+static uint64_t json_number_to_uint(const ov_value *val, uint64_t max) {
+
+    uint64_t out = 0;
+    return ov_value_get_uint64(val, max, &out) ? out : 0;
+}
+
 ov_ice_proxy_generic_config
-ov_ice_proxy_generic_config_from_json(const ov_json_value *input) {
+ov_ice_proxy_generic_config_from_value(const ov_value *input) {
 
     ov_ice_proxy_generic_config out = {0};
 
-    const ov_json_value *config = ov_json_get(input, OV_KEY_PROXY);
+    const ov_value *config = ov_value_object_get(input, OV_KEY_PROXY);
     if (!config)
         config = input;
 
-    out.external = ov_socket_configuration_from_json(
-        ov_json_get(config, "/" OV_KEY_EXTERNAL), (ov_socket_configuration){0});
+    out.external = ov_socket_configuration_from_value(
+        ov_value_pointer_get(config, "/" OV_KEY_EXTERNAL), (ov_socket_configuration){0});
 
-    out.dynamic.stun.server = ov_socket_configuration_from_json(
-        ov_json_get(config,
+    out.dynamic.stun.server = ov_socket_configuration_from_value(
+        ov_value_pointer_get(config,
                     "/" OV_KEY_DYNAMIC "/" OV_KEY_STUN "/" OV_KEY_SERVER),
         (ov_socket_configuration){0});
 
-    out.dynamic.turn.server = ov_socket_configuration_from_json(
-        ov_json_get(config,
+    out.dynamic.turn.server = ov_socket_configuration_from_value(
+        ov_value_pointer_get(config,
                     "/" OV_KEY_DYNAMIC "/" OV_KEY_TURN "/" OV_KEY_SERVER),
         (ov_socket_configuration){0});
 
-    const char *turn_user = ov_json_string_get(ov_json_get(
+    const char *turn_user = ov_value_get_string(ov_value_pointer_get(
         config, "/" OV_KEY_DYNAMIC "/" OV_KEY_TURN "/" OV_KEY_USER));
 
-    const char *turn_pass = ov_json_string_get(ov_json_get(
+    const char *turn_pass = ov_value_get_string(ov_value_pointer_get(
         config, "/" OV_KEY_DYNAMIC "/" OV_KEY_TURN "/" OV_KEY_PASS));
 
-    if (turn_user)
-        strncpy(out.dynamic.turn.username, turn_user,
-                OV_ICE_PROXY_GENERIC_TURN_USERNAME_MAX);
+    /* strncpy with the size of the buffers: credentials of the maximum
+     * length were not terminated. Longer ones are not cut, but refused. */
 
-    if (turn_pass)
-        strncpy(out.dynamic.turn.password, turn_pass,
-                OV_ICE_PROXY_GENERIC_TURN_PASSWORD_MAX);
+    if (turn_user) {
 
-    out.dynamic.ports.min = ov_json_number_get(
-        ov_json_get(config, "/" OV_KEY_DYNAMIC "/" OV_KEY_PORT "/" OV_KEY_MIN));
-    out.dynamic.ports.max = ov_json_number_get(
-        ov_json_get(config, "/" OV_KEY_DYNAMIC "/" OV_KEY_PORT "/" OV_KEY_MAX));
+        if (strlen(turn_user) < OV_ICE_PROXY_GENERIC_TURN_USERNAME_MAX) {
+            snprintf(out.dynamic.turn.username,
+                     sizeof(out.dynamic.turn.username), "%s", turn_user);
+        } else {
+            ov_log_error("TURN user longer than %i bytes - ignored",
+                         OV_ICE_PROXY_GENERIC_TURN_USERNAME_MAX - 1);
+        }
+    }
 
-    out.config.dtls = ov_ice_proxy_generic_dtls_config_from_json(config);
+    if (turn_pass) {
 
-    out.config.limits.transaction_lifetime_usecs = ov_json_number_get(
-        ov_json_get(config, "/" OV_KEY_LIMITS "/" OV_KEY_TRANSACTION_LIFETIME));
+        if (strlen(turn_pass) < OV_ICE_PROXY_GENERIC_TURN_PASSWORD_MAX) {
+            snprintf(out.dynamic.turn.password,
+                     sizeof(out.dynamic.turn.password), "%s", turn_pass);
+        } else {
+            ov_log_error("TURN password longer than %i bytes - ignored",
+                         OV_ICE_PROXY_GENERIC_TURN_PASSWORD_MAX - 1);
+        }
+    }
 
-    out.config.timeouts.stun.connectivity_pace_usecs = ov_json_number_get(
-        ov_json_get(config, "/" OV_KEY_TIMEOUTS "/" OV_KEY_CONNECTIVITY_PACE));
+    out.dynamic.ports.min = (uint32_t)json_number_to_uint(
+        ov_value_pointer_get(config, "/" OV_KEY_DYNAMIC "/" OV_KEY_PORT "/" OV_KEY_MIN),
+        UINT16_MAX);
+    out.dynamic.ports.max = (uint32_t)json_number_to_uint(
+        ov_value_pointer_get(config, "/" OV_KEY_DYNAMIC "/" OV_KEY_PORT "/" OV_KEY_MAX),
+        UINT16_MAX);
 
-    out.config.timeouts.stun.session_timeout_usecs = ov_json_number_get(
-        ov_json_get(config, "/" OV_KEY_TIMEOUTS "/" OV_KEY_SESSION));
+    out.config.dtls = ov_ice_proxy_generic_dtls_config_from_value(config);
+
+    out.config.limits.transaction_lifetime_usecs = json_number_to_uint(
+        ov_value_pointer_get(config, "/" OV_KEY_LIMITS "/" OV_KEY_TRANSACTION_LIFETIME),
+        UINT64_MAX);
+
+    out.config.limits.deny_private_candidates = ov_value_is_true(
+        ov_value_pointer_get(config, "/" OV_KEY_LIMITS "/" OV_ICE_KEY_DENY_PRIVATE_CANDIDATES));
+
+    out.config.limits.allow_plain_stun = ov_value_is_true(
+        ov_value_pointer_get(config, "/" OV_KEY_LIMITS "/" OV_ICE_KEY_ALLOW_PLAIN_STUN));
+
+    out.config.timeouts.stun.connectivity_pace_usecs = json_number_to_uint(
+        ov_value_pointer_get(config, "/" OV_KEY_TIMEOUTS "/" OV_KEY_CONNECTIVITY_PACE),
+        UINT64_MAX);
+
+    out.config.timeouts.stun.keepalive_usecs = json_number_to_uint(
+        ov_value_pointer_get(config, "/" OV_KEY_TIMEOUTS "/" OV_KEY_KEEPALIVE_PACE),
+        UINT64_MAX);
+
+    out.config.timeouts.stun.session_timeout_usecs = json_number_to_uint(
+        ov_value_pointer_get(config, "/" OV_KEY_TIMEOUTS "/" OV_KEY_SESSION),
+        UINT64_MAX);
 
     return out;
 }

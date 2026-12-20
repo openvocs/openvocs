@@ -1,0 +1,1 @@
+{"name":"example.com","path":"/var/www","certificate":{"file":"/tmp/c.pem","key":"/tmp/k.pem"}}

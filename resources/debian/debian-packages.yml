@@ -1,16 +1,13 @@
 ov_basic_packages:
-  - libssl-dev
-  - libopus0
+  - openssl
   - openssh-server
 
 ov_dev_packages:
+  - libssl-dev
   - libopus-dev
   - libsystemd-dev
-  - libpulse-dev
   - libsrtp2-dev
   - libldap2-dev
-  - libsasl2-dev
-  - libasound2-dev
   - git
   - gcc
   - make
@@ -18,6 +15,7 @@ ov_dev_packages:
   - valgrind
   - bear
   - dpkg-dev
+  - lsb-release
 
 ov_dev_helper_packages:
   - clang

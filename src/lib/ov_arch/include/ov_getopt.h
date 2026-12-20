@@ -32,6 +32,10 @@
 
 #include "ov_arch.h"
 
+/**
+ * Reset the POSIX getopt(3) global parser state (optind / optreset) so
+ * getopt() can be invoked again cleanly on a new argument vector.
+ */
 void ov_reset_getopt(void);
 
 #endif /* ov_getopt_h */

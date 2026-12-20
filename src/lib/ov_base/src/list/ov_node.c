@@ -100,10 +100,10 @@ bool ov_node_set(void **start, uint64_t pos, void *item) {
     ov_node *node = (ov_node *)item;
 
     /*
-     *      Prevent pushing unclean node.
+     *      Prevent pushing unclean node, or the only one of the list again.
      */
 
-    if (node->prev || node->next)
+    if (node->prev || node->next || (node == *head))
         goto error;
 
     if (!*head) {
@@ -296,10 +296,10 @@ bool ov_node_push(void **start, void *self) {
     ov_node *node = (ov_node *)self;
 
     /*
-     *      Prevent pushing unclean node.
+     *      Prevent pushing unclean node, or the only one of the list again.
      */
 
-    if (node->prev || node->next)
+    if (node->prev || node->next || (node == *head))
         goto error;
 
     if (!*head) {
@@ -357,10 +357,10 @@ bool ov_node_push_front(void **start, void *self) {
     ov_node **head = (ov_node **)start;
 
     /*
-     *      Prevent pushing unclean node.
+     *      Prevent pushing unclean node, or the only one of the list again.
      */
 
-    if (node->prev || node->next)
+    if (node->prev || node->next || (node == *head))
         goto error;
 
     if (!*head) {

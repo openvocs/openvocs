@@ -1,2 +1,7 @@
-This module contains all openvocs components linking against linux specific resources
-e.g. systemd, pulseaudio 
+This module contains Linux-specific openvocs OS components:
+
+- `ov_event_loop_linux`: `epoll` and `timerfd`-based `ov_event_loop`
+  implementation.
+- `ov_os_linux`: Linux process-spawning hooks (`pipe2`, `close_range`,
+  `PR_SET_PDEATHSIG`).
+

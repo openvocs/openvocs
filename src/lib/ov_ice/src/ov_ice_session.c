@@ -27,28 +27,41 @@
 
         ------------------------------------------------------------------------
 */
-#include "../include/ov_ice_session.h"
+#include "ov_ice_session_internal.h"
 
 #include <ov_base/ov_random.h>
-#include <ov_base/ov_sdp_attribute.h>
+#include <ov_sdp/ov_sdp_attribute.h>
 #include <ov_base/ov_time.h>
 
 /*----------------------------------------------------------------------------*/
 
-static bool change_tie_breaker(ov_ice_session *session, uint64_t min,
+/* Streams of a session. Each one gathers sockets and runs checks, and their
+ * number is the number of media descriptions of an SDP, which may be the SDP
+ * of a peer. */
+#define OV_ICE_SESSION_STREAMS_MAX 32
+
+/*----------------------------------------------------------------------------*/
+
+static void start_checks(ov_ice_session *session);
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_ice_session_i_change_tie_breaker(ov_ice_session *session, uint64_t min,
                                uint64_t max) {
 
-    if (!session)
+    if (!session || (min >= max))
         goto error;
 
-    uint64_t new = session->tiebreaker;
+    uint64_t next_val = session->tiebreaker;
 
-    while (new == session->tiebreaker) {
-
-        new = ov_random_range(min, max);
+    for (int i = 0; (i < 16) && (next_val == session->tiebreaker); i++) {
+        next_val = ov_random_range(min, max);
     }
 
-    session->tiebreaker = new;
+    if (next_val == session->tiebreaker)
+        next_val = (session->tiebreaker < max) ? (session->tiebreaker + 1) : min;
+
+    session->tiebreaker = next_val;
 
     return true;
 error:
@@ -61,12 +74,128 @@ static bool timeout_session(uint32_t id, void *s) {
 
     UNUSED(id);
 
-    ov_ice_session *session = (ov_ice_session *)s;
+    ov_ice_session *session = ov_ice_session_cast(s);
+    if (!session)
+        return false;
+
     session->timer.session_timeout = OV_TIMER_INVALID;
 
     OV_ASSERT(session->ice);
 
     ov_ice_drop_session(session->ice, session->uuid);
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool drop_session(uint32_t id, void *s) {
+
+    UNUSED(id);
+
+    ov_ice_session *session = ov_ice_session_cast(s);
+    if (!session)
+        return false;
+
+    session->timer.drop = OV_TIMER_INVALID;
+
+    OV_ASSERT(session->ice);
+
+    ov_ice_drop_session(session->ice, session->uuid);
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_ice_session_drop_later(ov_ice_session *session) {
+
+    /* Drop the session out of the loop, when nothing of what runs now
+     * works on it any longer. A timer of its own: session_timeout was
+     * used, which is unset when the session completes, and the session,
+     * marked to be dropped, was never dropped at all. (Its session_timeout
+     * is kept: a drop which cannot be set leaves it to the timeout.) */
+
+    if (!session)
+        return false;
+
+    ov_event_loop *loop = ov_ice_get_event_loop(session->ice);
+    if (!loop)
+        return false;
+
+    if (session->drop_pending)
+        return true;
+
+    session->timer.drop = loop->timer.set(loop, 1000, session, drop_session);
+
+    if (OV_TIMER_INVALID == session->timer.drop)
+        return false;
+
+    session->drop_pending = true;
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* With an empty one no check is ever sent: the session was kept until its
+ * timeout, instead of refused */
+static bool credentials_are_valid(const char *user, const char *pass) {
+
+    return (OV_ICE_STUN_USER_MIN <= strlen(user)) &&
+           (OV_ICE_STUN_PASS_MIN <= strlen(pass));
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool copy_string(char *dest, size_t size, const char *source) {
+
+    /* All of the string, terminated - or nothing */
+
+    if (!dest || !source)
+        return false;
+
+    size_t len = strlen(source);
+    if (len >= size)
+        return false;
+
+    memset(dest, 0, size);
+    memcpy(dest, source, len + 1);
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool is_end_of_candidates(const char *key) {
+
+    /* The attribute of SDP is a=end-of-candidates (RFC 8840 8.2). The name
+     * of the event of the signaling was the only one known here, so it is
+     * still taken: whoever sent it, meant it. */
+
+    return (0 == strcmp(key, OV_ICE_STRING_SDP_END_OF_CANDIDATES)) ||
+           (0 == strcmp(key, OV_ICE_STRING_END_OF_CANDIDATES));
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool parse_ssrc_cname(const char *value, uint32_t *ssrc) {
+
+    /* a=ssrc:<ssrc> cname:<name> */
+
+    const char *space = strchr(value, ' ');
+    if (!space)
+        return false;
+
+    uint32_t number = 0;
+
+    if (!ov_convert_string_to_uint32(value, ((size_t)(space - value)), &number))
+        return false;
+
+    const char *name = space + 1;
+    const char *colon = strchr(name, ':');
+
+    if (!colon || ((size_t)(colon - name) != strlen(OV_ICE_STRING_CNAME)) ||
+        (0 != strncmp(name, OV_ICE_STRING_CNAME, (size_t)(colon - name))))
+        return true;
+
+    *ssrc = number;
     return true;
 }
 
@@ -95,20 +224,65 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+bool ov_ice_session_i_has_gathering(const ov_ice_stream *stream,
+                                    ov_ice_candidate_gathering gathering) {
+
+    if (!stream)
+        return false;
+
+    for (ov_ice_candidate *c = stream->candidates.local; c; c = ov_node_next(c)) {
+
+        if (gathering == c->gathering)
+            return true;
+    }
+
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool start_nominate(uint32_t timer_id, void *data) {
+
+    /* Runs again until no candidate waits for its server: candidates are
+     * trickled as soon as they are gathered, and the nomination does not
+     * wait for them. The end of the candidates of a stream is told once all
+     * of its servers answered or failed. */
 
     ov_ice_session *session = ov_ice_session_cast(data);
     if (!session)
         goto error;
     UNUSED(timer_id);
     session->timer.nominate_timeout = OV_TIMER_INVALID;
+
+    bool first = !session->nominate_started;
+    bool gathering = false;
+
     session->nominate_started = true;
 
     ov_ice_stream *stream = session->streams;
     while (stream) {
 
-        ov_ice_stream_gathering_stop(stream);
+        if (ov_ice_session_i_has_gathering(stream, OV_ICE_GATHERING)) {
+
+            gathering = true;
+            stream->local.gathered = true;
+
+        } else if (first || ov_ice_session_i_has_gathering(
+                                stream, OV_ICE_GATHERING_FAILED)) {
+
+            ov_ice_stream_gathering_stop(stream);
+        }
+
         stream = ov_node_next(stream);
+    }
+
+    if (gathering && (OV_ICE_RUNNING == session->state)) {
+
+        ov_ice_config config = ov_ice_get_config(session->ice);
+
+        session->timer.nominate_timeout = ov_event_loop_timer_set(
+            config.loop, config.limits.stun.connectivity_pace_usecs * 10,
+            session, start_nominate);
     }
 
     ov_ice_session_update(session);
@@ -119,7 +293,7 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-ov_ice_session *create_session(ov_ice *ice) {
+static ov_ice_session *create_session(ov_ice *ice) {
 
     ov_ice_session *session = NULL;
 
@@ -137,7 +311,7 @@ ov_ice_session *create_session(ov_ice *ice) {
     session->state = OV_ICE_RUNNING;
     session->controlling = true;
 
-    change_tie_breaker(session, UINT32_MAX, UINT64_MAX);
+    ov_ice_session_i_change_tie_breaker(session, UINT32_MAX, UINT64_MAX);
 
     srtp_err_status_t r = srtp_create(&session->srtp.session, NULL);
 
@@ -148,6 +322,7 @@ ov_ice_session *create_session(ov_ice *ice) {
 
     default:
         ov_log_error("ICE session %s srtp failed %i", session->uuid, r);
+        session->srtp.session = NULL;
         goto error;
     }
 
@@ -156,6 +331,10 @@ ov_ice_session *create_session(ov_ice *ice) {
     session->timer.session_timeout = ov_event_loop_timer_set(
         config.loop, config.limits.stun.session_timeout_usecs, session,
         timeout_session);
+
+    // without it a session which does not complete stays forever
+    if (OV_TIMER_INVALID == session->timer.session_timeout)
+        goto error;
 
     session->timer.trickling = ov_event_loop_timer_set(
         config.loop, config.limits.stun.connectivity_pace_usecs, session,
@@ -168,7 +347,74 @@ ov_ice_session *create_session(ov_ice *ice) {
     return session;
 
 error:
+    ov_ice_session_free(session);
     return NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* true if value is memory of the session, or the buffer of the SSRC of the
+ * caller */
+static bool sdp_value_is_of_session(const char *value,
+                                    const ov_ice_session *session,
+                                    const char *ssrc) {
+
+    if (!value)
+        return false;
+
+    if (value == ssrc)
+        return true;
+
+    for (const ov_ice_stream *stream = session->streams; stream;
+         stream = ov_node_next((void *)stream)) {
+
+        if ((value == stream->uuid) || (value == stream->local.pass))
+            return true;
+
+        for (const ov_ice_candidate *c = stream->candidates.local; c;
+             c = ov_node_next((void *)c))
+            if (value == c->addr)
+                return true;
+    }
+
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Until it is persisted the SDP refers to memory of the session and of the
+ * stack of the caller (ov_sdp_session_persist). A session which fails is
+ * freed: nothing of it is left in the SDP. (A persist which failed left
+ * the SDP as it was, with those references.) */
+static void sdp_forget_session(ov_sdp_session *sdp,
+                               const ov_ice_session *session,
+                               const char *ssrc) {
+
+    if (!sdp || !session)
+        return;
+
+    if (sdp->name == session->uuid)
+        sdp->name = "-";
+
+    for (ov_sdp_description *d = sdp->description; d; d = ov_node_next(d)) {
+
+        ov_sdp_list *attr = d->attributes;
+
+        while (attr) {
+
+            ov_sdp_list *next = ov_node_next(attr);
+
+            if (sdp_value_is_of_session(attr->value, session, ssrc) &&
+                ov_node_unplug((void **)&d->attributes, attr))
+                ov_sdp_list_free(attr);
+
+            attr = next;
+        }
+
+        if (d->connection &&
+            sdp_value_is_of_session(d->connection->address, session, ssrc))
+            d->connection->address = "0.0.0.0";
+    }
 }
 
 /*----------------------------------------------------------------------------*/
@@ -182,11 +428,17 @@ ov_ice_session *ov_ice_session_create_offer(ov_ice *ice, ov_sdp_session *sdp) {
     if (!ice || !sdp)
         goto error;
 
+    if (ov_node_count(sdp->description) > OV_ICE_SESSION_STREAMS_MAX) {
+        ov_log_error("SDP with more than %i media descriptions refused",
+                     OV_ICE_SESSION_STREAMS_MAX);
+        goto error;
+    }
+
     session = create_session(ice);
     if (!session)
         goto error;
 
-    uint32_t count = ov_node_count(sdp->description);
+    uint32_t count = (uint32_t)ov_node_count(sdp->description);
 
     sdp->name = session->uuid;
     sdp->origin.name = "-";
@@ -201,14 +453,15 @@ ov_ice_session *ov_ice_session_create_offer(ov_ice *ice, ov_sdp_session *sdp) {
                               OV_ICE_STRING_TRICKLE))
         goto error;
 
-    ov_sdp_session_persist(sdp);
+    if (!ov_sdp_session_persist(sdp))
+        goto error;
 
     ov_ice_stream *stream = NULL;
     ov_sdp_description *description = NULL;
 
     for (size_t i = 0; i < count; i++) {
 
-        stream = ov_ice_stream_create(session, i);
+        stream = ov_ice_stream_create(session, (int)i);
         if (!stream)
             goto error;
 
@@ -251,31 +504,54 @@ ov_ice_session *ov_ice_session_create_offer(ov_ice *ice, ov_sdp_session *sdp) {
         if (!memset(ssrc, 0, OV_UDP_PAYLOAD_OCTETS))
             goto error;
 
-        if (!snprintf(ssrc, OV_UDP_PAYLOAD_OCTETS, "%" PRIu32 " cname:%s",
-                      stream->local.ssrc, stream->uuid))
+        int ssrc_len = snprintf(ssrc, OV_UDP_PAYLOAD_OCTETS, "%" PRIu32 " cname:%s",
+                                stream->local.ssrc, stream->uuid);
+        if ((ssrc_len < 0) || ((size_t)ssrc_len >= OV_UDP_PAYLOAD_OCTETS))
             goto error;
 
         if (!ov_sdp_attribute_add(&description->attributes, OV_KEY_SSRC, ssrc))
             goto error;
 
+        /* One c= of ours: one given before is replaced, not lost */
+
+        description->connection =
+            ov_sdp_connection_free(description->connection);
         description->connection = ov_sdp_connection_create();
         if (!description->connection)
             goto error;
 
-        *description->connection =
+        ov_sdp_connection connection =
             ov_ice_stream_get_connection(stream, description);
 
-        ov_sdp_session_persist(sdp);
+        description->connection->nettype = connection.nettype;
+        description->connection->addrtype = connection.addrtype;
+        description->connection->address = connection.address;
+
+        /* A stream without a candidate so far (none gathered yet, or no
+         * interface): the address of trickle ICE without candidates (RFC
+         * 8840 4.2). Without address the SDP is not written, nor persisted. */
+        if (!description->connection->address) {
+            description->connection->nettype = "IN";
+            description->connection->addrtype = "IP4";
+            description->connection->address = "0.0.0.0";
+            description->media.port = 9;
+        }
+
+        if (!ov_sdp_session_persist(sdp))
+            goto error;
     }
 
     return session;
 
 error:
+    sdp_forget_session(sdp, session, ssrc);
     ov_ice_session_free(session);
     return NULL;
 }
 
 /*----------------------------------------------------------------------------*/
+
+static void stream_set_remote_ssrc(ov_ice_stream *stream, uint32_t ssrc);
 
 ov_ice_session *ov_ice_session_create_answer(ov_ice *ice, ov_sdp_session *sdp) {
 
@@ -286,15 +562,21 @@ ov_ice_session *ov_ice_session_create_answer(ov_ice *ice, ov_sdp_session *sdp) {
     if (!ice || !sdp)
         goto error;
 
-    session = create_session(ice);
-    if (!session)
+    if (ov_node_count(sdp->description) > OV_ICE_SESSION_STREAMS_MAX) {
+        ov_log_error("SDP with more than %i media descriptions refused",
+                     OV_ICE_SESSION_STREAMS_MAX);
         goto error;
+    }
 
     session = create_session(ice);
     if (!session)
         goto error;
 
-    uint32_t count = ov_node_count(sdp->description);
+    /* Whoever sent the offer is the controlling agent (RFC 8445 6.1.1) */
+
+    session->controlling = false;
+
+    uint32_t count = (uint32_t)ov_node_count(sdp->description);
 
     sdp->name = session->uuid;
     sdp->origin.name = "-";
@@ -305,28 +587,33 @@ ov_ice_session *ov_ice_session_create_answer(ov_ice *ice, ov_sdp_session *sdp) {
     sdp->origin.connection.addrtype = "IP4";
     sdp->origin.connection.address = "0.0.0.0";
 
-    const char *fingerprint_session =
-        ov_sdp_attribute_get(sdp->attributes, OV_KEY_FINGERPRINT);
-    const char *fingerprint_stream = NULL;
-    const char *fingerprint = NULL;
-
-    const char *user = NULL;
-    const char *pass = NULL;
-    const char *ptr = NULL;
-
-    uint32_t remote_ssrc = 0;
-    const char *cname = NULL;
-    const char *end_of_candidates = NULL;
-
-    ov_sdp_list *attr = NULL;
-    ov_sdp_list *next = NULL;
-
     ov_ice_stream *stream = NULL;
     ov_sdp_description *description = NULL;
 
     for (size_t i = 0; i < count; i++) {
 
-        stream = ov_ice_stream_create(session, i);
+        /* Everything is of this media description: nothing is left of the
+         * one before. The values of the session are read again in each
+         * pass: they point into the buffer of the SDP, which the persist
+         * at the end of a pass frees (read once before the loop, the
+         * second stream read freed memory). */
+
+        const char *fingerprint_session =
+            ov_sdp_attribute_get(sdp->attributes, OV_KEY_FINGERPRINT);
+
+        const char *user_session =
+            ov_sdp_attribute_get(sdp->attributes, OV_ICE_STRING_USER);
+        const char *pass_session =
+            ov_sdp_attribute_get(sdp->attributes, OV_ICE_STRING_PASS);
+
+        const char *fingerprint = NULL;
+        const char *user = NULL;
+        const char *pass = NULL;
+        const char *setup_answer = NULL;
+        uint32_t remote_ssrc = 0;
+        bool end_of_candidates = false;
+
+        stream = ov_ice_stream_create(session, (int)i);
         if (!stream)
             goto error;
 
@@ -334,14 +621,11 @@ ov_ice_session *ov_ice_session_create_answer(ov_ice *ice, ov_sdp_session *sdp) {
         if (!description)
             goto error;
 
-        fingerprint_stream =
+        fingerprint =
             ov_sdp_attribute_get(description->attributes, OV_KEY_FINGERPRINT);
 
-        if (fingerprint_stream) {
-            fingerprint = fingerprint_stream;
-        } else {
+        if (!fingerprint)
             fingerprint = fingerprint_session;
-        }
 
         if (!ov_sdp_attribute_is_set(description->attributes, OV_KEY_RTCP_MUX))
             goto error;
@@ -351,33 +635,44 @@ ov_ice_session *ov_ice_session_create_answer(ov_ice *ice, ov_sdp_session *sdp) {
         pass =
             ov_sdp_attribute_get(description->attributes, OV_ICE_STRING_PASS);
 
-        if (!fingerprint || !user || !pass)
+        if (!user && !pass) {
+            user = user_session;
+            pass = pass_session;
+        }
+
+        if (!fingerprint || !user || !pass || !credentials_are_valid(user, pass))
             goto error;
 
+        if (!copy_string(stream->remote.user, sizeof(stream->remote.user),
+                         user) ||
+            !copy_string(stream->remote.pass, sizeof(stream->remote.pass),
+                         pass) ||
+            !copy_string(stream->remote.fingerprint,
+                         sizeof(stream->remote.fingerprint), fingerprint))
+            goto error;
+
+        /* Without a=setup the offerer is active (RFC 4145 4.1), as the
+         * ICE proxy takes it */
         const char *setup =
             ov_sdp_attribute_get(description->attributes, OV_KEY_SETUP);
         if (!setup)
-            goto error;
+            setup = OV_ICE_STRING_ACTIVE;
+
+        /* The answer is a=setup:active or a=setup:passive (RFC 4145 4.1) */
 
         if (0 == ov_string_compare(setup, OV_ICE_STRING_ACTIVE_PASSIVE)) {
 
-            ov_sdp_attribute_del(&description->attributes, OV_KEY_SETUP);
-            ov_sdp_attribute_add(&description->attributes, OV_ICE_STRING_ACTIVE,
-                                 NULL);
+            setup_answer = OV_ICE_STRING_ACTIVE;
             ov_ice_stream_set_active(stream, fingerprint);
 
         } else if (0 == ov_string_compare(setup, OV_ICE_STRING_ACTIVE)) {
 
-            ov_sdp_attribute_del(&description->attributes, OV_KEY_SETUP);
-            ov_sdp_attribute_add(&description->attributes,
-                                 OV_ICE_STRING_PASSIVE, NULL);
+            setup_answer = OV_ICE_STRING_PASSIVE;
             ov_ice_stream_set_passive(stream);
 
         } else if (0 == ov_string_compare(setup, OV_ICE_STRING_PASSIVE)) {
 
-            ov_sdp_attribute_del(&description->attributes, OV_KEY_SETUP);
-            ov_sdp_attribute_add(&description->attributes, OV_ICE_STRING_ACTIVE,
-                                 NULL);
+            setup_answer = OV_ICE_STRING_ACTIVE;
             ov_ice_stream_set_active(stream, fingerprint);
 
         } else {
@@ -385,56 +680,35 @@ ov_ice_session *ov_ice_session_create_answer(ov_ice *ice, ov_sdp_session *sdp) {
             goto error;
         }
 
-        next = description->attributes;
-        while (next) {
+        for (ov_sdp_list *attr = description->attributes; attr;
+             attr = ov_node_next(attr)) {
 
-            attr = next;
-            next = ov_node_next(next);
+            if (!attr->key)
+                continue;
 
-            if (!cname && (0 == strcmp(attr->key, OV_KEY_SSRC))) {
+            if ((0 == remote_ssrc) && (0 == strcmp(attr->key, OV_KEY_SSRC))) {
 
-                if (!attr->value)
+                if (!attr->value ||
+                    !parse_ssrc_cname(attr->value, &remote_ssrc))
                     goto error;
 
-                cname = memchr(attr->value, ' ', strlen(attr->value));
-                if (!cname)
-                    goto error;
-
-                if (!ov_convert_string_to_uint32(
-                        attr->value, (cname - attr->value), &remote_ssrc))
-                    goto error;
-
-                cname++;
-
-                ptr = memchr(cname, ':',
-                             strlen(attr->value) - (cname - attr->value));
-                if (!ptr) {
-                    cname = NULL;
-                    remote_ssrc = 0;
-                    continue;
-                }
-
-                if (0 == strncmp(cname, OV_ICE_STRING_CNAME, ptr - cname)) {
-                    cname = ptr + 1;
-                } else {
-                    cname = NULL;
-                    remote_ssrc = 0;
-                }
-            }
-
-            if (!end_of_candidates &&
-                (0 == strcmp(attr->key, OV_ICE_STRING_END_OF_CANDIDATES))) {
-                end_of_candidates = attr->key;
                 continue;
             }
+
+            if (is_end_of_candidates(attr->key))
+                end_of_candidates = true;
         }
 
-        stream->remote.ssrc = remote_ssrc;
+        // (not one which is in use within the session)
+        stream_set_remote_ssrc(stream, remote_ssrc);
 
         const char *out = NULL;
 
         ov_sdp_list *attribute = description->attributes;
         while (ov_sdp_attributes_iterate(&attribute, OV_KEY_CANDIDATE, &out)) {
+
+            if (!out)
+                continue;
 
             ov_ice_candidate *c =
                 ov_ice_candidate_from_string(out, strlen(out));
@@ -448,16 +722,17 @@ ov_ice_session *ov_ice_session_create_answer(ov_ice *ice, ov_sdp_session *sdp) {
         if (end_of_candidates)
             stream->remote.gathered = true;
 
-        memcpy(stream->remote.user, user, OV_ICE_STUN_USER_MAX);
-        memcpy(stream->remote.pass, pass, OV_ICE_STUN_PASS_MAX);
-        memcpy(stream->remote.fingerprint, fingerprint,
-               OV_ICE_DTLS_FINGERPRINT_MAX);
-
         ov_sdp_attribute_del(&description->attributes, OV_ICE_STRING_USER);
         ov_sdp_attribute_del(&description->attributes, OV_ICE_STRING_PASS);
         ov_sdp_attribute_del(&description->attributes, OV_KEY_FINGERPRINT);
         ov_sdp_attribute_del(&description->attributes, OV_KEY_SSRC);
         ov_sdp_attribute_del(&description->attributes, OV_KEY_CANDIDATE);
+        ov_sdp_attribute_del(&description->attributes, OV_KEY_SETUP);
+        ov_sdp_attribute_del(&description->attributes, OV_KEY_RTCP_MUX);
+        ov_sdp_attribute_del(&description->attributes,
+                             OV_ICE_STRING_SDP_END_OF_CANDIDATES);
+        ov_sdp_attribute_del(&description->attributes,
+                             OV_ICE_STRING_END_OF_CANDIDATES);
 
         /*
          *      Set stream parameter
@@ -472,7 +747,7 @@ ov_ice_session *ov_ice_session_create_answer(ov_ice *ice, ov_sdp_session *sdp) {
             goto error;
 
         if (!ov_sdp_attribute_add(&description->attributes, OV_KEY_SETUP,
-                                  OV_ICE_STRING_ACTIVE_PASSIVE))
+                                  setup_answer))
             goto error;
 
         if (!ov_sdp_attribute_add(&description->attributes, OV_KEY_RTCP_MUX,
@@ -491,29 +766,64 @@ ov_ice_session *ov_ice_session_create_answer(ov_ice *ice, ov_sdp_session *sdp) {
          *      a persistant uuid.
          */
 
-        if (!memset(ssrc, 0, OV_UDP_PAYLOAD_OCTETS))
-            goto error;
+        memset(ssrc, 0, OV_UDP_PAYLOAD_OCTETS);
 
-        if (!snprintf(ssrc, OV_UDP_PAYLOAD_OCTETS, "%" PRIu32 " cname:%s",
-                      stream->local.ssrc, stream->uuid))
+        int ssrc_len = snprintf(ssrc, OV_UDP_PAYLOAD_OCTETS, "%" PRIu32 " cname:%s",
+                                stream->local.ssrc, stream->uuid);
+        if ((ssrc_len < 0) || ((size_t)ssrc_len >= OV_UDP_PAYLOAD_OCTETS))
             goto error;
 
         if (!ov_sdp_attribute_add(&description->attributes, OV_KEY_SSRC, ssrc))
             goto error;
 
+        /* One c= of ours, none of the offerer: a copy of the struct over the
+         * first of two or more cleared its link, the others were lost. */
+
+        description->connection =
+            ov_sdp_connection_free(description->connection);
         description->connection = ov_sdp_connection_create();
         if (!description->connection)
             goto error;
 
-        *description->connection =
+        ov_sdp_connection connection =
             ov_ice_stream_get_connection(stream, description);
 
-        ov_sdp_session_persist(sdp);
+        description->connection->nettype = connection.nettype;
+        description->connection->addrtype = connection.addrtype;
+        description->connection->address = connection.address;
+
+        /* A stream without a candidate so far (none gathered yet, or no
+         * interface): the address of trickle ICE without candidates (RFC
+         * 8840 4.2). Without address the SDP is not written, nor persisted. */
+        if (!description->connection->address) {
+            description->connection->nettype = "IN";
+            description->connection->addrtype = "IP4";
+            description->connection->address = "0.0.0.0";
+            description->media.port = 9;
+        }
+
+        if (!ov_sdp_session_persist(sdp))
+            goto error;
     }
+
+    /* The values of the offerer at session level are not ours: kept in the
+     * answer, they apply at the peer to every media description without its
+     * own (RFC 8839 5.4, RFC 8122 5). Each media description has ours. Only
+     * nodes go, the strings stay in the buffer of the SDP. */
+
+    ov_sdp_attribute_del(&sdp->attributes, OV_KEY_FINGERPRINT);
+    ov_sdp_attribute_del(&sdp->attributes, OV_ICE_STRING_USER);
+    ov_sdp_attribute_del(&sdp->attributes, OV_ICE_STRING_PASS);
+
+    /* The offer had the credentials and the candidates of the peer: our
+     * checks start now (RFC 8445 6.1.4). They were sent as answers to the
+     * checks of the peer only, a peer which waited for ours never got any. */
+    ov_ice_session_i_checks_schedule(session);
 
     return session;
 
 error:
+    sdp_forget_session(sdp, session, ssrc);
     ov_ice_session_free(session);
     return NULL;
 }
@@ -543,6 +853,9 @@ void *ov_ice_session_free(void *self) {
 
     ov_event_loop *loop = ov_ice_get_event_loop(session->ice);
 
+    // nothing sets a timer for the session from here on
+    session->drop_pending = true;
+
     if (OV_TIMER_INVALID != session->timer.session_timeout) {
 
         ov_event_loop_timer_unset(loop, session->timer.session_timeout, NULL);
@@ -569,6 +882,20 @@ void *ov_ice_session_free(void *self) {
         ov_event_loop_timer_unset(loop, session->timer.connectivity, NULL);
 
         session->timer.connectivity = OV_TIMER_INVALID;
+    }
+
+    if (OV_TIMER_INVALID != session->timer.cleanup) {
+
+        ov_event_loop_timer_unset(loop, session->timer.cleanup, NULL);
+
+        session->timer.cleanup = OV_TIMER_INVALID;
+    }
+
+    if (OV_TIMER_INVALID != session->timer.drop) {
+
+        ov_event_loop_timer_unset(loop, session->timer.drop, NULL);
+
+        session->timer.drop = OV_TIMER_INVALID;
     }
 
     if (session->srtp.session) {
@@ -617,8 +944,9 @@ static bool sdp_verify_input(ov_ice_session *session,
         recvonly = false;
         sendrecv = false;
 
-        if ((0 != strcmp(desc->media.protocol, OV_KEY_PROTOCOL_SAVPF)) &&
-            (0 != strcmp(desc->media.protocol, OV_KEY_PROTOCOL_SAVP))) {
+        if (!desc->media.protocol ||
+            ((0 != strcmp(desc->media.protocol, OV_KEY_PROTOCOL_SAVPF)) &&
+             (0 != strcmp(desc->media.protocol, OV_KEY_PROTOCOL_SAVP)))) {
             goto error;
         }
 
@@ -661,11 +989,274 @@ static bool check_ice_trickle(const ov_sdp_list *attributes, bool *trickle) {
     if (!ptr)
         return true;
 
-    if (0 != strcmp(ptr, OV_ICE_STRING_TRICKLE)) {
+    // others, e.g. "ice2", change nothing here
+    *trickle = ov_ice_string_has_option(ptr, OV_ICE_STRING_TRICKLE);
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* true if the SSRC is one of the session already: the one a stream sends
+ * with, or the one of the peer of another stream (announced, or seen) */
+static bool ssrc_is_of_session(const ov_ice_stream *stream, uint32_t ssrc) {
+
+    if (!stream->session)
+        return (ssrc == stream->local.ssrc);
+
+    for (const ov_ice_stream *other = stream->session->streams; other;
+         other = ov_node_next((void *)other)) {
+
+        if (ssrc == other->local.ssrc)
+            return true;
+
+        if (other == stream)
+            continue;
+
+        if ((0 != other->remote.ssrc) && (ssrc == other->remote.ssrc))
+            return true;
+
+        if (other->remote.ssrc_is_seen && (ssrc == other->remote.ssrc_seen))
+            return true;
+    }
+
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static void stream_set_remote_ssrc(ov_ice_stream *stream, uint32_t ssrc) {
+
+    /* An answer is processed again while media runs, if the signaling
+     * repeats or updates it. With the SSRC it had before nothing changes:
+     * the SSRC a peer without one was seen with was forgotten here, but
+     * its keys stayed within libsrtp - they were added again for its next
+     * packet, with a new replay window. */
+
+    /* An SSRC which is in use within the session is not the one of this
+     * stream: libsrtp has one set of keys for an SSRC, so none are added
+     * for it here. Noted as the SSRC of the stream nevertheless, the next
+     * answer removed "its" keys - the ones of the other stream, or the
+     * ones this side sends with. The stream is one without an SSRC
+     * announced then (packets with an SSRC in use are not taken for it,
+     * see io_external_rtp). */
+
+    if ((0 != ssrc) && ssrc_is_of_session(stream, ssrc)) {
+
+        ov_log_warning("ICE %s|%i SSRC %" PRIu32 " of the answer is in use "
+                       "within the session - ignored",
+                       stream->session ? stream->session->uuid : "",
+                       stream->index, ssrc);
+        ssrc = 0;
+    }
+
+    if (ssrc == stream->remote.ssrc)
+        return;
+
+    srtp_t srtp = stream->session ? stream->session->srtp.session : NULL;
+    bool has_keys = (NULL != srtp) && (OV_ICE_COMPLETED == stream->srtp);
+
+    /* The SSRC the peer was seen with is announced now: its keys within
+     * libsrtp are the keys of the stream already. They are kept as they
+     * are - added again, they lost the rollover counter and the replay
+     * window, and no packet of the peer was decrypted after the first
+     * wrap of its sequence number. */
+
+    if (has_keys && (0 != ssrc) && stream->remote.ssrc_is_seen &&
+        (ssrc == stream->remote.ssrc_seen)) {
+
+        stream->remote.ssrc = ssrc;
+        stream->remote.ssrc_seen = 0;
+        stream->remote.ssrc_is_seen = false;
+        ov_ice_srtp_probe_free(&stream->remote.ssrc_probe);
+
+        stream->local.policy.ssrc.type = ssrc_specific;
+        stream->local.policy.ssrc.value = ssrc;
+        stream->local.policy.next = NULL;
+        return;
+    }
+
+    /* Another SSRC: the keys of the stream are no longer the keys of the
+     * old one (announced, or seen), but of the one announced now. Without
+     * one they are added for the first SSRC authenticated, see
+     * io_external_rtp. */
+
+    if (has_keys) {
+
+        if (0 != stream->remote.ssrc)
+            srtp_remove_stream(srtp, htonl(stream->remote.ssrc));
+
+        if (stream->remote.ssrc_is_seen)
+            srtp_remove_stream(srtp, htonl(stream->remote.ssrc_seen));
+    }
+
+    stream->remote.ssrc = ssrc;
+    stream->remote.ssrc_seen = 0;
+    stream->remote.ssrc_is_seen = false;
+    ov_ice_srtp_probe_free(&stream->remote.ssrc_probe);
+
+    if (!has_keys)
+        return;
+
+    if (0 == ssrc) {
+        stream->local.policy.ssrc.type = ssrc_any_inbound;
+        stream->local.policy.ssrc.value = 0;
+        return;
+    }
+
+    stream->local.policy.ssrc.type = ssrc_specific;
+    stream->local.policy.ssrc.value = ssrc;
+    stream->local.policy.next = NULL;
+
+    // not in use within the session, see above
+    if (srtp_err_status_ok != srtp_add_stream(srtp, &stream->local.policy))
+        ov_log_error("ICE %s|%i no SRTP keys for the SSRC of the answer",
+                     stream->session->uuid, stream->index);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* What an answer says for one stream, checked: pointers into the SDP */
+typedef struct {
+
+    const char *user;
+    const char *pass;
+    const char *fingerprint;
+
+    // the role of this side
+    bool active;
+
+    // 0: not announced
+    uint32_t ssrc;
+
+    bool end_of_candidates;
+
+} answer_stream;
+
+/*----------------------------------------------------------------------------*/
+
+/* Reads and checks the media description of an answer for a stream.
+ * Nothing of the stream is changed. */
+static bool answer_stream_read(const ov_sdp_session *sdp,
+                               const ov_sdp_description *desc,
+                               const ov_ice_stream *stream,
+                               bool trickle_session, answer_stream *out) {
+
+    const char *user = NULL;
+    const char *pass = NULL;
+    const char *setup = NULL;
+    const char *fingerprint = NULL;
+    const char *end_of_candidates = NULL;
+
+    uint32_t ssrc = 0;
+
+    // of this media description: the one before does not count for it
+    bool trickle_stream = false;
+
+    ov_sdp_list *attr = NULL;
+    ov_sdp_list *next = desc->attributes;
+
+    while (next) {
+
+        attr = next;
+        next = ov_node_next(next);
+
+        if (!attr->key)
+            continue;
+
+        if (!user && (0 == strcmp(attr->key, OV_ICE_STRING_USER))) {
+            user = attr->value;
+            continue;
+        }
+
+        if (!pass && (0 == strcmp(attr->key, OV_ICE_STRING_PASS))) {
+            pass = attr->value;
+            continue;
+        }
+
+        if (!setup && (0 == strcmp(attr->key, OV_KEY_SETUP))) {
+            setup = attr->value;
+            continue;
+        }
+
+        if (!fingerprint && (0 == strcmp(attr->key, OV_KEY_FINGERPRINT))) {
+            fingerprint = attr->value;
+            continue;
+        }
+
+        if (!trickle_stream &&
+            (0 == strcmp(attr->key, OV_ICE_STRING_OPTIONS))) {
+
+            if (NULL == attr->value)
+                return false;
+
+            // others, e.g. "ice2", change nothing here (as in the session)
+            trickle_stream =
+                ov_ice_string_has_option(attr->value, OV_ICE_STRING_TRICKLE);
+            continue;
+        }
+
+        if ((0 == ssrc) && (0 == strcmp(attr->key, OV_KEY_SSRC))) {
+
+            if (!attr->value || !parse_ssrc_cname(attr->value, &ssrc))
+                return false;
+
+            continue;
+        }
+
+        if (!end_of_candidates && is_end_of_candidates(attr->key)) {
+            end_of_candidates = attr->key;
+            continue;
+        }
+    }
+
+    if (!fingerprint)
+        fingerprint = ov_sdp_attribute_get(sdp->attributes, OV_KEY_FINGERPRINT);
+
+    if (!setup || !fingerprint)
+        return false;
+
+    /* The answerer decides: actpass is no answer (RFC 5763 5), the role of
+     * DTLS was open on both sides */
+    if (0 == ov_string_compare(setup, OV_ICE_STRING_PASSIVE)) {
+
+        out->active = true;
+
+    } else if (0 == ov_string_compare(setup, OV_ICE_STRING_ACTIVE)) {
+
+        out->active = false;
+
+    } else {
+
         return false;
     }
 
-    *trickle = true;
+    if (!trickle_session && !trickle_stream)
+        return false;
+
+    if (!user) {
+
+        if (pass)
+            return false;
+
+        user = ov_sdp_attribute_get(sdp->attributes, OV_ICE_STRING_USER);
+        pass = ov_sdp_attribute_get(sdp->attributes, OV_ICE_STRING_PASS);
+    }
+
+    if (!user || !pass || !credentials_are_valid(user, pass))
+        return false;
+
+    // what does not fit is not used in parts
+    if ((strlen(user) >= sizeof(stream->remote.user)) ||
+        (strlen(pass) >= sizeof(stream->remote.pass)) ||
+        (strlen(fingerprint) >= sizeof(stream->remote.fingerprint)))
+        return false;
+
+    out->user = user;
+    out->pass = pass;
+    out->fingerprint = fingerprint;
+    out->ssrc = ssrc;
+    out->end_of_candidates = (NULL != end_of_candidates);
+
     return true;
 }
 
@@ -674,200 +1265,91 @@ static bool check_ice_trickle(const ov_sdp_list *attributes, bool *trickle) {
 bool ov_ice_session_process_answer_in(ov_ice_session *session,
                                       const ov_sdp_session *sdp) {
 
+    answer_stream *answers = NULL;
+
     if (!session || !sdp)
         goto error;
 
+    // as many media descriptions as streams
     if (!sdp_verify_input(session, sdp))
         goto error;
 
-    const char *fingerprint = NULL;
-    const char *fingerprint_stream = NULL;
-    const char *fingerprint_session = NULL;
-
-    uint32_t ssrc = 0;
-    const char *cname = NULL;
-
-    ov_sdp_list *attr = NULL;
-    ov_sdp_list *next = NULL;
-
-    const char *ptr = NULL;
-
     bool trickle_session = false;
-    bool trickle_stream = false;
-
-    const char *user_session = NULL;
-    const char *pass_session = NULL;
-    const char *user = NULL;
-    const char *pass = NULL;
-    const char *setup = NULL;
-    const char *end_of_candidates = NULL;
-
-    fingerprint_session =
-        ov_sdp_attribute_get(sdp->attributes, OV_KEY_FINGERPRINT);
-
-    user_session = ov_sdp_attribute_get(sdp->attributes, OV_ICE_STRING_USER);
-    pass_session = ov_sdp_attribute_get(sdp->attributes, OV_ICE_STRING_PASS);
 
     if (!check_ice_trickle(sdp->attributes, &trickle_session))
         goto error;
 
+    /* All of the answer is checked before anything of it is used. An
+     * answer which was refused for a later stream, or for a later
+     * attribute, was used up to there: role and fingerprint of DTLS, SSRC
+     * and keys of SRTP of a session whose media runs were the ones of an
+     * answer its user was told to be refused. */
+
+    size_t count = ov_node_count(sdp->description);
+
+    if (count > 0) {
+
+        answers = calloc(count, sizeof(answer_stream));
+        if (!answers)
+            goto error;
+    }
+
     ov_sdp_description *desc = sdp->description;
     ov_ice_stream *stream = session->streams;
 
-    while (desc) {
+    for (size_t i = 0; i < count; i++) {
 
-        user = NULL;
-        pass = NULL;
-        setup = NULL;
-        cname = NULL;
-        fingerprint_stream = NULL;
-        end_of_candidates = NULL;
-        ssrc = 0;
-
-        next = desc->attributes;
-        while (next) {
-
-            attr = next;
-            next = ov_node_next(next);
-
-            if (!user && (0 == strcmp(attr->key, OV_ICE_STRING_USER))) {
-                user = attr->value;
-                continue;
-            }
-
-            if (!pass && (0 == strcmp(attr->key, OV_ICE_STRING_PASS))) {
-                pass = attr->value;
-                continue;
-            }
-
-            if (!setup && (0 == strcmp(attr->key, OV_KEY_SETUP))) {
-                setup = attr->value;
-                continue;
-            }
-
-            if (!fingerprint_stream &&
-                (0 == strcmp(attr->key, OV_KEY_FINGERPRINT))) {
-                fingerprint_stream = attr->value;
-                continue;
-            }
-
-            if (!trickle_stream &&
-                (0 == strcmp(attr->key, OV_ICE_STRING_OPTIONS))) {
-
-                if (NULL == attr->value)
-                    goto error;
-
-                if (0 != strcmp(attr->value, OV_ICE_STRING_TRICKLE))
-                    goto error;
-
-                trickle_stream = true;
-                continue;
-            }
-
-            if (!cname && (0 == strcmp(attr->key, OV_KEY_SSRC))) {
-
-                if (!attr->value)
-                    goto error;
-
-                cname = memchr(attr->value, ' ', strlen(attr->value));
-                if (!cname)
-                    goto error;
-
-                if (!ov_convert_string_to_uint32(attr->value,
-                                                 (cname - attr->value), &ssrc))
-                    goto error;
-
-                cname++;
-
-                ptr = memchr(cname, ':',
-                             strlen(attr->value) - (cname - attr->value));
-                if (!ptr) {
-                    cname = NULL;
-                    ssrc = 0;
-                    continue;
-                }
-
-                if (0 == strncmp(cname, OV_ICE_STRING_CNAME, ptr - cname)) {
-                    cname = ptr + 1;
-                } else {
-                    cname = NULL;
-                    ssrc = 0;
-                }
-            }
-
-            if (!end_of_candidates &&
-                (0 == strcmp(attr->key, OV_ICE_STRING_END_OF_CANDIDATES))) {
-                end_of_candidates = attr->key;
-                continue;
-            }
-        }
-
-        if (fingerprint_stream) {
-            fingerprint = fingerprint_stream;
-        } else {
-            fingerprint = fingerprint_session;
-        }
-
-        if (!setup || !fingerprint)
+        if (!desc || !stream)
             goto error;
 
-        if (0 == ov_string_compare(setup, OV_ICE_STRING_ACTIVE_PASSIVE)) {
+        if (!answer_stream_read(sdp, desc, stream, trickle_session,
+                                &answers[i]))
+            goto error;
 
-            ov_ice_stream_set_active(stream, fingerprint);
+        desc = ov_node_next(desc);
+        stream = ov_node_next(stream);
+    }
 
-        } else if (0 == ov_string_compare(setup, OV_ICE_STRING_ACTIVE)) {
+    desc = sdp->description;
+    stream = session->streams;
 
+    for (size_t i = 0; i < count; i++) {
+
+        const answer_stream *answer = &answers[i];
+
+        if (answer->active) {
+            ov_ice_stream_set_active(stream, answer->fingerprint);
+        } else {
             ov_ice_stream_set_passive(stream);
-
-        } else if (0 == ov_string_compare(setup, OV_ICE_STRING_PASSIVE)) {
-
-            ov_ice_stream_set_active(stream, fingerprint);
-
-        } else {
-
-            goto error;
         }
 
-        /* Step2 - check required attributes are set */
+        // 0: not announced, whatever SSRC the peer uses is accepted
+        stream_set_remote_ssrc(stream, answer->ssrc);
 
-        if (!trickle_session && !trickle_stream)
-            goto error;
+        // checked to fit
+        copy_string(stream->remote.user, sizeof(stream->remote.user),
+                    answer->user);
+        copy_string(stream->remote.pass, sizeof(stream->remote.pass),
+                    answer->pass);
+        copy_string(stream->remote.fingerprint,
+                    sizeof(stream->remote.fingerprint), answer->fingerprint);
 
-        if (!user) {
+        for (ov_ice_pair *pair = stream->pairs; pair;
+             pair = ov_node_next(pair))
+            ov_ice_pair_fingerprint_known(pair);
 
-            if (pass)
-                goto error;
-
-            if (!user_session || !pass_session)
-                goto error;
-
-            user = user_session;
-            pass = pass_session;
-
-        } else {
-
-            if (!pass)
-                goto error;
-        }
-
-        if (0 == ssrc)
-            goto error;
-
-        stream->remote.ssrc = ssrc;
-        if (end_of_candidates)
-            stream->remote.gathered = true;
-
-        strncpy(stream->remote.user, user, OV_ICE_STUN_USER_MAX);
-        strncpy(stream->remote.pass, pass, OV_ICE_STUN_PASS_MAX);
-        strncpy(stream->remote.fingerprint, fingerprint,
-                OV_ICE_DTLS_FINGERPRINT_MAX);
-
-        /* Step3 - add ICE candidates */
+        /* add ICE candidates */
 
         const char *value = NULL;
 
-        while (ov_sdp_attributes_iterate(&desc->attributes,
-                                         OV_ICE_STRING_CANDIDATE, &value)) {
+        // the iterator moves the pointer it is given: not the list itself
+        ov_sdp_list *candidates = desc->attributes;
+
+        while (ov_sdp_attributes_iterate(&candidates, OV_ICE_STRING_CANDIDATE,
+                                         &value)) {
+
+            if (!value)
+                continue;
 
             ov_ice_candidate *c =
                 ov_ice_candidate_from_string(value, strlen(value));
@@ -878,7 +1360,7 @@ bool ov_ice_session_process_answer_in(ov_ice_session *session,
             c = ov_ice_candidate_free(c);
         }
 
-        if (end_of_candidates)
+        if (answer->end_of_candidates)
             stream->remote.gathered = true;
 
         ov_ice_stream_order(stream);
@@ -888,10 +1370,39 @@ bool ov_ice_session_process_answer_in(ov_ice_session *session,
         stream = ov_node_next(stream);
     }
 
+    free(answers);
+
+    start_checks(session);
     return true;
 
 error:
+    free(answers);
     return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static void start_checks(ov_ice_session *session) {
+
+    /* An agent starts its checks once it has candidates and the
+     * credentials of the peer (RFC 8445 6.1.4). Checks had been sent as
+     * answer to checks of the peer only: two agents of this kind waited
+     * for each other. */
+
+    if (!session || (OV_ICE_RUNNING != session->state))
+        return;
+
+    if (OV_TIMER_INVALID != session->timer.connectivity)
+        return;
+
+    for (ov_ice_stream *stream = session->streams; stream;
+         stream = ov_node_next(stream)) {
+
+        if ((0 == stream->remote.user[0]) || (0 == stream->remote.pass[0]))
+            return;
+    }
+
+    ov_ice_session_checklists_run(session);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -902,8 +1413,12 @@ bool ov_ice_session_candidate(ov_ice_session *session, int stream_id,
     if (!session || !candidate)
         return false;
 
-    return ov_ice_stream_candidate(ov_node_get(session->streams, stream_id + 1),
-                                   candidate);
+    if (!ov_ice_stream_candidate(ov_node_get(session->streams, (uint64_t)stream_id + 1),
+                                 candidate))
+        return false;
+
+    start_checks(session);
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -914,7 +1429,7 @@ bool ov_ice_session_end_of_candidates(ov_ice_session *session, int stream_id) {
         return false;
 
     return ov_ice_stream_end_of_candidates(
-        ov_node_get(session->streams, stream_id + 1));
+        ov_node_get(session->streams, (uint64_t)stream_id + 1));
 }
 
 /*----------------------------------------------------------------------------*/
@@ -926,7 +1441,7 @@ uint32_t ov_ice_session_get_stream_ssrc(ov_ice_session *session,
         return 0;
 
     return ov_ice_stream_get_stream_ssrc(
-        ov_node_get(session->streams, stream_id + 1));
+        ov_node_get(session->streams, (uint64_t)stream_id + 1));
 }
 
 /*----------------------------------------------------------------------------*/
@@ -938,830 +1453,8 @@ ssize_t ov_ice_session_stream_send(ov_ice_session *session, int stream_id,
         return -1;
 
     return ov_ice_stream_send_stream(
-        ov_node_get(session->streams, stream_id + 1), buffer, size);
+        ov_node_get(session->streams, (uint64_t)stream_id + 1), buffer, size);
 }
 
 /*----------------------------------------------------------------------------*/
 
-static bool have_same_foundation(const ov_ice_candidate *a,
-                                 const ov_ice_candidate *b) {
-
-    OV_ASSERT(a);
-    OV_ASSERT(b);
-
-    /*      An arbitrary string that is the same for two candidates
-     *      that have the same type, base IP address, protocol
-     *      (UDP, TCP, etc.), and STUN or TURN server.
-     *      If any of these are different,
-     *      then the foundation will be different.
-     *
-     *      Two candidate pairs with the same foundation pairs are
-     *      likely to have similar network characteristics.
-     *      Foundations are used in the frozen algorithm.
-     */
-
-    if (a->type != b->type)
-        return false;
-
-    if (a->transport != b->transport)
-        return false;
-
-    if (0 != strncmp(a->addr, b->addr, OV_HOST_NAME_MAX))
-        return false;
-
-    if ((0 == a->server.socket.host[0]) && (0 == b->server.socket.host[0]))
-        return true;
-
-    /*
-     *      One of the bases has STUN or TURN enabled.
-     *
-     *      Check if both use the same STUN / TURN SERVER
-     */
-
-    if (a->server.type != b->server.type)
-        return false;
-
-    if ((0 != a->server.socket.host[0]) && (0 != b->server.socket.host[0])) {
-
-        if (0 == strncmp(a->server.socket.host, b->server.socket.host,
-                         OV_HOST_NAME_MAX))
-            return true;
-    }
-
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-bool ov_ice_session_set_state_on_foundation(ov_ice_session *self,
-                                            ov_ice_pair *pair) {
-
-    if (!self || !pair)
-        goto error;
-
-    ov_ice_stream *stream = self->streams;
-    ov_ice_pair *test = NULL;
-
-    bool foundation_active = false;
-    bool foundation_success = false;
-
-    while (stream) {
-
-        test = stream->pairs;
-
-        while (test) {
-
-            if (test == pair) {
-                test = ov_node_next(test);
-                continue;
-            }
-
-            if ((pair->local == test->local) ||
-                have_same_foundation(pair->local, test->local)) {
-
-                foundation_active = true;
-
-                if (test->state == OV_ICE_PAIR_SUCCESS) {
-                    foundation_success = true;
-                    break;
-                }
-            }
-
-            if (foundation_success)
-                break;
-
-            test = ov_node_next(test);
-        }
-
-        if (foundation_success)
-            break;
-
-        stream = ov_node_next(stream);
-    }
-
-    if (foundation_success || !foundation_active)
-        pair->state = OV_ICE_PAIR_WAITING;
-
-    return true;
-error:
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-void ov_ice_session_dump_pairs(ov_ice_session *session) {
-
-    ov_ice_stream *stream = session->streams;
-    ov_ice_pair *pair = NULL;
-    while (stream) {
-
-        pair = stream->pairs;
-        while (pair) {
-
-            ov_log_debug("ICE %s|%i %p %s %" PRIu64 " %s:%i <-> %s:%i %s",
-                         session->uuid, stream->index, pair,
-                         ov_ice_candidate_type_to_string(pair->local->type),
-                         pair->priority, pair->local->addr, pair->local->port,
-                         pair->remote->addr, pair->remote->port,
-                         ov_ice_pair_state_to_string(pair->state));
-
-            pair = ov_node_next(pair);
-        }
-
-        stream = ov_node_next(stream);
-    }
-
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool drop_unselected(ov_ice_session *session) {
-
-    ov_ice_stream *stream = session->streams;
-    ov_ice_pair *pair = NULL;
-    ov_ice_pair *drop = NULL;
-
-    while (stream) {
-
-        pair = stream->pairs;
-        while (pair) {
-
-            drop = pair;
-            pair = ov_node_next(pair);
-
-            if (drop == stream->selected)
-                continue;
-
-            drop = ov_ice_pair_free(drop);
-        }
-
-        stream = ov_node_next(stream);
-    }
-
-    return true;
-}
-
-/*----------------------------------------------------------------------------*/
-
-bool ov_ice_session_update(ov_ice_session *session) {
-
-    if (!session)
-        goto error;
-
-    if (session->state != OV_ICE_RUNNING)
-        return true;
-
-    ov_ice_config config = ov_ice_get_config(session->ice);
-
-    bool all_completed = true;
-    bool failed = false;
-
-    ov_ice_stream *stream = session->streams;
-    ov_event_loop *loop = ov_ice_get_event_loop(session->ice);
-
-    while (stream) {
-
-        if (stream->state == OV_ICE_RUNNING)
-            ov_ice_stream_update(stream);
-
-        switch (stream->state) {
-
-        case OV_ICE_COMPLETED:
-            break;
-
-        case OV_ICE_RUNNING:
-            all_completed = false;
-            break;
-
-        case OV_ICE_FAILED:
-            failed = true;
-
-        default:
-            break;
-        }
-
-        stream = ov_node_next(stream);
-    }
-
-    if (failed) {
-
-        session->state = OV_ICE_FAILED;
-
-        if (config.callbacks.session.state)
-            config.callbacks.session.state(config.callbacks.userdata,
-                                           session->uuid, session->state);
-
-        ov_ice_drop_session(session->ice, session->uuid);
-        goto done;
-    }
-
-    if (all_completed) {
-
-        if (OV_TIMER_INVALID != session->timer.trickling) {
-
-            loop->timer.unset(loop, session->timer.trickling, NULL);
-
-            session->timer.trickling = OV_TIMER_INVALID;
-        }
-
-        if (OV_TIMER_INVALID != session->timer.nominate_timeout) {
-
-            loop->timer.unset(loop, session->timer.nominate_timeout, NULL);
-
-            session->timer.nominate_timeout = OV_TIMER_INVALID;
-        }
-
-        if (OV_TIMER_INVALID != session->timer.session_timeout) {
-
-            loop->timer.unset(loop, session->timer.session_timeout, NULL);
-
-            session->timer.session_timeout = OV_TIMER_INVALID;
-        }
-
-        session->state = OV_ICE_COMPLETED;
-        ov_log_info("ICE %s completed.", session->uuid);
-
-        drop_unselected(session);
-
-        if (config.callbacks.session.state)
-            config.callbacks.session.state(config.callbacks.userdata,
-                                           session->uuid, session->state);
-    }
-
-done:
-    return true;
-error:
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-bool ov_ice_session_set_foundation(ov_ice_session *session,
-                                   ov_ice_candidate *candidate) {
-
-    if (!session || !candidate)
-        goto error;
-
-    ov_ice_stream *stream = session->streams;
-    ov_ice_candidate *cand = NULL;
-
-    while (stream) {
-
-        cand = stream->candidates.local;
-        while (cand) {
-
-            if (cand == candidate) {
-                cand = ov_node_next(cand);
-                continue;
-            }
-
-            if (have_same_foundation(candidate, cand)) {
-
-                if (0 == cand->foundation[0])
-                    goto done;
-
-                memcpy(candidate->foundation, cand->foundation, 32);
-
-                return true;
-            }
-
-            cand = ov_node_next(cand);
-        }
-
-        stream = ov_node_next(stream);
-    }
-
-done:
-    return ov_ice_string_fill_random((char *)candidate->foundation, 32);
-
-error:
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-bool ov_ice_session_unfreeze_foundation(ov_ice_session *session,
-                                        const uint8_t *foundation) {
-
-    if (!session || !foundation)
-        goto error;
-
-    ov_ice_stream *stream = session->streams;
-    ov_ice_pair *pair = NULL;
-
-    while (stream) {
-
-        pair = stream->pairs;
-        while (pair) {
-
-            OV_ASSERT(pair->local);
-
-            if (pair->state == OV_ICE_PAIR_FROZEN)
-                if (0 == memcmp(foundation, pair->local->foundation, 32))
-                    pair->state = OV_ICE_PAIR_WAITING;
-
-            pair = ov_node_next(pair);
-        }
-
-        stream = ov_node_next(stream);
-    }
-
-    return true;
-error:
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-bool ov_ice_session_restart(ov_ice_session *session) {
-
-    if (!session)
-        goto error;
-
-    ov_ice_pair *pair = NULL;
-    ov_ice_pair *next = NULL;
-
-    ov_ice_stream *stream = session->streams;
-    while (stream) {
-
-        ov_list_clear(stream->valid);
-        ov_list_clear(stream->trigger);
-        next = stream->pairs;
-
-        /* reset all pairs, but selected one */
-
-        while (next) {
-
-            if (next == stream->selected) {
-                next = ov_node_next(next);
-                continue;
-            }
-
-            pair = next;
-            next = ov_node_next(next);
-
-            ov_node_unplug((void **)&stream->pairs, pair);
-            pair = ov_ice_pair_free(pair);
-        }
-
-        ov_ice_candidate *remote = stream->candidates.remote;
-        ov_ice_candidate *local = stream->candidates.local;
-
-        while (remote) {
-
-            local = stream->candidates.local;
-
-            while (local) {
-
-                if (local->component_id != remote->component_id) {
-                    local = ov_node_next(local);
-                    continue;
-                }
-
-                /*
-                 *      Try to create a new pair,
-                 *      this is expected to fail,
-                 *      if remote and local use
-                 *      different IP versions.
-                 */
-
-                pair = ov_ice_pair_create(stream, local, remote);
-
-                if (!pair) {
-                    local = ov_node_next(local);
-                    continue;
-                }
-
-                /*
-                 *      Find pairs with the same foundation.
-                 */
-
-                pair->state = OV_ICE_PAIR_FROZEN;
-
-                if (!ov_ice_session_set_state_on_foundation(stream->session,
-                                                            pair)) {
-                    pair = ov_ice_pair_free(pair);
-                    goto error;
-                }
-
-                local = ov_node_next(local);
-            }
-
-            remote = ov_node_next(remote);
-        }
-
-        if (!ov_ice_stream_order(stream))
-            goto error;
-
-        if (!ov_ice_stream_prune(stream))
-            goto error;
-
-        stream->state = OV_ICE_RUNNING;
-        stream = ov_node_next(stream);
-    }
-
-    session->state = OV_ICE_RUNNING;
-    return ov_ice_session_checklists_run(session);
-error:
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-bool ov_ice_session_change_role(ov_ice_session *session,
-                                uint64_t remote_tiebreaker) {
-
-    if (!session)
-        goto error;
-
-    session->controlling = !session->controlling;
-
-    if (session->controlling) {
-
-        change_tie_breaker(session, remote_tiebreaker, UINT64_MAX);
-
-    } else {
-
-        change_tie_breaker(session, 0, remote_tiebreaker);
-    }
-
-    ov_ice_stream *stream = session->streams;
-
-    while (stream) {
-
-        ov_ice_stream_recalculate_priorities(stream);
-        stream = ov_node_next(stream);
-    }
-
-    ov_ice_session_restart(session);
-
-    return true;
-error:
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool foundation_done(ov_list *list, ov_ice_pair *pair) {
-
-    OV_ASSERT(list);
-    OV_ASSERT(pair);
-
-    void *next = list->iter(list);
-
-    uint8_t *foundation;
-
-    while (next) {
-
-        next = list->next(list, next, (void **)&foundation);
-        OV_ASSERT(foundation);
-
-        if (!foundation || !pair->local)
-            continue;
-
-        if (memcmp(foundation, pair->local->foundation, 32))
-            return true;
-    }
-
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool session_unfreeze(ov_ice_session *session) {
-
-    ov_list *list = NULL;
-    ov_ice_stream *stream = NULL;
-
-    if (!session)
-        goto error;
-
-    if (!session->streams)
-        return true;
-
-    stream = session->streams;
-
-    /*
-     *      For all pairs with the same foundation, it sets the state of
-     *      the pair with the lowest component ID to Waiting.  If there is
-     *      more than one such pair, the one with the highest priority is
-     *      used.
-     */
-
-    list = ov_list_create((ov_list_config){0});
-    if (!list)
-        goto error;
-
-    ov_ice_pair *pair = stream->pairs;
-
-    while (pair) {
-
-        if (foundation_done(list, pair)) {
-
-            pair = ov_node_next(pair);
-            continue;
-        }
-
-        /*
-         *      We walk all pairs,
-         *      try to find the foundation,
-         *      and select the foundation with the lowest component_id
-         *      and highest priority.
-         *
-         *      @NOTE pairs are priority ordered, only a lower
-         *      component_id MUST change selected.
-         *
-         *      @NOTE we only use component id 1,
-         *      so the pair is the one we need to select.
-         */
-
-        pair->state = OV_ICE_PAIR_WAITING;
-        ov_list_push(list, (char *)pair->local->foundation);
-
-        pair = ov_node_next(pair);
-    }
-
-    list = ov_list_free(list);
-    return true;
-error:
-    ov_list_free(list);
-    return false;
-}
-/*----------------------------------------------------------------------------*/
-
-static bool perform_connectivity_check(ov_ice_stream *stream);
-
-/*----------------------------------------------------------------------------*/
-
-static bool connectivity_check_send_next(uint32_t id, void *data) {
-
-    ov_ice_stream *stream = ov_ice_stream_cast(data);
-
-    OV_ASSERT(stream);
-    OV_ASSERT(stream->session);
-
-    ov_ice_session *session = stream->session;
-    if (!session)
-        goto error;
-
-    OV_ASSERT(id == session->timer.connectivity);
-
-    session->timer.connectivity = OV_TIMER_INVALID;
-
-    if (!perform_connectivity_check(stream)) {
-        goto error;
-    }
-
-    return true;
-error:
-    if (session)
-        session->state = OV_ICE_FAILED;
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-bool perform_connectivity_check(ov_ice_stream *stream) {
-
-    OV_ASSERT(stream);
-
-    if (!stream)
-        goto error;
-
-    ov_ice_session *session = stream->session;
-    if (!session)
-        goto error;
-
-    ov_ice_config config = ov_ice_get_config(session->ice);
-
-    ov_event_loop *loop = ov_ice_get_event_loop(session->ice);
-    if (!loop)
-        goto error;
-
-    /*
-     *      Search the next stream active state with
-     *      pairs available.
-     */
-
-    while (stream) {
-
-        if (OV_ICE_RUNNING != stream->state) {
-
-            stream = ov_node_next(stream);
-            continue;
-        }
-
-        if (!stream->pairs) {
-
-            stream = ov_node_next(stream);
-            continue;
-        }
-
-        break;
-    }
-
-    /*
-     *      No stream in RUNNING state with pairs,
-     *      reschedule next check for session,
-     *      (async with ta delay offset)
-     */
-
-    if (!stream)
-        goto reschedule_session;
-
-    /*
-     *      Send a connectivity check on the
-     *      next pair waiting.
-     */
-
-    ov_ice_pair *pair = ov_list_queue_pop(stream->trigger);
-
-    if (pair) {
-
-        OV_ASSERT(ov_ice_pair_cast(pair));
-        if (!ov_ice_pair_cast(pair))
-            goto error;
-
-    } else {
-
-        pair = stream->pairs;
-
-        while (pair) {
-
-            if (pair->state == OV_ICE_PAIR_WAITING)
-                break;
-
-            pair = ov_node_next(pair);
-        }
-    }
-
-    if (!pair) {
-
-        /*
-         *      Perform a connectivity check on the next
-         *      stream in sync, otherwise restart at session async.
-         */
-
-        stream = ov_node_next(stream);
-
-        if (!stream)
-            goto reschedule_session;
-
-        return perform_connectivity_check(stream);
-    }
-
-    switch (pair->state) {
-
-    case OV_ICE_PAIR_PROGRESS:
-
-        if (pair->progress_count > 100) {
-            pair->state = OV_ICE_PAIR_FAILED;
-            return perform_connectivity_check(session->streams);
-        }
-
-        break;
-
-    default:
-        break;
-    }
-
-    if (!ov_ice_pair_send_stun_binding_request(pair)) {
-
-        /*
-         *      Try connectivity check on next pair of
-         *      stream.
-         */
-
-        pair->state = OV_ICE_PAIR_FAILED;
-        return perform_connectivity_check(stream);
-    }
-
-    if (OV_TIMER_INVALID == session->timer.connectivity) {
-
-        session->timer.connectivity =
-            loop->timer.set(loop, config.limits.stun.connectivity_pace_usecs,
-                            stream, connectivity_check_send_next);
-
-        if (OV_TIMER_INVALID == session->timer.connectivity)
-            goto error;
-    }
-
-    return true;
-
-reschedule_session:
-
-    if (OV_TIMER_INVALID == session->timer.connectivity) {
-
-        session->timer.connectivity =
-            loop->timer.set(loop, config.limits.stun.connectivity_pace_usecs,
-                            session->streams, connectivity_check_send_next);
-
-        if (OV_TIMER_INVALID == session->timer.connectivity)
-            goto error;
-    }
-
-    session_unfreeze(session);
-    return true;
-error:
-
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-bool ov_ice_session_checklists_run(ov_ice_session *session) {
-
-    if (!session)
-        goto error;
-
-    /*
-     *  We will start running the checklists,
-     *  if the session state is NOT completted,
-     *  and NOT in error.
-     */
-
-    switch (session->state) {
-
-    case OV_ICE_INIT:
-    case OV_ICE_RUNNING:
-    case OV_ICE_FAILED:
-        break;
-
-    case OV_ICE_ERROR:
-        goto error;
-        break;
-
-    case OV_ICE_COMPLETED:
-        return true;
-    }
-
-    if (OV_TIMER_INVALID == session->timer.connectivity) {
-
-        if (!session->streams)
-            return true;
-
-        session_unfreeze(session);
-
-        if (!perform_connectivity_check(session->streams))
-            goto error;
-
-        session->state = OV_ICE_RUNNING;
-    }
-
-    return true;
-error:
-    if (session)
-        session->state = OV_ICE_FAILED;
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-void ov_ice_session_state_change(ov_ice_session *session) {
-
-    if (!session)
-        goto error;
-
-    ov_ice_stream *stream = session->streams;
-
-    bool completed = true;
-    bool failed = false;
-
-    while (stream) {
-
-        switch (stream->state) {
-
-        case OV_ICE_RUNNING:
-            completed = false;
-            break;
-
-        case OV_ICE_FAILED:
-            failed = true;
-            break;
-
-        default:
-            break;
-        }
-
-        stream = ov_node_next(stream);
-    }
-
-    if (failed) {
-
-        session->state = OV_ICE_FAILED;
-
-    } else if (completed) {
-
-        session->state = OV_ICE_COMPLETED;
-
-        ov_ice_config config = ov_ice_get_config(session->ice);
-
-        if (config.callbacks.session.state)
-            config.callbacks.session.state(config.callbacks.userdata,
-                                           session->uuid, session->state);
-    }
-
-error:
-    return;
-}

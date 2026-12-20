@@ -61,7 +61,7 @@
 
 #else
 
-#define LOG_ASSERT_INTERNAL(x)
+#define LOG_ASSERT_INTERNAL(x) ((void)sizeof(x))
 
 #endif
 

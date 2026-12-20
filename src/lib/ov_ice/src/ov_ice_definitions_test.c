@@ -30,16 +30,38 @@
 #include "ov_ice_definitions.c"
 #include <ov_test/testrun.h>
 
-/*
- *      ------------------------------------------------------------------------
- *
- *      TEST CASES                                                      #CASES
- *
- *      ------------------------------------------------------------------------
- */
+#include "../include/ov_ice_dtls_config.h"
 
-int test_case() {
-    testrun(1 == 1);
+int check_definitions(void) {
+
+    /* What the code relies on */
+
+    // ice-pwd: at least 22 ice-chars (128 bit, RFC 8445 5.3), terminated
+    testrun(OV_ICE_STUN_PASS_LOCAL >= 22);
+    testrun(OV_ICE_STUN_PASS_LOCAL < OV_ICE_STUN_PASS_MAX);
+    testrun(OV_ICE_STUN_PASS_MIN <= OV_ICE_STUN_PASS_LOCAL);
+
+    // "<remote ufrag>:<local ufrag>" of a request fits a username
+    testrun(OV_ICE_STUN_USER_MAX >= 513);
+
+    // RFC 8445 14.3: 15 seconds, 6.1.2.5: 100 pairs
+    testrun(15 * 1000 * 1000 == OV_ICE_DEFAULT_KEEPALIVE_USECS);
+    testrun(OV_ICE_PAIRS_MAX <= 100);
+    testrun(OV_ICE_REMOTE_CANDIDATES_MAX <= OV_ICE_PAIRS_MAX);
+    testrun(OV_ICE_REMOTE_CANDIDATES_MAX >= 8);
+
+    // a transaction lives longer than a check, shorter than a session
+    testrun(OV_ICE_DEFAULT_TRANSACTION_LIFETIME_USECS >
+            100 * OV_ICE_DEFAULT_CONNECTIVITY_PACE_USECS);
+    testrun(OV_ICE_DEFAULT_TRANSACTION_LIFETIME_USECS <=
+            OV_ICE_DEFAULT_SESSION_TIMEOUT_USECS);
+
+    // key and salt of each profile offered fit
+    testrun(OV_ICE_SRTP_KEY_MAX >= 16 + OV_ICE_SRTP_SALT_MAX);
+    testrun(14 == OV_ICE_SRTP_SALT_MAX);
+
+    // "sha-512 " and 64 octets as "XX:"
+    testrun((size_t)OV_ICE_DTLS_FINGERPRINT_MAX >= 8 + 64 * 3);
 
     return testrun_log_success();
 }
@@ -54,10 +76,10 @@ int test_case() {
  *      ------------------------------------------------------------------------
  */
 
-int all_tests() {
+int all_tests(void) {
 
     testrun_init();
-    testrun_test(test_case);
+    testrun_test(check_definitions);
 
     return testrun_counter;
 }

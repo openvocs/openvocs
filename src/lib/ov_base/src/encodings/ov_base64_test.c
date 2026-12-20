@@ -45,7 +45,7 @@ static bool testing = true;
  *      ------------------------------------------------------------------------
  */
 
-int test_ov_base64_alphabetPosition() {
+int test_ov_base64_alphabetPosition(void) {
 
     uint8_t byte = 0;
     uint8_t alphabet[64] = {};
@@ -63,7 +63,7 @@ int test_ov_base64_alphabetPosition() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_base64_decode_with_alphabet() {
+int test_ov_base64_decode_with_alphabet(void) {
 
     uint8_t alphabet[64] = {};
     uint8_t *source = NULL;
@@ -98,7 +98,7 @@ int test_ov_base64_decode_with_alphabet() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_base64_encode_with_alphabet() {
+int test_ov_base64_encode_with_alphabet(void) {
 
     uint8_t alphabet[64] = {};
     uint8_t *source = NULL;
@@ -127,7 +127,7 @@ int test_ov_base64_encode_with_alphabet() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_base64_encode() {
+int test_ov_base64_encode(void) {
 
     char *rfcTest[] = {"", "f", "fo", "foo", "foob", "fooba", "foobar"};
 
@@ -214,7 +214,7 @@ int test_ov_base64_encode() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_base64_decode() {
+int test_ov_base64_decode(void) {
 
     char *rfcTest[] = {"", "f", "fo", "foo", "foob", "fooba", "foobar"};
 
@@ -299,7 +299,7 @@ int test_ov_base64_decode() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_base64_url_encode() {
+int test_ov_base64_url_encode(void) {
 
     uint8_t *result = NULL;
     size_t rsize = 0;
@@ -363,7 +363,7 @@ int test_ov_base64_url_encode() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_base64_url_decode() {
+int test_ov_base64_url_decode(void) {
 
     uint8_t *result = NULL;
     size_t rsize = 0;
@@ -431,6 +431,49 @@ int test_ov_base64_url_decode() {
 }
 /*----------------------------------------------------------------------------*/
 
+int check_url_strip_equals(void) {
+
+    /* The padding is searched from the last byte to the front: the bytes
+     * in front of the buffer are never read or set to 0. Buffers of the
+     * exact size, checked by AddressSanitizer. */
+
+    struct {
+        const char *in;
+        size_t out;
+    } data[] = {{"abcd", 4}, {"abc=", 3}, {"ab==", 2}, {"a===", 1},
+                {"====", 0}, {"=", 0},    {"a=b=", 3}};
+
+    for (size_t i = 0; i < sizeof(data) / sizeof(data[0]); i++) {
+
+        size_t length = strlen(data[i].in);
+        uint8_t *exact = malloc(length);
+        testrun(exact);
+        memcpy(exact, data[i].in, length);
+
+        testrun(ov_base64_url_strip_equals(exact, &length));
+        testrun(data[i].out == length);
+        testrun(0 == memcmp(exact, data[i].in, length));
+
+        free(exact);
+    }
+
+    uint8_t *exact = malloc(1);
+    testrun(exact);
+    exact[0] = 'a';
+    size_t length = 0;
+    testrun(ov_base64_url_strip_equals(exact, &length));
+    testrun(0 == length);
+    testrun('a' == exact[0]);
+
+    testrun(!ov_base64_url_strip_equals(NULL, &length));
+    testrun(!ov_base64_url_strip_equals(exact, NULL));
+    free(exact);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -439,7 +482,93 @@ int test_ov_base64_url_decode() {
  *      ------------------------------------------------------------------------
  */
 
-int all_tests() {
+int check_url_add_equals(void) {
+
+    struct {
+        const char *in;
+        const char *out;
+    } data[] = {{"abcd", "abcd"}, {"abc", "abc="}, {"ab", "ab=="}, {"", ""},
+                {"abcdefg", "abcdefg="}};
+
+    for (size_t i = 0; i < sizeof(data) / sizeof(data[0]); i++) {
+
+        uint8_t *result = NULL;
+        size_t length = 0;
+
+        testrun(ov_base64_url_add_equals((const uint8_t *)data[i].in,
+                                         strlen(data[i].in), &result, &length));
+        testrun(result);
+        testrun(strlen(data[i].out) == length);
+        testrun(0 == strcmp(data[i].out, (char *)result));
+        free(result);
+    }
+
+    /* 1 character over is no base64: refused, not padded with "===". */
+
+    uint8_t *result = NULL;
+    size_t length = 0;
+
+    testrun(!ov_base64_url_add_equals((const uint8_t *)"a", 1, &result,
+                                      &length));
+    testrun(!ov_base64_url_add_equals((const uint8_t *)"abcde", 5, &result,
+                                      &length));
+    testrun(NULL == result);
+
+    testrun(!ov_base64_url_add_equals(NULL, 2, &result, &length));
+    testrun(!ov_base64_url_add_equals((const uint8_t *)"ab", 2, NULL, &length));
+    testrun(!ov_base64_url_add_equals((const uint8_t *)"ab", 2, &result, NULL));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int check_canonical_padding_and_error_state(void) {
+
+    // RFC 4648 Section 3.5: non-zero trailing bits in padded quanta must fail
+    uint8_t *out = NULL;
+    size_t len = 0;
+
+    // "AA==" is canonical (0x00); "AB==" has non-zero low 4 bits
+    testrun(ov_base64_decode((const uint8_t *)"AA==", 4, &out, &len));
+    testrun(1 == len && 0 == out[0]);
+    free(out);
+    out = NULL;
+
+    testrun(!ov_base64_decode((const uint8_t *)"AB==", 4, &out, &len));
+    testrun(NULL == out);
+
+    // "AAA=" is canonical (0x00, 0x00); "AAB=" has non-zero low 2 bits
+    testrun(ov_base64_decode((const uint8_t *)"AAA=", 4, &out, &len));
+    testrun(2 == len);
+    free(out);
+    out = NULL;
+
+    testrun(!ov_base64_decode((const uint8_t *)"AAB=", 4, &out, &len));
+    testrun(NULL == out);
+
+    // Same for base64url
+    testrun(!ov_base64_url_decode((const uint8_t *)"AB==", 4, &out, &len));
+    testrun(!ov_base64_url_decode((const uint8_t *)"AAB=", 4, &out, &len));
+
+    // Caller's dest_length must NOT be clobbered on decode error
+    uint8_t buf[16] = {0};
+    uint8_t *ptr = buf;
+    size_t cap = sizeof(buf);
+    testrun(!ov_base64_decode((const uint8_t *)"A!==", 4, &ptr, &cap));
+    testrun(cap == sizeof(buf));
+
+    // Overflowing source_length rejected
+    uint8_t dummy = 0;
+    testrun(!ov_base64_encode(&dummy, SIZE_MAX, &out, &len));
+    testrun(!ov_base64_url_add_equals(&dummy, SIZE_MAX, &out, &len));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int all_tests(void) {
 
     testrun_init();
 
@@ -457,6 +586,9 @@ int all_tests() {
 
     testrun_test(test_ov_base64_url_encode);
     testrun_test(test_ov_base64_url_decode);
+    testrun_test(check_url_strip_equals);
+    testrun_test(check_url_add_equals);
+    testrun_test(check_canonical_padding_and_error_state);
 
     return testrun_counter;
 }

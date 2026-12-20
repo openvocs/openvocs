@@ -23,7 +23,7 @@ Copyright   2017        German Aerospace Center DLR e.V.,
      \author             Michael J. Beer, DLR/GSOC <michael.beer@dlr.de>
      \date               2017-12-06
 
-     \ingroup            empty
+     @ingroup        ov_codec
 
      Voice codec factory.
      Codecs might be registered for certain types.
@@ -52,10 +52,15 @@ Copyright   2017        German Aerospace Center DLR e.V.,
  */
 struct ov_codec_factory_struct;
 
+/** Opaque codec factory handle. */
 typedef struct ov_codec_factory_struct ov_codec_factory;
 
+/**
+ * Generator callback type that instantiates a codec for stream @p ssid with
+ * optional configuration @p parameters.
+ */
 typedef ov_codec *(*ov_codec_generator)(uint32_t ssid,
-                                        const ov_json_value *parameters);
+                                        const ov_value *parameters);
 
 /******************************************************************************
  *  Create
@@ -64,20 +69,40 @@ typedef ov_codec *(*ov_codec_generator)(uint32_t ssid,
 /**
  * Create new empty codec factory
  */
-ov_codec_factory *ov_codec_factory_create();
+ov_codec_factory *ov_codec_factory_create(void);
 
 /**
- * Get default factory with pre - setup standard codecs (raw, opus)
+ * Get default factory with pre - setup standard codecs (raw, pcm16_signed, opus, G.711,
+ * amr_wb, mp3)
  */
-ov_codec_factory *ov_codec_factory_create_standard();
+ov_codec_factory *ov_codec_factory_create_standard(void);
 
 /******************************************************************************
  *  Access & manipulation
  ******************************************************************************/
 
 /**
+ * A codec type loaded from a shared object keeps that object open while
+ * the factory holds the type or a codec made by it lives: it is closed
+ * when the last of them is gone (the factory freed or the type replaced
+ * by ov_codec_factory_install_codec*, and every codec of it freed). Codecs
+ * may outlive the factory.
+ *
+ * A factory must not be freed while one of its generators runs, from any
+ * thread:
+ * - From the thread the generator runs in (the generator itself, or what
+ *   it calls): the free is refused, the factory is returned and stays
+ *   usable. It would wait for the generator itself otherwise.
+ * - From any other thread: the free is NOT refused, it waits until all
+ *   generators of the factory have returned and frees it then. That thread
+ *   is blocked as long as a generator runs, and whoever is about to use
+ *   the factory afterwards (e.g. the thread of the generator) uses freed
+ *   memory. Only the calling thread is looked at: it is up to the caller
+ *   that no other thread uses the factory any more.
+ *
  * @return 0 if termination successful, pointer to factory otherwise.
  * @param factory The factory to free or 0 if the global factory should be freed
+ * (if there is no global factory, nothing happens)
  */
 ov_codec_factory *ov_codec_factory_free(ov_codec_factory *factory);
 
@@ -85,7 +110,16 @@ ov_codec_factory *ov_codec_factory_free(ov_codec_factory *factory);
  * Install a new codec type into the factory.
  * new_codec_for() should return a new ov_codec struct suitable to
  * encode/decode a stream with a given ssid from/to codec type.
+ *
+ * Installing codecs and getting codecs is safe from several threads.
+ * Freeing a factory which is still in use is not.
+ *
  * @param factory Factory to install codec to or 0 if install to global factory
+ * @param codec_name Name under which the codec is registered
+ * @param generate_codec Generator callback that creates codec instances
+ * @return the generator which was installed under this name before, or 0.
+ *         0 as well if that generator came from a shared object: its code
+ *         may be unloaded with the replacement.
  */
 ov_codec_generator
 ov_codec_factory_install_codec(ov_codec_factory *factory,
@@ -94,42 +128,49 @@ ov_codec_factory_install_codec(ov_codec_factory *factory,
 
 /**
  * Get a new codec to decode a particular stream.
- * If the json contains a different sample rate than the OV_DEFAULT_SAMPLERATE
- * (i.e. the internally used one), the data is resampled automatically before
- * encoded.
+ * If the codec operates on a different sample rate than the
+ * OV_DEFAULT_SAMPLERATE (i.e. the internally used one), the data is resampled
+ * automatically before encoded / after decoded. If resampling cannot be set
+ * up, no codec is returned.
  * @param factory factory to get codec from or 0 if global factory should be
  * used
+ * @param codec_name Registered name of the codec to instantiate
+ * @param ssid Stream identifier (SSRC)
+ * @param parameters Optional codec configuration parameters
  * @return pointer to new codec or 0 in case of error.
  */
 ov_codec *ov_codec_factory_get_codec(ov_codec_factory *factory,
                                      const char *codec_name, uint32_t ssid,
-                                     const ov_json_value *parameters);
+                                     const ov_value *parameters);
+
+/**
+ * The number of codecs which got lost in ov_codec_factory_get_codec since
+ * the process started, over all factories: codecs which were generated, could
+ * not be handed out (no resampling possible, out of memory) and whose free()
+ * refused to free them. Nobody holds a pointer to such a codec any more, its
+ * memory (and, for a plugin, its shared object) stays until the process ends.
+ *
+ * ov_codec does not log: who wants to know asks here, e.g. after an
+ * ov_codec_factory_get_codec which returned 0.
+ *
+ * Safe from several threads.
+ */
+size_t ov_codec_factory_refused_codecs(void);
 
 /**
  * Same as get_codec, but gets all information out of json
  */
-ov_codec *ov_codec_factory_get_codec_from_json(ov_codec_factory *factory,
-                                               const ov_json_value *json,
+ov_codec *ov_codec_factory_get_codec_from_value(ov_codec_factory *factory,
+                                               const ov_value *json,
                                                uint32_t ssid);
 
 /*****************************************************************************
-                     Support for codecs with plugin system
- ****************************************************************************/
-
-/**
- * Exports "ov_codec_factory_install_codec_1" to be used in plugins that
- * want to register codecs.
- * This symbol effectively gets them the
- * ov_codec_factory_install_codec function.
- */
-bool ov_codec_factory_export_symbols_for_plugins();
-
-/*****************************************************************************
                                  PLUGIN SUPPORT
-                        Prefer the ov plugin system way!
  ****************************************************************************/
 
+/** Symbol name of the codec generator function exported by codec plugins. */
 #define OV_CODEC_CREATE_FUNCNAME "openvocs_plugin_codec_create"
+/** Symbol name of the codec ID accessor function exported by codec plugins. */
 #define OV_CODEC_ID_FUNCNAME "openvocs_plugin_codec_id"
 
 /**
@@ -138,9 +179,15 @@ bool ov_codec_factory_export_symbols_for_plugins();
  * `ov_codec_generator openvocs_plugin_codec_create`
  * as well as
  * `char const *openvocs_plugin_codec_id()`
- * The codec will then be installed under the id `ov_codec_id()`
+ * The codec will then be installed under the id `openvocs_plugin_codec_id()`
  * in the given factory, or - if factory is 0, in the default factory
  *
+ * Only a regular file which is neither group- nor world-writable and is
+ * owned by root or the effective user of the process is loaded.
+ *
+ * The shared object stays open as long as the factory holds the codec
+ * type (until the factory is freed or the type is installed again) or a
+ * codec made by it lives, see ov_codec_factory_free.
  */
 bool ov_codec_factory_install_codec_from_so(ov_codec_factory *self,
                                             char const *so_path,
@@ -149,11 +196,10 @@ bool ov_codec_factory_install_codec_from_so(ov_codec_factory *self,
 /**
  * Load and install all codecs found in shared objects within a certain
  * directory.
- * It iterates over all files within `path`, loads every SO file and
- * looks for an exported function
- * `ov_codec_generator ov_codec_install(ov_codec_factory *factory)`
- *
- * If found, the function is called and hence the codec installed.
+ * It iterates over all files below `path` (including sub directories),
+ * loads every file whose name ends in `.so` (on macOS also `.dylib`) and
+ * installs it like
+ * `ov_codec_factory_install_codec_from_so` does.
  *
  * @return number of codecs installed or negative in case of error
  */

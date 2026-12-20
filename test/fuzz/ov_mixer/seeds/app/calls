@@ -1,0 +1,11 @@
+1{"event":"register","uuid":"1","response":{}}
+1{"event":"configure","uuid":"1","parameter":{"agc":{"enabled":true},"vad":{"zero_crossings_rate_hertz":8000,"powerlevel_density_dbfs":-60}}}
+1{"event":"acquire","uuid":"1","parameter":{"name":"user1","forward":{"ssrc":12345,"type":100,"payload_type":100,"socket":{"host":"127.0.0.1","port":12345,"type":"UDP"}},"ssrc":12345,"type":100,"payload_type":100,"socket":{"host":"127.0.0.1","port":12345,"type":"UDP"}}}
+1{"event":"join","uuid":"1","parameter":{"loop":"loop1","name":"loop1","volume":50,"host":"224.0.0.1","port":5000,"type":"UDP","socket":{"host":"224.0.0.1","port":5000,"type":"UDP"},"multicast":{"host":"224.0.0.1","port":5000,"type":"UDP"}}}
+1{"event":"volume","uuid":"1","parameter":{"loop":"loop1","name":"loop1","volume":20}}
+1{"event":"state","uuid":"1"}
+1{"event":"leave","uuid":"1","parameter":{"loop":"loop1","name":"loop1"}}
+1{"event":"release","uuid":"1","parameter":{"name":"user1"}}
+c
+o
+1{"event":"shutdown","uuid":"1"}

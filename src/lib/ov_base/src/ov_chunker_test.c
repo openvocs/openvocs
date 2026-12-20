@@ -31,7 +31,7 @@
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_chunker_create() {
+static int test_ov_chunker_create(void) {
 
     ov_chunker *chunker = ov_chunker_create();
     testrun(0 != chunker);
@@ -44,7 +44,7 @@ static int test_ov_chunker_create() {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_chunker_free() {
+static int test_ov_chunker_free(void) {
 
     testrun(0 == ov_chunker_free(0));
     testrun(0 == ov_chunker_free(ov_chunker_create()));
@@ -57,27 +57,34 @@ static int test_ov_chunker_free() {
 static ov_buffer *random_data(size_t octets) {
 
     ov_buffer *b = ov_buffer_create(octets);
-    ov_random_string((char **)&b->start, octets, 0);
+    if (!b)
+        return 0;
+
+    if (!ov_random_string((char **)&b->start, octets, 0))
+        return ov_buffer_free(b);
 
     return b;
 }
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_chunker_add() {
+static int test_ov_chunker_add(void) {
 
     testrun(!ov_chunker_add(0, 0));
 
     ov_chunker *c = ov_chunker_create();
+    testrun(c);
     testrun(!ov_chunker_add(c, 0));
 
     ov_buffer *data = ov_buffer_create(0);
+    testrun(data);
     data->length = 0;
 
     testrun(ov_chunker_add(c, data));
     data = ov_buffer_free(data);
 
     data = random_data(12);
+    testrun(data);
 
     testrun(!ov_chunker_add(0, data));
     testrun(ov_chunker_add(c, data));
@@ -130,7 +137,7 @@ static bool equals(ov_buffer const *buf, char const *str) {
 uint8_t const *ov_chunker_next_chunk_preview(ov_chunker *self,
                                              size_t num_octets);
 
-static int test_ov_chunker_next_chunk_preview() {
+static int test_ov_chunker_next_chunk_preview(void) {
 
     testrun(0 == ov_chunker_next_chunk_preview(0, 0));
 
@@ -200,11 +207,12 @@ static bool next_is(ov_chunker *c, size_t octets, char const *ref) {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_chunker_next_chunk() {
+static int test_ov_chunker_next_chunk(void) {
 
     testrun(0 == ov_chunker_next_chunk(0, 0));
 
     ov_chunker *c = ov_chunker_create();
+    testrun(c);
     testrun(0 == ov_chunker_next_chunk(c, 0));
     testrun(0 == ov_chunker_next_chunk(0, 10));
 
@@ -352,7 +360,7 @@ static bool next_raw_is(ov_chunker *chunker, size_t expected_octets,
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_chunker_next_chunk_raw() {
+static int test_ov_chunker_next_chunk_raw(void) {
 
     bool ov_chunker_next_chunk_raw(ov_chunker * self, size_t num_octets,
                                    uint8_t * dest);
@@ -468,7 +476,7 @@ static int test_ov_chunker_next_chunk_raw() {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_chunker_remainder() {
+static int test_ov_chunker_remainder(void) {
 
     testrun(0 == ov_chunker_remainder(0));
 
@@ -507,9 +515,279 @@ static int test_ov_chunker_remainder() {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_chunker_enable_caching() {
+static int test_ov_chunker_enable_caching(void) {
 
-    void ov_chunker_enable_caching();
+    void ov_chunker_enable_caching(void);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int check_next_chunk_request(void) {
+
+    /* The request is checked against the data there is before the chunk
+     * is allocated. */
+
+    ov_chunker *chunker = ov_chunker_create();
+    testrun(chunker);
+
+    testrun(0 == ov_chunker_next_chunk(chunker, 1));
+    testrun(0 == ov_chunker_next_chunk(chunker, SIZE_MAX));
+
+    ov_buffer *data = ov_buffer_from_string("0123456789");
+    testrun(ov_chunker_add(chunker, data));
+    data = ov_buffer_free(data);
+
+    size_t available = ov_chunker_available_octets(chunker);
+    testrun(available >= 10);
+
+    testrun(0 == ov_chunker_next_chunk(chunker, SIZE_MAX));
+    testrun(0 == ov_chunker_next_chunk(chunker, SIZE_MAX - 1));
+    testrun(0 == ov_chunker_next_chunk(chunker, available + 1));
+    testrun(0 == ov_chunker_next_chunk(chunker, 0));
+    testrun(available == ov_chunker_available_octets(chunker));
+
+    ov_buffer *chunk = ov_chunker_next_chunk(chunker, 4);
+    testrun(chunk);
+    testrun(4 == chunk->length);
+    testrun(0 == memcmp(chunk->start, "0123", 4));
+    chunk = ov_buffer_free(chunk);
+
+    testrun(available - 4 == ov_chunker_available_octets(chunker));
+
+    chunker = ov_chunker_free(chunker);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool add_octets(ov_chunker *c, uint8_t const *octets, size_t len) {
+
+    ov_buffer data = {
+        .magic_byte = OV_BUFFER_MAGIC_BYTE,
+        .start = (uint8_t *)octets,
+        .length = len,
+    };
+
+    return ov_chunker_add(c, &data);
+}
+
+int check_buffer_shrink(void) {
+
+    /* A burst grows the buffer, it shrinks to 64 KiB again once little is
+     * waiting, without losing what waits */
+
+    size_t burst = 1024 * 1024;
+    uint8_t *big = calloc(1, burst);
+    testrun(big);
+    for (size_t i = 0; i < burst; i++)
+        big[i] = (uint8_t)(i * 13 + (i >> 9));
+
+    uint8_t *out = calloc(1, burst);
+    testrun(out);
+
+    ov_chunker *chunker = ov_chunker_create();
+    testrun(chunker);
+
+    testrun(add_octets(chunker, big, burst));
+    testrun(chunker->buffer->capacity > burst);
+
+    // much still waiting: the large buffer stays
+    testrun(ov_chunker_next_chunk_raw(chunker, burst / 2, out));
+    testrun(add_octets(chunker, big, 10));
+    testrun(chunker->buffer->capacity > burst);
+    testrun(burst / 2 + 10 == ov_chunker_available_octets(chunker));
+
+    // 5 octets of the burst left: the 10 new ones go to a small buffer
+    testrun(ov_chunker_next_chunk_raw(chunker, burst / 2 + 5, out));
+    testrun(0 == memcmp(out, big + burst / 2, burst / 2));
+    testrun(add_octets(chunker, big + 100, 10));
+    testrun(64 * 1024 == chunker->buffer->capacity);
+    testrun(15 == ov_chunker_available_octets(chunker));
+    testrun(ov_chunker_next_chunk_raw(chunker, 15, out));
+    testrun(0 == memcmp(out, big + 5, 5));
+    testrun(0 == memcmp(out + 5, big + 100, 10));
+
+    // the small one is kept for small data
+    ov_buffer *buffer = chunker->buffer;
+    testrun(add_octets(chunker, big, 100));
+    testrun(buffer == chunker->buffer);
+    testrun(100 == ov_chunker_available_octets(chunker));
+
+    chunker = ov_chunker_free(chunker);
+    free(out);
+    free(big);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int check_buffer_growth(void) {
+
+    /* Regression (97174b16): a buffer too small for the data added gets
+     * its capacity doubled, starting with 64 octets, not 'remaining data +
+     * 3 * added data' octets: adding small pieces must not replace (and
+     * copy) the buffer with every few octets. */
+
+    uint8_t pattern[4096] = {0};
+    for (size_t i = 0; i < sizeof(pattern); i++)
+        pattern[i] = (uint8_t)(i * 7 + (i >> 8));
+
+    ov_chunker *chunker = ov_chunker_create();
+    testrun(chunker);
+    testrun(1 == chunker->buffer->capacity);
+    testrun(0 == ov_chunker_available_octets(chunker));
+
+    // 10 octets: the buffer grows to a power of 2, not to 3 * 10 octets
+    testrun(add_octets(chunker, pattern, 10));
+    testrun(64 == chunker->buffer->capacity);
+    testrun(10 == chunker->buffer->length);
+    testrun(10 == ov_chunker_available_octets(chunker));
+
+    // data which fits is appended: same buffer, also if it fits exactly
+    ov_buffer *buffer = chunker->buffer;
+    testrun(add_octets(chunker, pattern + 10, 54));
+    testrun(buffer == chunker->buffer);
+    testrun(64 == chunker->buffer->capacity);
+    testrun(64 == chunker->buffer->length);
+    testrun(64 == ov_chunker_available_octets(chunker));
+
+    // one octet more: twice the capacity
+    testrun(add_octets(chunker, pattern + 64, 1));
+    testrun(128 == chunker->buffer->capacity);
+    testrun(65 == chunker->buffer->length);
+
+    /* Octet by octet: doubling replaces the buffer 5 times here, not with
+     * every third octet (more than 1000 times). */
+    size_t replaced = 0;
+    size_t capacity = chunker->buffer->capacity;
+
+    for (size_t i = 65; i < sizeof(pattern); i++) {
+
+        testrun(add_octets(chunker, pattern + i, 1));
+
+        if (capacity != chunker->buffer->capacity) {
+            testrun(2 * capacity == chunker->buffer->capacity);
+            capacity = chunker->buffer->capacity;
+            replaced++;
+        }
+    }
+
+    testrun(5 == replaced);
+    testrun(4096 == chunker->buffer->capacity);
+    testrun(sizeof(pattern) == ov_chunker_available_octets(chunker));
+
+    // nothing was lost or mixed up on the way
+    uint8_t const *preview =
+        ov_chunker_next_chunk_preview(chunker, sizeof(pattern));
+    testrun(preview);
+    testrun(0 == memcmp(preview, pattern, sizeof(pattern)));
+
+    /* Data read is not kept when the buffer is replaced: only the rest
+     * moves, to the start of the new buffer. */
+    uint8_t out[4096] = {0};
+    testrun(ov_chunker_next_chunk_raw(chunker, 4000, out));
+    testrun(0 == memcmp(out, pattern, 4000));
+    testrun(96 == ov_chunker_available_octets(chunker));
+
+    testrun(add_octets(chunker, pattern, 100));
+    testrun(4096 == chunker->buffer->capacity);
+    testrun(196 == chunker->buffer->length);
+    testrun(chunker->read_ptr == chunker->buffer->start);
+    testrun(196 == ov_chunker_available_octets(chunker));
+
+    testrun(ov_chunker_next_chunk_raw(chunker, 96, out));
+    testrun(0 == memcmp(out, pattern + 4000, 96));
+    testrun(ov_chunker_next_chunk_raw(chunker, 100, out));
+    testrun(0 == memcmp(out, pattern, 100));
+    testrun(0 == ov_chunker_available_octets(chunker));
+    testrun(!ov_chunker_next_chunk_raw(chunker, 1, out));
+    testrun(0 == ov_chunker_next_chunk_preview(chunker, 1));
+    testrun(0 == ov_chunker_remainder(chunker));
+
+    /* Data which claims a length but has no content is refused, the
+     * chunker keeps what it has. */
+    testrun(add_octets(chunker, pattern, 3));
+    testrun(!add_octets(chunker, 0, 5));
+    testrun(!add_octets(chunker, 0, 5000));
+    testrun(3 == ov_chunker_available_octets(chunker));
+    // nothing to add is fine
+    testrun(add_octets(chunker, 0, 0));
+    testrun(add_octets(chunker, pattern, 0));
+    testrun(3 == ov_chunker_available_octets(chunker));
+    testrun(ov_chunker_next_chunk_raw(chunker, 3, out));
+    testrun(0 == memcmp(out, pattern, 3));
+    // no destination, nothing requested
+    testrun(add_octets(chunker, pattern, 3));
+    testrun(!ov_chunker_next_chunk_raw(chunker, 3, 0));
+    testrun(!ov_chunker_next_chunk_raw(chunker, 0, out));
+    testrun(3 == ov_chunker_available_octets(chunker));
+
+    chunker = ov_chunker_free(chunker);
+
+    /* The helpers. */
+
+    uint8_t store[8] = {0};
+    ov_buffer target = {.start = store, .capacity = sizeof(store)};
+    ov_buffer ext = {.start = pattern, .length = 5};
+
+    testrun(!append_to_buffer(0, &ext));
+    testrun(!append_to_buffer(&target, 0));
+    testrun(append_to_buffer(&target, &ext));
+    testrun(5 == target.length);
+    testrun(0 == memcmp(store, pattern, 5));
+    // too much: nothing is appended
+    testrun(!append_to_buffer(&target, &ext));
+    testrun(5 == target.length);
+    ext.length = 3;
+    testrun(append_to_buffer(&target, &ext));
+    testrun(8 == target.length);
+    testrun(0 == memcmp(store + 5, pattern, 3));
+    // full: only nothing fits
+    ext.length = 1;
+    testrun(!append_to_buffer(&target, &ext));
+    ext.length = 0;
+    testrun(append_to_buffer(&target, &ext));
+    testrun(8 == target.length);
+    // content missing on one side
+    target.length = 0;
+    ext = (ov_buffer){.start = 0, .length = 2};
+    testrun(!append_to_buffer(&target, &ext));
+    ext.start = pattern;
+    target.start = 0;
+    testrun(!append_to_buffer(&target, &ext));
+    testrun(0 == target.length);
+
+    testrun(0 == merge_data(0, 0, 0, pattern, 1));
+    testrun(0 == merge_data(pattern, 1, 1, 0, 1));
+    // a length nobody can count
+    testrun(0 == merge_data(pattern, SIZE_MAX - 1, 1, pattern, 2));
+
+    // the capacity of the old buffer is kept if it is enough
+    ov_buffer *merged = merge_data(pattern, 2, 300, pattern + 2, 3);
+    testrun(merged);
+    testrun(300 == merged->capacity);
+    testrun(5 == merged->length);
+    testrun(0 == memcmp(merged->start, pattern, 5));
+    merged = ov_buffer_free(merged);
+
+    // nothing left of the old data: the new data only
+    merged = merge_data(pattern, 0, 1, pattern + 7, 100);
+    testrun(merged);
+    testrun(256 == merged->capacity);
+    testrun(100 == merged->length);
+    testrun(0 == memcmp(merged->start, pattern + 7, 100));
+    merged = ov_buffer_free(merged);
+
+    // nearly full: there is room for more than the next few bytes
+    merged = merge_data(pattern, 120, 128, pattern + 120, 8);
+    testrun(merged);
+    testrun(256 == merged->capacity);
+    testrun(128 == merged->length);
+    merged = ov_buffer_free(merged);
 
     return testrun_log_success();
 }
@@ -519,6 +797,7 @@ static int test_ov_chunker_enable_caching() {
 OV_TEST_RUN("ov_chunker", test_ov_chunker_create, test_ov_chunker_free,
             test_ov_chunker_add, test_ov_chunker_next_chunk_preview,
             test_ov_chunker_next_chunk, test_ov_chunker_next_chunk_raw,
-            test_ov_chunker_remainder, test_ov_chunker_enable_caching);
+            test_ov_chunker_remainder, test_ov_chunker_enable_caching, check_next_chunk_request,
+            check_buffer_growth, check_buffer_shrink);
 
 /*----------------------------------------------------------------------------*/

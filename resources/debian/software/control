@@ -1,0 +1,10 @@
+Package: openvocs-common
+Version: @OV_VERSION@-@OV_BUILD_ID@
+Architecture: @OV_DEB_ARCH@
+Maintainer: Internal Pointers <info@openvocs.org>
+Description: Common part of openvocs: libraries, tools and ov_config.sh.
+ The services are packages of their own (openvocs-cc, openvocs-vocs ...),
+ the package openvocs installs all of them.
+Depends: @OV_DEB_LIBRARIES@, openssl, passwd
+Replaces: openvocs (<< @OV_VERSION@-@OV_BUILD_ID@), openvocs-services (<< @OV_VERSION@-@OV_BUILD_ID@), openvocs-config (<< @OV_VERSION@-@OV_BUILD_ID@)
+Breaks: openvocs (<< @OV_VERSION@-@OV_BUILD_ID@), openvocs-services (<< @OV_VERSION@-@OV_BUILD_ID@), openvocs-config (<< @OV_VERSION@-@OV_BUILD_ID@)

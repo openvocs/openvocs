@@ -25,7 +25,8 @@
         ------------------------------------------------------------------------
 */
 #include "../include/ov_chunker.h"
-#include "ov_buffer.h"
+#include "../include/ov_buffer.h"
+#include "../include/ov_utils.h"
 #include <../include/ov_registered_cache.h>
 
 /*----------------------------------------------------------------------------*/
@@ -44,12 +45,10 @@ struct ov_chunker_struct {
 
 static ov_chunker const *as_chunker(void const *vptr) {
 
-    ov_chunker const *c = vptr;
-
-    if (ov_ptr_valid(c, "Not a valid chunker: 0 pointer") &&
-        ov_cond_valid(MAGIC_BYTES == c->magic_bytes,
+    if (ov_ptr_valid(vptr, "Not a valid chunker: 0 pointer") &&
+        ov_cond_valid(MAGIC_BYTES == ov_magic_u32(vptr),
                       "Not a valid chunker: Magic bytes do not match")) {
-        return c;
+        return (ov_chunker const *)vptr;
     } else {
 
         return 0;
@@ -64,13 +63,19 @@ static ov_chunker *as_chunker_mutable(void *vptr) {
 
 /*----------------------------------------------------------------------------*/
 
-ov_chunker *ov_chunker_create() {
+ov_chunker *ov_chunker_create(void) {
 
     ov_chunker *self = calloc(1, sizeof(ov_chunker));
 
+    if (0 == self)
+        return 0;
+
     self->magic_bytes = MAGIC_BYTES;
     self->buffer = ov_buffer_create(1);
-    OV_ASSERT(0 != self->buffer);
+
+    if (0 == self->buffer)
+        return ov_free(self);
+
     self->read_ptr = self->buffer->start;
 
     return self;
@@ -97,9 +102,12 @@ static bool append_to_buffer(ov_buffer *target, ov_buffer const *ext) {
 
         return false;
 
-    } else if (target->capacity - target->length > ext->length) {
+    } else if (target->capacity - target->length >= ext->length) {
 
         if (0 < ext->length) {
+            if (0 == ext->start || 0 == target->start) {
+                return false;
+            }
             memcpy(target->start + target->length, ext->start, ext->length);
         }
         target->length += ext->length;
@@ -118,33 +126,49 @@ static ov_buffer *merge_data(uint8_t const *restrict b1, size_t b1len,
                              size_t b1capacity, uint8_t const *restrict b2,
                              size_t b2len) {
 
-    size_t required_len = b1len + b2len;
-
-    if ((0 == b1) || (0 == b2)) {
+    if ((0 == b1) || (0 == b2))
         return 0;
-    } else {
 
-        if (required_len > b1capacity) {
-            required_len = b1len + 3 * b2len;
+    if (b2len > SIZE_MAX - b1len)
+        return 0;
+
+    size_t total_len = b1len + b2len;
+    size_t new_cap = (b1capacity >= 64) ? b1capacity : 64;
+
+    /* At least a quarter of it stays free: else all of the data is copied
+     * with each few bytes added, if what is waiting is about the capacity */
+    while (new_cap - new_cap / 4 < total_len) {
+        if (new_cap > SIZE_MAX / 2) {
+            new_cap = total_len;
+            break;
         }
-
-        ov_buffer *merged = ov_buffer_create(required_len);
-        OV_ASSERT(0 != merged);
-        OV_ASSERT(0 != merged->start);
-
-        merged->length = b1len + b2len;
-
-        if (b1len > 0) {
-            memcpy(merged->start, b1, b1len);
-        }
-
-        if (b2len > 0) {
-            memcpy(merged->start + b1len, b2, b2len);
-        }
-
-        return merged;
+        new_cap *= 2;
     }
+
+    ov_buffer *merged = ov_buffer_create(new_cap);
+    if (!merged || (new_cap > 0 && !merged->start)) {
+        ov_buffer_free(merged);
+        return 0;
+    }
+
+    merged->length = total_len;
+
+    if (b1len > 0) {
+        memcpy(merged->start, b1, b1len);
+    }
+
+    if (b2len > 0) {
+        memcpy(merged->start + b1len, b2, b2len);
+    }
+
+    return merged;
 }
+
+/*----------------------------------------------------------------------------*/
+
+/* What a chunker keeps allocated once a burst is read: else one large burst
+ * kept its buffer at that size for good. */
+#define CHUNKER_KEEP_BYTES ((size_t)64 * 1024)
 
 /*----------------------------------------------------------------------------*/
 
@@ -154,7 +178,7 @@ size_t ov_chunker_available_octets(ov_chunker *self) {
                      "Cannot get available octets - invalid chunker "
                      "instance")) {
 
-        return self->buffer->length - (self->read_ptr - self->buffer->start);
+        return self->buffer->length - ((size_t)(self->read_ptr - self->buffer->start));
 
     } else {
 
@@ -170,7 +194,17 @@ bool ov_chunker_add(ov_chunker *self, ov_buffer const *data) {
                      "Cannot add data - no valid chunker instance") &&
         ov_ptr_valid(data, "Cannot add data - no data (0 pointer)")) {
 
-        if ((0 != data->length) && !append_to_buffer(self->buffer, data)) {
+        size_t pending = self->buffer->length -
+                         ((size_t)(self->read_ptr - self->buffer->start));
+
+        /* A buffer grown by a burst is replaced by a small one as soon as
+         * little is waiting: the copy is small then */
+        bool shrink = (self->buffer->capacity > CHUNKER_KEEP_BYTES) &&
+                      (data->length <= CHUNKER_KEEP_BYTES / 2) &&
+                      (pending <= CHUNKER_KEEP_BYTES / 2 - data->length);
+
+        if ((0 != data->length) &&
+            (shrink || !append_to_buffer(self->buffer, data))) {
 
             // Trying to 'defrag' self->buffer does not yield anything,
             // because in order to copy round data within the buffer,
@@ -178,11 +212,15 @@ bool ov_chunker_add(ov_chunker *self, ov_buffer const *data) {
             // Then we can just create the copy straight away and
             // work on it.
             ov_buffer *merged = merge_data(
-                self->read_ptr,
-                self->buffer->length - (self->read_ptr - self->buffer->start),
-                self->buffer->capacity, data->start, data->length);
+                self->read_ptr, pending,
+                shrink ? CHUNKER_KEEP_BYTES : self->buffer->capacity,
+                data->start, data->length);
 
-            if (ov_ptr_valid(merged, "Could not add data: Could not merge")) {
+            /* (0 != merged) again: gcc does not see through ov_ptr_valid
+             * if it instruments for the thread sanitizer, and reports a
+             * null pointer dereference for merged->start */
+            if (ov_ptr_valid(merged, "Could not add data: Could not merge") &&
+                (0 != merged)) {
 
                 ov_buffer_free(self->buffer);
                 self->buffer = merged;
@@ -215,7 +253,7 @@ uint8_t const *ov_chunker_next_chunk_preview(ov_chunker *self,
                                        "instance")) {
 
         size_t available_octets =
-            self->buffer->length - (self->read_ptr - self->buffer->start);
+            self->buffer->length - ((size_t)(self->read_ptr - self->buffer->start));
 
         if (ov_cond_valid_debug(num_octets <= available_octets,
                                 "Cannot get more data - not enough data")) {
@@ -244,7 +282,7 @@ bool ov_chunker_next_chunk_raw(ov_chunker *self, size_t num_octets,
         ov_ptr_valid(dest, "Cannot get more data - 0 pointer")) {
 
         size_t available_octets =
-            self->buffer->length - (self->read_ptr - self->buffer->start);
+            self->buffer->length - ((size_t)(self->read_ptr - self->buffer->start));
 
         if (ov_cond_valid_debug(num_octets <= available_octets,
                                 "Cannot get more data - not enough data")) {
@@ -269,7 +307,16 @@ bool ov_chunker_next_chunk_raw(ov_chunker *self, size_t num_octets,
 
 ov_buffer *ov_chunker_next_chunk(ov_chunker *self, size_t num_octets) {
 
+    /* Checked before the chunk is allocated: no buffer is created for more
+     * than there is. */
+
+    if ((0 == num_octets) || (num_octets > ov_chunker_available_octets(self)))
+        return 0;
+
     ov_buffer *data = ov_buffer_create(num_octets);
+
+    if (0 == data)
+        return 0;
 
     if (ov_chunker_next_chunk_raw(self, num_octets, data->start)) {
 
@@ -291,7 +338,7 @@ ov_buffer *ov_chunker_remainder(ov_chunker *self) {
                                        "instance")) {
 
         size_t available_octets =
-            self->buffer->length - (self->read_ptr - self->buffer->start);
+            self->buffer->length - ((size_t)(self->read_ptr - self->buffer->start));
 
         return ov_chunker_next_chunk(self, available_octets);
 
@@ -303,7 +350,7 @@ ov_buffer *ov_chunker_remainder(ov_chunker *self) {
 
 /*----------------------------------------------------------------------------*/
 
-void ov_chunker_enable_caching() {
+void ov_chunker_enable_caching(void) {
 
     // We are going to use at most 1 buffers at the same time
     ov_buffer_enable_caching(1);

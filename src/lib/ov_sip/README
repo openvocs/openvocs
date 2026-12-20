@@ -1,0 +1,75 @@
+ov_sip is the SIP stack of openvocs (RFC 3261), from the parser up to a
+user agent. Each layer is usable on its own:
+
+ov_sip_message        a SIP message (ov_sip_pointer.h): parser of start
+(parse, grammar,      line, header and body (ov_sip_parse.c), the grammar
+builder)              of RFC 3261 (ov_sip_grammar.c), and building and
+                      serializing of requests and responses
+                      (ov_sip_builder.c); validation with
+                      ov_sip_message_validate
+ov_sip_header         URIs and the values of the header fields (RFC 3261
+                      19, 20, 25), header names long and compact
+ov_sip_compose        reason phrases, a response out of a request (8.2.6),
+                      the completion of a message before it is sent
+ov_sip_io_buffer      framing of messages of a stream (TCP, TLS) by
+                      Content-Length, a buffer for each socket
+ov_sip_transport      transport (section 18, RFC 3581) over UDP, TCP and
+                      TLS: sending, receiving, Via "received" and "rport"
+ov_sip_transaction    transactions (section 17, RFC 6026): INVITE and
+                      non-INVITE, client and server, timers A to M
+ov_sip_dialog         the state of a dialog (section 12), plain data
+ov_sip_ua             a user agent: REGISTER, INVITE / re-INVITE / ACK,
+                      CANCEL, BYE, OPTIONS, requests of extensions (INFO,
+                      NOTIFY, REFER, MESSAGE) through a callback
+ov_sip_auth           Digest authentication (section 22, RFC 7616,
+                      RFC 8760): challenges, credentials, responses,
+                      stateless nonces of a server and a replay table
+                      (ov_sip_auth_replay)
+ov_sip_permission     rules which caller / callee may use which loop when,
+                      read from JSON (used by ov_vocs_db)
+
+Users: the modules sip_gateway (phones in loops), pbx and ed137, the
+test clients and the tool ov_sip_replay.
+
+Trust boundaries:
+
+- Everything received is input of the remote. A message is used only once
+  it parsed and passed ov_sip_message_validate; one which does not is
+  dropped (a request answered with 400 or 505), a stream which cannot be
+  framed is closed.
+- The source of a UDP datagram may be forged: error answers to UDP sources
+  are rate limited, "maddr" of a Via is ignored (no responses to a
+  multicast group), and a response whose topmost Via is not of this
+  transport is dropped.
+- Values of a peer are not written into a message unchecked: a CR or LF
+  within something written to a header line is refused by the builder, so
+  a peer cannot add headers or a body.
+- The user agent answers a 401 / 407 with its credentials only for hosts
+  which may ask for them (own domain, registrar, config.auth.challengers,
+  addresses these were resolved to). The realm of a challenge is chosen by
+  whoever sends it, it protects nothing on its own.
+- A TLS connection is reused only for the name its certificate was
+  verified for.
+- The user agent does not authenticate requests it receives: that is up
+  to the application, with ov_sip_auth (nonce check, replay table).
+
+Limits (defaults, see ov_sip_message_config and the headers):
+
+- a message at most 1 MiB, a header line at most 8 KiB, a method name at
+  most 20 bytes, 16 parameters of one URI or header value
+- 4096 transactions at a time (OV_SIP_TRANSACTIONS_MAX_DEFAULT)
+- a request larger than 1300 bytes goes over TCP instead of UDP if TCP is
+  configured (OV_SIP_UA_UDP_MAX)
+
+Not done here (see ov_sip_ua.h): NAPTR and SRV (RFC 3263), redirection
+(a 3xx ends the call), forking (the first 2xx is the call), the roles of
+proxy, registrar and redirect server, option tags (a request which
+requires one gets 420). Bodies (SDP) are opaque to the stack, see ov_sdp.
+
+All functions of transport, transactions and user agent are called by the
+thread of the event loop, as are their callbacks.
+
+Tests: src/*_test.c, one for each source file (testrun, the test includes
+the .c). ov_sip_ua_test.c runs user agents over the loopback. Fuzz
+targets of message, stream framing, header, auth, dialog and transactions
+are in test/fuzz/ov_sip (scripts/ci.sh fuzz).

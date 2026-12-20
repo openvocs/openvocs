@@ -40,9 +40,27 @@
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
-#include <ov_base/ov_source_file.h>
+#include <ov_source_file/ov_source_file.h>
+
+static bool help_or_version_requested(int argc, char *argv[]) {
+
+    for (int i = 1; i < argc; ++i) {
+
+        if (0 == strcmp(argv[i], "--"))
+            break;
+
+        if ((0 == strcmp(argv[i], "-h")) || (0 == strcmp(argv[i], "--help")) ||
+            (0 == strcmp(argv[i], "-v")) || (0 == strcmp(argv[i], "--version")))
+            return true;
+    }
+
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
 
 int main(int argc, char *argv[]) {
 
@@ -57,14 +75,28 @@ int main(int argc, char *argv[]) {
 
     if (!ov_source_file_read_user_input(argc, argv, &config,
                                         OV_SOURCE_FILE_NAME)) {
-        fprintf(stderr, "Failed to read user input\n");
+
+        /* The help and the version were printed as asked for, but the exit
+         * was a failure */
+        if (help_or_version_requested(argc, argv))
+            return EXIT_SUCCESS;
+
+        fprintf(stderr, "Failed to read user input - see %s --help\n", argv[0]);
         goto error;
     }
+
+    /* These were silently replaced by the openvocs settings below */
+    if (config.copyright.owner || config.copyright.note || config.project.url)
+        fprintf(stderr, "Ignoring owner, note and webpage given: openvocs "
+                        "sources use fixed ones\n");
 
     if (!config.copyright.author) {
 
         if (!ov_source_file_get_git_author(buffer, size))
             goto error;
+
+        /* The newline of the git output became part of the author */
+        buffer[strcspn(buffer, "\r\n")] = 0;
 
         config.copyright.author = buffer;
     }
@@ -80,7 +112,7 @@ int main(int argc, char *argv[]) {
     /* ... override openvocs specific settings */
 
     config.project.url = "https://openvocs.org";
-    config.copyright.owner = "German Aerospace Center DLR e.V. (GSOC)";
+    config.copyright.owner = "Spacecomms GmbH";
     config.copyright.note = "This file is part of the openvocs project. "
                             "https://openvocs.org";
 

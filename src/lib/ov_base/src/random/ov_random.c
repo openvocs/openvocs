@@ -27,113 +27,75 @@
 #include "../../include/ov_random.h"
 #include "../../include/ov_time.h"
 #include "../../include/ov_utils.h"
+#include <errno.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+#if defined(__APPLE__)
+// getentropy
+#include <sys/random.h>
+#endif
 
 /*****************************************************************************
-                                    The PRNG
+                                Entropy source
  ****************************************************************************/
 
 /*
- * As the library function random(3) is not guaranteed to produce more than
- * 16 bit random numbers, we need to rely on our own prng - it is not that hard
- * if we do not want cryptographically safe rngs...
+ * All random numbers are taken from the operating system CSPRNG via
+ * getentropy(3) (POSIX.1-2024; Linux/glibc >= 2.25, macOS, *BSD).
+ * They are suitable for security relevant purposes such as keys, cookies,
+ * session ids and WebSocket masks.
  *
- * However, this manually implemented PRNG (with a little help by
- * Mr Donald Knuth) performs better than the currently available
- * glibc implementation of random(3) under linux
- *
- * The Monte Carlo calculation of PI yields results closer to PI by
- * 1/100, and plotting the points shows an EVEN distribution.
- *
- * If we feel the need for a better PRNG, we could use the Mersenne Twister:
- *
- * https://web.archive.org/web/20070918014705/http://www.math.sci.hiroshima-u.ac.jp/~m-mat/MT/MT2002/CODES/mt19937ar.c
- *
- * It would be MIT
- *
+ * getentropy does not fail for valid arguments on supported systems. If it
+ * does, the functions returning bool fail. The functions without an error
+ * return value abort the process instead of returning predictable values.
  */
 
-static uint32_t g_random_number = 144312;
-static bool g_random_seeded = false;
+#define GETENTROPY_MAX 256
 
-/*----------------------------------------------------------------------------*/
+static bool fill_random(void *buffer, size_t size) {
 
-static void init_genrand(uint32_t s) { g_random_number = s; }
+    uint8_t *ptr = buffer;
 
-/*----------------------------------------------------------------------------*/
+    while (size > 0) {
 
-static void genrand_reseed() {
+        size_t chunk = size < GETENTROPY_MAX ? size : GETENTROPY_MAX;
 
-    if (g_random_seeded)
-        return;
+        if (0 != getentropy(ptr, chunk)) {
+            char errbuf[128] = {0};
+            ov_log_error("getentropy failed: %s",
+                         ov_arch_strerror(errno, errbuf, sizeof(errbuf)));
+            return false;
+        }
 
-    init_genrand(ov_time_get_current_time_usecs());
-    g_random_seeded = true;
+        ptr += chunk;
+        size -= chunk;
+    }
+
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
 
-static uint32_t genrand_int32() {
+static void fill_random_or_abort(void *buffer, size_t size) {
 
-    // This is the general form of a linear congruental method -
-    // with reasonable values for A, B, M
-    // static uint64_t a = ...;
-    // static uint64_t c = ...;
-    // static uint64_t m = ...;
-    // g_random_number = (a * g_random_number + c) % m;
-
-    // We choose m to be 0xffffffff == UINT32_MAX + 1, then
-    // r mod m is calculated easily by r overflowing on 32 bit
-    // (See Knuth, TAOCP Vol2, 12pp)
-
-    // m = 2^32, hence its only prime factor is '2'
-    // thus, according to TAOCP, 3.2.1.2, Theorem A,
-    // a - 1 should be a multiple of 2
-    // Since m is a multiple of 4, a - 1 should also be a multiple of 4
-    static uint64_t a = 0xea5f3f01;
-
-    uint64_t r = g_random_number;
-    r *= a;
-
-    // This new random number does not really alternate much in the lower order
-    // bits
-    // Thus, we do it once more, then combine the 2 higher order 16 bit chunks
-    // into our 'real' number
-    // Does not add randomness, but our PRNG is just for basics
-    // like choosing arbitrary ports...
-
-    uint32_t r1 = (uint32_t)r;
-
-    uint64_t r2 = r1;
-    r *= a;
-
-    g_random_number = r1 + (r2 >> 16);
-
-    return g_random_number;
+    if (!fill_random(buffer, size)) {
+        ov_log_error("No entropy available - aborting");
+        abort();
+    }
 }
-
-/*----------------------------------------------------------------------------*/
-
-void ov_random_reseed() { genrand_reseed(); }
 
 /*----------------------------------------------------------------------------*/
 
 bool ov_random_bytes_with_zeros(uint8_t *buffer, size_t size) {
 
-    genrand_reseed();
-
     if (!buffer || size < 1)
         return false;
 
-    for (size_t i = 0; i < size; i++) {
-        uint32_t r = genrand_int32();
-        uint8_t *bytes = (uint8_t *)&r;
-        buffer[i] = bytes[3];
-    }
-
-    return true;
+    return fill_random(buffer, size);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -143,16 +105,16 @@ bool ov_random_bytes(uint8_t *buffer, size_t size) {
     if (!buffer || size < 1)
         return false;
 
-    genrand_reseed();
+    if (!fill_random(buffer, size))
+        return false;
 
+    // redraw zero bytes, uniform over 1..255
     for (size_t i = 0; i < size; i++) {
-        uint32_t r = 0;
-        uint8_t *bytes = 0;
-        do {
-            r = genrand_int32();
-            bytes = (uint8_t *)&r;
-            buffer[i] = bytes[3];
-        } while (0 == buffer[i]);
+
+        while (0 == buffer[i]) {
+            if (!fill_random(buffer + i, 1))
+                return false;
+        }
     }
 
     return true;
@@ -165,26 +127,28 @@ bool ov_random_string(char **buffer, size_t length, const char *alphabet_in) {
     const char *alphabet = OV_OR_DEFAULT(
         alphabet_in, "1234567890ABCDEFGHJKMNPQRSTWXZabcdefghjkmnpqrstwxz");
 
-    size_t alphabet_max_index = strlen(alphabet) - 1;
+    if (!buffer || (0 == length) || (0 == alphabet[0]))
+        goto error;
 
-    size_t index = 0;
+    size_t alphabet_max_index = strlen(alphabet) - 1;
     char *pointer = 0;
 
-    if (0 == length) {
-        goto error;
-    }
-
     if (0 == *buffer) {
-        pointer = calloc(length, sizeof(uint8_t));
+        pointer = calloc(length, sizeof(char));
+        if (!pointer)
+            goto error;
         *buffer = pointer;
     } else {
         pointer = *buffer;
     }
 
-    genrand_reseed();
+    for (size_t index = 0; index < length - 1; ++index) {
 
-    for (index = 0; index < length - 1; ++index) {
-        pointer[index] = alphabet[ov_random_range(0, alphabet_max_index)];
+        // ov_random_range treats max 0 as INT64_MAX, never call it with 0
+        pointer[index] =
+            (0 == alphabet_max_index)
+                ? alphabet[0]
+                : alphabet[ov_random_range(0, alphabet_max_index)];
     }
 
     pointer[length - 1] = 0;
@@ -197,32 +161,29 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-uint32_t ov_random_uint32() {
+uint32_t ov_random_uint32(void) {
 
-    genrand_reseed();
-    return genrand_int32();
+    uint32_t out = 0;
+    fill_random_or_abort(&out, sizeof(out));
+    return out;
 }
 
 /*----------------------------------------------------------------------------*/
 
-uint64_t ov_random_uint64() {
+uint64_t ov_random_uint64(void) {
 
-    genrand_reseed();
-
-    uint64_t out = genrand_int32();
-    return (out << 32) | genrand_int32();
+    uint64_t out = 0;
+    fill_random_or_abort(&out, sizeof(out));
+    return out;
 }
 
 /*----------------------------------------------------------------------------*/
 
 uint64_t ov_random_range(uint64_t min, uint64_t max) {
 
+    // keep the documented convention: max 0 means "no upper limit"
     if (0 == max) {
         max = INT64_MAX;
-    }
-
-    if (0 == min) {
-        min = 1;
     }
 
     if (min > max) {
@@ -233,13 +194,24 @@ uint64_t ov_random_range(uint64_t min, uint64_t max) {
         return min;
     }
 
-    double r = ov_random_uint64();
-    r /= (double)UINT64_MAX;
-    r *= (max - min);
+    uint64_t span = max - min;
 
-    uint64_t r_i = (uint64_t)r;
+    if (UINT64_MAX == span)
+        return ov_random_uint64();
 
-    return min + r_i;
+    /* Uniform over [min, max] (both inclusive): reject the lowest
+     * 2^64 mod n values, so that the remaining range is a multiple of n
+     * and r % n carries no modulo bias. */
+
+    uint64_t n = span + 1;
+    uint64_t threshold = (0 - n) % n;
+    uint64_t r = 0;
+
+    do {
+        r = ov_random_uint64();
+    } while (r < threshold);
+
+    return min + (r % n);
 
 error:
 
@@ -248,7 +220,9 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-static double rnd_unit_interval() {
+/*----------------------------------------------------------------------------*/
+
+static double rnd_unit_interval(void) {
 
     static const double SCALE_FACTOR = 2.0 / ((double)UINT32_MAX);
 
@@ -284,7 +258,7 @@ bool ov_random_gaussian(double *r1, double *r2) {
 
     } while (s >= 1.0);
 
-    OV_ASSERT(0 < s);
+    // s may be 0 (both values 0), which is handled below
     OV_ASSERT(s < 1.0);
 
     if (0 != s) {

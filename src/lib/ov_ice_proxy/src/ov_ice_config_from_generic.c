@@ -42,6 +42,8 @@ ov_ice_config ov_ice_config_from_generic(ov_ice_proxy_generic_config c) {
 
         .limits.transaction_lifetime_usecs =
             c.config.limits.transaction_lifetime_usecs,
+        .limits.deny_private_candidates =
+            c.config.limits.deny_private_candidates,
         .limits.stun.connectivity_pace_usecs =
             c.config.timeouts.stun.connectivity_pace_usecs,
         .limits.stun.session_timeout_usecs =
@@ -61,6 +63,11 @@ ov_ice_config ov_ice_config_from_generic(ov_ice_proxy_generic_config c) {
 
     if (0 != c.config.dtls.ca.path[0])
         memcpy(config.dtls.ca.path, c.config.dtls.ca.path, PATH_MAX);
+
+    if (0 != c.config.dtls.srtp.profile[0]) {
+        snprintf(config.dtls.srtp.profile, sizeof(config.dtls.srtp.profile),
+                 "%s", c.config.dtls.srtp.profile);
+    }
 
     return config;
 }

@@ -29,14 +29,11 @@ This file is part of the openvocs project. http://openvocs.org
 #include <stdint.h>
 
 #include <ov_base/ov_cache.h>
-#include <ov_base/ov_event_loop.h>
-#include <ov_base/ov_rtp_frame.h>
+#include <ov_net/ov_event_loop.h>
+#include <ov_rtp/ov_rtp_frame.h>
 
 #include <ov_codec/ov_codec.h>
 #include <ov_pcm_gen/ov_pcm_gen.h>
-
-#include "ov_pcm_gen_pulse.h"
-#include "ov_pulse_context.h"
 
 /*----------------------------------------------------------------------------*/
 
@@ -98,14 +95,12 @@ typedef struct ov_rtp_client_audio_parameters {
             union {
                 ov_pcm_gen_sinusoids sinusoids;
                 ov_pcm_gen_from_file file;
-                ov_pcm_gen_pulse pulse;
             };
         } send;
 
         struct {
 
-            char const *file_name; /* if 0, use pa_server */
-            char const *pa_server; /* if 0, use default server */
+            char const *file_name;
         } receive;
     };
     char const *codec_name;
@@ -129,6 +124,7 @@ struct ov_rtp_client {
             uint32_t ssrc_id;
             uint8_t payload_type;
             uint16_t sequence_number;
+            uint32_t timestamp; /* of the next frame, see rtp_samples */
 
             struct sockaddr *rtcp_dest_sockaddr;
             socklen_t rtcp_dest_sockaddr_len;
@@ -149,15 +145,17 @@ struct ov_rtp_client {
                 ov_codec *codec;
             } file;
 
-            ov_pulse_context *pulse_context; /* If 0, out to file */
-
             /**
              * Processed PCM data received via RTP.
              * @return number of samples in buffer.
              */
             size_t (*output_pcm)(ov_rtp_client *, uint8_t *pcm,
                                  size_t length_bytes);
+            /* The packet received last */
+            bool started;
             uint16_t last_sequence_number;
+            uint32_t last_timestamp;
+            uint32_t last_ssrc;
         } receive;
     };
 

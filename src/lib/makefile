@@ -33,29 +33,47 @@ OV_LIB_DIRS      = ov_arch
 OV_LIB_DIRS      += ov_log
 OV_LIB_DIRS      += ov_test
 OV_LIB_DIRS      += ov_base
-OV_LIB_DIRS      += ov_vm
+OV_LIB_DIRS      += ov_value
+OV_LIB_DIRS      += ov_xml
+OV_LIB_DIRS      += ov_net
+OV_LIB_DIRS      += ov_sdp
+OV_LIB_DIRS      += ov_rtp
 OV_LIB_DIRS      += ov_pcm16s
-OV_LIB_DIRS      += ov_database
+OV_LIB_DIRS      += ov_mp3
+OV_LIB_DIRS      += ov_amr_wb
 OV_LIB_DIRS      += ov_encryption
 OV_LIB_DIRS      += ov_codec
+
+ifeq ($(OV_UNAME), Linux)
 OV_LIB_DIRS      += ov_os_linux
+endif
+
+ifeq ($(OV_UNAME), Darwin)
 OV_LIB_DIRS      += ov_os_macOS
+endif
+
 OV_LIB_DIRS      += ov_os 
 OV_LIB_DIRS      += ov_pcm_gen
 OV_LIB_DIRS      += ov_format
-OV_LIB_DIRS      += ov_stun
-OV_LIB_DIRS      += ov_core
-OV_LIB_DIRS      += ov_value
-OV_LIB_DIRS      += ov_backend
+OV_LIB_DIRS      += ov_http
+OV_LIB_DIRS      += ov_io
 OV_LIB_DIRS      += ov_sip
+OV_LIB_DIRS      += ov_media
+OV_LIB_DIRS      += ov_auth
+OV_LIB_DIRS      += ov_loop
+OV_LIB_DIRS      += ov_worm
 OV_LIB_DIRS      += ov_ice
-OV_LIB_DIRS      += ov_ice_proxy
 OV_LIB_DIRS      += ov_ldap
 OV_LIB_DIRS      += ov_vocs_db
-OV_LIB_DIRS      += ov_vocs
+OV_LIB_DIRS      += ov_webauthn
+OV_LIB_DIRS      += ov_license
+OV_LIB_DIRS      += ov_app
 OV_LIB_DIRS      += ov_interconnect
-OV_LIB_DIRS      += ov_snmp
 OV_LIB_DIRS      += ov_vad
+OV_LIB_DIRS      += ov_ice_proxy
+OV_LIB_DIRS      += ov_mixer
+OV_LIB_DIRS      += ov_vocs
+OV_LIB_DIRS      += ov_core
 
 all    : target_build_all
 depend : target_depend

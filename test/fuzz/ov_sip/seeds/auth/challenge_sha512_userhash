@@ -1,0 +1,1 @@
+Digest realm="example.org", nonce="deadbeef", algorithm=SHA-512-256-sess, qop="auth", userhash=true

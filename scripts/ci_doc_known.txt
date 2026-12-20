@@ -1,0 +1,3 @@
+# Warnings of doxygen (scripts/ci.sh doc) not fixed yet: <header> <kind> <count>
+# Lower what is fixed, never raise: a new function is documented.
+

@@ -1,0 +1,5 @@
+usr/bin/ov_cc
+usr/lib/systemd/system/ov_cc.service
+etc/openvocs/ov_cc
+srv/openvocs/ov_cc
+usr/share/openvocs/ov_cc

@@ -19,19 +19,19 @@
 
         ------------------------------------------------------------------------
 *//**
-
+        @file           ov_teardown.h
         @author Michael J. Beer, DLR/GSOC
         @copyright (c) 2024 German Aerospace Center DLR e.V. (GSOC)
 
         Simple destructor handler:
 
-        ov_teardown_register(my_destructor);
-        ov_teardown_register(my_other_destructor);
+        ov_teardown_register(my_destructor, "my_destructor");
+        ov_teardown_register(my_other_destructor, "my_other_destructor");
 
         // Do stuff...
 
-        ov_teardown_register(my_intermediate_destructor);
-        ov_teardown_register(my_destructor); // again...
+        ov_teardown_register(my_intermediate_destructor, "my_intermediate_destructor");
+        ov_teardown_register(my_destructor, "my_destructor"); // again...
 
         // Do more stuff...
 
@@ -41,11 +41,11 @@
 
         That's it.
 
-        The constructor that is registered first, is called last (FIFO):
+        The constructor that is registered first, is called last (LIFO):
 
-        ov_teardown_register(my_destructor);
-        ov_teardown_register(my_other_destructor);
-        ov_teardown_register(my_third_destructor);
+        ov_teardown_register(my_destructor, "my_destructor");
+        ov_teardown_register(my_other_destructor, "my_other_destructor");
+        ov_teardown_register(my_third_destructor, "my_third_destructor");
 
         ov_teardown(); // -> calls my_third_destructor, then my_other_destructor,
                        //    and lastly my_destructor
@@ -55,14 +55,18 @@
         Whether a destructor that is registered several times is called
         several times can be controlled by using either
 
-        ov_teardown_register(destructor) // Only registers the destructor ONCE 
-                                         // - the first time it is called
+        ov_teardown_register(destructor, name); // Only registers the destructor
+                                                // ONCE - the first time it is
+                                                // called
 
-        ov_teardown_register_multiple(destructor); // Registers the destructor
-                                                   // multiple times.
-                                                   // The destructor is called
-                                                   // multiple times - according
-                                                   // to the register order.
+        ov_teardown_register_multiple(destructor, name); // Registers the
+                                                         // destructor multiple
+                                                         // times. It is called
+                                                         // multiple times -
+                                                         // according to the
+                                                         // register order.
+
+        The name is the one the destructor is logged with.
 
         ------------------------------------------------------------------------
 */
@@ -85,14 +89,14 @@ bool ov_teardown_register(void (*destructor)(void), char const *name);
  * Registers a destructor for calling upon teardown.
  * Subsequent calls for the same destructor will register the destructor again.
  * If you called `ov_teardown_register_multiple(my_destructor)` thrice,
- * `my_destructor will get called thrice.
+ * `my_destructor` will get called thrice.
  */
 bool ov_teardown_register_multiple(void (*destructor)(void), char const *name);
 
 /**
  * Calls all registered destructors in reverse order of their registration.
  */
-bool ov_teardown();
+bool ov_teardown(void);
 
 /*----------------------------------------------------------------------------*/
 #endif

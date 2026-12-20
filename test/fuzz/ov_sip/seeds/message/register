@@ -1,0 +1,4 @@
+REGISTER sip:registrar.biloxi.com SIP/2.0
+CSeq: 1826 REGISTER
+Content-Length: 0
+

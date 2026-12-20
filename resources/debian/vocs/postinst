@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    # up to 4.5.4 the units were in /etc/systemd/system: the links of an
+    # enabled one point there (it does not fail)
+    /usr/lib/openvocs/ov_relink_units.sh ov_cc_vocs.service || true
+
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload || true
+    fi
+
+    # the default configuration, only if there is none (it does not fail)
+    /usr/lib/openvocs/ov_config_service.sh vocs || true
+fi

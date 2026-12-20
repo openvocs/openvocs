@@ -26,6 +26,9 @@
 */
 
 #include "../include/ov_format_udp.h"
+#include "../include/ov_format_ethernet.h"
+#include "../include/ov_format_ipv4.h"
+#include "../include/ov_format_ipv6.h"
 
 #include <arpa/inet.h>
 #include <ov_arch/ov_byteorder.h>
@@ -41,12 +44,28 @@ static const uint32_t UDP_MAGIC_BYTES = 0xB2ABCF;
 
 static const size_t INT_HEADER_LENGTH = sizeof(uint16_t) * 4;
 
+static const uint8_t IP_PROTOCOL_UDP = 17;
+
 /*----------------------------------------------------------------------------*/
 
 typedef struct {
 
     uint32_t magic_bytes;
     ov_format_udp_header header;
+
+    /* For the checksum: the datagram as read, the IP version (0 if the
+     * layer below is no IP) and the addresses of the pseudo header */
+    uint8_t const *raw_datagram;
+    unsigned ip_version;
+    uint8_t src_ip[16];
+    uint8_t dst_ip[16];
+
+    /* The last read gave a datagram - all above belongs to it */
+    bool valid;
+
+    /* The IPv4 packet below has a total length of 0 (a capture of TSO /
+     * GRO): all its frame is its payload, padding of the frame included */
+    bool ip_length_unknown;
 
 } udp_data;
 
@@ -57,17 +76,27 @@ static udp_data *as_udp_data(void *data) {
     if (0 == data)
         return 0;
 
-    udp_data *udp_data = data;
-
-    if (UDP_MAGIC_BYTES != udp_data->magic_bytes)
+    if (UDP_MAGIC_BYTES != ov_magic_u32(data))
         return 0;
 
-    return udp_data;
+    return (udp_data *)data;
 }
 
 /*----------------------------------------------------------------------------*/
+/* Read without a cast: the octets of a frame are not aligned */
+static uint16_t rd16(uint8_t const *ptr) {
+
+    uint16_t value = 0;
+    memcpy(&value, ptr, sizeof(value));
+    return ntohs(value);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* may_be_padded: the layer below does not know the end of the datagram,
+ * what is there behind the length of the UDP header is padding */
 static bool get_udp_header_unsafe(ov_format_udp_header *out, uint8_t **rd_ptr,
-                                  size_t *length) {
+                                  size_t *length, bool may_be_padded) {
 
     OV_ASSERT(0 != out);
     OV_ASSERT(0 != rd_ptr);
@@ -88,17 +117,22 @@ static bool get_udp_header_unsafe(ov_format_udp_header *out, uint8_t **rd_ptr,
 
     size_t read_octets = 0;
 
-    hdr.source_port = ntohs(*(uint16_t *)ptr);
+    hdr.source_port = rd16(ptr);
     ptr += 2;
 
-    hdr.destination_port = ntohs(*(uint16_t *)ptr);
+    hdr.destination_port = rd16(ptr);
     ptr += 2;
 
-    hdr.length_octets = ntohs(*(uint16_t *)ptr);
+    hdr.length_octets = rd16(ptr);
     ptr += 2;
 
-    hdr.checksum = ntohs(*(uint16_t *)ptr);
+    hdr.checksum = rd16(ptr);
     ptr += 2;
+
+    if (may_be_padded && (INT_HEADER_LENGTH <= hdr.length_octets) &&
+        (hdr.length_octets < *length)) {
+        *length = hdr.length_octets;
+    }
 
     if (hdr.length_octets != *length) {
 
@@ -127,6 +161,82 @@ error:
     return false;
 }
 
+/*----------------------------------------------------------------------------*/
+
+static ov_format const *get_ip_layer(ov_format const *lower) {
+
+    if (0 == lower) {
+        return 0;
+    }
+
+    if ((0 == strcmp(OV_FORMAT_IPV4_TYPE_STRING, lower->type)) ||
+        (0 == strcmp(OV_FORMAT_IPV6_TYPE_STRING, lower->type))) {
+        return lower;
+    }
+
+    // 0 if lower is no dispatcher
+    return ov_format_ethernet_dispatcher_get_network_layer(lower);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The protocol which the IP layer below names decides, not a length in
+ * octets 4-5 which matches by chance: a packet of another protocol is no
+ * UDP. Below something else than IP there is nothing to check. */
+static bool check_ip_protocol(udp_data *rdata, ov_format const *lower) {
+
+    OV_ASSERT(0 != rdata);
+
+    ov_format const *ip = get_ip_layer(lower);
+
+    rdata->ip_version = 0;
+    rdata->ip_length_unknown = false;
+
+    if (0 == ip) {
+        return true;
+    }
+
+    if (0 == strcmp(OV_FORMAT_IPV4_TYPE_STRING, ip->type)) {
+
+        ov_format_ipv4_header hdr = {0};
+
+        if (!ov_format_ipv4_get_header(ip, &hdr)) {
+            return false;
+        }
+
+        if (IP_PROTOCOL_UDP != hdr.protocol) {
+
+            ov_log_error("Not UDP: IPv4 protocol is %" PRIu8, hdr.protocol);
+            return false;
+        }
+
+        rdata->ip_version = 4;
+        rdata->ip_length_unknown = (0 == hdr.total_length_octets);
+        memcpy(rdata->src_ip, hdr.src_ip, 4);
+        memcpy(rdata->dst_ip, hdr.dst_ip, 4);
+
+        return true;
+    }
+
+    ov_format_ipv6_header hdr = {0};
+
+    if (!ov_format_ipv6_get_header(ip, &hdr)) {
+        return false;
+    }
+
+    if (IP_PROTOCOL_UDP != hdr.next_header) {
+
+        ov_log_error("Not UDP: IPv6 next header is %" PRIu8, hdr.next_header);
+        return false;
+    }
+
+    rdata->ip_version = 6;
+    memcpy(rdata->src_ip, hdr.src_ip, 16);
+    memcpy(rdata->dst_ip, hdr.dst_ip, 16);
+
+    return true;
+}
+
 /*****************************************************************************
                                    Interface
  ****************************************************************************/
@@ -146,6 +256,14 @@ static ov_buffer impl_next_chunk(ov_format *f, size_t requested_bytes,
         goto error;
     }
 
+    /* Nothing of the datagram before stays: its header must not be handed
+     * out after a datagram which could not be read */
+
+    rdata->header = (ov_format_udp_header){0};
+    rdata->raw_datagram = 0;
+    rdata->ip_version = 0;
+    rdata->valid = false;
+
     ov_buffer buf = ov_format_payload_read_chunk_nocopy(f, 0);
 
     if (0 == buf.start) {
@@ -153,7 +271,14 @@ static ov_buffer impl_next_chunk(ov_format *f, size_t requested_bytes,
         goto error;
     }
 
-    if (!get_udp_header_unsafe(&rdata->header, &buf.start, &buf.length)) {
+    if (!check_ip_protocol(rdata, f)) {
+        goto error;
+    }
+
+    uint8_t const *raw_datagram = buf.start;
+
+    if (!get_udp_header_unsafe(&rdata->header, &buf.start, &buf.length,
+                               rdata->ip_length_unknown)) {
 
         goto error;
     }
@@ -165,8 +290,12 @@ static ov_buffer impl_next_chunk(ov_format *f, size_t requested_bytes,
                      INT_HEADER_LENGTH, buf.length,
                      rdata->header.length_octets);
 
+        rdata->header = (ov_format_udp_header){0};
         goto error;
     }
+
+    rdata->raw_datagram = raw_datagram;
+    rdata->valid = true;
 
     payload = buf;
 
@@ -184,7 +313,7 @@ static ssize_t impl_write_chunk(ov_format *f, ov_buffer const *chunk,
     UNUSED(chunk);
     UNUSED(data);
 
-    TODO("Implement");
+    ov_log_error("udp format is read only - cannot write");
 
     return -1;
 }
@@ -197,7 +326,9 @@ static void *impl_create_data(ov_format *f, void *options) {
     UNUSED(options);
 
     udp_data *rdata = calloc(1, sizeof(udp_data));
-    OV_ASSERT(0 != rdata);
+
+    if (0 == rdata)
+        return 0;
 
     rdata->magic_bytes = UDP_MAGIC_BYTES;
 
@@ -258,9 +389,97 @@ bool ov_format_udp_get_header(ov_format const *f, ov_format_udp_header *hdr) {
         goto error;
     }
 
+    if (!rdata->valid) {
+        goto error;
+    }
+
     memcpy(hdr, &rdata->header, sizeof(ov_format_udp_header));
 
     return true;
+
+error:
+
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static uint32_t sum16(uint32_t sum, uint8_t const *data, size_t length) {
+
+    for (size_t i = 0; i + 1 < length; i += 2) {
+        sum += rd16(data + i);
+    }
+
+    // an odd octet at the end is padded with 0
+    if (0 != (length % 2)) {
+        sum += (uint32_t)data[length - 1] << 8;
+    }
+
+    return sum;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_format_udp_checksum_valid(ov_format const *f) {
+
+    udp_data *rdata = as_udp_data(ov_format_get_custom_data(f));
+
+    if (0 == rdata) {
+
+        ov_log_error("Expected UDP format");
+        goto error;
+    }
+
+    if ((!rdata->valid) || (0 == rdata->raw_datagram)) {
+        goto error;
+    }
+
+    size_t length = rdata->header.length_octets;
+    uint32_t sum = 0;
+
+    switch (rdata->ip_version) {
+
+    case 4:
+
+        // RFC 768: a checksum of 0 is "none"
+        if (0 == rdata->header.checksum) {
+            return true;
+        }
+
+        // pseudo header: addresses, 0, protocol, UDP length
+        sum = sum16(sum, rdata->src_ip, 4);
+        sum = sum16(sum, rdata->dst_ip, 4);
+        sum += IP_PROTOCOL_UDP;
+        sum += (uint32_t)length;
+        break;
+
+    case 6:
+
+        // RFC 8200 8.1: the checksum is not optional
+        if (0 == rdata->header.checksum) {
+            goto error;
+        }
+
+        // pseudo header: addresses, length (32 bits), 0, next header
+        sum = sum16(sum, rdata->src_ip, 16);
+        sum = sum16(sum, rdata->dst_ip, 16);
+        sum += (uint32_t)length;
+        sum += IP_PROTOCOL_UDP;
+        break;
+
+    default:
+
+        ov_log_error("UDP checksum requires an IP layer below");
+        goto error;
+    }
+
+    sum = sum16(sum, rdata->raw_datagram, length);
+
+    while (sum > 0xffff) {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+
+    return 0xffff == sum;
 
 error:
 

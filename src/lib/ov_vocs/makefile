@@ -25,10 +25,8 @@
 #       ------------------------------------------------------------------------
 
 
-include $(OPENVOCS_ROOT)/makefiles/makefile_const.mk
-
 L_TEST_SOURCES = $(wildcard **/**/*_test.c **/*_test.c *_test.c)
-L_HEADERS      = $(wildcard **/**/*.h **/*.h *.h)
+L_HEADERS      = $(wildcard include/*.h)
 L_SOURCES_C    = $(wildcard **/**/*.c **/*.c *.c)
 L_SOURCES      = $(filter-out $(L_TEST_SOURCES), $(L_SOURCES_C))
 
@@ -36,40 +34,34 @@ include $(OPENVOCS_ROOT)/makefiles/makefile_const.mk
 
 #-----------------------------------------------------------------------------
 
+OV_FLAGS       += $(OV_LDAP_CFLAGS)
 OV_FLAGS       += `pkg-config --cflags openssl`
 OV_FLAGS       += `pkg-config --cflags libsrtp2`
-OV_LIBS        += `pkg-config --libs ldap`
 
 #-----------------------------------------------------------------------------
 
 OV_LIBS        = -L$(OV_LIBDIR)
 
-OV_LIBS       += -l ov_arch$(OV_EDITION)
-OV_LIBS       += -l ov_test$(OV_EDITION)
+OV_TEST_LIBS  += -l ov_test$(OV_EDITION)
+OV_TEST_LIBS  += -l ov_mixer$(OV_EDITION)
 OV_LIBS       += -l ov_log$(OV_EDITION)
+OV_LIBS       += -l ov_net$(OV_EDITION)
+OV_LIBS       += -l ov_value$(OV_EDITION)
 OV_LIBS       += -l ov_base$(OV_EDITION)
-OV_LIBS       += -l ov_core$(OV_EDITION)
-OV_LIBS       += -l ov_backend$(OV_EDITION)
+OV_LIBS       += -l ov_loop$(OV_EDITION)
+OV_LIBS       += -l ov_auth$(OV_EDITION)
+OV_LIBS       += -l ov_io$(OV_EDITION)
+OV_LIBS       += -l ov_media$(OV_EDITION)
 OV_LIBS 	  += -l ov_ice$(OV_EDITION)
 OV_LIBS       += -l ov_ice_proxy$(OV_EDITION)
 OV_LIBS 	  += -l ov_ldap$(OV_EDITION)
-OV_LIBS 	  += -l ov_sip$(OV_EDITION)
-OV_LIBS 	  += -l ov_codec$(OV_EDITION)
-OV_LIBS 	  += -l ov_pcm16s$(OV_EDITION)
-OV_LIBS 	  += -l ov_pcm_gen$(OV_EDITION)
 OV_LIBS 	  += -l ov_vocs_db$(OV_EDITION)
-OV_LIBS 	  += -l ov_database$(OV_EDITION)
-OV_LIBS 	  += -l ov_os$(OV_EDITION)
+OV_LIBS       += -l ov_license$(OV_EDITION)
+OV_LIBS       += -l ov_app$(OV_EDITION)
+OV_LIBS       += -l ov_encryption$(OV_EDITION)
 
 OV_LIBS       += -l m
 OV_LIBS       += -pthread
-
-OV_LIBS       += `pkg-config --libs openssl`
-OV_LIBS       += `pkg-config --libs libsrtp2`
-
-OV_LIBS       +=-lldap
-OV_LIBS       +=-llber
-
 
 #-----------------------------------------------------------------------------
 

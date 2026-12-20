@@ -50,9 +50,9 @@ if [[ "X$OV_BUILD_ID" == "X" ]]; then
     OV_BUILD_ID="$0:BUILD_ID_UNKNOWN-require_it_as_third_argument"
 fi
 
-sed -e "s|@OV_DEB_ARCH@|$OV_ARCH|" | \
-    sed -e "s|@OV_RPM_ARCH@|$OV_ARCH|" | \
-    sed -e "s|@OV_VERSION@|$OV_VERSION|" | \
-    sed -e "s|@OV_BUILD_ID@|$OV_BUILD_ID|"
+sed -e "s|@OV_DEB_ARCH@|$OV_ARCH|g" | \
+    sed -e "s|@OV_RPM_ARCH@|$OV_ARCH|g" | \
+    sed -e "s|@OV_VERSION@|$OV_VERSION|g" | \
+    sed -e "s|@OV_BUILD_ID@|$OV_BUILD_ID|g"
 
 

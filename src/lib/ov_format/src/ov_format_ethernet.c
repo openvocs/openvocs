@@ -28,6 +28,7 @@
 #include "../include/ov_format_ethernet.h"
 #include "../include/ov_format_ipv4.h"
 #include "../include/ov_format_ipv6.h"
+#include "../include/ov_format_linux_sll.h"
 
 #include <arpa/inet.h>
 #include <ov_arch/ov_byteorder.h>
@@ -38,7 +39,10 @@
 
 char const *OV_FORMAT_ETHERNET_TYPE_STRING = "ethernet";
 
-static const uint32_t ETHERNET_MAGIC_BYTES = 0xA1BCDE;
+/* Each format has its own magic bytes: ethernet, linux_sll, ipv4 and rtp
+ * shared 0xA1BCDE, and a getter of one took the (smaller) data of another
+ * for its own and read behind it. */
+static const uint32_t ETHERNET_MAGIC_BYTES = 0xE7E4E7E1;
 
 /*----------------------------------------------------------------------------*/
 
@@ -59,6 +63,8 @@ typedef struct {
 
     struct {
         bool crc_present : 1;
+        /* The last read gave a frame - all above belongs to it */
+        bool valid : 1;
     };
 
 } ethernet_data;
@@ -70,15 +76,23 @@ static ethernet_data *as_ethernet_data(void *data) {
     if (0 == data)
         return 0;
 
-    ethernet_data *ethernet_data = data;
-
-    if (ETHERNET_MAGIC_BYTES != ethernet_data->magic_bytes)
+    if (ETHERNET_MAGIC_BYTES != ov_magic_u32(data))
         return 0;
 
-    return ethernet_data;
+    return (ethernet_data *)data;
 }
 
 /*----------------------------------------------------------------------------*/
+/* Read without a cast: the octets of a frame are not aligned */
+static uint16_t rd16(uint8_t const *ptr) {
+
+    uint16_t value = 0;
+    memcpy(&value, ptr, sizeof(value));
+    return ntohs(value);
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool get_ethernet_header_unsafe(ov_format_ethernet_header *out,
                                        uint8_t **rd_ptr, size_t *length) {
 
@@ -112,10 +126,26 @@ static bool get_ethernet_header_unsafe(ov_format_ethernet_header *out,
     read_octets += OV_FORMAT_ETHERNET_MAC_LEN_OCTETS;
 
     hdr.type_set = true;
-    hdr.type = ntohs(*((uint16_t *)ptr));
-
+    hdr.type = rd16(ptr);
     ptr += 2;
     read_octets += 2;
+
+    /* VLAN tags (802.1Q, 802.1ad): 2 octets of tag control, then the type
+     * of what is within. Skipped, so a tagged frame is of the type
+     * within. */
+
+    while ((0x8100 == hdr.type) || (0x88a8 == hdr.type)) {
+
+        if (*length < read_octets + 4) {
+            ov_log_error("ETHERNET frame too small for its VLAN tag");
+            goto error;
+        }
+
+        ptr += 2;
+        hdr.type = rd16(ptr);
+        ptr += 2;
+        read_octets += 4;
+    }
 
     if (1536 > hdr.type) {
 
@@ -158,13 +188,14 @@ static bool get_crc32_checksum_unsafe(uint32_t *crc32_out, uint8_t **rd_ptr,
         goto error;
     }
 
-    uint32_t crc32 = 0;
+    /* The FCS is sent least significant octet first (IEEE 802.3, as
+     * Wireshark reads it), not in network byte order: else the CRC
+     * calculated never matches the one of a real frame. */
 
-    /* We need to copy the CRC, because within the frame memory block,
-     * it might not be aligned at a 32bit boundary ... */
-    memcpy(&crc32, ptr + *length - CRC32_OCTETS, CRC32_OCTETS);
+    uint8_t const *crc = ptr + *length - CRC32_OCTETS;
 
-    *crc32_out = ntohl(crc32);
+    *crc32_out = (uint32_t)crc[0] | ((uint32_t)crc[1] << 8) |
+                 ((uint32_t)crc[2] << 16) | ((uint32_t)crc[3] << 24);
 
     *length -= CRC32_OCTETS;
 
@@ -194,8 +225,13 @@ static ov_buffer impl_next_chunk(ov_format *f, size_t requested_bytes,
         goto error;
     }
 
-    rdata->raw_frame.start = 0;
-    rdata->raw_frame.length = 0;
+    /* Nothing of the frame before stays: its header must not be handed
+     * out after a frame which could not be read */
+
+    rdata->raw_frame = (ov_buffer){0};
+    rdata->header = (ov_format_ethernet_header){0};
+    rdata->crc32_checksum = 0;
+    rdata->valid = false;
 
     ov_buffer buf = ov_format_payload_read_chunk_nocopy(f, 0);
 
@@ -204,21 +240,26 @@ static ov_buffer impl_next_chunk(ov_format *f, size_t requested_bytes,
         goto error;
     }
 
-    rdata->raw_frame = buf;
+    ov_format_ethernet_header header = {0};
+    uint32_t crc32 = 0;
 
-    if (!get_ethernet_header_unsafe(&rdata->header, &buf.start, &buf.length)) {
+    ov_buffer frame = buf;
+
+    if (!get_ethernet_header_unsafe(&header, &buf.start, &buf.length)) {
 
         goto error;
     }
-
-    rdata->crc32_checksum = 0;
 
     if (rdata->crc_present &&
-        !get_crc32_checksum_unsafe(&rdata->crc32_checksum, &buf.start,
-                                   &buf.length)) {
+        !get_crc32_checksum_unsafe(&crc32, &buf.start, &buf.length)) {
 
         goto error;
     }
+
+    rdata->raw_frame = frame;
+    rdata->header = header;
+    rdata->crc32_checksum = crc32;
+    rdata->valid = true;
 
     payload = buf;
 
@@ -236,7 +277,7 @@ static ssize_t impl_write_chunk(ov_format *f, ov_buffer const *chunk,
     UNUSED(chunk);
     UNUSED(data);
 
-    TODO("Implement");
+    ov_log_error("ethernet format is read only - cannot write");
 
     return -1;
 }
@@ -248,7 +289,9 @@ static void *impl_create_data(ov_format *f, void *options) {
     UNUSED(f);
 
     ethernet_data *rdata = calloc(1, sizeof(ethernet_data));
-    OV_ASSERT(0 != rdata);
+
+    if (0 == rdata)
+        return 0;
 
     rdata->magic_bytes = ETHERNET_MAGIC_BYTES;
     rdata->crc_present = true;
@@ -317,6 +360,10 @@ bool ov_format_ethernet_get_header(ov_format const *f,
         goto error;
     }
 
+    if (!rdata->valid) {
+        goto error;
+    }
+
     memcpy(hdr, &rdata->header, sizeof(ov_format_ethernet_header));
 
     return true;
@@ -358,20 +405,25 @@ uint32_t ov_format_ethernet_calculate_crc32(ov_format const *fmt) {
         goto error;
     }
 
-    if (0 == edata->raw_frame.start) {
+    if ((!edata->valid) || (0 == edata->raw_frame.start)) {
 
         ov_log_error("No valid frame data read yet");
         goto error;
     }
 
-    if (sizeof(uint32_t) > edata->raw_frame.length) {
+    /* Over all of the frame but its FCS. Without an FCS (as in a pcap
+     * file) all of the frame is covered, the last 4 octets of the payload
+     * included. */
 
-        ov_log_error("Raw frame too short to calculate CRC32?");
-        goto error;
+    size_t length = edata->raw_frame.length;
+
+    if (edata->crc_present) {
+
+        OV_ASSERT(CRC32_OCTETS <= length);
+        length -= CRC32_OCTETS;
     }
 
-    uint32_t crc32 = ov_crc32_zlib(0, edata->raw_frame.start,
-                                   edata->raw_frame.length - sizeof(uint32_t));
+    uint32_t crc32 = ov_crc32_zlib(0, edata->raw_frame.start, length);
 
     return crc32;
 
@@ -385,10 +437,16 @@ error:
 char *ov_format_ethernet_mac_to_string(uint8_t *mac, char *out_string,
                                        size_t out_len) {
 
-    static char static_str[3 * OV_FORMAT_ETHERNET_MAC_LEN_OCTETS] = {0};
+    /* One per thread: two threads shared one buffer */
+    static _Thread_local char
+        static_str[3 * OV_FORMAT_ETHERNET_MAC_LEN_OCTETS] = {0};
 
     if (0 == mac) {
+        goto error;
+    }
 
+    // out_string[out_len - 1] is written below
+    if ((0 != out_string) && (0 == out_len)) {
         goto error;
     }
 
@@ -398,14 +456,16 @@ char *ov_format_ethernet_mac_to_string(uint8_t *mac, char *out_string,
         out_len = sizeof(static_str);
     }
 
-    size_t octets_written = snprintf(
-        out_string, out_len, "%x:%x:%x:%x:%x:%x", mac[0] & 0xff, mac[1] & 0xff,
-        mac[2] & 0xff, mac[3] & 0xff, mac[4] & 0xff, mac[5] & 0xff);
+    /* 2 digits each: 1:23 and 12:3 must not both be "1:23" */
+
+    size_t octets_written =
+        (size_t)(snprintf(out_string, out_len, "%02x:%02x:%02x:%02x:%02x:%02x",
+                 mac[0] & 0xff, mac[1] & 0xff, mac[2] & 0xff, mac[3] & 0xff,
+                 mac[4] & 0xff, mac[5] & 0xff));
 
     out_string[out_len - 1] = 0;
 
-    OV_ASSERT(2 * OV_FORMAT_ETHERNET_MAC_LEN_OCTETS <= octets_written + 1);
-    OV_ASSERT(3 * OV_FORMAT_ETHERNET_MAC_LEN_OCTETS > octets_written);
+    OV_ASSERT(3 * OV_FORMAT_ETHERNET_MAC_LEN_OCTETS == octets_written + 1);
 
     return out_string;
 
@@ -419,6 +479,8 @@ error:
  ****************************************************************************/
 
 char const *OV_FORMAT_ETHERNET_DISPATCHER_TYPE_STRING = "ethernet_ip";
+
+char const *OV_FORMAT_LINUX_SLL_DISPATCHER_TYPE_STRING = "linux_sll_ip";
 
 static const uint32_t DISPATCHER_MAGIC_BYTES = 0xA112DE;
 
@@ -437,7 +499,10 @@ typedef struct {
     ov_format *ipv4;
     ov_format *ipv6;
     ov_format *buffered;
-    ov_format *ethernet;
+
+    /* The link layer below: an ethernet or a linux SLL format */
+    ov_format *link;
+    char const *link_type;
 
     /* Format that read the last packet */
     ethertype current_ethertype;
@@ -451,37 +516,25 @@ static dispatcher_data *as_dispatcher_data(void *data) {
     if (0 == data)
         return 0;
 
-    dispatcher_data *dispatcher_data = data;
-
-    if (DISPATCHER_MAGIC_BYTES != dispatcher_data->magic_bytes)
+    if (DISPATCHER_MAGIC_BYTES != ov_magic_u32(data))
         return 0;
 
-    return dispatcher_data;
+    return (dispatcher_data *)data;
 }
 
 /*----------------------------------------------------------------------------*/
 
-static void *impl_dispatcher_free_data(void *data) {
+/* frees without the magic-bytes check, used by create and free (the analyzer
+ * cannot follow the magic bytes through ov_magic_u32 and would report the
+ * partly created data as leaked) */
+static void dispatcher_data_destroy(dispatcher_data *ddata) {
 
-    dispatcher_data *ddata = as_dispatcher_data(data);
+    if (0 == ddata)
+        return;
 
-    if (0 == ddata) {
+    if (0 != ddata->link) {
 
-        goto error;
-    }
-
-    data = 0;
-
-    OV_ASSERT(0 != ddata);
-
-    if (0 != ddata->ethernet) {
-
-        ddata->ethernet = ov_format_close_non_recursive(ddata->ethernet);
-    }
-
-    if (0 != ddata->buffered) {
-
-        ddata->buffered = ov_format_close_non_recursive(ddata->buffered);
+        ddata->link = ov_format_close_non_recursive(ddata->link);
     }
 
     if (0 != ddata->ipv4) {
@@ -494,26 +547,40 @@ static void *impl_dispatcher_free_data(void *data) {
         ddata->ipv6 = ov_format_close_non_recursive(ddata->ipv6);
     }
 
-    OV_ASSERT(0 == ddata->ethernet);
+    if (0 != ddata->buffered) {
+
+        ddata->buffered = ov_format_close_non_recursive(ddata->buffered);
+    }
+
+    OV_ASSERT(0 == ddata->link);
     OV_ASSERT(0 == ddata->buffered);
     OV_ASSERT(0 == ddata->ipv4);
     OV_ASSERT(0 == ddata->ipv6);
 
     free(ddata);
-
-    ddata = 0;
-
-error:
-
-    return data;
 }
 
 /*----------------------------------------------------------------------------*/
 
-const uint8_t DUMMY_DATA = 0;
-const size_t DUMMY_DATA_LENGTH = 1;
+static void *impl_dispatcher_free_data(void *data) {
 
-static void *impl_dispatcher_create_data(ov_format *f, void *etheroptions) {
+    dispatcher_data *ddata = as_dispatcher_data(data);
+
+    if (0 == ddata) {
+        return data;
+    }
+
+    dispatcher_data_destroy(ddata);
+    return 0;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static const uint8_t DUMMY_DATA = 0;
+static const size_t DUMMY_DATA_LENGTH = 1;
+
+static void *create_dispatcher_data(ov_format *f, char const *link_type,
+                                    void *link_options) {
 
     dispatcher_data *data = 0;
 
@@ -524,7 +591,12 @@ static void *impl_dispatcher_create_data(ov_format *f, void *etheroptions) {
 
     data = calloc(1, sizeof(dispatcher_data));
 
+    if (0 == data) {
+        goto error;
+    }
+
     data->magic_bytes = DISPATCHER_MAGIC_BYTES;
+    data->link_type = link_type;
 
     /* Initialize with dummy data - will never be read */
     data->buffered =
@@ -536,11 +608,11 @@ static void *impl_dispatcher_create_data(ov_format *f, void *etheroptions) {
         goto error;
     }
 
-    data->ethernet = ov_format_as(f, "ethernet", etheroptions, 0);
+    data->link = ov_format_as(f, link_type, link_options, 0);
     data->ipv4 = ov_format_as(data->buffered, "ipv4", 0, 0);
     data->ipv6 = ov_format_as(data->buffered, "ipv6", 0, 0);
 
-    if ((0 == data->ethernet) || (0 == data->ipv4) || (0 == data->ipv6)) {
+    if ((0 == data->link) || (0 == data->ipv4) || (0 == data->ipv6)) {
 
         goto error;
     }
@@ -551,11 +623,63 @@ static void *impl_dispatcher_create_data(ov_format *f, void *etheroptions) {
 
 error:
 
-    data = impl_dispatcher_free_data(data);
-
-    OV_ASSERT(0 == data);
+    dispatcher_data_destroy(data);
 
     return 0;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static void *impl_dispatcher_create_data(ov_format *f, void *etheroptions) {
+
+    return create_dispatcher_data(f, OV_FORMAT_ETHERNET_TYPE_STRING,
+                                  etheroptions);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static void *impl_sll_dispatcher_create_data(ov_format *f, void *sll_options) {
+
+    return create_dispatcher_data(f, OV_FORMAT_LINUX_SLL_TYPE_STRING,
+                                  sll_options);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool get_link_protocol_type(dispatcher_data const *ddata,
+                                   uint16_t *type) {
+
+    OV_ASSERT(0 != ddata);
+    OV_ASSERT(0 != type);
+
+    if (0 == strcmp(OV_FORMAT_LINUX_SLL_TYPE_STRING, ddata->link_type)) {
+
+        ov_format_linux_sll_header hdr = {0};
+
+        if (!ov_format_linux_sll_get_header(ddata->link, &hdr)) {
+            return false;
+        }
+
+        *type = hdr.protocol_type;
+        return true;
+    }
+
+    ov_format_ethernet_header hdr = {0};
+
+    if (!ov_format_ethernet_get_header(ddata->link, &hdr)) {
+        return false;
+    }
+
+    if (!hdr.type_set) {
+
+        ov_log_error("ETHERNET frame without ethertype (802.3 length %" PRIu16
+                     ") not supported",
+                     hdr.length);
+        return false;
+    }
+
+    *type = hdr.type;
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -581,16 +705,21 @@ impl_dispatcher_next_chunk(ov_format *f, size_t requested_bytes, void *data) {
     }
 
     OV_ASSERT(0 != ddata->buffered);
-    OV_ASSERT(0 != ddata->ethernet);
+    OV_ASSERT(0 != ddata->link);
     OV_ASSERT(0 != ddata->ipv4);
     OV_ASSERT(0 != ddata->ipv6);
 
-    ov_buffer new_data =
-        ov_format_payload_read_chunk_nocopy(ddata->ethernet, 0);
+    /* Which format read the frame before is not what read this one: when
+     * this one could not be read, the IP format of the frame before was
+     * found, and handed out the header of that frame */
+
+    ddata->current_ethertype = INVALID;
+
+    ov_buffer new_data = ov_format_payload_read_chunk_nocopy(ddata->link, 0);
 
     if (0 == new_data.start) {
 
-        ov_log_error("No data received from ethernet");
+        ov_log_error("No data received from %s", ddata->link_type);
         goto error;
     }
 
@@ -600,37 +729,33 @@ impl_dispatcher_next_chunk(ov_format *f, size_t requested_bytes, void *data) {
         goto error;
     }
 
-    ov_format_ethernet_header hdr;
+    uint16_t type = 0;
 
-    if (!ov_format_ethernet_get_header(ddata->ethernet, &hdr)) {
+    if (!get_link_protocol_type(ddata, &type)) {
         goto error;
     }
 
-    switch (hdr.type) {
+    switch (type) {
 
     case IPV4:
 
-        ddata->current_ethertype = IPV4;
-
         buffer =
             ov_format_payload_read_chunk_nocopy(ddata->ipv4, requested_bytes);
+        ddata->current_ethertype = (0 != buffer.start) ? IPV4 : INVALID;
 
         break;
 
     case IPV6:
 
-        ddata->current_ethertype = IPV6;
-
         buffer =
             ov_format_payload_read_chunk_nocopy(ddata->ipv6, requested_bytes);
+        ddata->current_ethertype = (0 != buffer.start) ? IPV6 : INVALID;
 
         break;
 
     default:
 
-        ddata->current_ethertype = INVALID;
-
-        ov_log_error("Unsupported ethertype %" PRIu16, hdr.type);
+        ov_log_error("Unsupported ethertype %" PRIu16, type);
         goto error;
     };
 
@@ -652,30 +777,59 @@ static ov_format *impl_dispatcher_responsible_for(ov_format const *f,
     if (0 == data)
         goto error;
 
+    /* The link layer within: ov_format_get(f, "ethernet") finds it, so the
+     * ethernet header and CRC can be reached */
+
+    if (0 == strcmp(type, data->link_type))
+        return data->link;
+
     /* We are responsible for both ipv4 and ipv6 */
 
     switch (data->current_ethertype) {
 
     case IPV4:
 
-        if (0 == strcmp(type, "ipv4"))
+        if (0 == strcmp(type, OV_FORMAT_IPV4_TYPE_STRING))
             return data->ipv4;
         break;
 
     case IPV6:
 
-        if (0 == strcmp(type, "ipv6"))
+        if (0 == strcmp(type, OV_FORMAT_IPV6_TYPE_STRING))
             return data->ipv6;
         break;
 
     default:
 
-        return false;
+        break;
     }
 
 error:
 
-    return false;
+    return 0;
+}
+
+/*----------------------------------------------------------------------------*/
+
+ov_format const *
+ov_format_ethernet_dispatcher_get_network_layer(ov_format const *f) {
+
+    dispatcher_data *data = as_dispatcher_data(ov_format_get_custom_data(f));
+
+    if (0 == data)
+        return 0;
+
+    switch (data->current_ethertype) {
+
+    case IPV4:
+        return data->ipv4;
+
+    case IPV6:
+        return data->ipv6;
+
+    default:
+        return 0;
+    }
 }
 
 /*----------------------------------------------------------------------------*/
@@ -692,6 +846,12 @@ bool ov_format_ethernet_dispatcher_install(ov_format_registry *registry) {
 
     };
 
+    ov_format_handler sll_handler = handler;
+    sll_handler.create_data = impl_sll_dispatcher_create_data;
+
     return ov_format_registry_register_type(
-        OV_FORMAT_ETHERNET_DISPATCHER_TYPE_STRING, handler, registry);
+               OV_FORMAT_ETHERNET_DISPATCHER_TYPE_STRING, handler, registry) &&
+           ov_format_registry_register_type(
+               OV_FORMAT_LINUX_SLL_DISPATCHER_TYPE_STRING, sll_handler,
+               registry);
 }

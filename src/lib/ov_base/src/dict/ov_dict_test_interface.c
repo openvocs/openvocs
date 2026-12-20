@@ -45,7 +45,7 @@ ov_dict *(*dict_creator)(ov_dict_config);
  *      ------------------------------------------------------------------------
  */
 
-int test_impl_dict_is_empty() {
+int test_impl_dict_is_empty(void) {
 
     ov_dict *dict = dict_creator(ov_dict_string_key_config(1));
     testrun(dict);
@@ -109,7 +109,7 @@ int test_impl_dict_is_empty() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_impl_dict_clear() {
+int test_impl_dict_clear(void) {
 
     char *key = NULL;
     ov_dict *dict = dict_creator(ov_dict_string_key_config(1));
@@ -159,7 +159,7 @@ int test_impl_dict_clear() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_impl_dict_free() {
+int test_impl_dict_free(void) {
 
     char *key = NULL;
     ov_dict *dict = dict_creator(ov_dict_string_key_config(1));
@@ -197,7 +197,7 @@ int test_impl_dict_free() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_impl_dict_get_keys() {
+int test_impl_dict_get_keys(void) {
 
     ov_list *list = NULL;
     ov_dict *dict = dict_creator(ov_dict_string_key_config(1));
@@ -292,7 +292,7 @@ int test_impl_dict_get_keys() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_impl_dict_get() {
+int test_impl_dict_get(void) {
 
     char *key1 = strdup("key1");
     char *key2 = strdup("key2");
@@ -343,7 +343,7 @@ int test_impl_dict_get() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_impl_dict_set() {
+int test_impl_dict_set(void) {
 
     char *key1 = strdup("key1");
     char *key2 = strdup("key2");
@@ -457,7 +457,7 @@ int test_impl_dict_set() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_impl_dict_del() {
+int test_impl_dict_del(void) {
 
     char *key1 = strdup("key1");
     char *key2 = strdup("key2");
@@ -511,7 +511,7 @@ int test_impl_dict_del() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_impl_dict_remove() {
+int test_impl_dict_remove(void) {
 
     char *key1 = strdup("key1");
     char *key2 = strdup("key2");
@@ -704,7 +704,7 @@ static bool pair_checker(const void *key, void *value, void *data) {
 
 /*----------------------------------------------------------------------------*/
 
-int test_impl_dict_for_each() {
+int test_impl_dict_for_each(void) {
 
     char const *keys[] = {"key1", "key2", "key3"};
     char const *values[] = {"val1", "val2", "val3"};

@@ -1,0 +1,6 @@
+usr/bin/ov_cc_interconnect
+usr/lib/systemd/system/ov_cc_interconnect.service
+usr/lib/systemd/system/ov_cc_interconnect.target
+usr/lib/systemd/system/ov_cc_interconnect_mixer.target
+usr/lib/systemd/system/ov_cc_interconnect_mixer@.service
+etc/openvocs/ov_cc_interconnect

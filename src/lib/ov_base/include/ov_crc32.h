@@ -19,7 +19,7 @@
 
         ------------------------------------------------------------------------
 *//**
-
+        @file           ov_crc32.h
         @author Michael J. Beer, DLR/GSOC
         @copyright (c) 2023 German Aerospace Center DLR e.V. (GSOC)
 
@@ -115,6 +115,8 @@ uint32_t ov_crc32_posix(uint8_t const *data, size_t len_octets);
 /**
  * Compute CRC32 checksum to be used in an OGG header.
  * @param init Must be 0 for a fresh check sum.
+ * @param data Input buffer to checksum.
+ * @param len_octets Length of input buffer in bytes.
  */
 uint32_t ov_crc32_ogg(uint32_t init, uint8_t const *data, size_t len_octets);
 

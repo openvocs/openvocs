@@ -25,6 +25,8 @@
         ------------------------------------------------------------------------
 */
 
+#include <pthread.h>
+
 #include <ov_base/ov_dict.h>
 
 #include <ov_base/ov_utils.h>
@@ -49,6 +51,23 @@ struct ov_format_registry_struct {
 };
 
 static ov_format_registry *g_format_registry = 0;
+static pthread_mutex_t g_registry_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/*----------------------------------------------------------------------------*/
+
+/* A registry is an ov_dict behind the opaque type of the header: converted
+ * through a union, a pointer is never cast through void */
+
+typedef union {
+    ov_format_registry *registry;
+    ov_dict *dict;
+} registry_pointer;
+
+static ov_dict *as_registry_dict(ov_format_registry *registry) {
+
+    registry_pointer p = {.registry = registry};
+    return p.dict;
+}
 
 /*----------------------------------------------------------------------------*/
 
@@ -67,7 +86,7 @@ static void *free_format_handler(void *fth) {
 static ov_dict *get_format_registry(ov_format_registry *registry) {
 
     if (0 != registry)
-        return (ov_dict *)registry;
+        return as_registry_dict(registry);
 
     if (0 == g_format_registry) {
 
@@ -75,7 +94,7 @@ static ov_dict *get_format_registry(ov_format_registry *registry) {
         OV_ASSERT(0 != g_format_registry);
     }
 
-    return (ov_dict *)g_format_registry;
+    return as_registry_dict(g_format_registry);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -92,24 +111,35 @@ ov_format *ov_format_as(ov_format *f, char const *type, void *options,
         goto error;
     }
 
-    if (0 == registry) {
+    bool use_global = (0 == registry);
+    if (use_global) {
+        pthread_mutex_lock(&g_registry_lock);
         registry = g_format_registry;
     }
 
-    if (0 == registry)
+    if (0 == registry) {
+        if (use_global)
+            pthread_mutex_unlock(&g_registry_lock);
         goto error;
+    }
 
-    ov_dict *registry_dict = (ov_dict *)registry;
+    ov_dict *registry_dict = as_registry_dict(registry);
 
     ov_format_handler *handler = ov_dict_get(registry_dict, type);
 
     if (0 == handler) {
-
+        if (use_global)
+            pthread_mutex_unlock(&g_registry_lock);
         ov_log_error("No format handler for %s found", type);
         goto error;
     }
 
-    return ov_format_wrap(f, type, handler, options);
+    ov_format_handler handler_copy = *handler;
+
+    if (use_global)
+        pthread_mutex_unlock(&g_registry_lock);
+
+    return ov_format_wrap(f, type, &handler_copy, options);
 
 error:
 
@@ -145,33 +175,58 @@ bool ov_format_registry_register_type(char const *type,
         goto error;
     }
 
+    bool use_global = (0 == registry);
+    if (use_global)
+        pthread_mutex_lock(&g_registry_lock);
+
     ov_dict *registry_dict = get_format_registry(registry);
 
-    if (ov_dict_is_set(registry_dict, type)) {
+    if (0 == registry_dict) {
+        if (use_global)
+            pthread_mutex_unlock(&g_registry_lock);
         goto error;
     }
 
+    ov_format_handler const *registered = ov_dict_get(registry_dict, type);
+
+    if (0 != registered) {
+
+        /* The same handler once more is no error: to install the default
+         * formats twice failed, and whoever installs its formats where it
+         * needs them could not tell "is there" from "could not". (The
+         * handler consists of function pointers only: no padding) */
+
+        bool same = (0 == memcmp(registered, &handler, sizeof(ov_format_handler)));
+        if (use_global)
+            pthread_mutex_unlock(&g_registry_lock);
+        return same;
+    }
+
     handler_copy = calloc(1, sizeof(ov_format_handler));
-    OV_ASSERT(0 != handler_copy);
+
+    if (0 == handler_copy) {
+        if (use_global)
+            pthread_mutex_unlock(&g_registry_lock);
+        goto error;
+    }
 
     *handler_copy = handler;
 
-    ft_copy = strndup(type, 255 + 1);
+    // its length was checked above
+    ft_copy = strdup(type);
 
     if (0 == ft_copy) {
 
+        if (use_global)
+            pthread_mutex_unlock(&g_registry_lock);
         ov_log_error("Could not copy format type name");
         goto error;
     }
 
-    if (255 == strnlen(ft_copy, 255)) {
-
-        ov_log_error("Could not copy format type name - too long(Max 255 chars "
-                     "supported)");
-        goto error;
-    }
-
     bool success = ov_dict_set(registry_dict, ft_copy, handler_copy, 0);
+
+    if (use_global)
+        pthread_mutex_unlock(&g_registry_lock);
 
     if (!success)
         goto error;
@@ -210,20 +265,23 @@ bool ov_format_registry_unregister_type(char const *format_type,
         goto error;
     }
 
-    if (0 == registry) {
-
+    bool use_global = (0 == registry);
+    if (use_global) {
+        pthread_mutex_lock(&g_registry_lock);
         registry = g_format_registry;
     }
 
     if (0 == registry) {
 
         /* There is no global registry yet ... */
+        if (use_global)
+            pthread_mutex_unlock(&g_registry_lock);
         return true;
     }
 
     OV_ASSERT(0 != format_type);
 
-    ov_dict *dict = (ov_dict *)registry;
+    ov_dict *dict = as_registry_dict(registry);
 
     ov_format_handler *old = 0;
 
@@ -238,7 +296,12 @@ bool ov_format_registry_unregister_type(char const *format_type,
         memcpy(removed_handler, old, sizeof(ov_format_handler));
     }
 
-    return ov_dict_del(dict, format_type);
+    bool deleted = ov_dict_del(dict, format_type);
+
+    if (use_global)
+        pthread_mutex_unlock(&g_registry_lock);
+
+    return deleted;
 
 error:
 
@@ -249,23 +312,31 @@ error:
 
 ov_format_registry *ov_format_registry_clear(ov_format_registry *registry) {
 
-    if (0 != registry) {
+    /* The global registry passed explicitly is freed and reset: it must
+     * not be used as the global one afterwards */
 
-        return ov_dict_free((ov_dict *)registry);
+    pthread_mutex_lock(&g_registry_lock);
+
+    if ((0 != registry) && (registry != g_format_registry)) {
+
+        pthread_mutex_unlock(&g_registry_lock);
+        return ov_dict_free(as_registry_dict(registry));
     }
 
     if (0 != g_format_registry) {
 
         g_format_registry =
-            (ov_format_registry *)ov_dict_free((ov_dict *)g_format_registry);
+            (ov_format_registry *)ov_dict_free(as_registry_dict(g_format_registry));
     }
 
-    return g_format_registry;
+    ov_format_registry *res = g_format_registry;
+    pthread_mutex_unlock(&g_registry_lock);
+    return res;
 }
 
 /*----------------------------------------------------------------------------*/
 
-ov_format_registry *ov_format_registry_create() {
+ov_format_registry *ov_format_registry_create(void) {
 
     ov_dict_config config = ov_dict_string_key_config(10);
     config.value.data_function.free = free_format_handler;

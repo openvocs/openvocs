@@ -1,0 +1,17 @@
+ov_media is the glue between RTP frames and PCM within openvocs:
+
+ov_frame_data          the PCM of one frame of a stream (SSRC, sequence
+                       number, timestamp, marker, VAD parameters), kept in 32
+                       bit to be mixed, encoded with a codec into an RTP frame
+                       (ov_frame_data_encode_with_codec; a limiter brings the
+                       32 bit back to 16 bit first)
+ov_frame_data_list     frame data of several streams, one entry per SSRC
+                       (not thread safe)
+ov_stream_parameters   the codec parameters of a stream, to and from ov_value.
+                       A struct read into MUST be zero-initialized or cleared
+                       with ov_stream_parameters_clear() before: what it holds
+                       is freed.
+ov_media_definitions   kinds of media messages of the signaling (request,
+                       offer, answer) as enum and string
+
+Codecs are in ov_codec, RTP in ov_rtp, PCM functions in ov_pcm16s.

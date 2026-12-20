@@ -1,0 +1,48 @@
+{
+	"log" : {
+
+		"systemd" : false,
+		"file" : "stdout",
+		"level" : "info"
+	},
+
+	"io" :
+	{
+		"domain" : 
+		{
+			"path" : "./src/service/ov_mfa/config/domains"
+		}
+	},
+
+	"mfa" :
+	{
+		"domain" : "localhost"
+	},
+
+	"db" : {
+
+		"path" : "./src/service/ov_mfa/config",
+
+		"timeout" :
+		{
+			"ldap_request_usec" : 5000000,
+			"threadlock timeout (usec)": 1000000,
+			"state snapshot (sec)" : 60,
+			"auth snapshot (sec)" : 300
+		},
+		"password" :
+		{
+			"length" : 32
+		}
+	},
+
+    "webserver":
+	{
+		"socket":
+		{
+			"host":"127.0.0.1",
+			"port":1444,
+			"type":"TLS"
+		}
+	}
+}

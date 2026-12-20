@@ -34,7 +34,7 @@
 */
 #include "../../include/ov_data_function.h"
 
-ov_data_function *ov_data_function_create() {
+ov_data_function *ov_data_function_create(void) {
 
     return calloc(1, sizeof(ov_data_function));
 }
@@ -155,10 +155,18 @@ void *ov_data_string_copy(void **destination, const void *string) {
     if (!destination || !string)
         return NULL;
 
+    /* A string copied to itself is kept: not freed, then duplicated. */
+    if (*destination == string)
+        return *destination;
+
+    char *copy = strndup((char *)string, SIZE_MAX);
+    if (!copy)
+        return NULL;
+
     if (*destination)
         ov_data_string_free(*destination);
 
-    *destination = (void *)strndup((char *)string, SIZE_MAX);
+    *destination = copy;
     return *destination;
 }
 
@@ -169,7 +177,7 @@ bool ov_data_string_dump(FILE *stream, const void *string) {
     if (!stream || !string)
         return false;
 
-    if (fprintf(stream, "%s \n", (char *)string))
+    if (0 < fprintf(stream, "%s \n", (char *)string))
         return true;
 
     return false;
@@ -213,6 +221,9 @@ void *ov_data_int64_copy(void **destination, const void *source) {
     if (!*destination)
         *destination = calloc(1, sizeof(int64_t));
 
+    if (!*destination)
+        return NULL;
+
     int64_t *d = *destination;
     int64_t *s = (int64_t *)source;
 
@@ -227,7 +238,7 @@ bool ov_data_int64_dump(FILE *stream, const void *source) {
     if (!stream || !source)
         return false;
 
-    if (fprintf(stream, "%" PRIu64 " \n", *(int64_t *)source))
+    if (0 < fprintf(stream, "%" PRIi64 " \n", *(int64_t *)source))
         return true;
 
     return false;
@@ -251,7 +262,7 @@ bool ov_data_int64_direct_dump(FILE *stream, const void *source) {
     if (!stream || !source)
         return false;
 
-    if (fprintf(stream, "%" PRIiPTR " \n", (intptr_t)source))
+    if (0 < fprintf(stream, "%" PRIiPTR " \n", (intptr_t)source))
         return true;
 
     return false;
@@ -259,7 +270,7 @@ bool ov_data_int64_direct_dump(FILE *stream, const void *source) {
 
 /*----------------------------------------------------------------------------*/
 
-ov_data_function ov_data_int64_data_functions() {
+ov_data_function ov_data_int64_data_functions(void) {
 
     ov_data_function function = {
 
@@ -303,6 +314,9 @@ void *ov_data_uint64_copy(void **destination, const void *source) {
     if (!*destination)
         *destination = calloc(1, sizeof(uint64_t));
 
+    if (!*destination)
+        return NULL;
+
     uint64_t *d = *destination;
     uint64_t *s = (uint64_t *)source;
 
@@ -318,7 +332,7 @@ bool ov_data_uint64_dump(FILE *stream, const void *source) {
     if (!stream || !source)
         return false;
 
-    if (fprintf(stream, "%" PRIu64 " \n", *(uint64_t *)source))
+    if (0 < fprintf(stream, "%" PRIu64 " \n", *(uint64_t *)source))
         return true;
 
     return false;
@@ -326,7 +340,7 @@ bool ov_data_uint64_dump(FILE *stream, const void *source) {
 
 /*----------------------------------------------------------------------------*/
 
-ov_data_function ov_data_uint64_data_functions() {
+ov_data_function ov_data_uint64_data_functions(void) {
 
     ov_data_function function = {
 
@@ -356,7 +370,7 @@ void *ov_data_function_wrapper_free(void *ptr) {
 
 /*----------------------------------------------------------------------------*/
 
-ov_data_function ov_data_string_data_functions() {
+ov_data_function ov_data_string_data_functions(void) {
 
     ov_data_function function = {
 
@@ -391,7 +405,7 @@ bool ov_data_string_data_functions_are_valid(
  */
 
 ov_data_function *
-ov_data_function_allocated(ov_data_function (*function_fill_struct)()) {
+ov_data_function_allocated(ov_data_function (*function_fill_struct)(void)) {
 
     ov_data_function *func = calloc(1, sizeof(ov_data_function));
     if (!func)
@@ -435,6 +449,9 @@ void *ov_data_timeval_copy(void **destination, const void *self) {
     if (!*destination)
         *destination = calloc(1, sizeof(struct timeval));
 
+    if (!*destination)
+        return NULL;
+
     struct timeval *d = *destination;
     struct timeval *s = (struct timeval *)self;
 
@@ -454,10 +471,16 @@ bool ov_data_timeval_dump(FILE *stream, const void *self) {
 
     struct timeval tv = *(struct timeval *)self;
 
-    if (!strftime(time_buf, 30, "%FT%TZ", gmtime(&tv.tv_sec)))
+    // gmtime_r: the result of gmtime is shared by all threads
+    struct tm tm = {0};
+
+    if (!gmtime_r(&tv.tv_sec, &tm))
         goto error;
 
-    if (fprintf(stream, "%s (micro seconds)\n", time_buf))
+    if (!strftime(time_buf, 30, "%FT%TZ", &tm))
+        goto error;
+
+    if (0 < fprintf(stream, "%s (micro seconds)\n", time_buf))
         return true;
 
 error:
@@ -466,7 +489,7 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-ov_data_function ov_data_timeval_data_functions() {
+ov_data_function ov_data_timeval_data_functions(void) {
 
     ov_data_function function = {
 

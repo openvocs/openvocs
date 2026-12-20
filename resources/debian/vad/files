@@ -1,0 +1,2 @@
+usr/bin/ov_cc_vad
+usr/lib/systemd/system/ov_cc_vad.service

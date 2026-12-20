@@ -2,6 +2,7 @@
         ------------------------------------------------------------------------
 
         Copyright (c) 2019 German Aerospace Center DLR e.V. (GSOC)
+        Copyright (c) 2026 Spacecomms GmbH
 
         Licensed under the Apache License, Version 2.0 (the "License");
         you may not use this file except in compliance with the License.
@@ -31,14 +32,16 @@
 
         ------------------------------------------------------------------------
 */
+#include <limits.h>
+#include <stdatomic.h>
 #include "../../include/ov_hashtable.h"
 #include "../../include/ov_utils.h"
 
 /*---------------------------------------------------------------------------*/
 
-static const uint8_t TYPE_ID_CHARS[] = {'h', 'A', 's', 1};
-
-#define TYPE_ID (*(uint32_t *)&TYPE_ID_CHARS[0])
+#define TYPE_ID                                                                \
+    (((uint32_t)'h') | ((uint32_t)'A' << 8) | ((uint32_t)'s' << 16) |          \
+     ((uint32_t)1 << 24))
 
 /******************************************************************************
  *
@@ -52,6 +55,11 @@ struct table_entry {
     void *value;
 
     struct table_entry *next;
+
+    /* Removed while the table is iterated: stays linked, so the iteration
+     * never reads freed memory. Its key is freed already, it is found by
+     * nobody, and it is unlinked when the last iteration ends. */
+    bool removed;
 };
 
 /*---------------------------------------------------------------------------*/
@@ -65,6 +73,12 @@ struct ov_hashtable_struct {
 
     unsigned number_of_buckets;
     struct table_entry *entries;
+
+    /* Iterations running (nested for_each within a callback, or concurrent
+     * read-only iterations of a const ov_hashtable *) */
+    _Atomic size_t iterating;
+    /* Entries marked removed, still linked */
+    size_t removed;
 };
 
 /******************************************************************************
@@ -77,6 +91,7 @@ static struct table_entry *get_entry_for(const ov_hashtable *table,
                                          const void *key);
 
 static bool hashtable_clear(ov_hashtable *table);
+static void purge_removed(ov_hashtable *table);
 
 static void key_free_func_default(void *key);
 static void *key_copy_func_default(const void *key);
@@ -95,12 +110,24 @@ ov_hashtable *ov_hashtable_create(size_t num_buckets,
     if (0 == num_buckets)
         goto error;
 
+    // number_of_buckets is unsigned: more became 0 buckets (hash % 0)
+    if (num_buckets > UINT_MAX)
+        goto error;
+
     ov_hashtable *table = calloc(1, sizeof(ov_hashtable));
+    if (0 == table)
+        goto error;
 
     table->type = TYPE_ID;
+    atomic_init(&table->iterating, 0);
 
-    table->number_of_buckets = num_buckets;
+    table->number_of_buckets = (unsigned int)num_buckets;
     table->entries = calloc(num_buckets, sizeof(struct table_entry));
+
+    if (0 == table->entries) {
+        free(table);
+        goto error;
+    }
 
     if (!funcs.key_free)
         funcs.key_free = key_free_func_default;
@@ -153,41 +180,63 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-void *ov_hashtable_set(ov_hashtable *table, const void *key, void *value) {
+bool ov_hashtable_set_checked(ov_hashtable *table, const void *key, void *value,
+                              void **old_value) {
+
+    if (old_value)
+        *old_value = 0;
 
     struct table_entry *entry = get_entry_for(table, key);
 
     if (0 == entry)
-        goto error;
+        return false;
 
     /* entry always is a valid pointer with entry->next being the entry to
      * use.
      * Its either 0 or already used ( depending whether key was set before
      */
 
-    void *old_value = 0;
+    void *prev = 0;
 
     if (0 == entry->next) {
 
-        /* TODO: CACHE ? */
-        entry->next = calloc(1, sizeof(struct table_entry));
-        entry = entry->next;
+        void *copied_key = table->funcs.key_copy(key);
+        if (0 == copied_key)
+            return false;
 
-        entry->key = table->funcs.key_copy(key);
+        /* TODO: CACHE ? */
+        struct table_entry *new_entry = calloc(1, sizeof(struct table_entry));
+        if (0 == new_entry) {
+            table->funcs.key_free(copied_key);
+            return false;
+        }
+
+        new_entry->key = copied_key;
+        entry->next = new_entry;
+        entry = new_entry;
 
     } else {
 
         entry = entry->next;
     }
 
-    old_value = entry->value;
+    prev = entry->value;
     entry->value = value;
 
+    if (old_value)
+        *old_value = prev;
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+void *ov_hashtable_set(ov_hashtable *table, const void *key, void *value) {
+
+    void *old_value = 0;
+    if (!ov_hashtable_set_checked(table, key, value, &old_value))
+        return 0;
     return old_value;
-
-error:
-
-    return 0;
 }
 
 /*---------------------------------------------------------------------------*/
@@ -205,6 +254,15 @@ void *ov_hashtable_remove(ov_hashtable *table, const void *key) {
 
     table->funcs.key_free(to_del->key);
     void *original_value = to_del->value;
+
+    if (0 < atomic_load_explicit(&table->iterating, memory_order_acquire)) {
+        to_del->key = 0;
+        to_del->value = 0;
+        to_del->removed = true;
+        table->removed++;
+        return original_value;
+    }
+
     entry->next = to_del->next;
 
     /* TODO: Cache? */
@@ -224,10 +282,8 @@ size_t ov_hashtable_for_each(const ov_hashtable *table,
                                                   void const *value, void *arg),
                              void *arg) {
 
-    if (0 == table)
+    if ((0 == table) || (TYPE_ID != table->type))
         goto error;
-
-    OV_ASSERT(TYPE_ID == table->type);
 
     if (0 == table->entries)
         goto error;
@@ -240,27 +296,37 @@ size_t ov_hashtable_for_each(const ov_hashtable *table,
 
     struct table_entry *entry = 0;
 
+    /* The callback may remove any entry: those stay linked until the end
+     * (struct table_entry). The table is no const object, it is allocated
+     * by ov_hashtable_create. Atomic refcount keeps concurrent const
+     * iterations free of data races. */
+    ov_hashtable *self = (ov_hashtable *)table;
+    atomic_fetch_add_explicit(&self->iterating, 1, memory_order_acq_rel);
+
     for (size_t i = 0; i < table->number_of_buckets; ++i) {
 
-        entry = &table->entries[i];
-
-        if (0 == entry->next)
-            continue;
-
-        entry = entry->next;
+        entry = table->entries[i].next;
 
         while (0 != entry) {
 
-            ++count;
+            if (!entry->removed) {
 
-            if (!process_func(entry->key, entry->value, arg))
-                goto finish;
+                ++count;
+
+                if (!process_func(entry->key, entry->value, arg))
+                    goto finish;
+            }
 
             entry = entry->next;
         }
     }
 
 finish:
+
+    if (1 ==
+        atomic_fetch_sub_explicit(&self->iterating, 1, memory_order_acq_rel)) {
+        purge_removed(self);
+    }
 
     return count;
 
@@ -273,10 +339,12 @@ error:
 
 ov_hashtable *ov_hashtable_free(ov_hashtable *table) {
 
-    if (!table)
+    if (!table || (TYPE_ID != table->type))
         goto error;
 
-    OV_ASSERT(TYPE_ID == table->type);
+    // within a callback of for_each, which goes on with the entries
+    if (0 < atomic_load_explicit(&table->iterating, memory_order_acquire))
+        goto error;
 
     if (!hashtable_clear(table))
         goto error;
@@ -284,6 +352,7 @@ ov_hashtable *ov_hashtable_free(ov_hashtable *table) {
     if (!table->entries)
         goto error;
 
+    table->type = 0;
     free(table->entries);
     free(table);
 
@@ -301,10 +370,8 @@ error:
 static struct table_entry *get_entry_for(const ov_hashtable *table,
                                          const void *key) {
 
-    if (0 == table)
+    if ((0 == table) || (TYPE_ID != table->type))
         goto error;
-
-    OV_ASSERT(TYPE_ID == table->type);
 
     OV_ASSERT(table->funcs.hash);
     OV_ASSERT(table->funcs.key_cmp);
@@ -314,7 +381,9 @@ static struct table_entry *get_entry_for(const ov_hashtable *table,
     if (0 == key)
         goto error;
 
-    unsigned hash = table->funcs.hash(key) % table->number_of_buckets;
+    // the modulo of the 64 bit hash, not of its lower 32 bit
+    unsigned hash =
+        (unsigned)(table->funcs.hash(key) % table->number_of_buckets);
 
     int (*compare)(const void *, const void *) = table->funcs.key_cmp;
 
@@ -327,7 +396,7 @@ static struct table_entry *get_entry_for(const ov_hashtable *table,
 
         entry = entry->next;
 
-        if (0 == compare(entry->key, key))
+        if (!entry->removed && (0 == compare(entry->key, key)))
             return c;
     };
 
@@ -342,10 +411,8 @@ error:
 
 static bool hashtable_clear(ov_hashtable *table) {
 
-    if (!table)
+    if (!table || (TYPE_ID != table->type))
         goto error;
-
-    OV_ASSERT(TYPE_ID == table->type);
 
     OV_ASSERT(table->funcs.key_free);
 
@@ -365,7 +432,8 @@ static bool hashtable_clear(ov_hashtable *table) {
             struct table_entry *current = entry;
             entry = entry->next;
 
-            table->funcs.key_free(current->key);
+            if (!current->removed)
+                table->funcs.key_free(current->key);
             free(current);
         }
 
@@ -377,6 +445,34 @@ static bool hashtable_clear(ov_hashtable *table) {
 error:
 
     return false;
+}
+
+/*---------------------------------------------------------------------------*/
+
+static void purge_removed(ov_hashtable *table) {
+
+    if ((0 != atomic_load_explicit(&table->iterating, memory_order_acquire)) ||
+        (0 == table->removed))
+        return;
+
+    for (size_t i = 0; i < table->number_of_buckets; ++i) {
+
+        struct table_entry *prev = &table->entries[i];
+
+        while (0 != prev->next) {
+
+            struct table_entry *entry = prev->next;
+
+            if (entry->removed) {
+                prev->next = entry->next;
+                free(entry);
+            } else {
+                prev = entry;
+            }
+        }
+    }
+
+    table->removed = 0;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -404,17 +500,23 @@ static void *key_copy_func_default(const void *key) {
 
 static int key_cmp_func_default(const void *key1, const void *key2) {
 
-    return key1 - key2;
+    /* Compared, not the difference of the pointers as int, which loses the
+     * upper 32 bit: keys 2^32 apart are two keys. */
+    return (key1 == key2) ? 0 : ((uintptr_t)key1 < (uintptr_t)key2) ? -1 : 1;
 }
 
 /*---------------------------------------------------------------------------*/
 
 static uint64_t hash_func_default(const void *key) {
 
-    uintptr_t key_ptr = (uintptr_t)key;
-    /* Really simple hash function ;) */
-    unsigned int key_int = (unsigned int)key_ptr;
-    return (uint64_t)key_int;
+    /* Mix pointer bits with SplitMix64 finalizer to avoid alignment clustering */
+    uint64_t h = (uint64_t)(uintptr_t)key;
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    return h;
 }
 
 /******************************************************************************
@@ -456,13 +558,18 @@ static void *string_copy(void const *s) {
 
 ov_hashtable *ov_hashtable_create_c_string(uint8_t num_buckets) {
 
-    /* since the hash function only allows for 256 distinct values,
-     * more than 256 buckets dont make sens ... */
+    /* Keyed hash: keys from the network cannot all go into one bucket */
+    return ov_hashtable_create_c_string_sized(num_buckets);
+}
+
+/*---------------------------------------------------------------------------*/
+
+ov_hashtable *ov_hashtable_create_c_string_sized(size_t num_buckets) {
 
     return ov_hashtable_create(
         num_buckets, (ov_hashtable_funcs){.key_free = free,
                                           .key_copy = string_copy,
                                           .key_cmp = string_compare,
-                                          .hash = ov_hash_simple_c_string});
+                                          .hash = ov_hash_c_string_64});
 }
 /*---------------------------------------------------------------------------*/

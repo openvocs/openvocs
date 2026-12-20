@@ -30,6 +30,7 @@
 #ifndef ov_ice_session_h
 #define ov_ice_session_h
 
+/** Forward declaration of an ICE session. */
 typedef struct ov_ice_session ov_ice_session;
 
 #include "ov_ice.h"
@@ -42,36 +43,45 @@ typedef struct ov_ice_session ov_ice_session;
 
 #include <srtp2/srtp.h>
 
+/** ICE session managing streams, role, timers, and SRTP session state. */
 struct ov_ice_session {
 
-    ov_node node;
-    ov_id uuid;
+    ov_node node; /**< Intrusive list node for linking sessions in ov_ice. */
+    ov_id uuid;   /**< Unique session identifier. */
 
-    ov_ice_state state;
-    bool controlling;
-    bool nominate_started;
-    bool trickling_started;
+    ov_ice_state state;     /**< Current overall ICE session state. */
+    bool controlling;       /**< True if acting in the ICE controlling role. */
+    bool nominate_started;  /**< True once nomination has started. */
+    bool trickling_started; /**< True once local candidate trickling has started. */
 
-    uint64_t tiebreaker;
+    /** True when scheduled to be dropped out of the loop (see ov_ice_session_drop_later). */
+    bool drop_pending;
 
-    ov_ice *ice;
+    uint64_t tiebreaker; /**< 64-bit ICE role-conflict tie-breaker value. */
 
-    struct {
-
-        srtp_t session;
-
-    } srtp;
+    ov_ice *ice; /**< Owning ov_ice engine instance. */
 
     struct {
 
-        uint32_t session_timeout;
-        uint32_t nominate_timeout;
-        uint32_t trickling;
-        uint32_t connectivity;
+        srtp_t session; /**< libsrtp2 session context shared by streams. */
 
-    } timer;
+    } srtp; /**< SRTP session state. */
 
-    ov_ice_stream *streams;
+    struct {
+
+        uint32_t session_timeout;  /**< Timer ID for overall session timeout. */
+        uint32_t nominate_timeout; /**< Timer ID for nomination timeout. */
+        uint32_t trickling;        /**< Timer ID for trickling gathered candidates. */
+        uint32_t connectivity;     /**< Timer ID for connectivity check pacing. */
+        uint32_t cleanup;          /**< Timer ID for deferred cleanup tasks. */
+
+        /** of ov_ice_session_drop_later, of its own: a session which
+         * completes unsets session_timeout, the drop stays */
+        uint32_t drop;
+
+    } timer; /**< Event loop timer IDs owned by this session. */
+
+    ov_ice_stream *streams; /**< Linked list of ICE media streams in this session. */
 };
 
 /*
@@ -82,37 +92,60 @@ struct ov_ice_session {
  *      ------------------------------------------------------------------------
  */
 
+/** Create a new ICE session as the SDP offerer and populate ICE SDP attributes. */
 ov_ice_session *ov_ice_session_create_offer(ov_ice *ice, ov_sdp_session *sdp);
+/** Create a new ICE session as the SDP answerer and populate ICE SDP attributes. */
 ov_ice_session *ov_ice_session_create_answer(ov_ice *ice, ov_sdp_session *sdp);
+/** Cast a generic pointer to ov_ice_session after verifying magic bytes. */
 ov_ice_session *ov_ice_session_cast(const void *data);
+/** Free an ov_ice_session and all its streams and timers. */
 void *ov_ice_session_free(void *self);
 
+/**
+ *  Drop the session with the next run of the loop instead of right now:
+ *  for whatever is called while the session is worked on.
+ */
+bool ov_ice_session_drop_later(ov_ice_session *session);
+
+/** Process an incoming SDP answer for an offer session. */
 bool ov_ice_session_process_answer_in(ov_ice_session *self,
                                       const ov_sdp_session *sdp);
 
+/** Add a remote candidate to the stream identified by stream_id. */
 bool ov_ice_session_candidate(ov_ice_session *session, int stream_id,
                               const ov_ice_candidate *candidate);
+/** Mark remote candidate gathering complete for the stream identified by stream_id. */
 bool ov_ice_session_end_of_candidates(ov_ice_session *session, int stream_id);
 
+/** Return the local SSRC for the stream identified by stream_id. */
 uint32_t ov_ice_session_get_stream_ssrc(ov_ice_session *session, int stream_id);
+/** Encrypt and send media data over the stream identified by stream_id. */
 ssize_t ov_ice_session_stream_send(ov_ice_session *session, int stream_id,
                                    const uint8_t *buffer, size_t size);
 
+/** Assign a foundation string to a local candidate across the session. */
 bool ov_ice_session_set_foundation(ov_ice_session *session,
                                    ov_ice_candidate *candidate);
+/** Set the initial frozen/waiting state of pair based on its foundation. */
 bool ov_ice_session_set_state_on_foundation(ov_ice_session *self,
                                             ov_ice_pair *pair);
+/** Unfreeze candidate pairs matching foundation across streams in the session. */
 bool ov_ice_session_unfreeze_foundation(ov_ice_session *session,
                                         const uint8_t *foundation);
 
+/** Update session state, checklists, and nomination progress. */
 bool ov_ice_session_update(ov_ice_session *session);
 
+/** Switch the ICE controlling/controlled role on a role conflict using tiebreaker. */
 bool ov_ice_session_change_role(ov_ice_session *session, uint64_t tiebreaker);
 
+/** Start or run connectivity check checklists for all streams in the session. */
 bool ov_ice_session_checklists_run(ov_ice_session *session);
 
+/** Log all candidate pairs of the session for debugging. */
 void ov_ice_session_dump_pairs(ov_ice_session *session);
 
+/** Evaluate and emit a session state change if the aggregate stream state changed. */
 void ov_ice_session_state_change(ov_ice_session *session);
 
 #endif /* ov_ice_session_h */

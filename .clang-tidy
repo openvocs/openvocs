@@ -1,0 +1,29 @@
+---
+Checks: >
+  -*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-narrowing-conversions,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -bugprone-branch-clone,
+  -bugprone-macro-parentheses,
+  -bugprone-assignment-in-if-condition,
+  -bugprone-reserved-identifier,
+  -bugprone-multi-level-implicit-pointer-conversion,
+  -bugprone-suspicious-include,
+  -bugprone-signed-bitwise,
+  cert-err34-c,
+  cert-env33-c,
+  cert-flp30-c,
+  cert-msc30-c,
+  cert-msc32-c,
+  clang-analyzer-core.*,
+  clang-analyzer-security.*,
+  clang-analyzer-unix.*,
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling
+# every finding fails scripts/ci.sh lint: fixed, or - where the code is
+# right - marked with NOLINT(<check>) and the reason
+WarningsAsErrors: '*'
+HeaderFilterRegex: '(src/(lib|service|tools)/.*)'
+FormatStyle: none
+...

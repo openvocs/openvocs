@@ -1,0 +1,39 @@
+OV_AMR_WB encodes and decodes AMR-WB (G.722.2, 3GPP TS 26.190 ff.). It is written
+for openvocs and needs no other library. The values of its tables are the ones of
+the standard, see src/ov_amr_wb_tables.c for their copyright.
+
+What it does
+
+  All 9 modes (6.60 to 23.85 kbit/s), which may change with each frame, voice
+  activity detection, DTX with comfort noise (SID), concealment of lost frames.
+  Frames are in the storage format of RFC 4867 5.3 (an octet with type and
+  quality, followed by the bits).
+
+What it is not
+
+  It computes with floating point. The codec of 3GPP which phones use is
+  defined bit by bit in fixed point (TS 26.173): this one is not bit exact, it
+  neither writes the same bits nor decodes to the same samples, and it was not
+  run against the test vectors of 3GPP (TS 26.174), which ask for that. Where
+  bit exactness is asked for (type approval), it is not the codec to take.
+
+  The payload formats of RTP (RFC 4867) are not here but in ov_codec.
+
+How it is tested
+
+  The tests next to the sources (src/*_test.c) run the encoder against the own
+  decoder, and the parts by themselves.
+
+  test/conformance (scripts/ci.sh conformance, see README_codecs.md there for
+  the limits and all numbers) runs it against the fixed point code of 3GPP as
+  packaged by opencore-amrwb (decoder) and vo-amrwbenc (encoder), in both
+  directions, for all modes, with and without DTX:
+
+  - Decoder against opencore-amrwb for the same stream: SNR 37 to 55 dB for
+    speech, tones, noise and pauses with comfort noise. For a sine of high
+    level which sweeps 26 to 28 dB, which is listed as known failure there.
+  - Encoder against vo-amrwbenc, both decoded by opencore-amrwb: its SNR
+    against the input is at most 0.21 dB below the one of vo-amrwbenc (the
+    sweep: segmental SNR up to 1.21 dB below).
+
+  Measured with opencore-amrwb 0.1.6 and vo-amrwbenc 0.1.3 on arm64 macOS.

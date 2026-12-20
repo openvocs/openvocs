@@ -1,0 +1,296 @@
+#       ------------------------------------------------------------------------
+#
+#       Copyright 2026 German Aerospace Center DLR e.V. (GSOC)
+#
+#       Licensed under the Apache License, Version 2.0 (the "License");
+#       you may not use this file except in compliance with the License.
+#       You may obtain a copy of the License at
+#
+#               http://www.apache.org/licenses/LICENSE-2.0
+#
+#       Unless required by applicable law or agreed to in writing, software
+#       distributed under the License is distributed on an "AS IS" BASIS,
+#       WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#       See the License for the specific language governing permissions and
+#       limitations under the License.
+#
+#       This file is part of the openvocs project. http://openvocs.org
+#
+#       ------------------------------------------------------------------------
+#
+#       The steps are in scripts/ci.sh and run the same way by hand.
+#
+#       Each push: build and tests, plain and with the sanitizers, on Ubuntu,
+#       Debian and openSUSE Leap (job distro, without sanitizers), static
+#       analysis, the coverage of the tests, and parallel one-minute fuzzing
+#       shards for every parser.
+#       Scheduled pipelines: one hour of fuzzing for each parser.
+#       MRs, main, development and tags: build & verify .deb and .rpm packages,
+#       for each distribution.
+#
+#       The packages needed are the ones of scripts/ci_packages.sh.
+#
+#       Set CI_IMAGE to a pre-baked image built from
+#       resources/docker/Dockerfile.ci (which sets OV_CI_PREBAKED=1) to skip
+#       apt-get on every job.
+#       ------------------------------------------------------------------------
+
+image: $CI_IMAGE
+
+# one pipeline for a change: that of the merge request, if there is one
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS && $CI_PIPELINE_SOURCE == "push"
+      when: never
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+stages:
+  - test
+  - fuzz
+  - package
+
+# The images are pinned by their digest: a tag moves, and the compiler and
+# libraries of a pipeline changed without a change of the repository. To
+# update, take the digest of the tag (e.g. docker buildx imagetools inspect
+# ubuntu:24.04) here, in scripts/ci_docker.sh and resources/docker/Dockerfile.ci.
+variables:
+  CI_IMAGE: "ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18"
+  DEBIAN_FRONTEND: noninteractive
+  CI_JOBS: "4"
+  FUZZ_CC: clang
+
+default:
+  before_script:
+    - |
+      if [ "${OV_CI_PREBAKED:-0}" != "1" ]; then
+        scripts/ci_packages.sh all
+      fi
+
+plain:
+  stage: test
+  script:
+    - scripts/ci.sh plain
+
+asan:
+  stage: test
+  script:
+    - scripts/ci.sh asan
+
+# ThreadSanitizer needs to switch off the randomization of the address space
+# for some combinations of compiler and kernel (setarch -R), which a docker
+# runner only allows with the option: --security-opt seccomp=unconfined
+tsan:
+  stage: test
+  script:
+    - scripts/ci.sh tsan
+
+lint:
+  stage: test
+  script:
+    - scripts/ci.sh lint
+
+# the API documentation, warnings against scripts/ci_doc_known.txt
+doc:
+  stage: test
+  script:
+    - scripts/ci.sh doc
+  artifacts:
+    when: always
+    paths:
+      - build/doc/html
+      - build/doc/warnings.log
+    expire_in: 2 weeks
+
+# the TOML and YAML parsers against the official suites, ov_mp3 and ov_amr_wb
+# against other implementations (test/conformance). Here these are installed:
+# skipping the codecs fails.
+conformance:
+  stage: test
+  variables:
+    CONFORM_REQUIRE_CODECS: "1"
+  script:
+    - scripts/ci.sh conformance
+
+# the services started as processes: they run, answer and end, and get their
+# configuration from ov_cc (smoke_test.py)
+smoke:
+  stage: test
+  script:
+    - scripts/ci.sh smoke
+
+# all services together, for voice clients without a browser: login, loops,
+# audio, services which are gone and back (e2e_test.py). What needs
+# multicast is skipped, with a line for each check, if the runner does not
+# deliver it.
+e2e:
+  stage: test
+  script:
+    - scripts/ci.sh e2e
+
+# the same on the other distributions, with their compilers and libraries (the
+# jobs above run on Ubuntu). By hand: scripts/ci_docker.sh
+distro:
+  stage: test
+  image: $DISTRO
+  parallel:
+    matrix:
+      - DISTRO:
+          - "debian:12@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6"
+          - "debian:13@sha256:a6a49c76a9f57125e5351d1fabd20e68b6ee5a0d4a2346dc95e793f240f081c9"
+          - "opensuse/leap:15.6@sha256:79be7751205ea84559990fb76b1bec71e38d6fad41c70a4f6c921b803b58f421"
+          - "opensuse/leap:16.0@sha256:4aabe81160354b70500ec91944ae99f8cbc6686a1846b58691e10995baeda9f8"
+  before_script:
+    - bash scripts/ci_packages.sh build
+  script:
+    - scripts/ci.sh plain
+    - scripts/ci.sh smoke
+
+# each public function called with NULL and zero arguments: a crash fails
+# (scripts/null_args.py)
+nullargs:
+  stage: test
+  script:
+    - scripts/ci.sh nullargs
+  artifacts:
+    when: on_failure
+    paths:
+      - build/ci/null_args/
+    expire_in: 2 weeks
+
+# each allocation and syscall of each test failed once: a crash which is not
+# known (scripts/ci_fault_known.txt) fails. Hours: of the scheduled pipeline.
+fault:
+  stage: test
+  timeout: 6 hours
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+  script:
+    - scripts/ci.sh fault
+  artifacts:
+    when: on_failure
+    paths:
+      - build/ci/fault/
+    expire_in: 2 weeks
+
+# lines and branches the tests run, fails below scripts/ci_coverage_min.txt
+coverage:
+  stage: test
+  script:
+    - scripts/ci.sh coverage
+  coverage: '/coverage: lines (\d+\.\d+)%/'
+
+# Parallelized push/MR fuzzing: 7 shards of 4-6 suites each (~6x faster than serial)
+fuzz:
+  stage: fuzz
+  rules:
+    - if: $CI_PIPELINE_SOURCE != "schedule"
+  parallel:
+    matrix:
+      - FUZZ_SHARD: "core"
+        FUZZ_SUITES: "ov_log ov_base ov_value ov_xml ov_auth ov_loop"
+      - FUZZ_SHARD: "net-crypto"
+        FUZZ_SUITES: "ov_net ov_io ov_http ov_encryption ov_webauthn"
+      - FUZZ_SHARD: "ice"
+        FUZZ_SUITES: "ov_ice ov_ice_proxy ov_interconnect ov_sdp"
+      - FUZZ_SHARD: "media"
+        FUZZ_SUITES: "ov_pcm16s ov_pcm_gen ov_codec ov_format ov_mixer ov_rtp"
+      - FUZZ_SHARD: "media-ext"
+        FUZZ_SUITES: "ov_amr_wb ov_mp3 ov_media ov_source_file"
+      - FUZZ_SHARD: "auth-db"
+        FUZZ_SUITES: "ov_app ov_mfa ov_ldap ov_license ov_worm"
+      - FUZZ_SHARD: "vocs-vad"
+        FUZZ_SUITES: "ov_core ov_vocs ov_vocs_db ov_vad ov_sip"
+  script:
+    - scripts/ci.sh fuzz 60 $FUZZ_SUITES
+  artifacts:
+    when: on_failure
+    expire_in: 14 days
+    paths:
+      - build/ci_fuzz_*.log
+      - build/fuzz/*/libfuzzer/findings/
+
+fuzz-long:
+  stage: fuzz
+  timeout: 4 hours
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+  parallel:
+    matrix:
+      - FUZZ_SUITE:
+          - ov_amr_wb
+          - ov_app
+          - ov_auth
+          - ov_base
+          - ov_codec
+          - ov_core
+          - ov_encryption
+          - ov_format
+          - ov_http
+          - ov_ice
+          - ov_ice_proxy
+          - ov_interconnect
+          - ov_io
+          - ov_ldap
+          - ov_license
+          - ov_log
+          - ov_loop
+          - ov_media
+          - ov_mfa
+          - ov_mixer
+          - ov_mp3
+          - ov_net
+          - ov_pcm16s
+          - ov_pcm_gen
+          - ov_rtp
+          - ov_sdp
+          - ov_sip
+          - ov_source_file
+          - ov_vad
+          - ov_value
+          - ov_vocs
+          - ov_vocs_db
+          - ov_webauthn
+          - ov_worm
+          - ov_xml
+  cache:
+    # what the fuzzers found so far is where the next run starts
+    key: fuzz-corpus-$FUZZ_SUITE
+    paths:
+      - build/fuzz/$FUZZ_SUITE/corpus/
+  script:
+    - scripts/ci.sh fuzz 3600 "$FUZZ_SUITE"
+  artifacts:
+    when: on_failure
+    expire_in: 30 days
+    paths:
+      - build/ci_fuzz_${FUZZ_SUITE}*.log
+      - build/fuzz/${FUZZ_SUITE}/libfuzzer/findings/
+
+# the package of each distribution: built, and installed without the development
+# packages (scripts/ci_package.sh). Its SBOM is kept as an artifact (make sbom)
+package:
+  stage: package
+  image: $DISTRO
+  parallel:
+    matrix:
+      - DISTRO:
+          - "ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18"
+          - "debian:12@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6"
+          - "debian:13@sha256:a6a49c76a9f57125e5351d1fabd20e68b6ee5a0d4a2346dc95e793f240f081c9"
+          - "opensuse/leap:15.6@sha256:79be7751205ea84559990fb76b1bec71e38d6fad41c70a4f6c921b803b58f421"
+          - "opensuse/leap:16.0@sha256:4aabe81160354b70500ec91944ae99f8cbc6686a1846b58691e10995baeda9f8"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "development"
+  before_script:
+    - bash scripts/ci_packages.sh build
+  script:
+    - scripts/ci_package.sh
+  artifacts:
+    paths:
+      - build/*.cdx.json

@@ -50,13 +50,15 @@
 #include <unistd.h> /* C89/C90 */
 
 #include <stdbool.h>
+#include "ov_arch_compile.h"
 
 /*----------------------------------------------------------------------------*/
 
 /**
         String error initialization of no error.
 */
-#define testrun_errno() (errno == 0 ? "NONE" : strerror(errno))
+#define testrun_errno()                                                        \
+    (errno == 0 ? "NONE" : ov_arch_strerror(errno, (char[128]){0}, 128))
 
 /*----------------------------------------------------------------------------*/
 
@@ -78,28 +80,33 @@
 
 /*----------------------------------------------------------------------------*/
 
+/** Log a passing test case to stdout and return the positive fprintf result. */
 #define testrun_log_success(msg, ...)                                          \
     fprintf(stdout, "\t[OK] \t%s " msg "\n", __FUNCTION__, ##__VA_ARGS__)
 
 /*----------------------------------------------------------------------------*/
 
+/** Log a formatted informational line to stdout. */
 #define testrun_log(msg, ...) fprintf(stdout, "\t" msg "\n", ##__VA_ARGS__)
 
 /*----------------------------------------------------------------------------*/
 
+/** Log an informational message tagged with function name and line number. */
 #define testrun_log_function_info(msg, ...)                                    \
     fprintf(stdout, "\t[INFO] \t%s line:%d message: " msg "\n", __FUNCTION__,  \
             __LINE__, ##__VA_ARGS__)
 
 /*----------------------------------------------------------------------------*/
 
+/** Log elapsed CPU time between two clock_t timestamps. */
 #define testrun_log_clock(start, end)                                          \
     fprintf(stdout, "\tClock ticks function: ( %s ) | %f s | %.0f ms \n",      \
-            __func__, ((double)(end - start)) / CLOCKS_PER_SEC,                \
-            (((double)(end - start)) / CLOCKS_PER_SEC) * 1000)
+            __func__, ((double)((end) - (start))) / CLOCKS_PER_SEC,            \
+            (((double)((end) - (start))) / CLOCKS_PER_SEC) * 1000)
 
 /*----------------------------------------------------------------------------*/
 
+/** Declare and zero-initialize local test cluster bookkeeping variables. */
 #define testrun_init()                                                         \
     int result = 0;                                                            \
     int testrun_counter = 0;
@@ -111,14 +118,18 @@
         This function will leave the context block running on error. The
         Mindset is a defused assert. LEAVE THE FUNCTION NOT THE PROGRAM.
 
+        A single statement: Safe within if / else without braces.
+
         @param test     boolean decision input.
         @returns        the calling function on error with -1
 */
 #define testrun_check(test, ...)                                               \
-    if (!(test)) {                                                             \
-        testrun_log_error(__VA_ARGS__);                                        \
-        return -1;                                                             \
-    }
+    do {                                                                       \
+        if (!(test)) {                                                         \
+            testrun_log_error(__VA_ARGS__);                                    \
+            return -1;                                                         \
+        }                                                                      \
+    } while (0)
 
 /*----------------------------------------------------------------------------*/
 
@@ -132,18 +143,25 @@
 /*--------------- For EXAMPLE code check http://testrun.info -----------------*/
 /**
         Run a single test (execute a function pointer. Runs a test function.
-        On non negative return value of the function run, a testrun_counter
-        is increased, on negative result, the negative result will be returned.
+        On a positive return value of the function run, a testrun_counter
+        is increased. A test which returns 0 or less failed, as with
+        OV_TEST_RUN: the next ones are run nevertheless, testrun_run fails.
+
+        A single statement: Safe within if / else without braces.
 
         @param test     function pointer of the test to run
-        @NOTE           The surrounding block is left on negative result of the
-                        function pointer execution.
 */
 #define testrun_test(test)                                                     \
-    result = test();                                                           \
-    testrun_counter++;                                                         \
-    if (result < 0)                                                            \
-        return result;
+    do {                                                                       \
+        result = test();                                                       \
+        if (result <= 0)                                                       \
+            testrun_failed++;                                                  \
+        else                                                                   \
+            testrun_counter++;                                                 \
+    } while (0)
+
+/** Tests which failed, see testrun_test */
+static __attribute__((unused)) int testrun_failed = 0;
 
 /**
         Runs a function pointer, which SHALL contain the test function pointers
@@ -155,63 +173,64 @@
         time is stopped again, at the end of the execution. The difference
         will be printed and is the runtime of the whole input testcluster.
 
-        A run will fail, as soon as one of the tests in the testcluster fails.
-        (Fail on first) or will run all functions dependent on the testsetup.
+        A run fails if one of the tests in the testcluster failed.
+        A testcluster which ran no test at all (returned 0) fails as well:
+        a test file whose tests were all left out by mistake is no success.
 
         @param testcluster      function pointer to be executed.
 */
 #define testrun_run(testcluster)                                               \
     int main(int argc, char *argv[]) {                                         \
-        argc = argc;                                                           \
+        (void)argc;                                                            \
         clock_t start1_t, end1_t;                                              \
         start1_t = clock();                                                    \
         testrun_log("\ntestrun\t%s", argv[0]);                                 \
         int result = testcluster();                                            \
+        if (0 < testrun_failed) {                                              \
+            testrun_log_failure("%i TESTS FAILED", testrun_failed);            \
+            result = -1;                                                       \
+        }                                                                      \
         if (result > 0)                                                        \
             testrun_log("ALL TESTS RUN SUCCESSFUL (%i tests)", result);        \
+        if (0 == result)                                                       \
+            testrun_log_failure("NO TEST RUN");                                \
         end1_t = clock();                                                      \
         testrun_log_clock(start1_t, end1_t);                                   \
         testrun_log("");                                                       \
-        result >= 0 ? exit(EXIT_SUCCESS) : exit(EXIT_FAILURE);                 \
+        result > 0 ? exit(EXIT_SUCCESS) : exit(EXIT_FAILURE);                  \
     }
 
+/**
+ * Define main() that runs each listed test function in sequence, prints a
+ * summary with elapsed CPU time, and exits with EXIT_FAILURE if any failed.
+ */
 #define RUN_TESTS(test_name, ...)                                              \
     int main(int argc, char *argv[]) {                                         \
-        size_t tests_run = 0; /** counter for successful tests **/             \
+        (void)argc;                                                            \
+        (void)(test_name);                                                     \
+        size_t tests_run = 0;                                                  \
         size_t tests_failed = 0;                                               \
-        int result = EXIT_SUCCESS;                                             \
-        bool testing = true;                                                   \
-        argc = argc;                                                           \
-        argc = 1;                                                              \
         clock_t start_t, end_t;                                                \
         start_t = clock();                                                     \
         testrun_log("............................................");           \
         testrun_log("RUNNING\t%s", argv[0]);                                   \
-        if (!testing) {                                                        \
-            fprintf(stdout, "TESTING SWITCHED OFF for " test_name);            \
-            exit(EXIT_SUCCESS);                                                \
-        }                                                                      \
-        int (**tests)() = (int (*[])()){__VA_ARGS__, 0};                       \
+        int (**tests)(void) = (int (*[])(void)){__VA_ARGS__, 0};               \
         for (; 0 != *tests; ++tests) {                                         \
             if (0 >= (*tests)()) {                                             \
-                result = EXIT_FAILURE;                                         \
                 ++tests_failed;                                                \
-            };                                                                 \
+            }                                                                  \
             tests_run++;                                                       \
         }                                                                      \
         end_t = clock();                                                       \
         testrun_log("ALL TESTS RUN - %zu/%zu succeeded",                       \
                     tests_run - tests_failed, tests_run);                      \
         testrun_log_clock(start_t, end_t);                                     \
-        if (tests_failed != 0)                                                 \
-            exit(EXIT_FAILURE);                                                \
-        result = result >= 0 ? EXIT_SUCCESS : EXIT_FAILURE;                    \
-        exit(result);                                                          \
+        exit((0 != tests_failed) ? EXIT_FAILURE : EXIT_SUCCESS);               \
     }
 
 /**     -----------------------------------------------------------------------
 
-        @example        testrun_base_example.c
+        Example:        testrun_base_example.c
         @author         Markus Toepfer
         @date           2017-11-24
 

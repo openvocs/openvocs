@@ -19,7 +19,7 @@
 
         ------------------------------------------------------------------------
 *//**
-        @file           ov_cache.c
+        @file           ov_registered_cache.c
         @author         Michael Beer
         @author         Markus Toepfer
 
@@ -43,15 +43,18 @@
 #ifndef OV_DISABLE_CACHING
 
 #include "../../include/ov_constants.h"
+#include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "../../include/ov_hashtable.h"
 #include "../../include/ov_thread_lock.h"
 
 #include "../../include/ov_buffer.h"
 #include "../../include/ov_linked_list.h"
-#include "../../include/ov_rtp_frame.h"
 #include "../../include/ov_string.h"
 #include "../../include/ov_teardown.h"
 
@@ -64,7 +67,7 @@ struct ov_registered_cache_struct {
     void **elements;
     atomic_flag in_use;
 
-    bool (*element_checker)(void *);
+    _Atomic(bool (*)(void *)) element_checker;
 
     void *(*item_free)(void *);
     uint64_t timeout_usec;
@@ -83,6 +86,68 @@ struct ov_registered_cache_struct {
 static ov_hashtable *g_registry = 0;
 static ov_thread_lock g_lock;
 
+/* Created once, by whichever thread comes first: two threads enabling caches
+ * at once created two registries and initialised the lock twice. The
+ * registry stays until the process ends (see cache_empty). */
+static pthread_once_t g_registry_once = PTHREAD_ONCE_INIT;
+
+static void registry_create(void) {
+
+    if (!ov_thread_lock_init(&g_lock, 1000 * 1000))
+        return;
+
+    g_registry = ov_hashtable_create_c_string(20);
+
+    if (!g_registry)
+        ov_thread_lock_clear(&g_lock);
+}
+
+/* the registry, created if not yet there - 0 if that failed */
+static ov_hashtable *registry(void) {
+
+    pthread_once(&g_registry_once, registry_create);
+    return g_registry;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* How long the registry waits for the flag of a cache where its caller set
+ * no time. A variable for the tests only. */
+static uint64_t g_flag_wait_usec = 1000 * 1000;
+
+/* Takes the flag of a cache, for at most timeout_usec (0: tries once).
+ *
+ * The flag is held for a few instructions by get and put, so it is free
+ * after one turn of the holder: the waiter gives the cpu away instead of
+ * burning its time slice, which on one core kept the holder from running
+ * at all. */
+static bool cache_acquire(ov_registered_cache *cache, uint64_t timeout_usec) {
+
+    if (0 == cache)
+        return false;
+
+    if (!atomic_flag_test_and_set(&cache->in_use))
+        return true;
+
+    if (0 == timeout_usec)
+        return false;
+
+    const uint64_t start = ov_time_get_current_time_usecs();
+
+    while (atomic_flag_test_and_set(&cache->in_use)) {
+
+        const uint64_t current = ov_time_get_current_time_usecs();
+
+        // a clock set back does not end the wait, and wraps nothing
+        if ((current >= start) && (current - start > timeout_usec))
+            return false;
+
+        sched_yield();
+    }
+
+    return true;
+}
+
 /*----------------------------------------------------------------------------*/
 
 static ov_registered_cache *cache_create(size_t capacity) {
@@ -90,7 +155,15 @@ static ov_registered_cache *cache_create(size_t capacity) {
     ov_registered_cache *cache = 0;
 
     cache = calloc(1, sizeof(ov_registered_cache));
+    if (0 == cache)
+        return 0;
+
     cache->elements = calloc(capacity, sizeof(void *));
+    if (0 == cache->elements) {
+        free(cache);
+        return 0;
+    }
+
     cache->capacity = capacity;
     cache->next_free = 0;
 
@@ -117,13 +190,32 @@ static ov_registered_cache *cache_extend(ov_registered_cache *cache,
         return cache_create(capacity);
     }
 
-    capacity += cache->capacity;
+    /* The elements are moved by realloc: nobody may get or put meanwhile,
+     * so the cache is extended with its flag held. */
 
-    cache->elements = realloc(cache->elements, sizeof(void *) * capacity);
+    if (!cache_acquire(cache, g_flag_wait_usec))
+        return 0;
 
-    cache->capacity = capacity;
+    ov_registered_cache *result = 0;
 
-    return cache;
+    if (capacity <= SIZE_MAX / sizeof(void *) - cache->capacity) {
+
+        capacity += cache->capacity;
+
+        void **elements =
+            realloc(cache->elements, sizeof(void *) * capacity);
+
+        if (0 != elements) {
+
+            cache->elements = elements;
+            cache->capacity = capacity;
+            result = cache;
+        }
+    }
+
+    atomic_flag_clear(&cache->in_use);
+
+    return result;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -143,13 +235,13 @@ ov_registered_cache_extend(char const *cache_name,
     ov_log_debug("Enabling caching for %s with %zu buckets", cache_name,
                  cfg.capacity);
 
-    if (0 == g_registry) {
+    if (0 == registry()) {
 
-        g_registry = ov_hashtable_create_c_string(20);
-        ov_thread_lock_init(&g_lock, 1000 * 1000);
+        ov_log_error("Could not create cache registry");
+        goto error;
     }
 
-    if (!ov_thread_lock_try_lock(&g_lock)) {
+    if (!ov_thread_lock_lock(&g_lock)) {
 
         ov_log_error("Could not lock cache registry");
         goto error;
@@ -157,7 +249,8 @@ ov_registered_cache_extend(char const *cache_name,
 
     registry_locked = true;
 
-    ov_registered_cache *cache = ov_hashtable_get(g_registry, cache_name);
+    ov_registered_cache *existing = ov_hashtable_get(g_registry, cache_name);
+    ov_registered_cache *cache = existing;
 
     if ((0 != cache) && (cfg.item_free != cache->item_free)) {
 
@@ -168,12 +261,24 @@ ov_registered_cache_extend(char const *cache_name,
 
     cache = cache_extend(cache, cfg.capacity);
 
-    OV_ASSERT(0 != cache);
+    if (0 == cache) {
+
+        ov_log_error("Could not extend cache %s", cache_name);
+        goto error;
+    }
 
     cache->item_free = cfg.item_free;
     cache->timeout_usec = cfg.timeout_usec;
 
     ov_hashtable_set(g_registry, cache_name, cache);
+    if (ov_hashtable_get(g_registry, cache_name) != cache) {
+        if (0 == existing) {
+            free(cache->elements);
+            free(cache);
+        }
+        ov_log_error("Could not register cache %s", cache_name);
+        goto error;
+    }
 
     ov_thread_lock_unlock(&g_lock);
 
@@ -191,43 +296,51 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-static ov_registered_cache *cache_free(ov_registered_cache *restrict self) {
+/* Frees the content of a cache, not the cache itself.
+ *
+ * The modules keep the pointer to their cache (in a static variable, got
+ * from ov_registered_cache_extend), and nobody can reset those. A cache
+ * freed here would be used again by the next create of its module - e.g.
+ * in each test program calling ov_registered_cache_free_all and going on,
+ * and after ov_teardown. So the (small) cache stays valid and
+ * registered until the process ends, emptied and with capacity 0: get
+ * returns nothing, put takes nothing, extend enables it again. */
+static bool cache_empty(ov_registered_cache *restrict self) {
 
     if (0 == self)
-        goto error;
+        return false;
 
-    uint64_t start = ov_time_get_current_time_usecs();
-    uint64_t current = 0;
+    /* Tried once: free_all waits for a busy cache without the lock of the
+     * registry, see there. */
+    if (!cache_acquire(self, 0))
+        return false;
 
-    while (atomic_flag_test_and_set(&self->in_use)) {
-
-        current = ov_time_get_current_time_usecs();
-
-        if (0 == self->timeout_usec)
-            continue;
-
-        if (current > self->timeout_usec + start)
-            goto error;
-    }
+    /* in_use stays set while the items are freed: an item_free which
+     * tries to put its item back (e.g. the free of the module) fails to
+     * do so and frees the item. */
 
     size_t no_elements_freed = 0;
 
     if ((0 != self->elements) && (self->item_free != 0)) {
 
         for (size_t i = 0; i < self->next_free; i++) {
-            self->item_free(self->elements[i]);
 
             if (0 != self->elements[i]) {
                 ++no_elements_freed;
             }
+
+            self->item_free(self->elements[i]);
+            self->elements[i] = 0;
         }
     }
 
+    size_t put_called = __atomic_load_n(&self->stats.put_called, __ATOMIC_RELAXED);
+    size_t get_called = __atomic_load_n(&self->stats.get_called, __ATOMIC_RELAXED);
     ov_log_debug(
         "Cache Calls: Put: %zu (Put elements: %zu)   Get: %zu(Got elements: "
         "%zu)   Next free at exit: %zu  Freed: %zu",
-        self->stats.put_called, self->stats.elements_put,
-        self->stats.get_called, self->stats.elements_got, self->next_free,
+        put_called, self->stats.elements_put,
+        get_called, self->stats.elements_got, self->next_free,
         no_elements_freed);
 
     if (0 != self->elements) {
@@ -236,52 +349,155 @@ static ov_registered_cache *cache_free(ov_registered_cache *restrict self) {
         self->elements = 0;
     }
 
-    free(self);
-    self = 0;
+    self->capacity = 0;
+    self->next_free = 0;
 
-error:
-
-    return self;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool free_hashtable_entry(void const *key, void const *value,
-                                 void *arg) {
-
-    UNUSED(key);
-    UNUSED(arg);
-
-    ov_log_debug("Freeing cache %s", ov_string_sanitize(key));
-    cache_free((ov_registered_cache *)value);
+    atomic_flag_clear(&self->in_use);
 
     return true;
 }
 
 /*----------------------------------------------------------------------------*/
 
-void ov_registered_cache_free_all() {
+/* A cache which was in use when free_all came by, waited for afterwards */
+typedef struct {
 
-    if (0 == g_registry)
-        return;
+    ov_registered_cache *cache;
+    char *name;
+    uint64_t timeout_usec;
 
-    if (!ov_thread_lock_try_lock(&g_lock)) {
+} busy_cache;
 
-        ov_log_warning("Could not lock cache registry");
-        OV_ASSERT(!"MUST NEVER HAPPEN");
+typedef struct {
+
+    busy_cache *items;
+    size_t count;
+    size_t capacity;
+
+} busy_caches;
+
+/*----------------------------------------------------------------------------*/
+
+/* Under the lock of the registry */
+static bool free_hashtable_entry(void const *key, void const *value,
+                                 void *arg) {
+
+    busy_caches *busy = arg;
+    ov_registered_cache *cache = (ov_registered_cache *)value;
+
+    ov_log_debug("Freeing cache %s", ov_string_sanitize(key));
+
+    if ((0 == cache) || cache_empty(cache))
+        return true;
+
+    if ((0 != busy) && (busy->count == busy->capacity) &&
+        (busy->capacity < SIZE_MAX / 2 / sizeof(busy_cache))) {
+
+        size_t capacity = (0 == busy->capacity) ? 4 : 2 * busy->capacity;
+        busy_cache *items = realloc(busy->items, capacity * sizeof(busy_cache));
+
+        if (0 != items) {
+            busy->items = items;
+            busy->capacity = capacity;
+        }
     }
 
+    if ((0 == busy) || (busy->count == busy->capacity)) {
+        ov_log_error("Could not free cache %s", ov_string_sanitize(key));
+        return true;
+    }
+
+    /* Copied here: extend changes the timeout under the lock of the
+     * registry, which the wait does not hold. timeout_usec 0: the bound
+     * of the registry, waiting without end never returned. */
+    busy->items[busy->count++] = (busy_cache){
+        .cache = cache,
+        .name = (0 != key) ? strdup(key) : 0,
+        .timeout_usec = (0 != cache->timeout_usec) ? cache->timeout_usec
+                                                   : g_flag_wait_usec,
+    };
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Waits for the cache to be free without the lock of the registry, then
+ * empties it under that lock. The cache itself stays valid (cache_empty),
+ * it is used here without the lock: only its flag. */
+static bool cache_empty_once_free(busy_cache const *busy) {
+
+    const uint64_t start = ov_time_get_current_time_usecs();
+
+    for (;;) {
+
+        const uint64_t current = ov_time_get_current_time_usecs();
+
+        // a clock set back does not end the wait, and wraps nothing
+        const uint64_t waited = (current >= start) ? current - start : 0;
+
+        if (waited > busy->timeout_usec)
+            return false;
+
+#ifdef OV_REGISTERED_CACHE_TEST_WAITING
+        OV_REGISTERED_CACHE_TEST_WAITING(busy->cache);
+#endif
+
+        if (!cache_acquire(busy->cache, busy->timeout_usec - waited))
+            return false;
+
+        // free now, taken under the lock of the registry, if still free
+        atomic_flag_clear(&busy->cache->in_use);
+
+        if (!ov_thread_lock_lock(&g_lock))
+            return false;
+
+        bool emptied = cache_empty(busy->cache);
+
+        ov_thread_lock_unlock(&g_lock);
+
+        if (emptied)
+            return true;
+    }
+}
+
+/*----------------------------------------------------------------------------*/
+
+void ov_registered_cache_free_all(void) {
+
+    if (0 == registry())
+        return;
+
+    if (!ov_thread_lock_lock(&g_lock)) {
+
+        ov_log_warning("Could not lock cache registry");
+        return;
+    }
+
+    busy_caches busy = {0};
+
     size_t caches_freed =
-        ov_hashtable_for_each(g_registry, free_hashtable_entry, 0);
+        ov_hashtable_for_each(g_registry, free_hashtable_entry, &busy);
 
-    ov_log_debug("Freed %zu caches", caches_freed);
-
-    ov_hashtable_free(g_registry);
-
-    g_registry = 0;
+    /* The registry and its caches stay, see cache_empty. */
 
     ov_thread_lock_unlock(&g_lock);
-    ov_thread_lock_clear(&g_lock);
+
+    /* The caches in use are waited for without the lock of the registry:
+     * with it, N busy caches stopped every extend of other threads for N
+     * times the timeout. */
+    for (size_t i = 0; i < busy.count; ++i) {
+
+        if (!cache_empty_once_free(&busy.items[i]))
+            ov_log_error("Could not free cache %s",
+                         ov_string_sanitize(busy.items[i].name));
+
+        free(busy.items[i].name);
+    }
+
+    free(busy.items);
+
+    ov_log_debug("Freed %zu caches", caches_freed);
 }
 
 /*---------------------------------------------------------------------------*/
@@ -291,11 +507,12 @@ static bool element_type_correct(ov_registered_cache *restrict self,
 
     if (0 == self) {
         return false;
-    } else if (0 == self->element_checker) {
-        return true;
-    } else {
-        return self->element_checker(object);
     }
+    bool (*checker)(void *) = atomic_load(&self->element_checker);
+    if (0 == checker) {
+        return true;
+    }
+    return checker(object);
 }
 
 /*---------------------------------------------------------------------------*/
@@ -329,7 +546,8 @@ void *ov_registered_cache_get(ov_registered_cache *restrict self) {
 
     } else {
 
-        ++self->stats.get_called;
+        // counted by all threads, also by those which find the cache in use
+        __atomic_fetch_add(&self->stats.get_called, 1, __ATOMIC_RELAXED);
 
         void *object = 0;
 
@@ -358,6 +576,15 @@ static void *locked_cache_put(ov_registered_cache *restrict self,
 
     } else {
 
+        /* An object which is in the cache already MUST NOT get in twice:
+         * two gets would hand out the same object. It is taken (again),
+         * the caller must not free it. */
+        for (size_t i = 0; i < self->next_free; i++) {
+
+            if (object == self->elements[i])
+                return 0;
+        }
+
         self->elements[self->next_free] = object;
         ++self->next_free;
 
@@ -378,13 +605,15 @@ void *ov_registered_cache_put(ov_registered_cache *restrict self,
 
     } else {
 
-        ++self->stats.put_called;
+        __atomic_fetch_add(&self->stats.put_called, 1, __ATOMIC_RELAXED);
 
         if (!atomic_flag_test_and_set(&self->in_use)) {
 
-            OV_ASSERT(element_type_correct(self, object));
-
-            object = locked_cache_put(self, object);
+            if (element_type_correct(self, object)) {
+                object = locked_cache_put(self, object);
+            } else {
+                ov_log_error("Refusing wrong-type object in registered cache");
+            }
             atomic_flag_clear(&self->in_use);
         }
 
@@ -402,97 +631,123 @@ void ov_registered_cache_set_element_checker(ov_registered_cache *self,
         return;
     }
 
-    self->element_checker = element_checker;
+    atomic_store(&self->element_checker, element_checker);
 }
 
 /******************************************************************************
- *                                JSON REPORT
+ *                                   VISITOR
  ******************************************************************************/
 
-struct cache_to_json_arg {
-    ov_json_value *target;
+struct cache_visit_arg {
+    ov_registered_cache_visitor visitor;
+    void *userdata;
+    bool ok;
 };
 
-static bool cache_to_json(void const *key, void const *value, void *void_arg) {
+static bool visit_cache_entry(void const *key, void const *value,
+                              void *void_arg) {
 
-    struct cache_to_json_arg *arg = void_arg;
+    struct cache_visit_arg *arg = void_arg;
 
-    if ((0 == arg) || (0 == arg->target))
-        goto error;
+    if ((0 == arg) || (0 == arg->visitor))
+        return false;
 
     if (0 == value)
-        goto finish;
+        return true;
 
     ov_registered_cache *cache = (ov_registered_cache *)value;
 
-    ov_json_value *jcache = ov_json_object();
+    /* Waited for without an end, with the lock of the registry held: a
+     * cache which stays in use blocked every extend and free_all. It is
+     * left out and the visit reported as failed, the other caches are
+     * still visited. */
 
-    if (0 == jcache) {
-
-        ov_log_error("Could not create json object for cache");
-        goto error;
+    if (!cache_acquire(cache, g_flag_wait_usec)) {
+        arg->ok = false;
+        return true;
     }
 
-    ov_json_object_set(jcache, OV_KEY_CAPACITY,
-                       ov_json_number(cache->capacity));
+    size_t capacity = cache->capacity;
+    size_t next_free = cache->next_free;
+    atomic_flag_clear(&cache->in_use);
 
-    ov_json_object_set(jcache, OV_KEY_IN_USE, ov_json_number(cache->next_free));
-
-    ov_json_object_set(arg->target, key, jcache);
-
-finish:
+    if (!arg->visitor((char const *)key, capacity, next_free,
+                      arg->userdata)) {
+        arg->ok = false;
+        return false;
+    }
 
     return true;
-
-error:
-
-    return false;
 }
 
 /*----------------------------------------------------------------------------*/
 
-ov_json_value *ov_registered_cache_report(ov_json_value *target) {
+bool ov_registered_cache_for_each(ov_registered_cache_visitor visitor,
+                                  void *userdata) {
 
-    ov_json_value *jval = 0;
+    if (0 == visitor)
+        return false;
 
-    if (0 == g_registry) {
+    if (0 == registry())
+        return true;
 
-        goto finish;
-    }
-
-    if (!ov_thread_lock_try_lock(&g_lock)) {
-
+    if (!ov_thread_lock_lock(&g_lock)) {
         ov_log_error("Could not lock cache registry");
-        goto error;
+        return false;
     }
 
-    struct cache_to_json_arg arg = {
-
-        .target = target,
-
+    struct cache_visit_arg arg = {
+        .visitor = visitor,
+        .userdata = userdata,
+        .ok = true,
     };
 
-    if (0 == target) {
-
-        jval = ov_json_object();
-        arg.target = jval;
-    }
-
-    size_t num_caches = ov_hashtable_for_each(g_registry, cache_to_json, &arg);
+    ov_hashtable_for_each(g_registry, visit_cache_entry, &arg);
 
     ov_thread_lock_unlock(&g_lock);
 
-    ov_log_debug("Generated report for %zu caches", num_caches);
+    return arg.ok;
+}
 
-finish:
+/*----------------------------------------------------------------------------*/
 
-    return arg.target;
+#define MAX_CACHE_CONFIGURERS 32
 
-error:
+struct cache_configurer_entry {
+    char const *name;
+    void (*enable)(size_t);
+};
 
-    jval = ov_json_value_free(jval);
+static pthread_mutex_t g_configurers_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct cache_configurer_entry g_configurers[MAX_CACHE_CONFIGURERS];
+static size_t g_num_configurers = 0;
 
-    return 0;
+bool ov_registered_cache_register_configurer(char const *cache_name,
+                                             void (*enable_caching)(size_t)) {
+
+    if ((0 == cache_name) || (0 == enable_caching))
+        return false;
+
+    pthread_mutex_lock(&g_configurers_lock);
+
+    for (size_t i = 0; i < g_num_configurers; i++) {
+        if (0 == strcmp(g_configurers[i].name, cache_name)) {
+            g_configurers[i].enable = enable_caching;
+            pthread_mutex_unlock(&g_configurers_lock);
+            return true;
+        }
+    }
+
+    if (g_num_configurers >= MAX_CACHE_CONFIGURERS) {
+        pthread_mutex_unlock(&g_configurers_lock);
+        return false;
+    }
+
+    g_configurers[g_num_configurers].name = cache_name;
+    g_configurers[g_num_configurers].enable = enable_caching;
+    g_num_configurers++;
+    pthread_mutex_unlock(&g_configurers_lock);
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -530,8 +785,18 @@ bool ov_registered_cache_sizes_configure(ov_registered_cache_sizes *cfg) {
     ok = ok &
          enable_caching_for(cfg, ov_linked_list_enable_caching, OV_KEY_LISTS);
 
-    ok = ok & enable_caching_for(cfg, ov_rtp_frame_enable_caching,
-                                 OV_KEY_RTP_FRAMES);
+    struct cache_configurer_entry snapshot[MAX_CACHE_CONFIGURERS] = {0};
+    pthread_mutex_lock(&g_configurers_lock);
+    size_t count = g_num_configurers;
+    if (count > MAX_CACHE_CONFIGURERS) {
+        count = MAX_CACHE_CONFIGURERS;
+    }
+    memcpy(snapshot, g_configurers, count * sizeof(snapshot[0]));
+    pthread_mutex_unlock(&g_configurers_lock);
+
+    for (size_t i = 0; i < count; i++) {
+        ok = ok & enable_caching_for(cfg, snapshot[i].enable, snapshot[i].name);
+    }
 
     return ok;
 }
@@ -582,17 +847,24 @@ ov_registered_cache_extend(char const *cache_name,
 
 /*----------------------------------------------------------------------------*/
 
-void ov_registered_cache_free_all() { return; }
+void ov_registered_cache_free_all(void) { return; }
 
 /*----------------------------------------------------------------------------*/
 
-ov_json_value *ov_registered_cache_report(ov_json *json,
-                                          ov_json_value *target) {
+bool ov_registered_cache_for_each(ov_registered_cache_visitor visitor,
+                                  void *userdata) {
+    UNUSED(visitor);
+    UNUSED(userdata);
+    return true;
+}
 
-    UNUSED(json);
-    UNUSED(target);
+/*----------------------------------------------------------------------------*/
 
-    return 0;
+bool ov_registered_cache_register_configurer(char const *cache_name,
+                                             void (*enable_caching)(size_t)) {
+    UNUSED(cache_name);
+    UNUSED(enable_caching);
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -617,53 +889,43 @@ struct ov_registered_cache_sizes {
 
 /*----------------------------------------------------------------------------*/
 
-struct add_cache_size_arg {
-    bool ok;
-    ov_hashtable *tbl;
-};
+ov_registered_cache_sizes *ov_registered_cache_sizes_create(bool enabled) {
 
-static bool add_cache_size(void const *vkey, void *value, void *varg) {
+    ov_registered_cache_sizes *cfg =
+        calloc(1, sizeof(ov_registered_cache_sizes));
+    if (!cfg)
+        return 0;
 
-    struct add_cache_size_arg *arg = varg;
-    char const *key = vkey;
-
-    OV_ASSERT(0 != arg);
-    OV_ASSERT(0 != key);
-
-    ov_hashtable *sizes = arg->tbl;
-
-    OV_ASSERT(0 != sizes);
-
-    if (!ov_json_is_number(value)) {
-
-        char *cval = ov_json_value_to_string(value);
-        ov_log_error("Malformed config: Expected number for key %s, got %s",
-                     key, cval == 0 ? "0" : cval);
-        free(cval);
-
-        goto error;
+    cfg->enabled = enabled;
+    if (enabled) {
+        cfg->sizes = ov_hashtable_create_c_string(25);
+        if (!cfg->sizes) {
+            free(cfg);
+            return 0;
+        }
     }
 
-    double dvalue = ov_json_number_get(value);
+    return cfg;
+}
 
-    if (0 > dvalue) {
-        ov_log_error("Malformed config: Size for %s negative", key);
-        goto error;
-    }
+/*----------------------------------------------------------------------------*/
 
-    size_t size = dvalue;
+bool ov_registered_cache_sizes_set(ov_registered_cache_sizes *self,
+                                   char const *cache_name, size_t size) {
 
-    if (0 != ov_hashtable_set(sizes, key, (void *)size)) {
-        ov_log_warning("Overwriting old value for %s", key);
+    if ((0 == self) || (0 == cache_name) || (!self->enabled) ||
+        (0 == self->sizes))
+        return false;
+
+    void *old = 0;
+    if (!ov_hashtable_set_checked(self->sizes, cache_name, (void *)size, &old))
+        return false;
+
+    if (0 != old) {
+        ov_log_warning("Overwriting old value for %s", cache_name);
     }
 
     return true;
-
-error:
-
-    arg->ok = false;
-
-    return false;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -683,68 +945,6 @@ ov_registered_cache_sizes_free(ov_registered_cache_sizes *self) {
 error:
 
     return self;
-}
-
-/*----------------------------------------------------------------------------*/
-
-ov_registered_cache_sizes *
-ov_registered_cache_sizes_from_json(ov_json_value const *jval) {
-
-    ov_registered_cache_sizes *cfg = 0;
-
-    ov_hashtable *sizes = 0;
-    bool caching_enabled = true;
-
-    if (0 == jval) {
-        ov_log_error("Called with 0 pointer");
-        goto error;
-    }
-
-    ov_json_value const *caching = ov_json_get(jval, "/" OV_KEY_CACHE_ENABLED);
-
-    if ((0 != caching) && (!ov_json_is_true(caching))) {
-        ov_log_info("Caching disabled");
-        caching_enabled = false;
-        goto finish;
-    }
-
-    sizes = ov_hashtable_create_c_string(25);
-
-    jval = ov_json_get(jval, "/" OV_KEY_CACHE_SIZES);
-
-    if (0 == jval) {
-        goto finish;
-    }
-
-    OV_ASSERT(0 != jval);
-
-    struct add_cache_size_arg arg = {
-        .ok = true,
-        .tbl = sizes,
-    };
-
-    ov_json_object_for_each((ov_json_value *)jval, &arg, add_cache_size);
-    arg.tbl = 0;
-
-    if (!arg.ok) {
-        goto error;
-    }
-
-finish:
-
-    cfg = calloc(1, sizeof(ov_registered_cache_sizes));
-    cfg->enabled = caching_enabled;
-    cfg->sizes = sizes;
-    sizes = 0;
-
-    return cfg;
-
-error:
-
-    sizes = ov_hashtable_free(sizes);
-    OV_ASSERT(0 == sizes);
-
-    return 0;
 }
 
 /*----------------------------------------------------------------------------*/

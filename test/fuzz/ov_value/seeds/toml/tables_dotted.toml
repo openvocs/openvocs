@@ -1,0 +1,8 @@
+title = "openvocs"
+a.b.c = 42
+"quoted.key" = true
+
+[server]
+host = "0.0.0.0"
+ports = [8080, 8443]
+inline = { x = 1, y = "two", nested = [true, false] }

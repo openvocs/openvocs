@@ -1,0 +1,1 @@
+{"host":"127.0.0.1","port":12345,"type":"TCP","max_sockets":64,"max_timers":32,"message_queue_capacity":100,"lock_timeout_usecs":50000,"num_threads":2}

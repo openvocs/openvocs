@@ -42,17 +42,27 @@
  * file descriptor when done.
  * @param file_name must have been allocated with at least
  * `OV_TEST_FILE_TMP_PATH_LEN` chars
- * @return file descriptor of the opened file.
+ * @return file descriptor of the opened file, -1 on error (also for
+ * missing or empty content).
  */
 int ov_test_file_tmp_write(uint8_t const *content, size_t length,
                            char *file_name);
+
+/**
+ * ov_test_file_tmp_write with the size of file_name: -1 (and nothing
+ * written to file_name) if it is smaller than OV_TEST_FILE_TMP_PATH_LEN.
+ */
+int ov_test_file_tmp_write_checked(uint8_t const *content, size_t length,
+                                   char *file_name, size_t file_name_size);
 
 /*----------------------------------------------------------------------------*/
 
 /**
  * Create temp dir.
  *
- * @param prefix If not set, defaults to '/tmp'
+ * @param prefix of the path, "." and 6 random characters are added. If not
+ *               set, defaults to '/tmp/tmp'
+ * @return       path of the directory, to be freed by the caller, 0 on error
  */
 char *ov_test_temp_dir(char const *prefix);
 

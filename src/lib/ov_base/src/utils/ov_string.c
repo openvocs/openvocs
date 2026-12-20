@@ -33,7 +33,8 @@
         ------------------------------------------------------------------------
 */
 #include "../../include/ov_string.h"
-#include "../include/ov_utils.h"
+#include "../../include/ov_utils.h"
+#include "../../include/ov_convert.h"
 
 /*----------------------------------------------------------------------------*/
 
@@ -71,17 +72,29 @@ char *ov_string_copy(char *restrict target, char const *restrict source,
     }
 
     if (0 == target) {
-        size_t len = ov_string_len(source);
-        if (len > max_len) {
-            len = max_len;
+
+        /* A new string of at most max_len bytes, terminator included.
+         * No more is written than the block allocated for the string holds:
+         * ov_string_copy(0, "ab", 100) writes 3 bytes, not 100. */
+
+        size_t size = strlen(source) + 1;
+        if (size > max_len) {
+            size = max_len;
         }
-        target = malloc(len);
+
+        target = calloc(size, sizeof(char));
+        if (0 == target) {
+            goto error;
+        }
+
+        memcpy(target, source, size - 1);
+        return target;
     }
 
     OV_ASSERT(0 != target);
 
     if (0 == max_len) {
-        return strcpy(target, source);
+        goto error;
     }
 
     strncpy(target, source, max_len);
@@ -99,50 +112,26 @@ error:
 char *ov_string_dup(char const *to_dup) {
 
     if (0 == to_dup)
-        goto error;
-
-    size_t len = strnlen(to_dup, OV_STRING_DEFAULT_SIZE);
-
-    if ((OV_STRING_DEFAULT_SIZE < len + 1) || (0 != to_dup[len])) {
-
-        goto error;
-    }
+        return 0;
 
     return strdup(to_dup);
-
-error:
-
-    return 0;
 }
 
 /*----------------------------------------------------------------------------*/
 
 int ov_string_compare(char const *str1, char const *str2) {
 
-    if ((0 == str1) || (0 == str2)) {
-        return (str1 == str2) ? 0 : -1;
-    } else {
-        return strncmp(str1, str2, OV_STRING_DEFAULT_SIZE);
+    if (str1 == str2) {
+        return 0;
     }
-}
-
-/*----------------------------------------------------------------------------*/
-
-int ov_string_compare_case_insensitive(char const *str1, char const *str2) {
-
-    if ((0 == str1) || (0 == str2)) {
-        return (str1 == str2) ? 0 : -1;
-    } else {
-
-        for (; (*str1 != 0) && (*str2 != 0); ++str1, ++str2) {
-            int d = tolower(*str1) - tolower(*str2);
-            if ((0 != d) && (0 == *str1)) {
-                return d;
-            }
-        }
-
-        return *str1;
+    if (0 == str1) {
+        return -1;
     }
+    if (0 == str2) {
+        return 1;
+    }
+
+    return strcmp(str1, str2);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -172,7 +161,8 @@ bool ov_string_equal_nocase(char const *str1, char const *str2) {
     } else {
 
         for (; (*str1 != 0) && (*str2 != 0); ++str1, ++str2) {
-            if (0 != tolower(*str1) - tolower(*str2)) {
+            if (0 != tolower((unsigned char)*str1) -
+                         tolower((unsigned char)*str2)) {
                 return false;
             }
         }
@@ -238,18 +228,18 @@ char *ov_string_rtrim(char *str, char const *chars_to_skip) {
         return 0;
     } else {
 
+        /* Behind the last character which is kept, the start of the
+         * string if none is: a string of characters to skip only becomes
+         * empty. */
         char *end = str;
 
         for (char *iter = str; 0 != *iter; ++iter) {
             if (0 == strchr(chars_to_skip, *iter)) {
-                end = iter;
+                end = iter + 1;
             }
         }
 
-        if (0 != *end) {
-            ++end;
-            *end = 0;
-        }
+        *end = 0;
 
         return str;
     }
@@ -259,40 +249,37 @@ char *ov_string_rtrim(char *str, char const *chars_to_skip) {
 
 uint16_t ov_string_to_uint16(const char *string, bool *ok) {
 
-    char *end_ptr = 0;
-    long long_number = strtol(string, &end_ptr, 10);
+    /* Digits only, of a value of the type. Not strtol: a string or ok of 0
+     * is no crash, " +12" is no number, and a long of 32 bit has values
+     * out of the range of an uint32_t. */
 
-    *ok = false;
+    uint64_t number = 0;
 
-    if (0 == end_ptr) {
+    if (0 != ok)
+        *ok = false;
 
-        ov_log_error("strtol set end_ptr to 0?");
-        exit(1);
+    if ((0 == string) || (0 == ok)) {
+
+        ov_log_error("Got 0 pointer");
+        goto error;
     }
 
-    if (string == end_ptr) {
+    if (0 == string[0]) {
 
         ov_log_error("Empty string");
         goto error;
     }
 
-    if (0 != *end_ptr) {
+    if (!ov_convert_string_to_uint(string, strlen(string), &number,
+                                   UINT16_MAX)) {
 
-        ov_log_error("Not a valid integer: %s", string);
-        goto error;
-    }
-
-    uint16_t uint16_number = (uint16_t)long_number;
-
-    if (long_number != (long)uint16_number) {
-
-        ov_log_error("Number is out of range: %li", long_number);
+        ov_log_error("Not an integer of 16 bit: %s", string);
         goto error;
     }
 
     *ok = true;
 
-    return uint16_number;
+    return (uint16_t)number;
 
 error:
 
@@ -303,40 +290,37 @@ error:
 
 uint32_t ov_string_to_uint32(const char *string, bool *ok) {
 
-    char *end_ptr = 0;
-    long long_number = strtol(string, &end_ptr, 10);
+    /* Digits only, of a value of the type. Not strtol: a string or ok of 0
+     * is no crash, " +12" is no number, and a long of 32 bit has values
+     * out of the range of an uint32_t. */
 
-    *ok = false;
+    uint64_t number = 0;
 
-    if (0 == end_ptr) {
+    if (0 != ok)
+        *ok = false;
 
-        ov_log_error("strtol set end_ptr to 0?");
-        exit(1);
+    if ((0 == string) || (0 == ok)) {
+
+        ov_log_error("Got 0 pointer");
+        goto error;
     }
 
-    if (string == end_ptr) {
+    if (0 == string[0]) {
 
         ov_log_error("Empty string");
         goto error;
     }
 
-    if (0 != *end_ptr) {
+    if (!ov_convert_string_to_uint(string, strlen(string), &number,
+                                   UINT32_MAX)) {
 
-        ov_log_error("Not a valid integer: %s", string);
-        goto error;
-    }
-
-    uint32_t uint32_number = (uint32_t)long_number;
-
-    if (long_number != (long)uint32_number) {
-
-        ov_log_error("Number is out of range: %li", long_number);
+        ov_log_error("Not an integer of 32 bit: %s", string);
         goto error;
     }
 
     *ok = true;
 
-    return uint32_number;
+    return (uint32_t)number;
 
 error:
 
@@ -395,7 +379,8 @@ static char *strip_quotes(char *s) {
             *endquote = 0;
             return s;
         } else {
-            ov_log_error("Missing final quotes: %s", s);
+            // (not the value, it may be a secret)
+            ov_log_error("Missing final quotes of a value");
             return 0;
         }
 
@@ -433,6 +418,39 @@ static ov_buffer *get_tag_value(char *s, char const *key, char separator) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The next item of a list, without empty ones: as strtok_r, but a separator
+ * within a quoted value ('key="a,b"') is a part of it */
+static char *next_item(char **rest, char assigner, char const *separator) {
+
+    char *start = *rest + strspn(*rest, separator);
+
+    if (0 == *start) {
+        return 0;
+    }
+
+    char *end = start + strcspn(start, separator);
+
+    // (within the item: searched up to the end of all of them for each item,
+    // a long list without assigner took a time quadratic to its length)
+    char *value = memchr(start, assigner, (size_t)(end - start));
+
+    if ((0 != value) && ('"' == value[1])) {
+
+        char *closing = strchr(value + 2, '"');
+
+        if (0 != closing) {
+            end = closing + strcspn(closing, separator);
+        }
+    }
+
+    *rest = (0 == *end) ? end : end + 1;
+    *end = 0;
+
+    return start;
+}
+
+/*----------------------------------------------------------------------------*/
+
 ov_buffer *ov_string_value_for_key(char const *s, char const *key,
                                    char assigner, char const *separator) {
 
@@ -440,14 +458,18 @@ ov_buffer *ov_string_value_for_key(char const *s, char const *key,
         ov_ptr_valid(separator, "No separator to split key-value list given")) {
 
         ov_buffer *copy = ov_buffer_from_string(s);
-        char *s = (char *)copy->start;
-        char *sp = 0;
+        if (!copy || !copy->start) {
+            ov_buffer_free(copy);
+            return 0;
+        }
+        char *rest = (char *)copy->start;
+        char *item = 0;
 
         ov_buffer *value_buf = 0;
 
-        for (s = strtok_r(s, separator, &sp); (s != 0) && (value_buf == 0);
-             s = strtok_r(0, separator, &sp)) {
-            value_buf = get_tag_value(s, key, assigner);
+        while ((0 == value_buf) &&
+               (0 != (item = next_item(&rest, assigner, separator)))) {
+            value_buf = get_tag_value(item, key, assigner);
         }
 
         copy = ov_buffer_free(copy);
@@ -462,7 +484,7 @@ ov_buffer *ov_string_value_for_key(char const *s, char const *key,
                                 OV_DATAFUNCTIONS
  ****************************************************************************/
 
-ov_data_function ov_string_data_functions() {
+ov_data_function ov_string_data_functions(void) {
 
     ov_data_function functions = {
 
@@ -505,10 +527,17 @@ void *ov_string_data_copy(void **destination, const void *string) {
     if (!destination || !string)
         return NULL;
 
+    if (*destination == string)
+        return *destination;
+
+    char *copy = strndup((const char *)string, SIZE_MAX);
+    if (!copy)
+        return NULL;
+
     if (*destination)
         ov_string_data_free(*destination);
 
-    *destination = (void *)strndup((char *)string, SIZE_MAX);
+    *destination = copy;
     return *destination;
 }
 
@@ -519,7 +548,7 @@ bool ov_string_data_dump(FILE *stream, const void *string) {
     if (!stream || !string)
         return false;
 
-    if (fprintf(stream, "%s \n", (char *)string))
+    if (fprintf(stream, "%s \n", (const char *)string) > 0)
         return true;
 
     return false;
@@ -610,7 +639,7 @@ ov_list *ov_string_pointer(const char *source, size_t sc_len, const char *delim,
         if (!list->push(list, start))
             goto error;
 
-        pointer = (char *)ov_string_find(start, sc_len - (start - source),
+        pointer = (char *)ov_string_find(start, sc_len - ((size_t)(start - source)),
                                          delim, dm_len);
     }
 
@@ -640,6 +669,12 @@ ov_list *ov_string_split(const char *source, size_t sc_len, const char *delim,
 
     ov_list *list_pointer = NULL;
     ov_list *list_copies = NULL;
+
+    /* Clamp sc_len to the NUL-terminated prefix so ov_string_pointer and
+     * the final-segment length calculation always agree on source bounds. */
+    sc_len = strnlen(source, sc_len);
+    if (sc_len < 1)
+        return NULL;
 
     list_pointer = ov_string_pointer(source, sc_len, delim, dm_len);
     if (!list_pointer)
@@ -673,10 +708,14 @@ ov_list *ov_string_split(const char *source, size_t sc_len, const char *delim,
 
         } else {
 
-            ptr2 = (char *)source + strlen(source);
+            // the end of the source is at sc_len (already NUL-clamped above)
+            ptr2 = (char *)source + sc_len;
             length = ptr2 - ptr1;
 
-            if (ov_string_find(ptr1, length, delim, dm_len))
+            if (length < 0)
+                goto error;
+
+            if (ov_string_find(ptr1, (size_t)length, delim, dm_len))
                 if (!copy_delimiter)
                     length -= dm_len;
         }
@@ -689,20 +728,23 @@ ov_list *ov_string_split(const char *source, size_t sc_len, const char *delim,
             continue;
         }
 
-        string = strndup(ptr1, length);
+        string = strndup(ptr1, (size_t)length);
         if (!string)
             goto error;
 
-        if (!list_copies->set(list_copies, i, string, NULL))
+        if (!list_copies->set(list_copies, i, string, NULL)) {
+            free(string);
             goto error;
+        }
     }
 
     list_pointer = list_pointer->free(list_pointer);
     return list_copies;
 
 error:
-    list_copies = list_copies->free(list_copies);
-    list_pointer = list_pointer->free(list_pointer);
+    // both lists MAY be unset here: ov_list_free takes 0
+    list_copies = ov_list_free(list_copies);
+    list_pointer = ov_list_free(list_pointer);
     return NULL;
 }
 
@@ -714,7 +756,7 @@ static size_t str_size(char const *str, size_t maxlen) {
         return 0;
     } else {
         size_t i = 0;
-        for (i = 0; (str[i] != 0) && i < maxlen; ++i)
+        for (i = 0; (i < maxlen) && (str[i] != 0); ++i)
             ;
         return i;
     }
@@ -727,9 +769,20 @@ static bool ensure_capacity(char **in, size_t *current_capacity,
 
     if ((0 == in) || (0 == current_capacity)) {
         return false;
-    } else if (required_capacity > *current_capacity) {
+    }
+
+    // there is none, whatever a size of before says
+    if (0 == *in) {
+        *current_capacity = 0;
+    }
+
+    if (required_capacity > *current_capacity) {
         char *new_in = calloc(1, required_capacity);
-        memcpy(new_in, *in, *current_capacity);
+        if (0 == new_in)
+            return false;
+        // nothing to keep for a string not allocated yet
+        if ((0 != *in) && (0 < *current_capacity))
+            memcpy(new_in, *in, *current_capacity);
         free(*in);
         *in = new_in;
         *current_capacity = required_capacity;
@@ -753,9 +806,14 @@ bool ov_string_append(char **dest, size_t *const size, const char *source,
         size_t destlen = str_size(target, *size);
         size_t srclen = str_size(source, len);
 
+        if (srclen > SIZE_MAX - destlen - 1)
+            return false;
+
         size_t total_len = 1 + destlen + srclen;
 
-        ensure_capacity(&target, size, total_len);
+        // on failure the string of the caller is where and what it was
+        if (!ensure_capacity(&target, size, total_len))
+            return false;
 
         for (size_t i = 0; i < srclen; ++i) {
             target[destlen + i] = source[i];
@@ -780,7 +838,22 @@ static bool str_append(char **result, size_t *result_capacity,
         return true;
     } else {
 
-        ensure_capacity(result, result_capacity, *write_index + str2_len + 1);
+        if (str2_len > SIZE_MAX - *write_index - 1)
+            return false;
+
+        size_t needed = *write_index + str2_len + 1;
+        if (needed > *result_capacity) {
+            size_t grow = (*result_capacity > 0) ? *result_capacity : needed;
+            while (grow < needed) {
+                if (grow > SIZE_MAX / 2) {
+                    grow = needed;
+                    break;
+                }
+                grow *= 2;
+            }
+            if (!ensure_capacity(result, result_capacity, grow))
+                return false;
+        }
 
         size_t wri = *write_index;
         char *write_ptr = *result;
@@ -802,73 +875,72 @@ bool ov_string_replace_all(char **result, size_t *size, const char *source,
                            size_t sc_len, const char *delim1, size_t d1_len,
                            const char *delim2, size_t d2_len, bool set_last) {
 
-    UNUSED(set_last);
-
     if ((0 == result) || (0 == size) || (0 == source) || (0 == sc_len) ||
         (0 == delim1) || (0 == d1_len)) {
         return false;
-
-    } else {
-
-        ensure_capacity(result, size, OV_STRING_DEFAULT_SIZE);
-        size_t result_capacity = *size;
-
-        size_t true_sc_len = strnlen(source, sc_len);
-
-        size_t delim1_len = strnlen(delim1, d1_len);
-        size_t delim2_len = str_size(delim2, d2_len);
-
-        size_t write_index = 0;
-
-        size_t delim_index = 0;
-
-        // Always points to the first char of next delimiter in source
-        char const *start_delim_in_source = source;
-        // Always points to the first char of token BEFORE next delimiter
-        // At start of string or after a delimiter was found,
-        // both point to same point
-        char const *start_last_token = source;
-
-        for (size_t i = 0; i < true_sc_len; ++i) {
-
-            if (delim1[delim_index] != source[i]) {
-
-                delim_index = 0;
-                start_delim_in_source = source + i + 1;
-
-            } else if (++delim_index == delim1_len) {
-
-                // We found the entire delimiter in source
-
-                str_append(result, &result_capacity, &write_index,
-                           start_last_token,
-                           start_delim_in_source - start_last_token);
-
-                str_append(result, &result_capacity, &write_index, delim2,
-                           delim2_len);
-
-                start_delim_in_source = 1 + source + i;
-                start_last_token = 1 + source + i;
-                delim_index = 0;
-            }
-        }
-
-        bool does_not_end_in_delimiter =
-            (start_last_token - source) < (ptrdiff_t)true_sc_len;
-
-        if (does_not_end_in_delimiter) {
-            str_append(result, &result_capacity, &write_index, start_last_token,
-                       1 + true_sc_len - (start_last_token - source));
-        }
-
-        if (does_not_end_in_delimiter && set_last) {
-            str_append(result, &result_capacity, &write_index, delim2, d2_len);
-        }
-
-        *size = result_capacity;
-
-        return true;
     }
+
+    size_t true_sc_len = strnlen(source, sc_len);
+
+    size_t delim1_len = strnlen(delim1, d1_len);
+    size_t delim2_len = str_size(delim2, d2_len);
+
+    // nothing to look for
+    if (0 == delim1_len)
+        return false;
+
+    /* The result MAY be the buffer of the caller, which is replaced if
+     * it is too small: *size is kept in step with it. */
+
+    if (!ensure_capacity(result, size, OV_STRING_DEFAULT_SIZE))
+        return false;
+
+    (*result)[0] = 0;
+
+    size_t write_index = 0;
+
+    /* The source is compared with the whole delimiter at each position:
+     * a delimiter behind a part of itself is found ("ab" in "aab"). */
+
+    size_t token = 0;
+    size_t i = 0;
+
+    while (i + delim1_len <= true_sc_len) {
+
+        if (0 != memcmp(source + i, delim1, delim1_len)) {
+            i++;
+            continue;
+        }
+
+        if ((i > token) &&
+            !str_append(result, size, &write_index, source + token,
+                        i - token))
+            return false;
+
+        // no replacement: the delimiter is removed
+        if ((0 < delim2_len) &&
+            !str_append(result, size, &write_index, delim2, delim2_len))
+            return false;
+
+        i += delim1_len;
+        token = i;
+    }
+
+    if (token < true_sc_len) {
+
+        /* The rest of the source, up to sc_len and not one byte more: that
+         * is the byte behind sc_len if the source is longer. */
+
+        if (!str_append(result, size, &write_index, source + token,
+                        true_sc_len - token))
+            return false;
+
+        if (set_last && (0 < delim2_len) &&
+            !str_append(result, size, &write_index, delim2, delim2_len))
+            return false;
+    }
+
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -876,53 +948,69 @@ bool ov_string_replace_all(char **result, size_t *size, const char *source,
 int64_t ov_string_parse_hex_digits(const char *start, uint64_t size,
                                    char **next) {
 
-    int64_t number = 0;
+    /* The hex digits at the start of the buffer, within size. Not strtoll,
+     * which does not know the size: it skips whitespace, takes a sign and
+     * 0x, reads on behind size up to the first byte which is no digit, and
+     * clamps 16 digits starting with 8 or 9 to INT64_MAX with success. */
+
+    if (next)
+        *next = (char *)start;
 
     if (!start || (0 == size))
-        goto error;
+        return 0;
 
-    int64_t i = 0;
+    uint64_t number = 0;
+    uint64_t i = 0;
 
-    /* MAX int64_t digits is 16 HEX */
+    for (i = 0; i < size; i++) {
 
-    int max = 16;
-    if (size < 16)
-        max = size;
+        uint64_t digit = 0;
+        char c = start[i];
 
-    for (i = 0; i < max; i++) {
-
-        if (!isxdigit(start[i]))
+        if ((c >= '0') && (c <= '9')) {
+            digit = (uint64_t)(c - '0');
+        } else if ((c >= 'a') && (c <= 'f')) {
+            digit = (uint64_t)(c - 'a') + 10;
+        } else if ((c >= 'A') && (c <= 'F')) {
+            digit = (uint64_t)(c - 'A') + 10;
+        } else {
             break;
-    }
-
-    char *end = NULL;
-    number = strtoll(start, &end, 16);
-
-    if (end != start + i)
-        goto error;
-
-    if (i == 16) {
-
-        if (start[0] > 0x39) {
-
-            /* int64_t overflow  */
-
-            if (next)
-                *next = (char *)start;
-
-            goto error;
         }
+
+        // more than an int64_t holds
+        if (number > ((uint64_t)INT64_MAX >> 4))
+            return 0;
+
+        number = (number << 4) | digit;
     }
+
+    if (0 == i)
+        return 0;
 
     if (next)
         *next = (char *)(start + i);
 
-    return number;
+    return (int64_t)number;
+}
 
-error:
+/*----------------------------------------------------------------------------*/
 
-    if ((0 == size) && (next))
-        *next = (char *)start;
+char *ov_string_from_memory_pointer(const ov_memory_pointer *ptr) {
 
-    return 0;
+    /* Not copied to an array on the stack of its own size: the length is
+     * checked first, longer than OV_STRING_DEFAULT_SIZE is refused. The
+     * content ends with the first terminator within its length. */
+
+    if (!ptr)
+        return NULL;
+
+    if (!ptr->start || (0 == ptr->length))
+        return ov_string_dup("");
+
+    size_t length = strnlen((const char *)ptr->start, ptr->length);
+
+    if (length + 1 > OV_STRING_DEFAULT_SIZE)
+        return NULL;
+
+    return strndup((const char *)ptr->start, length);
 }

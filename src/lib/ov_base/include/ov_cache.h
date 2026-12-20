@@ -44,10 +44,12 @@
 
 /*----------------------------------------------------------------------------*/
 
+/** Opaque handle for an object cache. */
 typedef struct ov_cache_struct ov_cache;
 
+/** Configuration for creating or sizing an ov_cache. */
 typedef struct {
-    size_t capacity;
+    size_t capacity; /**< Maximum number of elements held in the cache. */
 } ov_cache_config;
 
 /*----------------------------------------------------------------------------*/
@@ -55,7 +57,9 @@ typedef struct {
 /**
  * Creates new or extends the capacity of an existing cache, possibly by
  * creating a new cache.
- * The new cache has a capacity of capacity(old_cache) + capacity .
+ * The new cache has a capacity of capacity(old_cache) + capacity, unless the
+ * cache is in use for too long, or there is no memory: it is returned as it is
+ * then.
  *
  * @return new / extended cache
  *
@@ -68,7 +72,9 @@ ov_cache *ov_cache_extend(ov_cache *cache, size_t capacity);
 
 /**
         Free (terminate) a cache.
+        @param self cache instance to free
         @param timeout_usec if 0, will try locking forever
+        @param item_free optional callback to free cached items
 */
 ov_cache *ov_cache_free(ov_cache *restrict self, uint64_t timeout_usec,
                         void *(*item_free)(void *));
@@ -84,6 +90,7 @@ void *ov_cache_get(ov_cache *restrict self);
 
 /**
         Put an object out to the cache.
+        NULL is not put into the cache (NULL is returned).
 
         @returns object in case of error
         @returns NULL in case of success

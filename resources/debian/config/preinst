@@ -1,0 +1,30 @@
+#!/bin/sh
+set -e
+
+# Up to 4.4.2 the example DB of ov_cc was a conffile of this package, now it is
+# no file of a package (the DB is the one of ov_cc). dpkg would keep it as an
+# obsolete conffile of this package, and remove it with the purge of this one.
+# Missing at the update, dpkg forgets it: it is renamed, openvocs-cc renames it
+# back (its postinst, this package is gone by then).
+if [ "$1" = "upgrade" ] && dpkg --compare-versions "$2" lt 4.5.0 &&
+    [ -d /etc/openvocs ] && [ ! -L /etc/openvocs ]; then
+    top_real=$(cd -P -- /etc/openvocs && pwd -P)
+    for f in /etc/openvocs/ov_cc/auth/localhost/config.json \
+        /etc/openvocs/ov_cc/auth/localhost/project@localhost/config.json; do
+        dir=$(dirname -- "$f")
+        base=$(basename -- "$f")
+        expected="$top_real${dir#/etc/openvocs}"
+        (
+            cd -P -- "$dir" 2>/dev/null || exit 0
+            if [ "$(pwd -P)" != "$expected" ]; then
+                echo "openvocs: $dir is not $expected (a link?), skipped" >&2
+                exit 0
+            fi
+            if [ -f "./$base" ] && [ ! -L "./$base" ] &&
+                [ ! -L "./$base.openvocs-update" ] &&
+                [ ! -d "./$base.openvocs-update" ]; then
+                mv -f -T "./$base" "./$base.openvocs-update"
+            fi
+        )
+    done
+fi

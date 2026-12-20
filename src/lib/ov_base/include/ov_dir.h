@@ -33,6 +33,7 @@
 #define ov_dir_h
 
 #include <stdbool.h>
+#include <stddef.h>
 
 /*
  *      ------------------------------------------------------------------------
@@ -45,11 +46,9 @@
 /**
     Remove some directory tree with all files and subdirectories.
 
-    NOTE this function will work only on directories with file and dir
-    content, but fail is some mnt points or sockets are contained
-    within the tree on purpose.
-
-    NOTE this is rm -rf for some directory tree with contained files
+    NOTE this is rm -rf for some directory tree: whatever is contained is
+    deleted, sockets and links as well (a link itself, not what it points
+    to). It fails at mount points.
 
     @param path     path to remove
 */
@@ -69,5 +68,29 @@ bool ov_dir_tree_create(char const *path);
     Check if some path is a dir and access to the dir is given
 */
 bool ov_dir_access_to_path(const char *path);
+
+/*----------------------------------------------------------------------------*/
+
+/**
+    Write the entries of a directory to disk: a file which was created, renamed
+    or removed there is so after a loss of power too.
+
+    @returns false on error. A file system which cannot do it is none.
+*/
+bool ov_dir_sync(const char *path);
+
+/*----------------------------------------------------------------------------*/
+
+/** Return the newly allocated name (without path) of the newest file in directory
+ * path, or NULL. */
+char *ov_dir_get_newest_file(const char *path);
+
+/*----------------------------------------------------------------------------*/
+
+/** Invoke cb for each file in directory path until cb returns false or iteration ends. */
+bool ov_dir_for_each_file(
+    const char *path,
+    bool (*cb)(const char *name, size_t size, void *userdata),
+    void *userdata);
 
 #endif /* ov_dir_h */

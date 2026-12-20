@@ -1,0 +1,69 @@
+# Default config of ov_cc. Relative paths are taken from the working
+# directory: start the service in the root of the repository.
+
+log:
+  systemd: false
+  file: stdout
+  level: debug
+
+io:
+  domain:
+    path: ./src/service/ov_cc/config/domains
+
+control:
+  domain: localhost
+  path: /tmp/ov_cc_sessions       # sessions of the logins
+
+  # All log messages of ov_cc and of the services connected, in an encrypted
+  # store for each process: <path>/<host>/<pid>. Show them with ov_cc_log. The
+  # file "key" is created if there is none. Removed after some days, or if
+  # they get larger than max_mb.
+  messages:
+    path: /tmp/ov_cc_sessions/log
+    key: /tmp/ov_cc_sessions/log.key
+    days: 10
+    max_mb: 10240
+
+  # Admins of ov_cc itself, see all configurations. Without: each domain admin
+  # (only for an installation of one tenant)
+  admins: [admin]
+
+  # Users which may connect a service, in addition to the admins
+  daemon_users: [ov_services]
+
+  # daemons connect here
+  socket:
+    host: 127.0.0.1
+    port: 11600
+    type: TLS
+
+  # A daemon needs a certificate of client_ca in addition to its login.
+  # These are the test certificates of the repository, the keys are public:
+  # to be replaced for anything but local development.
+  certificate:
+    certificate: ./resources/certificate/openvocs.test.crt
+    key: ./resources/certificate/openvocs.test.key
+    ca:
+      client_ca: ./resources/certificate/one.crt
+
+  ldap:
+    enabled: false
+
+db:
+  path: ./src/service/ov_cc/config
+
+  timeout:
+    ldap_request_usec: 5000000
+    threadlock timeout (usec): 1000000
+    state snapshot (sec): 60
+    auth snapshot (sec): 300
+
+  password:
+    length: 32
+
+# web clients (HTTPS and websocket)
+webserver:
+  socket:
+    host: 127.0.0.1
+    port: 1445
+    type: TLS

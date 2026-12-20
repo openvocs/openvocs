@@ -1,0 +1,9 @@
+OPTIONS sip:bob@example.com SIP/2.0
+Via: SIP/2.0/TCP 127.0.0.1:5060;
+ branch=z9hG4bKfold
+From: <sip:alice@example.com>;tag=1
+To: <sip:bob@example.com>
+Call-ID: fold-1@example.com
+CSeq: 1 OPTIONS
+Content-Length: 0
+

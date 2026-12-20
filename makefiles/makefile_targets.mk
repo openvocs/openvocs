@@ -62,32 +62,66 @@ uninstall           : target_system_uninstall
 # Targets
 #-----------------------------------------------------------------------------
 
-$(OV_OBJDIR)/$(OV_DIRNAME)/%.o : %.c
-	@echo "[CC     ] $<"
-	$(OV_QUIET)$(CC) $(BUILD_DEFINITIONS) $(TEST_DEFINITIONS)\
-	$(CFLAGS) $(OV_FLAGS) -MMD -c $< -o $@
+# Tests cut strings and pass wrong lengths on purpose, which gcc reports
+# when it optimizes (-Wformat-truncation, -Wstringop-overflow, -Warray-bounds). Off for the
+# tests only, and only if the compiler knows the options (clang does not
+# know all of them and fails on an option it does not know).
+#
+# -Wnull-dereference is off for them too: a test uses the result of a cast
+# right after it asserted it, which gcc does not follow if it instruments
+# for the thread sanitizer. The objects of the libraries keep the warning.
+OV_TEST_NOWARN_OPTIONS := -Wno-format-truncation -Wno-stringop-overflow \
+	-Wno-stringop-truncation -Wno-array-bounds -Wno-restrict \
+	-Wno-null-dereference
+OV_TEST_NOWARN := $(shell echo 'int ov;' | $(CC) -Werror \
+	$(OV_TEST_NOWARN_OPTIONS) -x c -c - -o /dev/null 2>/dev/null \
+	&& echo "$(OV_TEST_NOWARN_OPTIONS)")
 
-$(OV_OBJDIR)/$(OV_DIRNAME)/%_test.o : %_test.c $(OV_OBJ_IF_TEST)
+# A static pattern rule, which names the objects of the tests: GNU make 4
+# built the first test of a module by the rule of the sources of the
+# library below (without TEST_DEFINITIONS), as it looked for a way to
+# build the first test program before it knew of its object.
+ifneq ($(strip $(OV_OBJ_TEST)),)
+$(OV_OBJ_TEST) : $(OV_OBJDIR)/$(OV_DIRNAME)/%_test.o : %_test.c $(OV_OBJ_IF_TEST)
 	@echo "[CC     ] $<"
+	@mkdir -p $(@D)
 	$(OV_QUIET)$(CC) \
 		$(BUILD_DEFINITIONS) \
 		$(TEST_DEFINITIONS) \
-		$(CFLAGS) $(OV_FLAGS) -MMD -c $< -o $@
+		$(CFLAGS) $(OV_FLAGS) $(OV_TEST_NOWARN) -MMD -MP -c $< -o $@
+endif
 
-$(OV_OBJDIR)/$(OV_DIRNAME)/%_test_interface.o : %_test_interface.c $(OV_TEST_IF_SRC)
+$(OV_OBJDIR)/$(OV_DIRNAME)/%_test_interface.o : %_test_interface.c
 	@echo "[CC     ] $<"
-	$(OV_QUIET)$(CC) $(TEST_DEFINITIONS) \
-	 $(CFLAGS) $(OV_FLAGS) -MMD -c $< -o $@
+	@mkdir -p $(@D)
+	$(OV_QUIET)$(CC) $(BUILD_DEFINITIONS) $(TEST_DEFINITIONS) \
+	 $(CFLAGS) $(OV_FLAGS) -MMD -MP -c $< -o $@
+
+$(OV_OBJDIR)/$(OV_DIRNAME)/%.o : %.c
+	@echo "[CC     ] $<"
+	@mkdir -p $(@D)
+	$(OV_QUIET)$(CC) $(BUILD_DEFINITIONS) \
+	$(CFLAGS) -Wmissing-prototypes $(OV_FLAGS) -MMD -MP -c $< -o $@
+
+# Tests MUST run against the libraries of this build, not installed ones
+# (e.g. in /lib) the loader picks without LD_LIBRARY_PATH. RPATH, not the
+# newer RUNPATH: RUNPATH only applies to the direct dependencies of the
+# test, libraries loaded by those would still come from /lib.
+ifeq ($(OV_UNAME), Linux)
+OV_TEST_RPATH = -Wl,--disable-new-dtags,-rpath,$(OV_LIBDIR)
+endif
 
 $(OV_TESTDIR)/$(OV_DIRNAME)/%_test.run : $(OV_OBJDIR)/$(OV_DIRNAME)/%_test.o $(OV_OBJ_IF_TEST) $(OV_OBJ)
 	$(eval NO_SELF_DEPENDENCY := $(filter-out $(<:%_test.o=%.o) , $(OV_OBJ)))
 	$(eval NO_SELF_DEPENDENCY := $(filter-out $(OV_OBJ_EXEC) , $(NO_SELF_DEPENDENCY)))
-	$(OV_QUIET)$(CC) -o $@  $< $(NO_SELF_DEPENDENCY) $(LFLAGS) $(OV_LIBS)
+	$(eval EXTRA_TEST_IF_OBJ := $(filter-out $(NO_SELF_DEPENDENCY) $(<:%_test.o=%.o) , $(OV_OBJ_IF_TEST)))
+	$(OV_QUIET)$(CC) -o $@  $< $(NO_SELF_DEPENDENCY) $(EXTRA_TEST_IF_OBJ) $(LFLAGS) $(OV_LIBS) $(OV_TEST_LIBS) \
+		$(OV_TEST_RPATH)
 	@echo "[TEST EXEC] $(notdir $@ ) created"
 
 # ... will create the directory for the resources and copy resources
 $(OV_TEST_RESOURCE_TARGET): target_test_resource_prepare $(OV_TEST_RESOURCE)
-	$(OV_QUIET) $(shell cp -r $(OV_TEST_RESOURCE) $(OV_TEST_RESOURCE_DIR)/)
+	$(OV_QUIET)cp -rf resources/test/$(notdir $@) $(OV_TEST_RESOURCE_DIR)/
 
 #-----------------------------------------------------------------------------
 
@@ -124,23 +158,22 @@ endif
 #-----------------------------------------------------------------------------
 
 $(OV_LIBDIR)/$(OV_SHARED_LINKER_NAME): $(OV_LIBDIR)/$(OV_SHARED_REAL)
-	$(OV_QUIET)$(shell \
-		cd $(OV_LIBDIR) ; \
-		$(OV_SYMLINK) $(OV_SHARED_REAL) $(OV_SHARED_LINKER_NAME); )
+	$(OV_QUIET)cd $(OV_LIBDIR) && $(OV_SYMLINK) $(OV_SHARED_REAL) $(OV_SHARED_LINKER_NAME)
 	@echo "[LINK   ] $(notdir $@) created"
 
 #-----------------------------------------------------------------------------
 
 $(OV_LIBDIR)/$(OV_SHARED_SONAME): $(OV_LIBDIR)/$(OV_SHARED_REAL)
-	$(OV_QUIET)$(shell \
-		cd $(OV_LIBDIR) ; \
-		$(OV_SYMLINK) $(OV_SHARED_REAL) $(OV_SHARED_SONAME);)
+	$(OV_QUIET)cd $(OV_LIBDIR) && $(OV_SYMLINK) $(OV_SHARED_REAL) $(OV_SHARED_SONAME)
 	@echo "[LINK   ] $(notdir $@) created"
 
 #-----------------------------------------------------------------------------
 
 $(OV_EXECUTABLE): $(OV_OBJ)
-	$(OV_QUIET)$(CC) -o $(OV_EXECUTABLE) $(OV_OBJ) $(LFLAGS) $(OV_LIBS)
+	$(OV_QUIET)$(CC) -o $(OV_EXECUTABLE) $(OV_OBJ) $(LFLAGS) $(OV_EXEC_LFLAGS) $(OV_LIBS)
+ifeq ($(OV_BUILD_MODE), STRIP)
+	$(OV_QUIET)$(OV_STRIP) $(OV_EXECUTABLE)
+endif
 	@echo "[EXEC   ] $(notdir $(OV_EXECUTABLE)) created"
 
 #-----------------------------------------------------------------------------
@@ -158,25 +191,27 @@ target_depend:
 
 #-----------------------------------------------------------------------------
 target_install_header:
-	$(OV_QUIET)l_target=$(OV_BUILDDIR)/include/$(OV_DIRNAME); \
-	$(OV_MKDIR) $$l_target; \
-	for f in $(OV_HDR); do \
-	  l_base=`basename $$f`; \
-	  test -L  $$l_target/$$l_base || \
-	  $(OV_SYMLINK) $(abspath $$f) $$l_target/$$l_base; \
-	done; \
-	echo "[INSTALL] symlinks created"
+	$(OV_QUIET)if [ -n "$(OV_HDR)" ]; then \
+	  l_target=$(OV_BUILDDIR)/include/$(OV_DIRNAME); \
+	  $(OV_MKDIR) $$l_target; \
+	  for f in $(OV_HDR); do \
+	    l_base=`basename $$f`; \
+	    test -e $$l_target/$$l_base || \
+	    $(OV_SYMLINK) $(abspath $$f) $$l_target/$$l_base; \
+	  done; \
+	  echo "[INSTALL] symlinks created"; \
+	fi
 
 #-----------------------------------------------------------------------------
 
 target_system_install: $(OV_EXECUTABLE)
-	$(shell sudo cp $(OV_EXECUTABLE) $(OV_INSTALLDIR)/$(notdir $(OV_EXECUTABLE)))
+	sudo cp $(OV_EXECUTABLE) $(OV_INSTALLDIR)/$(notdir $(OV_EXECUTABLE))
 	@echo "[INSTALLED AS] $(OV_INSTALLDIR)/$(notdir $(OV_EXECUTABLE))"
 
 #-----------------------------------------------------------------------------
 
 target_system_uninstall:
-	$(shell sudo rm $(OV_INSTALLDIR)/$(notdir $(OV_EXECUTABLE)))
+	sudo rm -f $(OV_INSTALLDIR)/$(notdir $(OV_EXECUTABLE))
 	@echo "[UNINSTALLED] $(OV_INSTALLDIR)/$(notdir $(OV_EXECUTABLE))"
 
 #-----------------------------------------------------------------------------

@@ -37,9 +37,6 @@ void ov_reset_getopt(void) {
     optind = 0;
 #elif OV_ARCH == OV_MACOS
     optind = 1;
-#endif
-
-#ifdef HAVE_OPTRESET
     optreset = 1;
 #endif
 }

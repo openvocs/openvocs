@@ -25,13 +25,14 @@
         ------------------------------------------------------------------------
 */
 
+#include <ctype.h>
 #include <ov_test/ov_test.h>
 
 #include "ov_id.c"
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_id_valid() {
+static int test_ov_id_valid(void) {
 
     testrun(!ov_id_valid(0));
     testrun(!ov_id_valid(""));
@@ -56,7 +57,7 @@ static int test_ov_id_valid() {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_id_set() {
+static int test_ov_id_set(void) {
 
     testrun(!ov_id_set(0, 0));
 
@@ -67,6 +68,10 @@ static int test_ov_id_set() {
     testrun(!ov_id_set(0, "arbiter"));
 
     testrun(ov_id_set(id, "arbiter"));
+
+    // to itself
+    testrun(ov_id_set(id, id));
+    testrun(0 == strcmp("arbiter", id));
     testrun(ov_id_match(id, "arbiter"));
 
     testrun(ov_id_set(id, "melanchthon-a fine name if you dead"));
@@ -87,7 +92,7 @@ static int test_ov_id_set() {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_id_fill_with_uuid() {
+static int test_ov_id_fill_with_uuid(void) {
 
     testrun(!ov_id_fill_with_uuid(0));
 
@@ -111,9 +116,9 @@ static int test_ov_id_fill_with_uuid() {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_id_match() {
+static int test_ov_id_match(void) {
 
-    testrun(ov_id_match(0, 0));
+    testrun(!ov_id_match(0, 0));
 
     testrun(!ov_id_match("anton", 0));
     testrun(!ov_id_match(0, "anton"));
@@ -140,7 +145,7 @@ static int test_ov_id_match() {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_id_array_reset() {
+static int test_ov_id_array_reset(void) {
     // bool ov_id_array_reset(ov_id ids[], size_t capacity);
 
     testrun(!ov_id_array_reset(0, 0));
@@ -184,7 +189,7 @@ static int test_ov_id_array_reset() {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_id_array_add() {
+static int test_ov_id_array_add(void) {
     // bool ov_id_array_add(ov_id ids[], size_t capacity, const ov_id id);
 
     ov_id ids[3] = {0};
@@ -213,6 +218,9 @@ static int test_ov_id_array_add() {
     testrun(!ov_id_valid(ids[2]));
 
     testrun(!ov_id_array_add(ids, 2, "c33"));
+    // not twice
+    testrun(ov_id_array_add(ids, 3, "b22"));
+    testrun(0 == ids[2][0]);
     testrun(ov_id_match(ids[0], "a1"));
     testrun(ov_id_match(ids[1], "b22"));
     testrun(!ov_id_valid(ids[2]));
@@ -227,7 +235,7 @@ static int test_ov_id_array_add() {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_id_array_del() {
+static int test_ov_id_array_del(void) {
     // bool ov_id_array_del(ov_id ids[], size_t capacity, const ov_id id);
 
     ov_id ids[] = {"a", "b2", "c33"};
@@ -285,7 +293,7 @@ static int test_ov_id_array_del() {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_id_array_get_index() {
+static int test_ov_id_array_get_index(void) {
     // ssize_t ov_id_array_get_index(ov_id const *uuids, size_t capacity, const
     // ov_id id);
 
@@ -307,7 +315,180 @@ static int test_ov_id_array_get_index() {
 }
 /*----------------------------------------------------------------------------*/
 
+int test_ov_id_uuid_digits(void) {
+
+    // all 16 hex digits occur, 'f' included
+    bool seen[16] = {false};
+
+    for (size_t n = 0; n < 100; ++n) {
+
+        ov_id id = {0};
+        testrun(ov_id_fill_with_uuid(id));
+
+        for (size_t i = 0; i < 36; ++i) {
+            if ('-' == id[i])
+                continue;
+            testrun(isxdigit((unsigned char)id[i]));
+            int d = isdigit((unsigned char)id[i]) ? id[i] - '0'
+                                                  : tolower(id[i]) - 'a' + 10;
+            seen[d] = true;
+        }
+    }
+
+    for (size_t i = 0; i < 16; ++i) {
+        testrun(seen[i]);
+    }
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int check_empty_id_and_uuid_bits(void) {
+
+    /* The empty ID is the content of each unused slot: it must not be
+     * found at the first one of them. */
+
+    ov_id ids[3] = {0};
+
+    testrun(ov_id_array_add(ids, 3, "one"));
+    testrun(0 == ov_id_array_get_index(ids, 3, "one"));
+    testrun(-1 == ov_id_array_get_index(ids, 3, ""));
+    testrun(-1 == ov_id_array_get_index(ids, 3, "two"));
+
+    testrun(ov_id_array_del(ids, 3, ""));
+    testrun(0 == ov_id_array_get_index(ids, 3, "one"));
+
+    /* Version 4 and the variant of RFC 4122. */
+
+    for (size_t n = 0; n < 200; ++n) {
+
+        ov_id id = {0};
+        testrun(ov_id_fill_with_uuid(id));
+        testrun(36 == strlen(id));
+        testrun('4' == id[14]);
+        testrun(('8' == id[19]) || ('9' == id[19]) || ('a' == id[19]) ||
+                ('b' == id[19]));
+        testrun(('-' == id[8]) && ('-' == id[13]) && ('-' == id[18]) &&
+                ('-' == id[23]));
+    }
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_id_array_iteration(void) {
+
+    ov_id ids[5] = {{0}};
+
+    testrun(!ov_id_clear(0));
+
+    /* next: the index of the next slot in use behind last_index, -1 if
+     * there is none */
+
+    testrun(-1 == ov_id_array_next(0, 5, -1));
+    testrun(-1 == ov_id_array_next(ids, 5, -1));
+    testrun(-1 == ov_id_array_next(ids, 0, -1));
+
+    testrun(ov_id_set(ids[1], "one"));
+    testrun(ov_id_set(ids[3], "three"));
+    testrun(ov_id_set(ids[4], "four"));
+
+    testrun(1 == ov_id_array_next(ids, 5, -1));
+    // anything in front of the array starts at its first slot
+    testrun(1 == ov_id_array_next(ids, 5, -2));
+    testrun(1 == ov_id_array_next(ids, 5, -1000));
+    testrun(1 == ov_id_array_next(ids, 5, 0));
+    testrun(3 == ov_id_array_next(ids, 5, 1));
+    testrun(3 == ov_id_array_next(ids, 5, 2));
+    testrun(4 == ov_id_array_next(ids, 5, 3));
+    testrun(-1 == ov_id_array_next(ids, 5, 4));
+    testrun(-1 == ov_id_array_next(ids, 5, 100));
+    // the capacity ends the array
+    testrun(-1 == ov_id_array_next(ids, 3, 1));
+    testrun(-1 == ov_id_array_next(ids, 1, -1));
+
+    // all slots in use are visited once, in order
+    size_t visited = 0;
+    ssize_t expected[] = {1, 3, 4};
+    for (ssize_t i = ov_id_array_next(ids, 5, -1); i >= 0;
+         i = ov_id_array_next(ids, 5, i)) {
+        testrun(visited < 3);
+        testrun(expected[visited] == i);
+        visited++;
+    }
+    testrun(3 == visited);
+
+    testrun(ov_id_array_del(ids, 5, "three"));
+    testrun(4 == ov_id_array_next(ids, 5, 1));
+    testrun(1 == ov_id_array_get_index(ids, 5, "one"));
+    testrun(-1 == ov_id_array_get_index(ids, 5, "three"));
+    testrun(-1 == ov_id_array_get_index(ids, 1, "one"));
+    // the empty ID is no ID: neither found nor deleted
+    testrun(-1 == ov_id_array_get_index(ids, 5, ""));
+    testrun(ov_id_array_del(ids, 5, ""));
+    testrun(-1 == ov_id_array_get_index(0, 5, "one"));
+    testrun(-1 == ov_id_array_get_index(ids, 5, 0));
+    testrun(!ov_id_array_del(0, 5, "one"));
+    testrun(!ov_id_array_del(ids, 5, 0));
+    // an ID which is not there is deleted already
+    testrun(ov_id_array_del(ids, 5, "nine"));
+    testrun(1 == ov_id_array_next(ids, 5, -1));
+
+    // add takes the first free slot, a full array takes nothing
+    testrun(ov_id_array_add(ids, 5, "new"));
+    testrun(0 == ov_id_array_get_index(ids, 5, "new"));
+    testrun(ov_id_array_add(ids, 5, "two"));
+    testrun(ov_id_array_add(ids, 5, "three"));
+    testrun(2 == ov_id_array_get_index(ids, 5, "two"));
+    testrun(3 == ov_id_array_get_index(ids, 5, "three"));
+    testrun(!ov_id_array_add(ids, 5, "six"));
+    testrun(-1 == ov_id_array_get_index(ids, 5, "six"));
+    testrun(!ov_id_array_add(0, 5, "six"));
+    testrun(!ov_id_array_add(ids, 5, 0));
+    testrun(!ov_id_array_reset(0, 5));
+
+    // reset: only the slots within the capacity given
+    testrun(ov_id_array_reset(ids, 4));
+    testrun(4 == ov_id_array_next(ids, 5, -1));
+    testrun(ov_id_array_reset(ids, 5));
+    testrun(-1 == ov_id_array_next(ids, 5, -1));
+
+    /* match: equal up to the terminator, which both need to have */
+
+    ov_id full_1 = {0};
+    ov_id full_2 = {0};
+    memset(full_1, 'a', sizeof(ov_id) - 1);
+    memset(full_2, 'a', sizeof(ov_id) - 1);
+
+    testrun(!ov_id_match(0, 0));
+    testrun(!ov_id_match(full_1, 0));
+    testrun(!ov_id_match(0, full_1));
+    testrun(ov_id_match(full_1, full_2));
+    full_2[35] = 'b';
+    testrun(!ov_id_match(full_1, full_2));
+    full_2[35] = 0;
+    testrun(!ov_id_match(full_1, full_2));
+    testrun(!ov_id_match(full_2, full_1));
+    testrun(!ov_id_match("", ""));
+    testrun(!ov_id_match("", "a"));
+    testrun(!ov_id_match("a", ""));
+    testrun(ov_id_match("abc", "abc"));
+    testrun(!ov_id_match("abc", "abd"));
+    testrun(!ov_id_match("abc", "abcd"));
+    // what is behind the terminator does not count
+    char tail_1[] = "ab\0x";
+    char tail_2[] = "ab\0y";
+    testrun(ov_id_match(tail_1, tail_2));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 OV_TEST_RUN("ov_id", test_ov_id_valid, test_ov_id_set,
             test_ov_id_fill_with_uuid, test_ov_id_match, test_ov_id_array_reset,
             test_ov_id_array_add, test_ov_id_array_del,
-            test_ov_id_array_get_index);
+            test_ov_id_array_get_index, test_ov_id_uuid_digits,
+            check_empty_id_and_uuid_bits, check_id_array_iteration);

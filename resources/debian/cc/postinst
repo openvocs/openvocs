@@ -1,0 +1,48 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    # The DB of ov_cc of 4.4.2 and before, see preinst (and the one of
+    # openvocs-config). If ov_cc wrote its DB meanwhile, that one is newer.
+    if [ -d /etc/openvocs ] && [ ! -L /etc/openvocs ]; then
+        top_real=$(cd -P -- /etc/openvocs && pwd -P)
+        for f in /etc/openvocs/ov_cc/auth/localhost/config.json \
+            /etc/openvocs/ov_cc/auth/localhost/project@localhost/config.json; do
+            dir=$(dirname -- "$f")
+            base=$(basename -- "$f")
+            expected="$top_real${dir#/etc/openvocs}"
+            (
+                cd -P -- "$dir" 2>/dev/null || exit 0
+                if [ "$(pwd -P)" != "$expected" ]; then
+                    echo "openvocs: $dir is not $expected (a link?), skipped" >&2
+                    exit 0
+                fi
+                if [ -f "./$base.openvocs-update" ] &&
+                    [ ! -L "./$base.openvocs-update" ]; then
+                    if [ -e "./$base" ] || [ -L "./$base" ]; then
+                        rm -f "./$base.openvocs-update"
+                    else
+                        mv -T "./$base.openvocs-update" "./$base"
+                    fi
+                fi
+            )
+        done
+    fi
+
+    # up to 4.5.4 the units were in /etc/systemd/system: the links of an
+    # enabled one point there (it does not fail)
+    /usr/lib/openvocs/ov_relink_units.sh ov_cc.service || true
+
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload || true
+    fi
+
+    # modules of the page of ov_cc which were installed before (the page
+    # works without them, the installation goes on)
+    /usr/lib/openvocs/ov_cc_modules.sh ||
+        echo "openvocs: WARNING: the modules of the page of ov_cc were not" \
+            "added, run /usr/lib/openvocs/ov_cc_modules.sh" >&2
+
+    # the default configuration, only if there is none (it does not fail)
+    /usr/lib/openvocs/ov_config_service.sh cc || true
+fi

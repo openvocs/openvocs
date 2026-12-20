@@ -2,6 +2,7 @@
         ------------------------------------------------------------------------
 
         Copyright (c) 2019 German Aerospace Center DLR e.V. (GSOC)
+        Copyright (c) 2026 Spacecomms GmbH
 
         Licensed under the Apache License, Version 2.0 (the "License");
         you may not use this file except in compliance with the License.
@@ -15,22 +16,17 @@
         See the License for the specific language governing permissions and
         limitations under the License.
 
-        This file is part of the openvocs project. https://openvocs.org
+        This file is part of the openvocs project. http://openvocs.org
 
         ------------------------------------------------------------------------
 *//**
+        @file           log_hashtable.c
         @author         Michael Beer
 
         @date           2019-02-20
 
-        This is a COPY of ov_base/log_hashtable
-
-        We should effectively split ov_base into the real base part, containing
-        only stuff that does not log like data structures etc.
-
-        And the rest.
-
-        Then we can facilitate the 'real base' in here.
+        @brief          Zero-dependency FNV-1a chained string hashtable used
+                        internally by ov_log (Layer 1, below ov_base).
 
         ------------------------------------------------------------------------
 */
@@ -40,9 +36,9 @@
 
 /*---------------------------------------------------------------------------*/
 
-static const uint8_t TYPE_ID_CHARS[] = {'h', 'A', 's', 1};
-
-#define TYPE_ID (*(uint32_t *)&TYPE_ID_CHARS[0])
+#define TYPE_ID                                                                \
+    (((uint32_t)'h') | ((uint32_t)'A' << 8) | ((uint32_t)'s' << 16) |          \
+     ((uint32_t)1 << 24))
 
 typedef struct {
 
@@ -71,12 +67,12 @@ struct table_entry {
 
 struct log_hashtable_struct {
 
-    /* 'Magic number to prevent casting errors */
+    /* Magic number at offset 0 for strict-aliasing-safe runtime validation */
     uint32_t type;
 
     log_hashtable_funcs funcs;
 
-    unsigned number_of_buckets;
+    size_t number_of_buckets;
     struct table_entry *entries;
 };
 
@@ -85,6 +81,18 @@ struct log_hashtable_struct {
  *  INTERNAL FUNCTIONS
  *
  ******************************************************************************/
+
+static bool is_valid_table(const log_hashtable *table) {
+
+    if (0 == table)
+        return false;
+
+    uint32_t magic = 0;
+    memcpy(&magic, table, sizeof(magic));
+    return (TYPE_ID == magic);
+}
+
+/*---------------------------------------------------------------------------*/
 
 static struct table_entry *get_entry_for(const log_hashtable *table,
                                          const void *key);
@@ -123,18 +131,13 @@ static uint64_t hash_c_string(const void *c_string) {
     if (0 == c_string)
         return 0;
 
-    const char *s = c_string;
+    /* 64-bit FNV-1a */
+    uint64_t hash = 0xcbf29ce484222325ULL;
 
-    uint8_t hash = 0;
+    for (const unsigned char *s = c_string; 0 != *s; ++s) {
 
-    uint8_t c = (uint8_t)*s;
-
-    while (0 != c) {
-
-        /* Use a prime as factor to prevent short cycles  -
-         * if you dont understand, leave it as it is ... */
-        hash += 13 * c;
-        c = (uint8_t) * (++s);
+        hash ^= *s;
+        hash *= 0x100000001b3ULL;
     }
 
     return hash;
@@ -154,10 +157,19 @@ log_hashtable *log_hashtable_create(size_t num_buckets) {
 
     log_hashtable *table = calloc(1, sizeof(log_hashtable));
 
-    table->type = TYPE_ID;
+    if (0 == table) {
+        goto error;
+    }
 
+    table->type = TYPE_ID;
     table->number_of_buckets = num_buckets;
     table->entries = calloc(num_buckets, sizeof(struct table_entry));
+
+    if (0 == table->entries) {
+        table->type = 0;
+        free(table);
+        goto error;
+    }
 
     table->funcs = (log_hashtable_funcs){.key_free = free,
                                          .key_copy = string_copy,
@@ -191,53 +203,96 @@ error:
 
 /*---------------------------------------------------------------------------*/
 
-void *log_hashtable_set(log_hashtable *table, const void *key, void *value) {
+bool log_hashtable_put(log_hashtable *table, const void *key, void *value,
+                       void **old_value) {
+
+    if (old_value)
+        *old_value = 0;
 
     struct table_entry *entry = get_entry_for(table, key);
 
     if (0 == entry)
-        goto error;
+        return false;
 
-    void *old_value = 0;
+    void *prev = 0;
 
     if (0 == entry->next) {
 
-        entry->next = calloc(1, sizeof(struct table_entry));
-        entry = entry->next;
+        struct table_entry *new_entry = calloc(1, sizeof(struct table_entry));
 
-        entry->key = table->funcs.key_copy(key);
+        if (0 == new_entry)
+            return false;
+
+        new_entry->key = table->funcs.key_copy(key);
+
+        /* An entry without a key cannot be matched again */
+        if (0 == new_entry->key) {
+            free(new_entry);
+            return false;
+        }
+
+        entry->next = new_entry;
+        entry = new_entry;
 
     } else {
 
         entry = entry->next;
     }
 
-    old_value = entry->value;
+    prev = entry->value;
     entry->value = value;
 
+    if (old_value)
+        *old_value = prev;
+
+    return true;
+}
+
+/*---------------------------------------------------------------------------*/
+
+void *log_hashtable_set(log_hashtable *table, const void *key, void *value) {
+
+    void *old_value = 0;
+
+    if (!log_hashtable_put(table, key, value, &old_value))
+        return 0;
+
     return old_value;
+}
 
-error:
+/*---------------------------------------------------------------------------*/
 
-    return 0;
+void *log_hashtable_remove(log_hashtable *table, const void *key) {
+
+    struct table_entry *prev = get_entry_for(table, key);
+
+    if ((0 == prev) || (0 == prev->next))
+        return 0;
+
+    struct table_entry *target = prev->next;
+    void *value = target->value;
+
+    prev->next = target->next;
+    table->funcs.key_free(target->key);
+    free(target);
+
+    return value;
 }
 
 /*---------------------------------------------------------------------------*/
 
 log_hashtable *log_hashtable_free(log_hashtable *table) {
 
-    if (!table)
+    if (!is_valid_table(table))
         goto error;
-
-    LOG_ASSERT(TYPE_ID == table->type);
 
     if (!hashtable_clear(table))
         goto error;
 
-    if (0 == table->entries)
-        goto error;
-
     free(table->entries);
+    table->entries = 0;
+    table->number_of_buckets = 0;
+    table->type = 0;
     free(table);
 
     return 0;
@@ -254,20 +309,18 @@ error:
 static struct table_entry *get_entry_for(const log_hashtable *table,
                                          const void *key) {
 
-    if (0 == table)
+    if (!is_valid_table(table))
         goto error;
 
-    LOG_ASSERT(TYPE_ID == table->type);
+    if ((0 == table->funcs.hash) || (0 == table->funcs.key_cmp))
+        goto error;
 
-    LOG_ASSERT(table->funcs.hash);
-    LOG_ASSERT(table->funcs.key_cmp);
-
-    if (0 == table->entries)
+    if ((0 == table->entries) || (0 == table->number_of_buckets))
         goto error;
     if (0 == key)
         goto error;
 
-    unsigned hash = table->funcs.hash(key) % table->number_of_buckets;
+    size_t hash = table->funcs.hash(key) % table->number_of_buckets;
 
     int (*compare)(const void *, const void *) = table->funcs.key_cmp;
 
@@ -295,16 +348,16 @@ error:
 
 static bool hashtable_clear(log_hashtable *table) {
 
-    if (!table)
+    if (!is_valid_table(table))
         goto error;
 
-    LOG_ASSERT(TYPE_ID == table->type);
-
-    LOG_ASSERT(table->funcs.key_free);
+    if (0 == table->funcs.key_free)
+        goto error;
 
     struct table_entry *entry = 0;
 
-    for (size_t i = 0; i < table->number_of_buckets; ++i) {
+    for (size_t i = 0; (0 != table->entries) && (i < table->number_of_buckets);
+         ++i) {
 
         entry = &table->entries[i];
 
@@ -340,10 +393,8 @@ size_t log_hashtable_for_each(const log_hashtable *table,
                                                    void *arg),
                               void *arg) {
 
-    if (0 == table)
+    if (!is_valid_table(table))
         goto error;
-
-    LOG_ASSERT(TYPE_ID == table->type);
 
     if (0 == table->entries)
         goto error;

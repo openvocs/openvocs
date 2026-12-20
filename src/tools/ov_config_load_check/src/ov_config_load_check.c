@@ -29,12 +29,12 @@
 
         EXAMPLE RUN:
 
-        (1) Path with valid JSON file
+        (1) Path with a valid file (JSON, TOML, else YAML: see ov_config_load)
 
         ./build/test/ov_config_load_check/ov_config_load_check -c \
         build/testov_base/resources/JSON/json.ok1
 
-        (2) Path with non JSON
+        (2) Path with something else
 
         ./build/test/ov_config_load_check/ov_config_load_check -c \
         build/test/ov_base/resources/dump_hex
@@ -46,20 +46,36 @@
         ------------------------------------------------------------------------
 */
 
-#include <ov_base/ov_config.h>
+#include <ov_net/ov_config.h>
 
 int main(int argc, char *argv[]) {
 
-    ov_json_value *value = ov_config_from_command_line(argc, argv);
+    const char *path = ov_config_path_from_command_line(argc, argv);
 
-    if (!value)
+    // -v: the version was all that was asked for (exited with 1)
+    if (path == VERSION_REQUEST_ONLY)
+        return EXIT_SUCCESS;
+
+    if (path == OV_CONFIG_ARGS_INVALID)
         goto error;
 
-    char *string = ov_json_value_to_string(value);
-    fprintf(stdout, "CONFIG DUMP\n%s", string);
+    if (!path) {
+        fprintf(stderr, "usage: %s -c <config file> [-v]\n", argv[0]);
+        goto error;
+    }
+
+    ov_value *value = ov_config_load(path);
+
+    if (!value) {
+        fprintf(stderr, "NOK %s is no (readable) config\n", path);
+        goto error;
+    }
+
+    char *string = ov_value_json_encode(value);
+    fprintf(stdout, "CONFIG DUMP\n%s\n", string ? string : "");
 
     string = ov_data_pointer_free(string);
-    value = ov_json_value_free(value);
+    value = ov_value_free(value);
 
     return EXIT_SUCCESS;
 error:

@@ -19,18 +19,23 @@
 
         ------------------------------------------------------------------------
 *//**
-        @file           ov_arch_event_loop.h
+        @file           ov_os_event_loop.h
         @author         Michael Beer
 
         Returns an event loop that best suits the OV_ARCH architecture
 
         ------------------------------------------------------------------------
 */
-#ifndef ov_arch_event_loop_h
-#define ov_arch_event_loop_h
+#ifndef ov_os_event_loop_h
+#define ov_os_event_loop_h
 
-#include <ov_base/ov_event_loop.h>
+#include <ov_net/ov_event_loop.h>
 
+/**
+ * @return the event loop of this system: ov_event_loop_linux (epoll) on
+ * Linux, ov_event_loop_kqueue (kqueue) on macOS, ov_event_loop_default (poll)
+ * anywhere else.
+ */
 ov_event_loop *ov_os_event_loop(ov_event_loop_config config);
 
-#endif /* ov_arch_event_loop_h */
+#endif /* ov_os_event_loop_h */

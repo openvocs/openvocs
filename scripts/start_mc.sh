@@ -28,10 +28,12 @@ CONFDIR=/opt/openvocs/config
 
 function start_mixers() {
     for i in `seq 20`; do
-        $OPENVOCS_ROOT/build/bin/ov_mc_mixer -c $CONFDIR/ov_mc_mixer/config.json &
+        $OPENVOCS_ROOT/build/bin/ov_cc_mixer -c $CONFDIR/config.json &
     done
 }
 
-$OPENVOCS_ROOT/build/bin/ov_mc_vocs -c $CONFDIR/ov_mc_vocs/config.json &
-$OPENVOCS_ROOT/build/bin/ov_mc_ice_proxy -c $CONFDIR/ov_mc_ice_proxy/config.json &
+$OPENVOCS_ROOT/build/bin/ov_cc -c $CONFDIR/ov_cc/config.json &
+$OPENVOCS_ROOT/build/bin/ov_cc_vocs -c $CONFDIR/config.json &
+$OPENVOCS_ROOT/build/bin/ov_cc_ice_proxy -c $CONFDIR/config.json &
+$OPENVOCS_ROOT/build/bin/ov_cc_vad -c $CONFDIR/config.json &
 start_mixers

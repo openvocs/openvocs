@@ -1,4 +1,6 @@
+# openSUSE Leap 16, see leap15 for the former one
 ov_basic_packages:
+  - openssl
 
 ov_test_packages:
 
@@ -6,13 +8,12 @@ ov_dev_packages:
   - git
   - make
   - gcc
+  - pkg-config
   - systemd-devel
   - libopenssl-devel
   - libopus-devel
   - libsrtp2-devel
-  - libldapcpp-devel
-  - alsa-devel
-  - libpulse-devel
+  - openldap2_6-devel
 
   - rpmlint
   - rpmdevtools

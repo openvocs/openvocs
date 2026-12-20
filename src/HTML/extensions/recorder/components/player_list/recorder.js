@@ -63,8 +63,6 @@ export default class ov_Player_List extends HTMLElement {
             if (recordings) {
                 for (let recording of recordings) {
                     let recording_src = uri + recording.uri;
-                    console.log(recording_src);
-                    console.log(recording);
 
                     // Create a new ov-player element
                     let player = document.createElement('ov-player');

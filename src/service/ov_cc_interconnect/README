@@ -1,0 +1,262 @@
+# Implementation of the ov_cc_interconnect service
+
+The interconnect service may be used to interconnect different VOCS instances.
+
+The interconnect may run as server or client and will try to connect all loops given in the loops configuration.
+
+ov_cc_interconnect is a daemon of ov_cc: it logs in there, registers with type
+"interconnect" and its name, and starts with the configuration ov_cc has for it.
+It is kept if the connection to ov_cc is lost. Once the configuration is changed
+at ov_cc, it starts again with the new one. All log messages are sent to ov_cc.
+
+# How to start ov_cc_interconnect
+
+`./build/bin/ov_cc_interconnect -c <config file>`
+
+Options:
+
+- `-c <config file>` how to connect to ov_cc, the default is
+  src/service/config/default_config.yaml, see the README there (built for
+  the packages: /etc/openvocs/config.yaml)
+- `-v` prints the version and exits
+
+Any other option or argument is refused: the service does not start (e.g. with
+`-C` instead of `-c`), rather than running with the default configuration.
+
+Relative paths (certificates, domains, mixer binary) are relative
+to the working directory: start it from the root of the repository, or use
+absolute paths.
+
+SIGINT and SIGTERM (e.g. `systemctl stop`) stop the service, its mixers stop
+with it.
+
+## Change from ov_mc_interconnect
+
+The service was called ov_mc_interconnect, and had "interconnect" within its own
+config file. This is not used any more: set the object { "interconnect" : { ... } }
+of the former file at ov_cc.
+
+# How to configure ov_cc_interconnect
+
+At the web page of ov_cc ("Interconnect"), or with the event "set_configuration",
+see src/service/config/README. The configuration of type "interconnect" is
+{ "interconnect" : { ... } }: config/server.example.json is an example for a
+server, config/client.example.json for a client. They name password files
+below /etc/openvocs/services/: the mixer password is the one ov_config.sh
+creates (password_media), the peer password file each installation creates
+itself. The client uses other
+ports than the server, both may run on one host for a test. They need a name
+each then ("control/name" of the config file).
+
+## Configure the peers
+
+Each remote instance is a peer, with a name, a password and loops of its own:
+
+    "peers" :
+    {
+        "<name of the remote instance>" :
+        {
+            "password" : { "path" : "<file with the password of this peer>" },
+            "loops"    : [ "loop1", "loop2" ],
+            "sessions" : 1,
+            "media"    : "192.0.2.0/24"
+        }
+    }
+
+- the key is the "name" the remote instance is configured with. A client
+  registers with its name and the password of the peer of that name, with
+  no other. A server answers with its name, which is the name of the peer of
+  the client.
+- password/path: a file with the password in its first line (REQUIRED), the
+  same at both instances, at most 254 characters. No symbolic link. Keep it
+  readable for the service only, e.g.
+  `head -c 32 /dev/urandom | base64 > peer_password; chmod 600 peer_password`.
+  Two peers with the same password are refused, as is a peer with the password
+  of the command socket. Set by ov_cc the file has to be below
+  /etc/openvocs/services/, as the password file of the mixers.
+- loops: the names of the loops connected with this peer (REQUIRED, may be
+  empty). A peer which asks for another loop does not get it, and is not told
+  whether there is such a loop; it is logged (at most once in 10 seconds for
+  a connection). A client asks only for the loops of its server.
+- sessions: connections with media this peer may have at the same time,
+  default 1, at most 64. Each one starts mixers of its own, see "Several
+  clients of one server". A peer which has all of them in use is refused
+  ("max items reached"); its sessions are checked then, one whose remote is
+  gone ends within seconds.
+- media: by default the media address a peer tells has to be the address its
+  signaling connection comes from. With media (an IP address, or a network as
+  <ip>/<prefix length>) it may be an address of that network as well, e.g.
+  for a peer behind a NAT or with media at another interface. Multicast,
+  broadcast and unspecified addresses are never accepted, a loopback address
+  only from a connection of the same host.
+
+A server has one peer for each client. A client has exactly one peer: its
+server.
+
+### One password for all (deprecated)
+
+An instance without "peers" uses "password": whoever knows it is accepted under
+any name, gets each loop of the instance, and up to 64 sessions. It is the
+password of the command socket as well, unless "command" is set. A warning is
+logged at start for both. This is how instances were configured before there
+were peers, and still works that way; the media address has to be the address
+of the signaling connection all the same (there is no "media" without a peer).
+With "peers" the password is not used for them any more.
+
+To change to peers:
+
+1. Create a password file for each pair of instances, at both of them.
+2. Set "peers" at the server: one entry for each client, its key the "name" of
+   the client. Set "peers" at each client: one entry, its key the "name" of the
+   server. List the loops.
+3. Set "command" if the command socket is used (see below), and remove
+   "password".
+
+Server and client of a pair are changed together: a client with a peer sends
+the password of the peer, a server with peers accepts no other one. An
+instance of a former version is accepted as peer, if its "name" and "password"
+are the ones of the peer - but see "Keepalive of the media".
+
+## Configure a server 
+
+The client flag in the socket config of interconnect must be set to false.
+
+Each client needs a peer (see above). The service does not start without peers
+(or the deprecated password). Do not use a password of some example
+configuration: whoever knows it may connect the loops.
+
+The signaling socket must be configured for a listener interface. 
+
+Media socket must be configured for the external interface to connect media pathes. 
+
+Internal must be configured to the internal core network of the openvocs instance running. 
+
+## Configure a client
+
+The client flag in the socket config of interconnect must be set to true.
+
+The server is the only peer (see above): its key is the name of the server,
+its password file has the password the server has for this client.
+
+Signaling socket must match the signaling socket of the server. 
+
+Media socket must be configured for the external interface to connect media pathes. 
+
+Internal must be configured to the internal core network of the openvocs instance running.
+
+## Configure the mixers
+
+The service starts one mixer process for each loop (ov_cc_mixer), and another
+one for each mixer which is lost (at most one each second, and less often as
+long as none of them logs in). A server starts one more for each further client
+which uses a loop at the same time, see below. The mixers connect
+to the mixer socket with TCP, which SHOULD be a local address (e.g.
+127.0.0.1; default localhost:11609, TCP). Server and client on one host need
+different mixer sockets.
+
+    "mixer_process" :
+    {
+        "password" : { "path" : "<file with the password of the mixers>" }
+    }
+
+- binary: the mixer binary is taken from the local config file of the
+  service only, "control" : { "mixer_process" : { "binary" : ... } }, default
+  /usr/bin/ov_cc_mixer. Within the repository it is ./build/bin/ov_cc_mixer.
+  A "binary" in the configuration at ov_cc is ignored (with a warning):
+  ov_cc must not choose a program this host runs. The service does not start
+  if the binary is not executable.
+- password/path: a file with a password (REQUIRED), absolute and below
+  /etc/openvocs/services/, e.g. /etc/openvocs/services/password_media. The mixers are started
+  with it and log in with it, other processes connecting to the mixer socket
+  are not listened to. Keep it readable for the service only, e.g.
+  `head -c 32 /dev/urandom | base64 > mixer_password; chmod 600 mixer_password`.
+- disabled: true, if the mixers are started by someone else (they need to log
+  in with the password as well). One mixer is needed for each loop, and one
+  more for each further client which uses a loop at the same time: a client
+  without mixer is heard, but gets no audio.
+
+The mixers are started with the config file of the interconnect, and connect to
+ov_cc as well: they register with type "mixer" and the name of the interconnect,
+send their log messages, and get their audio settings (AGC, VAD, ...) from the
+configuration there, see the README of ov_cc_mixer. "manager" and "login" of it
+are not used, these are the ones of the interconnect. Without such a
+configuration the default settings are used.
+
+Set "mixer" within the interconnect to use the same settings for all of its
+mixers, whatever is configured for them.
+
+## Several clients of one server
+
+Each client which is connected with a loop of the server is a stream of its
+own (SSRC) within the loop, and gets a mix of the loop without its own stream.
+Hence the clients hear the loop and each other. Do not connect two clients of
+a server with each other for the same loop: the audio would go round in
+circles. At most 64 clients use one loop at the same time.
+
+## Configure volume, keepalive and command socket
+
+- "volume" : 0 ... 100 percent of the loops sent to the remote instance, default 100.
+- "limits" : { "keepalive (sec)" : 300 } interval of the keepalive of the media.
+- "socket" : { "cc" : { "host" : ..., "port" : ..., "type" : "TCP" } } an
+  optional socket to connect loops by command (ov_interconnect_command). It
+  requires a password of its own, which is no password of a peer:
+  "command" : { "password" : { "path" : "<file with the password>" } }
+  (first line of the file, as for a peer). Give the same file to the tool:
+  `ov_interconnect_command -f <file> ...`. With TCP the password is sent in
+  the clear, use a local address. Without "command" the deprecated "password"
+  is used, with a warning; without both the service does not start with such
+  a socket.
+
+## Keepalive of the media
+
+Each instance sends a STUN binding request to the media address of the other
+one each "keepalive (sec)", and sets up the session again if 5 of them are not
+answered. Requests and responses are signed (MESSAGE-INTEGRITY, HMAC-SHA1) with
+a key of the session, which both instances agree on with "connect_media" of
+the signaling ("keepalive_key"): a request without valid signature is not
+answered, a response without one is no answer. Hence somebody on the path of
+the media cannot keep a session alive whose remote is gone.
+
+An instance of a former version does not send "keepalive_key". The session
+with it works as before, without signatures, and a warning is logged at both
+ends ("does not sign its keepalives"): update it. The key is as secret as the
+signaling is, use TLS for the signaling socket.
+
+## Configure TLS
+
+Domains may be configured within the domains section. One domain must be set for operations. 
+The signaling listener of a server uses the certificate of the domain.
+
+For client connections a CA file must be provided to verify the server file during connection setup. 
+
+For server instances the DTLS part must be configured with valid certificate and key pathes. 
+
+## Configure LOOPS
+
+Within the loops section a local loop will be configured e.g. Loop 1 of form:
+
+`"loop1" : {
+	"host" : "224.0.0.1",
+	"port" : 12345
+}`
+
+The host and port must match the internal Loop configuration of the instance running the interconnect. 
+
+## Copyright
+
+    Copyright (c) 2019 German Aerospace Center DLR e.V. (GSOC)
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+            http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+
+    This file is part of the openvocs project. https://openvocs.org
+

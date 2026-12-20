@@ -27,6 +27,7 @@
 
 #include "../include/ov_format_pcap.h"
 #include "../include/ov_format_ethernet.h"
+#include "../include/ov_format_linux_sll.h"
 
 #include <ov_base/ov_utils.h>
 
@@ -46,9 +47,9 @@ char const *OV_FORMAT_PCAP_TYPE_STRING = "pcap";
 
 /*----------------------------------------------------------------------------*/
 
-const uint32_t pcap_magic_bytes = 0xa1b2c3d4;
+static const uint32_t pcap_magic_bytes = 0xa1b2c3d4;
 
-const size_t pcap_global_header_length = 4 + 2 + 2 + 4 + 4 + 4 + 4;
+static const size_t pcap_global_header_length = 4 + 2 + 2 + 4 + 4 + 4 + 4;
 
 /*----------------------------------------------------------------------------*/
 
@@ -58,9 +59,15 @@ typedef struct {
     ov_format_pcap_global_header global_header;
     ov_format_pcap_packet_header current_packet_header;
 
+    /* The last read gave a packet - current_packet_header belongs to it */
+    bool valid;
+
+    /* The last read gave none because the file ended where a record ends */
+    bool end_reached;
+
 } pcap_data;
 
-const size_t pcap_packet_header_length = 4 + 4 + 4 + 4;
+static const size_t pcap_packet_header_length = 4 + 4 + 4 + 4;
 
 /*****************************************************************************
                                    FUNCTIONS
@@ -71,12 +78,10 @@ static pcap_data *as_pcap_data(void *data) {
     if (0 == data)
         return 0;
 
-    pcap_data *pcap_data = data;
-
-    if (pcap_magic_bytes != pcap_data->magic_bytes)
+    if (pcap_magic_bytes != ov_magic_u32(data))
         return 0;
 
-    return pcap_data;
+    return (pcap_data *)data;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -89,8 +94,8 @@ enum bytes_swapped {
 
 };
 
-static enum bytes_swapped detect_bytes_swapped(uint8_t **rd_ptr,
-                                               size_t *length) {
+static enum bytes_swapped detect_bytes_swapped(uint8_t **rd_ptr, size_t *length,
+                                               bool *nanoseconds) {
 
     OV_ASSERT(0 != rd_ptr);
     OV_ASSERT(0 != *rd_ptr);
@@ -101,21 +106,35 @@ static enum bytes_swapped detect_bytes_swapped(uint8_t **rd_ptr,
         goto error;
     }
 
-    uint32_t *magic_bytes = (uint32_t *)*rd_ptr;
+    uint32_t magic = 0;
+    memcpy(&magic, *rd_ptr, sizeof(magic));
 
     *length -= 4;
     *rd_ptr += 4;
 
-    switch (*magic_bytes) {
+    /* 0xa1b23c4d: the fraction of a second of the timestamps is in
+     * nanoseconds, not microseconds. */
+
+    *nanoseconds = false;
+
+    switch (magic) {
 
     case 0xa1b2c3d4:
-    case 0xa1b23c4d:
 
         return PCAP_PROPER;
 
+    case 0xa1b23c4d:
+
+        *nanoseconds = true;
+        return PCAP_PROPER;
+
     case 0xd4c3b2a1:
+
+        return PCAP_SWAPPED;
+
     case 0x4d3cb2a1:
 
+        *nanoseconds = true;
         return PCAP_SWAPPED;
 
     default:
@@ -149,7 +168,8 @@ static bool get_global_header_unsafe(ov_format_pcap_global_header *out,
         .bytes_swapped = false,
     };
 
-    enum bytes_swapped bytes_swapped = detect_bytes_swapped(rd_ptr, length);
+    enum bytes_swapped bytes_swapped =
+        detect_bytes_swapped(rd_ptr, length, &hdr.nanoseconds);
 
     if (PCAP_INVALID == bytes_swapped) {
 
@@ -184,6 +204,17 @@ static bool get_global_header_unsafe(ov_format_pcap_global_header *out,
         goto error;
     }
 
+    /* As libpcap: version 2 only (1 is from before 1993), the minor version
+     * 4 at most. Anything else is of a format other than read here. */
+
+    if ((2 != hdr.version_major) || (4 < hdr.version_minor)) {
+
+        ov_log_error("Unsupported PCAP version %" PRIu16 ".%" PRIu16
+                     " - only 2.0 to 2.4",
+                     hdr.version_major, hdr.version_minor);
+        goto error;
+    }
+
     memcpy(out, &hdr, sizeof(hdr));
 
     return true;
@@ -195,14 +226,24 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+/**
+ * @param timestamp_valid false if the fraction of a second is out of range.
+ * The header is decoded all the same (true is returned): whoever reads
+ * needs the length of the record to skip it.
+ */
 static bool get_packet_header_unsafe(ov_format_pcap_packet_header *out,
                                      uint8_t **rd_ptr, size_t *length,
-                                     const bool bytes_swapped) {
+                                     const bool bytes_swapped,
+                                     const bool nanoseconds,
+                                     bool *timestamp_valid) {
 
     OV_ASSERT(0 != out);
     OV_ASSERT(0 != rd_ptr);
     OV_ASSERT(0 != *rd_ptr);
     OV_ASSERT(0 != length);
+    OV_ASSERT(0 != timestamp_valid);
+
+    *timestamp_valid = true;
 
     ov_file_byteorder byteorder = OV_FILE_RAW;
 
@@ -219,9 +260,11 @@ static bool get_packet_header_unsafe(ov_format_pcap_packet_header *out,
 
     ov_format_pcap_packet_header hdr = {0};
 
+    uint32_t fraction = 0;
+
     bool ok = ov_file_get_32(&hdr.timestamp_secs, rd_ptr, length, byteorder);
 
-    ok = ok && ov_file_get_32(&hdr.timestamp_usecs, rd_ptr, length, byteorder);
+    ok = ok && ov_file_get_32(&fraction, rd_ptr, length, byteorder);
     ok = ok &&
          ov_file_get_32(&hdr.length_stored_bytes, rd_ptr, length, byteorder);
     ok = ok &&
@@ -231,6 +274,31 @@ static bool get_packet_header_unsafe(ov_format_pcap_packet_header *out,
 
         ov_log_error("Could not decode PCAP packet header");
         goto error;
+    }
+
+    if (nanoseconds) {
+
+        if (fraction >= 1000000000U) {
+            ov_log_error("PCAP packet nanosecond fraction out of range: %" PRIu32,
+                         fraction);
+            *timestamp_valid = false;
+            fraction = 0;
+        }
+
+        hdr.timestamp_nsecs = fraction;
+        hdr.timestamp_usecs = fraction / 1000;
+
+    } else {
+
+        if (fraction >= 1000000U) {
+            ov_log_error("PCAP packet microsecond fraction out of range: %" PRIu32,
+                         fraction);
+            *timestamp_valid = false;
+            fraction = 0;
+        }
+
+        hdr.timestamp_usecs = fraction;
+        hdr.timestamp_nsecs = fraction * 1000;
     }
 
     memcpy(out, &hdr, sizeof(ov_format_pcap_packet_header));
@@ -259,38 +327,98 @@ static ov_buffer impl_next_chunk(ov_format *f, size_t req_bytes, void *data) {
         goto error;
     }
 
-    ov_buffer buf = {0};
+    /* Nothing of the packet before stays: its header must not be handed
+     * out after a packet which could not be read */
 
-    buf = ov_format_payload_read_chunk_nocopy(f, pcap_packet_header_length);
-
-    if (0 == buf.start) {
-
-        ov_log_error("Could not read next packet header");
-        goto error;
-    }
+    pcap_data->current_packet_header = (ov_format_pcap_packet_header){0};
+    pcap_data->valid = false;
+    pcap_data->end_reached = false;
 
     ov_format_pcap_packet_header hdr = {0};
+    bool timestamp_valid = true;
 
-    if (!get_packet_header_unsafe(&hdr, &buf.start, &buf.length,
-                                  pcap_data->global_header.bytes_swapped)) {
+    /* A packet without content is skipped: a chunk without content is "no
+     * more data" for whoever reads, and to read 0 octets is to read all that
+     * is left - the remainder of the file would be the packet. */
 
+    do {
+
+        /* Nothing left where a record starts is the end of the file, no
+         * error: whoever reads can tell it from a record which is cut
+         * off. */
+
+        if (!ov_format_has_more_data(f)) {
+            pcap_data->end_reached = true;
+            goto error;
+        }
+
+        ov_buffer buf =
+            ov_format_payload_read_chunk_nocopy(f, pcap_packet_header_length);
+
+        if (0 == buf.start) {
+            ov_log_error("Could not read next packet header");
+            goto error;
+        }
+
+        if (!get_packet_header_unsafe(&hdr, &buf.start, &buf.length,
+                                      pcap_data->global_header.bytes_swapped,
+                                      pcap_data->global_header.nanoseconds,
+                                      &timestamp_valid)) {
+            goto error;
+        }
+
+        // refused, and no content to skip
+        if ((!timestamp_valid) && (0 == hdr.length_stored_bytes)) {
+            goto error;
+        }
+
+    } while (0 == hdr.length_stored_bytes);
+
+    ov_buffer buf =
+        ov_format_payload_read_chunk_nocopy(f, hdr.length_stored_bytes);
+
+    // less than stored: the file ends within the packet
+    if ((0 == buf.start) || (buf.length != hdr.length_stored_bytes)) {
+
+        ov_log_error("Could not read packet payload, expected %" PRIu32
+                     " bytes of payload",
+                     hdr.length_stored_bytes);
         goto error;
     }
 
-    buf = (ov_buffer){0};
+    /* A record whose timestamp is refused is skipped like the corrupt ones
+     * below, after its content is read: else the content is taken for the
+     * header of the next record, and all behind it is read out of step. */
 
-    buf = ov_format_payload_read_chunk_nocopy(f, hdr.length_stored_bytes);
+    if (!timestamp_valid) {
+        goto error;
+    }
 
-    if (0 == buf.start) {
+    /* As libpcap and Wireshark: more stored than captured at most (snaplen,
+     * 0 is "no limit" in some writers) or than there was is a corrupt
+     * record. The packet is skipped - it was read above - the next read is
+     * the packet behind. */
 
-        ov_log_error("Could not read packet payload, expected %" PRIu32 " bytes"
-                     " of "
-                     "payloa"
-                     "d");
+    uint32_t snaplen = pcap_data->global_header.snaplen;
+
+    if ((0 != snaplen) && (hdr.length_stored_bytes > snaplen)) {
+
+        ov_log_error("PCAP record of %" PRIu32
+                     " octets larger than snaplen %" PRIu32,
+                     hdr.length_stored_bytes, snaplen);
+        goto error;
+    }
+
+    if (hdr.length_stored_bytes > hdr.length_origin_bytes) {
+
+        ov_log_error("PCAP record corrupt: %" PRIu32
+                     " octets stored of a packet of %" PRIu32,
+                     hdr.length_stored_bytes, hdr.length_origin_bytes);
         goto error;
     }
 
     pcap_data->current_packet_header = hdr;
+    pcap_data->valid = true;
 
     payload = buf;
 
@@ -308,7 +436,7 @@ static ssize_t impl_write_chunk(ov_format *f, ov_buffer const *chunk,
     UNUSED(chunk);
     UNUSED(data);
 
-    TODO("NOT IMPLEMENTED");
+    ov_log_error("pcap format is read only - cannot write");
 
     return -1;
 }
@@ -320,6 +448,15 @@ static void *impl_data_create(ov_format *f, void *options) {
     UNUSED(options);
 
     pcap_data *data = 0;
+
+    /* Read only: there is no header to read in a file to be written */
+
+    if (OV_READ != ov_format_get_mode(f)) {
+
+        ov_log_error("pcap format is read only - cannot create it for "
+                     "writing");
+        goto error;
+    }
 
     ov_buffer header =
         ov_format_payload_read_chunk_nocopy(f, pcap_global_header_length);
@@ -340,7 +477,9 @@ static void *impl_data_create(ov_format *f, void *options) {
     }
 
     data = calloc(1, sizeof(pcap_data));
-    OV_ASSERT(0 != data);
+
+    if (0 == data)
+        return 0;
 
     data->magic_bytes = pcap_magic_bytes;
     data->global_header = global_header;
@@ -430,6 +569,10 @@ bool ov_format_pcap_get_current_packet_header(
         goto error;
     }
 
+    if (!data->valid) {
+        goto error;
+    }
+
     memcpy(hdr, &data->current_packet_header,
            sizeof(ov_format_pcap_packet_header));
 
@@ -438,6 +581,20 @@ bool ov_format_pcap_get_current_packet_header(
 error:
 
     return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_format_pcap_end_reached(ov_format const *f) {
+
+    if ((0 == f) || (0 == f->type) ||
+        (0 != strcmp(OV_FORMAT_PCAP_TYPE_STRING, f->type))) {
+        return false;
+    }
+
+    pcap_data *data = as_pcap_data(ov_format_get_custom_data(f));
+
+    return (0 != data) && data->end_reached;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -453,14 +610,16 @@ int ov_format_pcap_print_global_header(FILE *out,
 
     return fprintf(out,
                    "bytes swapped: %s\n"
+                   "timestamps: %s\n"
                    "version: %" PRIu16 ".%" PRIu16 "\n"
                    "thiszone %" PRIi32 "\n"
                    "sigfigs %" PRIu32 "\n"
                    "snaplen %" PRIu32 "\n"
                    "network %" PRIu32 "\n",
-                   hdr->bytes_swapped ? "yes" : "no", hdr->version_major,
-                   hdr->version_minor, hdr->thiszone, hdr->sigfigs,
-                   hdr->snaplen, hdr->data_link_type);
+                   hdr->bytes_swapped ? "yes" : "no",
+                   hdr->nanoseconds ? "nanoseconds" : "microseconds",
+                   hdr->version_major, hdr->version_minor, hdr->thiszone,
+                   hdr->sigfigs, hdr->snaplen, hdr->data_link_type);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -468,7 +627,6 @@ int ov_format_pcap_print_global_header(FILE *out,
 ov_format *ov_format_pcap_create_network_layer_format(ov_format *pcap_fmt) {
 
     ov_format *network_layer = 0;
-    ov_format *ipv4 = 0;
 
     ov_format_pcap_global_header hdr = {0};
 
@@ -483,33 +641,34 @@ ov_format *ov_format_pcap_create_network_layer_format(ov_format *pcap_fmt) {
         .crc_present = false,
     };
 
+    /* For linux SLL, the network layer is dispatched by the protocol type
+     * of each frame, as for ethernet: IPv4 or IPv6, whatever the SLL header
+     * says, with options of its own. */
+
+    ov_format_option_linux_sll fo_sll = {
+        .version = 1,
+    };
+
     switch (hdr.data_link_type) {
 
     case OV_FORMAT_PCAP_LINKTYPE_ETHERNET:
 
-        network_layer = ov_format_as(pcap_fmt, "ethernet_ip", &fo_ethernet, 0);
-
-        if (0 == network_layer)
-            goto error;
+        network_layer =
+            ov_format_as(pcap_fmt, OV_FORMAT_ETHERNET_DISPATCHER_TYPE_STRING,
+                         &fo_ethernet, 0);
 
         break;
 
+    case OV_FORMAT_PCAP_LINKTYPE_LINUX_SLL2:
+
+        fo_sll.version = 2;
+
+        OV_FALLTHROUGH;
+
     case OV_FORMAT_PCAP_LINKTYPE_LINUX_SLL:
-        network_layer = ov_format_as(pcap_fmt, "linux_sll", &fo_ethernet, 0);
 
-        if (0 == network_layer)
-            goto error;
-
-        ipv4 = ov_format_as(network_layer, "ipv4", 0, 0);
-
-        if (0 == ipv4) {
-
-            network_layer = ov_format_close_non_recursive(network_layer);
-            goto error;
-        }
-
-        network_layer = ipv4;
-        ipv4 = 0;
+        network_layer = ov_format_as(
+            pcap_fmt, OV_FORMAT_LINUX_SLL_DISPATCHER_TYPE_STRING, &fo_sll, 0);
 
         break;
 

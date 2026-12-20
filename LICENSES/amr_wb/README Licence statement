@@ -1,0 +1,8 @@
+The encoder and decoder for AMR-WB, src/lib/ov_amr_wb, are written for openvocs.
+The values of their tables (src/lib/ov_amr_wb/src/ov_amr_wb_tables.c) are the
+ones of the standard, taken from opencore-amr (PacketVideo) and vo-amrwbenc
+(VisualOn):
+https://sourceforge.net/projects/opencore-amr/
+
+Both are licensed under the Apache License 2.0, see ../APACHE-LICENSE-2.0.txt and
+vo-amrwbenc_NOTICE. None of these libraries is linked.

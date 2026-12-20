@@ -19,9 +19,20 @@
 
         ------------------------------------------------------------------------
 *//**
+        @file           ov_format_rtp.h
 
         @author Michael J. Beer, DLR/GSOC
         @copyright (c) 2020 German Aerospace Center DLR e.V. (GSOC)
+
+        RTP (RFC 3550), version 2.
+
+        RTCP multiplexed with RTP (RFC 5761: second octet 192 - 223) is
+        refused.
+
+        All getters give what belongs to the frame read last. Pointers point
+        into that frame, and are valid until the next read.
+
+        The format is read only: writing fails.
 
         ------------------------------------------------------------------------
 */
@@ -32,49 +43,63 @@
 #include "ov_format.h"
 #include "ov_format_registry.h"
 
-extern ov_buffer const *OV_FORMAT_RTP_NO_PADDING;
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** Format type identifier string for the RTP format. */
+extern char const *OV_FORMAT_RTP_TYPE_STRING;
 
 /*****************************************************************************
                                    Data types
  ****************************************************************************/
 
+/** Parsed fixed RTP header fields (RFC 3550). */
 typedef struct {
 
     struct {
 
-        unsigned version : 2;
-        unsigned marker : 1;
-        unsigned payload_type : 7;
+        unsigned version : 2;      /**< RTP protocol version (2). */
+        unsigned marker : 1;       /**< Marker bit. */
+        unsigned payload_type : 7; /**< 7-bit RTP payload type identifier. */
     };
 
-    uint16_t sequence_number;
-    uint32_t timestamp;
-    uint32_t ssrc;
+    uint16_t sequence_number; /**< 16-bit RTP packet sequence number. */
+    uint32_t timestamp;       /**< 32-bit RTP media timestamp. */
+    uint32_t ssrc;            /**< 32-bit synchronization source identifier. */
 
 } ov_format_rtp_header;
 
 /*----------------------------------------------------------------------------*/
 
+/** List of contributing source (CSRC) identifiers parsed from an RTP header. */
 typedef struct {
 
     struct {
 
-        unsigned num : 4;
+        unsigned num : 4; /**< Number of valid CSRC entries in `ids` (0..15). */
     };
 
-    uint32_t ids[15];
+    uint32_t ids[15]; /**< Array of contributing source (CSRC) identifiers. */
 
 } ov_format_rtp_contributing_sources;
 
 /*----------------------------------------------------------------------------*/
 
+/** Parsed RTP header extension (RFC 3550 Section 5.3.1). */
 typedef struct {
 
-    uint16_t id;
+    uint16_t id; /**< Profile-specific 16-bit extension header identifier. */
 
+    /** Length of the payload as in the header, in units of 4 octets. */
     uint16_t length_4_octets;
 
-    uint32_t *payload;
+    /** Length of the payload in octets (4 * length_4_octets). */
+    size_t length_octets;
+
+    /** Payload of the extension within the frame, at any alignment, in
+     * network byte order as received. */
+    uint8_t const *payload;
 
 } ov_format_rtp_extension_header;
 
@@ -82,16 +107,26 @@ typedef struct {
                     INSTALL function for the format registry
  ****************************************************************************/
 
+/** Register the RTP format handler in the given registry (or global if NULL). */
 bool ov_format_rtp_install(ov_format_registry *registry);
 
 /*----------------------------------------------------------------------------*/
 
+/**
+ * Header of the frame read last.
+ * @return false if f is no rtp format, or the last read of f failed /
+ * nothing was read yet.
+ * A frame without payload (e.g. padding only) gives no payload when read, but
+ * its header - this tells it from a frame which could not be read.
+ */
 bool ov_format_rtp_get_header(ov_format const *f, ov_format_rtp_header *ext);
 
 /*----------------------------------------------------------------------------*/
 
 /**
  * If none were set, csrcs-> num == 0
+ * @return false if f is no rtp format, or the last read of f failed /
+ * nothing was read yet
  */
 bool ov_format_rtp_get_contributing_sources(
     ov_format const *f, ov_format_rtp_contributing_sources *csrcs);
@@ -99,7 +134,9 @@ bool ov_format_rtp_get_contributing_sources(
 /*----------------------------------------------------------------------------*/
 
 /**
- * @return false if none is present in current rtp frame
+ * ext->payload points into the frame read last.
+ * @return false if none is present in current rtp frame (or the last read
+ * failed)
  */
 bool ov_format_rtp_get_extension_header(ov_format const *f,
                                         ov_format_rtp_extension_header *ext);
@@ -107,12 +144,22 @@ bool ov_format_rtp_get_extension_header(ov_format const *f,
 /*----------------------------------------------------------------------------*/
 
 /**
+ * Padding of the frame read last.
+ *
  * BEWARE: Due to RTP spec, the last octet of the padding contains the  number
  * of padding octets incl. the number octet...
- * @return buffer with padding, OV_FORMAT_RTP_NO_PADDING if none was set or 0 if
- * error
+ *
+ * padding->start points into the frame read last, valid until the next read:
+ * nothing to free.
+ *
+ * @return true if the frame has padding, false if not or in case of error
+ * (padding is all 0 then)
  */
-ov_buffer *ov_format_rtp_get_padding(ov_format const *f);
+bool ov_format_rtp_get_padding(ov_format const *f, ov_buffer *padding);
 
 /*----------------------------------------------------------------------------*/
+#ifdef __cplusplus
+}
+#endif
+
 #endif

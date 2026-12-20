@@ -39,13 +39,14 @@
 
 /*----------------------------------------------------------------------------*/
 
+#include <errno.h>
 #include <fcntl.h>
 #include <ov_base/ov_utils.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 
-#include <ov_base/ov_rtp_frame.h>
+#include <ov_rtp/ov_rtp_frame.h>
 #include <ov_codec/ov_codec_factory.h>
 #include <ov_codec/ov_codec_pcm16_signed.h>
 
@@ -55,17 +56,55 @@
  *                                IO CALLBACKS
  ******************************************************************************/
 
+/**
+ * Octets to decode a payload to: the frame length expected, but a frame of
+ * another length is decoded as well (it was dropped by pcm16), up to the
+ * longest of the codecs with frames or twice the payload (G.711).
+ */
+static size_t decode_capacity(size_t frame_length_usecs,
+                              size_t payload_length) {
+
+    size_t capacity =
+        frame_length_usecs * OV_DEFAULT_SAMPLERATE / 1000000 * sizeof(int16_t);
+
+    if (capacity < OV_CODEC_MAX_RESAMPLED_OCTETS)
+        capacity = OV_CODEC_MAX_RESAMPLED_OCTETS;
+
+    if (capacity < 2 * payload_length)
+        capacity = 2 * payload_length;
+
+    return capacity;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool receive_udp_handler(int fd, uint8_t events, void *userdata) {
 
     UNUSED(events);
 
-    ov_buffer *buffer = 0;
     ov_rtp_frame *frame = 0;
+    uint8_t *pcm = 0;
 
     ov_rtp_client *client = userdata;
 
     OV_ASSERT(0 != client);
     OV_ASSERT(RECEIVE == client->mode);
+
+    /* Any datagram is read, an empty one as well: one left in the socket
+     * was signalled again, forever. The datagram was read into an ov_buffer
+     * whose memory was replaced (and leaked) for every frame. */
+    static uint8_t datagram[UINT16_MAX + 1];
+
+    ssize_t received = recv(fd, datagram, sizeof(datagram), 0);
+
+    if (0 > received) {
+
+        if ((EAGAIN != errno) && (EWOULDBLOCK != errno) && (EINTR != errno)) {
+            fprintf(stderr, "Failed during reading from socket: %s\n",
+                    strerror(errno));
+        }
+        goto error;
+    }
 
     ov_codec *codec = client->codec;
 
@@ -75,36 +114,11 @@ static bool receive_udp_handler(int fd, uint8_t events, void *userdata) {
         goto error;
     }
 
-    int sz = 0;
-
-    if (ioctl(fd, FIONREAD, &sz) < 0)
-        goto error;
-
-    if (0 >= sz)
-        goto error;
-
-    buffer = ov_buffer_create(sz);
-
-    OV_ASSERT(0 != buffer);
-    OV_ASSERT((size_t)sz <= buffer->capacity);
-
-    ssize_t received = recv(fd, buffer->start, sz, 0);
-
-    if (0 > received) {
-
-        fprintf(stderr, "Failed during reading from socket: %s",
-                strerror(errno));
-        goto error;
-    }
-
-    buffer->length = (size_t)received;
-    /* Does not matter if `frame` is 0, decode() will allocate a new one
-     * if 0 */
-    frame = ov_rtp_frame_decode(buffer->start, buffer->length);
+    frame = ov_rtp_frame_decode(datagram, (size_t)received);
 
     if (!frame) {
 
-        fprintf(stderr, "Received NON-RTP");
+        fprintf(stderr, "Received NON-RTP\n");
         goto error;
 
     } else if (client->debug) {
@@ -112,47 +126,62 @@ static bool receive_udp_handler(int fd, uint8_t events, void *userdata) {
         fprintf(stdout, "Received RTP frame\n");
     }
 
-    ov_rtp_frame_expansion *exp = (ov_rtp_frame_expansion *)frame;
+    ov_rtp_frame_expansion *exp = &frame->expanded;
 
-    if (1 + client->receive.last_sequence_number != exp->sequence_number) {
+    /* Our sender repeats its first packet, 5 times the same audio */
+    if (client->receive.started &&
+        (client->receive.last_sequence_number == exp->sequence_number) &&
+        (client->receive.last_timestamp == exp->timestamp) &&
+        (client->receive.last_ssrc == exp->ssrc)) {
+        goto error;
+    }
+
+    uint16_t expected_sequence_number =
+        (uint16_t)(1 + client->receive.last_sequence_number);
+
+    if (client->receive.started &&
+        (expected_sequence_number != exp->sequence_number)) {
         fprintf(stderr,
-                "Frame drop encountered, expected %" PRIu32 "   got %" PRIu32
+                "Frame drop encountered, expected %" PRIu16 "   got %" PRIu16
                 "\n",
-                1 + client->receive.last_sequence_number, exp->sequence_number);
+                expected_sequence_number, exp->sequence_number);
     }
 
-    client->receive.last_sequence_number = exp->sequence_number;
+    client->receive.started = true;
+    client->receive.last_sequence_number = (uint16_t)exp->sequence_number;
+    client->receive.last_timestamp = exp->timestamp;
+    client->receive.last_ssrc = exp->ssrc;
 
-    const size_t num_bytes_expected =
-        client->audio.general_config.frame_length_usecs / 1000.0 *
-        OV_DEFAULT_SAMPLERATE / 1000.0 * sizeof(int16_t);
-
-    if (num_bytes_expected < exp->payload.length) {
-        ov_log_warning("Received more octets than we are able to handle"
-                       "   Expected %zu,  received %zu",
-                       num_bytes_expected, exp->payload.length);
+    if ((0 == exp->payload.data) || (0 == exp->payload.length)) {
+        goto error;
     }
 
-    /* The buffer start - buffer  has been coerced into frame,
-     * don't free */
-    buffer->start = calloc(1, num_bytes_expected);
-    buffer->capacity = num_bytes_expected;
+    const size_t capacity = decode_capacity(
+        client->audio.general_config.frame_length_usecs, exp->payload.length);
 
-    ssize_t bytes_to_write =
+    pcm = calloc(1, capacity);
+
+    if (0 == pcm) {
+        fprintf(stderr, "Out of memory\n");
+        goto error;
+    }
+
+    int32_t bytes_to_write =
         ov_codec_decode(codec, exp->sequence_number, exp->payload.data,
-                        exp->payload.length, buffer->start, buffer->capacity);
+                        exp->payload.length, pcm, capacity);
 
-    /* DONT FREE - its an alias to 'frame' only */
     exp = 0;
 
-    buffer->length = bytes_to_write;
+    if (0 >= bytes_to_write) {
+        ov_log_error("Could not decode RTP payload");
+        goto error;
+    }
 
-    ssize_t written =
-        client->receive.output_pcm(client, buffer->start, bytes_to_write);
+    size_t written =
+        client->receive.output_pcm(client, pcm, (size_t)bytes_to_write);
 
-    if (bytes_to_write != written) {
-        fprintf(stderr, "Could not write entire data to target: %s\n",
-                strerror(errno));
+    if ((size_t)bytes_to_write != written) {
+        fprintf(stderr, "Could not write entire data to target\n");
     }
 
 error:
@@ -161,37 +190,10 @@ error:
         frame = frame->free(frame);
     }
 
-    if (buffer) {
-        buffer = ov_buffer_free(buffer);
-    }
-
-    OV_ASSERT(0 == buffer);
-    OV_ASSERT(0 == frame);
+    free(pcm);
 
     /* We want to continue reading nevertheless! */
-    return 0;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static size_t output_pulse(ov_rtp_client *client, uint8_t *pcm,
-                           size_t length_bytes) {
-    OV_ASSERT(0 != client);
-    if (0 == pcm)
-        goto error;
-    if (0 == length_bytes)
-        goto error;
-
-    ov_buffer buffer = {
-        .start = pcm, .length = length_bytes, .capacity = length_bytes};
-
-    if (ov_pulse_write(client->receive.pulse_context, &buffer)) {
-        return length_bytes;
-    }
-
-error:
-
-    return 0;
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -206,23 +208,49 @@ static size_t output_to_file(ov_rtp_client *client, uint8_t *pcm,
 
     ov_codec *codec = client->receive.file.codec;
 
-    OV_ASSERT(0 != codec);
+    if ((0 == codec) || (0 == pcm) || (0 == length_bytes)) {
+        goto error;
+    }
 
     buffer = ov_buffer_create(length_bytes);
 
-    OV_ASSERT(0 != buffer);
-    OV_ASSERT(length_bytes <= buffer->capacity);
+    if (0 == buffer) {
+        goto error;
+    }
 
-    buffer->length = ov_codec_encode(codec, pcm, length_bytes, buffer->start,
-                                     buffer->capacity);
+    int32_t encoded_bytes = ov_codec_encode(codec, pcm, length_bytes,
+                                            buffer->start, buffer->capacity);
+
+    buffer->length = (0 > encoded_bytes) ? 0 : (size_t)encoded_bytes;
 
     if (0 == buffer->length) {
         ov_log_error("Could not encode received pcm");
         goto error;
     }
 
-    bytes_written =
-        write(client->receive.file.fd, buffer->start, buffer->length);
+    /* write returned -1 as SIZE_MAX, and may write less than asked for */
+    while (bytes_written < buffer->length) {
+
+        ssize_t written =
+            write(client->receive.file.fd, buffer->start + bytes_written,
+                  buffer->length - bytes_written);
+
+        if ((0 > written) && (EINTR == errno)) {
+            continue;
+        }
+
+        if (0 >= written) {
+            fprintf(stderr, "Could not write to file: %s\n", strerror(errno));
+            break;
+        }
+
+        bytes_written += (size_t)written;
+    }
+
+    /* The caller compares to the PCM octets */
+    if (bytes_written == buffer->length) {
+        bytes_written = length_bytes;
+    }
 
 error:
 
@@ -239,7 +267,7 @@ error:
  *                              SETUP FUNCTIONS
  ******************************************************************************/
 
-bool setup_write_to_file(ov_rtp_client *client) {
+static bool setup_write_to_file(ov_rtp_client *client) {
     int fd = -1;
 
     OV_ASSERT(0 != client);
@@ -252,32 +280,41 @@ bool setup_write_to_file(ov_rtp_client *client) {
         goto error;
     }
 
-    fd = open(file_name, O_RDWR | O_CREAT, S_IRUSR | S_IWUSR);
+    /* Without O_TRUNC, the end of a longer file was kept after the PCM */
+    fd = open(file_name, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
+              S_IRUSR | S_IWUSR);
 
     if (0 > fd) {
-        ov_log_error("Could not open file: %s", strerror(errno));
+        fprintf(stderr, "Could not open file %s: %s\n", file_name,
+                strerror(errno));
         goto error;
     }
 
-    client->receive.file.fd = fd;
-    client->receive.output_pcm = output_to_file;
+    ov_value *codec_parameters = ov_value_object();
 
-    ov_json_value *codec_parameters = ov_json_object();
-
-    ov_codec_parameters_set_sample_rate_hertz(
-        codec_parameters, client->audio.general_config.sample_rate_hertz);
+    if ((0 == codec_parameters) ||
+        (!ov_codec_parameters_set_sample_rate_hertz(
+            codec_parameters,
+            client->audio.general_config.sample_rate_hertz))) {
+        codec_parameters = ov_value_free(codec_parameters);
+        goto error;
+    }
 
     char const *CODEC_NAME = ov_codec_pcm16_signed_id();
 
-    client->receive.file.codec = ov_codec_factory_get_codec(
-        0, CODEC_NAME, client->send.ssrc_id, codec_parameters);
+    /* client->send is in a union with client->receive */
+    client->receive.file.codec =
+        ov_codec_factory_get_codec(0, CODEC_NAME, 0, codec_parameters);
 
-    codec_parameters = codec_parameters->free(codec_parameters);
+    codec_parameters = ov_value_free(codec_parameters);
 
     if (0 == client->receive.file.codec) {
         fprintf(stderr, "Could not find codec for %s\n", CODEC_NAME);
         goto error;
     }
+
+    client->receive.file.fd = fd;
+    client->receive.output_pcm = output_to_file;
 
     return true;
 
@@ -287,27 +324,6 @@ error:
         close(fd);
 
     return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-bool setup_write_to_pulse(ov_rtp_client *client) {
-    OV_ASSERT(0 != client);
-    OV_ASSERT(RECEIVE == client->mode);
-
-    ov_pulse_parameters params = {
-
-        .sample_rate_hertz = OV_DEFAULT_SAMPLERATE,
-        .usecs_to_buffer = 2000 * 1000, /* Amounts to 0.5 secs */
-        .frame_length_usecs = client->audio.general_config.frame_length_usecs,
-        .server = client->audio.receive.pa_server,
-
-    };
-
-    client->receive.pulse_context = ov_pulse_connect(params);
-    client->receive.output_pcm = output_pulse;
-
-    return 0 != client->receive.pulse_context;
 }
 
 /******************************************************************************
@@ -320,16 +336,18 @@ bool setup_receiving_client(ov_rtp_client *client, ov_rtp_client_parameters *cp,
         ov_ptr_valid(cp, "No client parameters (0 pointer) given") &&
         ov_ptr_valid(ap, "No audio parameters (0 pointer) given") &&
         ov_cond_valid(RECEIVE == client->mode, "Client not in receive mode")) {
-        if (0 != ap->receive.file_name) {
-            setup_write_to_file(client);
-
-        } else {
-            setup_write_to_pulse(client);
+        /* Was ignored: a file that could not be opened was a
+         * crash with the first frame (output_pcm of 0) */
+        if (!setup_write_to_file(client)) {
+            return false;
         }
 
-        client->event->callback.set(client->event, client->udp_socket,
-                                    OV_EVENT_IO_IN, client,
-                                    receive_udp_handler);
+        if (!client->event->callback.set(client->event, client->udp_socket,
+                                         OV_EVENT_IO_IN, client,
+                                         receive_udp_handler)) {
+            fprintf(stderr, "Could not listen for RTP\n");
+            return false;
+        }
 
         return true;
 
@@ -346,14 +364,12 @@ void shutdown_receiving_client(ov_rtp_client *client) {
     if (0 == client->receive.output_pcm)
         return;
 
-    if (0 != client->receive.pulse_context) {
-        ov_pulse_context *context = client->receive.pulse_context;
-        context = ov_pulse_disconnect(context);
-
-    } else {
+    if (-1 < client->receive.file.fd) {
         close(client->receive.file.fd);
         client->receive.file.fd = -1;
+    }
 
+    if (0 != client->receive.file.codec) {
         client->receive.file.codec = ov_codec_free(client->receive.file.codec);
     }
 }

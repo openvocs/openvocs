@@ -45,7 +45,7 @@
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_function_create() {
+int test_ov_data_function_create(void) {
 
     ov_data_function *func = ov_data_function_create();
 
@@ -61,7 +61,7 @@ int test_ov_data_function_create() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_function_clear() {
+int test_ov_data_function_clear(void) {
 
     ov_data_function *func = ov_data_function_create();
 
@@ -91,7 +91,7 @@ int test_ov_data_function_clear() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_function_free() {
+int test_ov_data_function_free(void) {
 
     ov_data_function *func = ov_data_function_create();
 
@@ -116,7 +116,7 @@ int test_ov_data_function_free() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_function_copy() {
+int test_ov_data_function_copy(void) {
 
     ov_data_function *func = ov_data_function_create();
     ov_data_function *copy = NULL;
@@ -178,7 +178,7 @@ int test_ov_data_function_copy() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_function_dump() {
+int test_ov_data_function_dump(void) {
 
     ov_data_function *func = ov_data_function_create();
 
@@ -208,7 +208,7 @@ int test_ov_data_function_dump() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_string_clear() {
+int test_ov_data_string_clear(void) {
 
     char *string = strdup("test");
 
@@ -227,7 +227,7 @@ int test_ov_data_string_clear() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_string_free() {
+int test_ov_data_string_free(void) {
 
     char *string = strdup("test");
 
@@ -239,7 +239,7 @@ int test_ov_data_string_free() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_string_copy() {
+int test_ov_data_string_copy(void) {
 
     char *string = strdup("test");
     char *copy = NULL;
@@ -262,7 +262,7 @@ int test_ov_data_string_copy() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_string_dump() {
+int test_ov_data_string_dump(void) {
 
     char *string = strdup("test");
 
@@ -287,7 +287,7 @@ int test_ov_data_string_dump() {
  *      ------------------------------------------------------------------------
  */
 
-int test_ov_data_int64_clear() {
+int test_ov_data_int64_clear(void) {
 
     int64_t number = 123;
 
@@ -300,7 +300,7 @@ int test_ov_data_int64_clear() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_int64_free() {
+int test_ov_data_int64_free(void) {
 
     int64_t *number = calloc(1, sizeof(int64_t));
     *number = 123;
@@ -314,7 +314,7 @@ int test_ov_data_int64_free() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_int64_copy() {
+int test_ov_data_int64_copy(void) {
 
     int64_t number = 123;
     void *dest = NULL;
@@ -333,7 +333,7 @@ int test_ov_data_int64_copy() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_int64_dump() {
+int test_ov_data_int64_dump(void) {
 
     int64_t number = 123;
 
@@ -349,7 +349,7 @@ int test_ov_data_int64_dump() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_int64_direct_copy() {
+int test_ov_data_int64_direct_copy(void) {
 
     intptr_t number = 123;
     intptr_t copy = 0;
@@ -366,7 +366,7 @@ int test_ov_data_int64_direct_copy() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_int64_direct_dump() {
+int test_ov_data_int64_direct_dump(void) {
 
     intptr_t number = 123;
 
@@ -388,7 +388,7 @@ int test_ov_data_int64_direct_dump() {
  *      ------------------------------------------------------------------------
  */
 
-int test_ov_data_function_wrapper_free() {
+int test_ov_data_function_wrapper_free(void) {
 
     void *ptr = calloc(1, sizeof(ov_data_function));
 
@@ -400,7 +400,7 @@ int test_ov_data_function_wrapper_free() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_string_data_functions() {
+int test_ov_data_string_data_functions(void) {
 
     ov_data_function function = ov_data_string_data_functions();
 
@@ -414,7 +414,7 @@ int test_ov_data_string_data_functions() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_string_data_functions_are_valid() {
+int test_ov_data_string_data_functions_are_valid(void) {
 
     ov_data_function function = ov_data_string_data_functions();
 
@@ -453,7 +453,7 @@ int test_ov_data_string_data_functions_are_valid() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_function_allocated() {
+int test_ov_data_function_allocated(void) {
 
     ov_data_function *func = ov_data_function_allocated(NULL);
     testrun(func);
@@ -476,7 +476,7 @@ int test_ov_data_function_allocated() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_uint64_clear() {
+int test_ov_data_uint64_clear(void) {
 
     uint64_t number = 123;
 
@@ -489,7 +489,7 @@ int test_ov_data_uint64_clear() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_uint64_free() {
+int test_ov_data_uint64_free(void) {
 
     uint64_t *number = calloc(1, sizeof(uint64_t));
     *number = 123;
@@ -503,7 +503,7 @@ int test_ov_data_uint64_free() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_uint64_copy() {
+int test_ov_data_uint64_copy(void) {
 
     uint64_t number = 123;
     void *dest = NULL;
@@ -522,7 +522,7 @@ int test_ov_data_uint64_copy() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_uint64_dump() {
+int test_ov_data_uint64_dump(void) {
 
     uint64_t number = 123;
 
@@ -538,7 +538,7 @@ int test_ov_data_uint64_dump() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_int64_data_functions() {
+int test_ov_data_int64_data_functions(void) {
 
     ov_data_function function = ov_data_int64_data_functions();
 
@@ -552,7 +552,7 @@ int test_ov_data_int64_data_functions() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_uint64_data_functions() {
+int test_ov_data_uint64_data_functions(void) {
 
     ov_data_function function = ov_data_uint64_data_functions();
 
@@ -566,15 +566,15 @@ int test_ov_data_uint64_data_functions() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_timeval_clear() {
+int test_ov_data_timeval_clear(void) {
 
     struct timeval self;
 
     testrun(0 == gettimeofday(&self, NULL));
 
-    testrun(self.tv_sec != 0)
+    testrun(self.tv_sec != 0);
 
-        testrun(!ov_data_timeval_clear(NULL));
+    testrun(!ov_data_timeval_clear(NULL));
     testrun(ov_data_timeval_clear((void *)&self));
 
     testrun(self.tv_sec == 0);
@@ -583,7 +583,7 @@ int test_ov_data_timeval_clear() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_timeval_free() {
+int test_ov_data_timeval_free(void) {
 
     struct timeval *self = calloc(1, sizeof(struct timeval));
     testrun(0 == gettimeofday(self, NULL));
@@ -597,7 +597,7 @@ int test_ov_data_timeval_free() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_timeval_copy() {
+int test_ov_data_timeval_copy(void) {
 
     struct timeval self;
     void *dest = NULL;
@@ -609,7 +609,8 @@ int test_ov_data_timeval_copy() {
     testrun(!ov_data_timeval_copy(NULL, &self));
 
     testrun(ov_data_timeval_copy((void **)&dest, &self));
-    testrun(dest) testrun(0 == memcmp(dest, &self, sizeof(struct timeval)));
+    testrun(dest);
+    testrun(0 == memcmp(dest, &self, sizeof(struct timeval)));
 
     free(dest);
 
@@ -618,9 +619,9 @@ int test_ov_data_timeval_copy() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_timeval_dump() {
+int test_ov_data_timeval_dump(void) {
 
-    struct timeval self;
+    struct timeval self = {0};
 
     testrun(!ov_data_timeval_dump(NULL, NULL));
     testrun(!ov_data_timeval_dump(stdout, NULL));
@@ -636,7 +637,7 @@ int test_ov_data_timeval_dump() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_timeval_data_functions() {
+int test_ov_data_timeval_data_functions(void) {
 
     ov_data_function function = ov_data_timeval_data_functions();
 
@@ -650,7 +651,7 @@ int test_ov_data_timeval_data_functions() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_pointer_free() {
+int test_ov_data_pointer_free(void) {
 
     void *self = calloc(1, sizeof(struct timeval));
 
@@ -661,6 +662,36 @@ int test_ov_data_pointer_free() {
     return testrun_log_success();
 }
 
+int check_dump_reports_write_errors(void) {
+
+    /* The result of fprintf is no bool: the negative value of a failed
+     * write is a failure. */
+
+    FILE *readonly = fopen("/dev/null", "r");
+    testrun(readonly);
+
+    struct timeval tv = {.tv_sec = 1, .tv_usec = 2};
+
+    testrun(!ov_data_string_dump(readonly, "string"));
+    testrun(!ov_data_int64_direct_dump(readonly, (void *)(intptr_t)12));
+    testrun(!ov_data_timeval_dump(readonly, &tv));
+
+    fclose(readonly);
+
+    FILE *writable = fopen("/dev/null", "w");
+    testrun(writable);
+
+    testrun(ov_data_string_dump(writable, "string"));
+    testrun(ov_data_int64_direct_dump(writable, (void *)(intptr_t)12));
+    testrun(ov_data_timeval_dump(writable, &tv));
+
+    fclose(writable);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -669,7 +700,181 @@ int test_ov_data_pointer_free() {
  *      ------------------------------------------------------------------------
  */
 
-int all_tests() {
+int check_self_copy_and_signed_dump(void) {
+
+    /* A string copied to itself is kept: not freed, and the freed string
+     * duplicated. */
+
+    void *string = strdup("content");
+    testrun(string);
+
+    void *before = string;
+    testrun(string == ov_data_string_copy(&string, string));
+    testrun(before == string);
+    testrun(0 == strcmp("content", (char *)string));
+
+    // another one replaces it
+    testrun(ov_data_string_copy(&string, "other"));
+    testrun(0 == strcmp("other", (char *)string));
+    string = ov_data_string_free(string);
+
+    /* A negative number is printed as a signed one. */
+
+    char buffer[100] = {0};
+    FILE *stream = fmemopen(buffer, sizeof(buffer), "w");
+    testrun(stream);
+
+    int64_t number = -5;
+    testrun(ov_data_int64_dump(stream, &number));
+    fclose(stream);
+
+    testrun(0 == strncmp("-5", buffer, 2));
+
+    memset(buffer, 0, sizeof(buffer));
+    stream = fmemopen(buffer, sizeof(buffer), "w");
+    testrun(stream);
+
+    struct timeval tv = {.tv_sec = 86400};
+    testrun(ov_data_timeval_dump(stream, &tv));
+    fclose(stream);
+
+    testrun(0 == strncmp("1970-01-02T00:00:00Z", buffer, 20));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/*----------------------------------------------------------------------------*/
+
+int check_copy_into_existing_and_dump_content(void) {
+
+    /* Copies into memory of the caller use that memory, copies into
+     * nothing create it. */
+
+    int64_t signed_source = -42;
+    int64_t signed_target = 7;
+    void *destination = &signed_target;
+
+    testrun(NULL == ov_data_int64_copy(NULL, &signed_source));
+    testrun(NULL == ov_data_int64_copy(&destination, NULL));
+    testrun(7 == signed_target);
+    testrun(&signed_target == ov_data_int64_copy(&destination, &signed_source));
+    testrun(-42 == signed_target);
+
+    destination = NULL;
+    testrun(ov_data_int64_copy(&destination, &signed_source));
+    testrun(destination);
+    testrun(destination != &signed_source);
+    testrun(-42 == *(int64_t *)destination);
+    testrun(NULL == ov_data_int64_free(destination));
+    testrun(NULL == ov_data_int64_free(NULL));
+
+    uint64_t unsigned_source = UINT64_MAX;
+    uint64_t unsigned_target = 7;
+    destination = &unsigned_target;
+
+    testrun(NULL == ov_data_uint64_copy(NULL, &unsigned_source));
+    testrun(NULL == ov_data_uint64_copy(&destination, NULL));
+    testrun(7 == unsigned_target);
+    testrun(&unsigned_target ==
+            ov_data_uint64_copy(&destination, &unsigned_source));
+    testrun(UINT64_MAX == unsigned_target);
+
+    struct timeval time_source = {.tv_sec = 86400, .tv_usec = 17};
+    struct timeval time_target = {0};
+    destination = &time_target;
+
+    testrun(NULL == ov_data_timeval_copy(NULL, &time_source));
+    testrun(NULL == ov_data_timeval_copy(&destination, NULL));
+    testrun(0 == time_target.tv_sec);
+    testrun(&time_target == ov_data_timeval_copy(&destination, &time_source));
+    testrun(86400 == time_target.tv_sec);
+    testrun(17 == time_target.tv_usec);
+
+    destination = NULL;
+    testrun(ov_data_timeval_copy(&destination, &time_source));
+    testrun(destination);
+    testrun(86400 == ((struct timeval *)destination)->tv_sec);
+    testrun(NULL == ov_data_timeval_free(destination));
+    testrun(NULL == ov_data_timeval_free(NULL));
+
+    ov_data_function functions = ov_data_string_data_functions();
+    ov_data_function target = {0};
+    ov_data_function *pointer = &target;
+
+    testrun(NULL == ov_data_function_copy(NULL, &functions));
+    testrun(NULL == ov_data_function_copy(&pointer, NULL));
+    testrun(NULL == target.free);
+    testrun(&target == ov_data_function_copy(&pointer, &functions));
+    testrun(target.clear == functions.clear);
+    testrun(target.free == functions.free);
+    testrun(target.copy == functions.copy);
+    testrun(target.dump == functions.dump);
+
+    testrun(ov_data_function_clear(&target));
+    testrun(NULL == target.clear);
+    testrun(NULL == target.free);
+    testrun(NULL == target.copy);
+    testrun(NULL == target.dump);
+    testrun(!ov_data_function_clear(NULL));
+    testrun(NULL == ov_data_function_free(NULL));
+
+    pointer = NULL;
+    testrun(ov_data_function_copy(&pointer, &functions));
+    testrun(pointer);
+    testrun(pointer != &functions);
+    testrun(pointer->dump == functions.dump);
+    testrun(NULL == ov_data_function_free(pointer));
+
+    /* What is dumped. */
+
+    char text[100] = {0};
+
+    FILE *file = tmpfile();
+    testrun(file);
+    testrun(!ov_data_int64_dump(NULL, &signed_source));
+    testrun(!ov_data_int64_dump(file, NULL));
+    testrun(!ov_data_uint64_dump(NULL, &unsigned_source));
+    testrun(!ov_data_uint64_dump(file, NULL));
+    testrun(!ov_data_timeval_dump(NULL, &time_source));
+    testrun(!ov_data_timeval_dump(file, NULL));
+    testrun(!ov_data_int64_direct_dump(NULL, (void *)(intptr_t)5));
+    testrun(!ov_data_string_dump(NULL, "text"));
+    testrun(!ov_data_string_dump(file, NULL));
+    testrun(0 == ftell(file));
+
+    testrun(ov_data_int64_dump(file, &signed_source));
+    testrun(ov_data_uint64_dump(file, &unsigned_source));
+    testrun(ov_data_timeval_dump(file, &time_source));
+    testrun(ov_data_int64_direct_dump(file, (void *)(intptr_t)-5));
+    testrun(ov_data_string_dump(file, "text"));
+    rewind(file);
+
+    testrun(fgets(text, sizeof(text), file));
+    testrun(0 == strcmp(text, "-42 \n"));
+    testrun(fgets(text, sizeof(text), file));
+    testrun(0 == strcmp(text, "18446744073709551615 \n"));
+    testrun(fgets(text, sizeof(text), file));
+    testrun(0 == strcmp(text, "1970-01-02T00:00:00Z (micro seconds)\n"));
+    testrun(fgets(text, sizeof(text), file));
+    testrun(0 == strcmp(text, "-5 \n"));
+    testrun(fgets(text, sizeof(text), file));
+    testrun(0 == strcmp(text, "text \n"));
+    testrun(!fgets(text, sizeof(text), file));
+    fclose(file);
+
+    // a stream which cannot be written
+    file = fopen("/dev/null", "r");
+    testrun(file);
+    testrun(!ov_data_int64_dump(file, &signed_source));
+    testrun(!ov_data_uint64_dump(file, &unsigned_source));
+    fclose(file);
+
+    return testrun_log_success();
+}
+
+int all_tests(void) {
 
     testrun_init();
     testrun_test(test_ov_data_function_create);
@@ -712,6 +917,9 @@ int all_tests() {
     testrun_test(test_ov_data_timeval_data_functions);
 
     testrun_test(test_ov_data_pointer_free);
+    testrun_test(check_self_copy_and_signed_dump);
+    testrun_test(check_copy_into_existing_and_dump_content);
+    testrun_test(check_dump_reports_write_errors);
 
     return testrun_counter;
 }

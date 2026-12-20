@@ -1,0 +1,1 @@
+Digest realm="atlanta.com", nonce="1700000000.abcd1234.0123456789abcdef", opaque="5ccc069c403ebaf9f0171e9517f40e41", algorithm=SHA-256, qop="auth,auth-int", stale=false

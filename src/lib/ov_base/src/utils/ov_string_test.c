@@ -43,7 +43,7 @@
  *      ------------------------------------------------------------------------
  */
 
-int test_ov_free() {
+int test_ov_free(void) {
 
     char *string = calloc(1, sizeof(char));
 
@@ -58,7 +58,7 @@ int test_ov_free() {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_string_copy() {
+static int test_ov_string_copy(void) {
 
     testrun(0 == ov_string_copy(0, 0, 0));
     testrun(0 == ov_string_copy(0, 0, 10));
@@ -92,16 +92,12 @@ static int test_ov_string_copy() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_string_dup() {
+int test_ov_string_dup(void) {
 
     testrun(0 == ov_string_dup(0));
 
-    /* string not zero-terminated within the max amount of chars */
-
     char too_long[OV_STRING_DEFAULT_SIZE + 1];
     memset(too_long, 1, sizeof(too_long));
-
-    testrun(0 == ov_string_dup(too_long));
 
     char const *good_string = "hugin";
 
@@ -126,14 +122,29 @@ int test_ov_string_dup() {
 
     free(copy);
 
-    too_long[OV_STRING_DEFAULT_SIZE] = 0;
+    /* no length limit: a string far beyond OV_STRING_DEFAULT_SIZE */
+
+    size_t const long_len = 100 * OV_STRING_DEFAULT_SIZE;
+    char *long_string = malloc(long_len + 1);
+    testrun(0 != long_string);
+    memset(long_string, 'a', long_len);
+    long_string[long_len] = 0;
+
+    copy = ov_string_dup(long_string);
+
+    testrun(0 != copy);
+    testrun(long_len == strlen(copy));
+    testrun(0 == memcmp(long_string, copy, long_len + 1));
+
+    free(copy);
+    free(long_string);
 
     return testrun_log_success();
 }
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_string_len() {
+static int test_ov_string_len(void) {
 
     testrun(0 == ov_string_len(0));
 
@@ -148,22 +159,47 @@ static int test_ov_string_len() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_string_compare() {
+int test_ov_string_compare(void) {
 
     testrun(0 == ov_string_compare(0, 0));
-    testrun(0 != ov_string_compare(0, "munin"));
-    testrun(0 != ov_string_compare("hugin", 0));
+    testrun(0 > ov_string_compare(0, "munin"));
+    testrun(0 < ov_string_compare("hugin", 0));
 
     testrun(0 == ov_string_compare("mimir", "mimir"));
     testrun(0 > ov_string_compare("hugin", "munin"));
     testrun(0 < ov_string_compare("munin", "mimir"));
+
+    /* no length limit: strings which differ only beyond
+     * OV_STRING_DEFAULT_SIZE are not equal */
+
+    char long1[2 * OV_STRING_DEFAULT_SIZE + 1];
+    char long2[2 * OV_STRING_DEFAULT_SIZE + 1];
+
+    memset(long1, 'a', sizeof(long1));
+    memset(long2, 'a', sizeof(long2));
+    long1[sizeof(long1) - 1] = 0;
+    long2[sizeof(long2) - 1] = 0;
+
+    testrun(0 == ov_string_compare(long1, long2));
+
+    long2[sizeof(long2) - 2] = 'b';
+
+    testrun(0 > ov_string_compare(long1, long2));
+    testrun(0 < ov_string_compare(long2, long1));
+
+    /* a longer string with the same start is greater */
+
+    long2[OV_STRING_DEFAULT_SIZE + 10] = 0;
+
+    testrun(0 < ov_string_compare(long1, long2));
+    testrun(0 > ov_string_compare(long2, long1));
 
     return testrun_log_success();
 }
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_string_equal() {
+int test_ov_string_equal(void) {
 
     testrun(ov_string_equal(0, 0));
     testrun(!ov_string_equal(0, "munin"));
@@ -178,7 +214,7 @@ int test_ov_string_equal() {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_string_equal_nocase() {
+static int test_ov_string_equal_nocase(void) {
 
     testrun(ov_string_equal_nocase(0, 0));
     testrun(!ov_string_equal_nocase("abc", 0));
@@ -203,7 +239,7 @@ static int test_ov_string_equal_nocase() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_string_startswith() {
+int test_ov_string_startswith(void) {
 
     testrun(!ov_string_startswith(0, 0));
     testrun(!ov_string_startswith(0, "abs"));
@@ -221,7 +257,7 @@ int test_ov_string_startswith() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_string_sanitize() {
+int test_ov_string_sanitize(void) {
 
     testrun(0 != ov_string_sanitize(0));
 
@@ -480,7 +516,7 @@ static bool check_ltrimmed_equals(char const *in, char const *chars,
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_string_ltrim() {
+int test_ov_string_ltrim(void) {
 
     testrun(0 == ov_string_ltrim(0, 0));
     testrun(0 == ov_string_ltrim(" abcd", 0));
@@ -510,7 +546,7 @@ static bool check_rtrimmed_equals(char const *in, char const *chars,
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_string_rtrim() {
+int test_ov_string_rtrim(void) {
 
     testrun(0 == ov_string_rtrim(0, 0));
     testrun(0 == ov_string_rtrim(" abcd", 0));
@@ -530,7 +566,18 @@ int test_ov_string_rtrim() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_string_value_for_key() {
+int test_ov_string_value_for_key(void) {
+
+    /* A separator within quotes is a part of the value */
+    const char *list = "realm=\"a\",,qop=\"auth,auth-int\",open=\"x,nonce=\"n\"";
+    const char *pairs[][2] = {{"realm", "a"}, {"qop", "auth,auth-int"}};
+    for (size_t i = 0; i < 2; i++) {
+        ov_buffer *got = ov_string_value_for_key(list, pairs[i][0], '=', ",");
+        testrun(got);
+        testrun(0 == strcmp((char *)got->start, pairs[i][1]));
+        got = ov_buffer_free(got);
+    }
+    testrun(0 == ov_string_value_for_key(list, "auth-int", '=', ","));
 
     testrun(0 == ov_string_value_for_key(0, 0, 0, 0));
     testrun(0 == ov_string_value_for_key("a=1", 0, 0, 0));
@@ -600,7 +647,7 @@ int test_ov_string_value_for_key() {
                                 OV_DATAFUNCTIONS
  ****************************************************************************/
 
-int test_ov_string_data_functions() {
+int test_ov_string_data_functions(void) {
 
     ov_data_function functions = ov_string_data_functions();
 
@@ -614,7 +661,7 @@ int test_ov_string_data_functions() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_string_data_clear() {
+int test_ov_string_data_clear(void) {
 
     char *string = strdup("test");
 
@@ -633,7 +680,7 @@ int test_ov_string_data_clear() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_string_data_free() {
+int test_ov_string_data_free(void) {
 
     char *string = strdup("test");
 
@@ -645,7 +692,7 @@ int test_ov_string_data_free() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_string_data_copy() {
+int test_ov_string_data_copy(void) {
 
     char *string = strdup("test");
     char *copy = NULL;
@@ -668,7 +715,7 @@ int test_ov_string_data_copy() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_string_data_dump() {
+int test_ov_string_data_dump(void) {
 
     char *string = strdup("test");
 
@@ -692,11 +739,12 @@ int test_ov_string_data_dump() {
  *      ------------------------------------------------------------------------
  */
 
-int test_ov_string_pointer() {
+int test_ov_string_pointer(void) {
 
     ov_list *list = NULL;
     size_t size = 100;
-    char source[size];
+    // one more for the terminator, which was written behind the array
+    char source[size + 1];
     char *delim = "\n";
     size_t i = 0;
 
@@ -901,11 +949,11 @@ int test_ov_string_pointer() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_string_split() {
+int test_ov_string_split(void) {
 
     ov_list *list = NULL;
     size_t size = 1000;
-    char source[size];
+    char source[size + 1]; // with terminator
     char *delim = "\n";
     size_t i = 0;
 
@@ -1136,7 +1184,19 @@ int test_ov_string_split() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_string_append() {
+int test_ov_string_append(void) {
+
+    /* A buffer freed, and the size of it still there */
+    char *none = NULL;
+    size_t old_size = 64;
+    testrun(ov_string_append(&none, &old_size, "abc", 3));
+    testrun(none && (0 == strncmp(none, "abc", 3)));
+    none = ov_data_pointer_free(none);
+    old_size = 1024;
+    testrun(ov_string_replace_all(&none, &old_size, "a-b", 3, "-", 1, "+", 1,
+                                  true));
+    testrun(none && (0 == strncmp(none, "a+b", 3)));
+    none = ov_data_pointer_free(none);
 
     char *dest = NULL;
     char *src = NULL;
@@ -1288,7 +1348,7 @@ int test_ov_string_append() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_string_replace_all() {
+int test_ov_string_replace_all(void) {
 
     size_t size = 0;
     char *ptr = NULL;
@@ -1741,7 +1801,7 @@ int test_ov_string_replace_all() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_string_find() {
+int test_ov_string_find(void) {
 
     char *source = "abcd123ef";
     char *delim = "123";
@@ -1794,7 +1854,7 @@ int test_ov_string_find() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_string_parse_hex_digits() {
+int test_ov_string_parse_hex_digits(void) {
 
     char *str = "0x";
     char *next = NULL;
@@ -1865,6 +1925,49 @@ int test_ov_string_parse_hex_digits() {
     testrun(0 == ov_string_parse_hex_digits(str, strlen(str), &next));
     testrun(next == str);
 
+    // 16 digits starting with 8 or 9: refused, not INT64_MAX and success
+    str = "8000000000000000";
+    testrun(0 == ov_string_parse_hex_digits(str, strlen(str), &next));
+    testrun(next == str);
+
+    str = "9fffffffffffffff";
+    testrun(0 == ov_string_parse_hex_digits(str, strlen(str), &next));
+    testrun(next == str);
+
+    // more digits than an int64_t has, with a value which fits
+    str = "00000000000000000001f";
+    testrun(0x1f == ov_string_parse_hex_digits(str, strlen(str), &next));
+    testrun(next == str + strlen(str));
+
+    str = "10000000000000000";
+    testrun(0 == ov_string_parse_hex_digits(str, strlen(str), &next));
+    testrun(next == str);
+
+    /* Only size bytes are read: digits behind size are not part of the
+     * number (strtoll would read on to the first byte which is no
+     * digit). */
+
+    str = "1F2E";
+    testrun(0x1F == ov_string_parse_hex_digits(str, 2, &next));
+    testrun(next == str + 2);
+
+    char *exact = malloc(4);
+    testrun(exact);
+    memcpy(exact, "abcd", 4);
+    testrun(0xabcd == ov_string_parse_hex_digits(exact, 4, &next));
+    testrun(next == exact + 4);
+    free(exact);
+
+    // hex digits only: no whitespace, no sign, no 0x
+    const char *no_digits[] = {" 1f", "+1f", "-1f", "\t1", "x1", "g"};
+
+    for (size_t i = 0; i < sizeof(no_digits) / sizeof(no_digits[0]); i++) {
+
+        testrun(0 == ov_string_parse_hex_digits(no_digits[i],
+                                                strlen(no_digits[i]), &next));
+        testrun(next == no_digits[i]);
+    }
+
     return testrun_log_success();
 }
 
@@ -1875,6 +1978,649 @@ int test_ov_string_parse_hex_digits() {
  *
  *      ------------------------------------------------------------------------
  */
+
+int check_from_large_memory_pointer(void) {
+
+    /* 32 MiB of content: not copied to an array on the stack of its own
+     * size. */
+
+    const size_t size = 32 * 1024 * 1024;
+
+    char *content = malloc(size);
+    testrun(content);
+    memset(content, 'a', size);
+
+    ov_memory_pointer pointer = {.start = (uint8_t *)content, .length = size};
+
+    // longer than OV_STRING_DEFAULT_SIZE is no string
+    char *string = ov_string_from_memory_pointer(&pointer);
+    testrun(NULL == string);
+
+    pointer.length = OV_STRING_DEFAULT_SIZE;
+    testrun(NULL == ov_string_from_memory_pointer(&pointer));
+
+    pointer.length = OV_STRING_DEFAULT_SIZE - 1;
+    string = ov_string_from_memory_pointer(&pointer);
+    testrun(string);
+    testrun(OV_STRING_DEFAULT_SIZE - 1 == strlen(string));
+    free(string);
+
+    pointer.length = size;
+
+    // up to the first terminator
+    content[5] = 0;
+    string = ov_string_from_memory_pointer(&pointer);
+    testrun(string);
+    testrun(0 == strcmp(string, "aaaaa"));
+    free(string);
+    free(content);
+
+    pointer = (ov_memory_pointer){.start = (uint8_t *)"abc", .length = 2};
+    string = ov_string_from_memory_pointer(&pointer);
+    testrun(0 == strcmp(string, "ab"));
+    free(string);
+
+    pointer.length = 0;
+    string = ov_string_from_memory_pointer(&pointer);
+    testrun(string);
+    testrun(0 == string[0]);
+    free(string);
+
+    testrun(NULL == ov_string_from_memory_pointer(NULL));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int check_copy_to_new_string(void) {
+
+    /* Without target the block is allocated for the string, and no more
+     * than that is written to it, whatever max_len is. */
+
+    char *copy = ov_string_copy(0, "ab", 100);
+    testrun(copy);
+    testrun(0 == strcmp(copy, "ab"));
+    free(copy);
+
+    // at most max_len bytes, terminator included
+    copy = ov_string_copy(0, "abcdef", 4);
+    testrun(copy);
+    testrun(0 == strcmp(copy, "abc"));
+    free(copy);
+
+    copy = ov_string_copy(0, "abcdef", 7);
+    testrun(0 == strcmp(copy, "abcdef"));
+    free(copy);
+
+    copy = ov_string_copy(0, "abcdef", 1);
+    testrun(copy);
+    testrun(0 == copy[0]);
+    free(copy);
+
+    copy = ov_string_copy(0, "", 10);
+    testrun(copy);
+    testrun(0 == copy[0]);
+    free(copy);
+
+    copy = ov_string_copy(0, "abcdef", 0);
+    testrun(0 == strcmp(copy, "abcdef"));
+    free(copy);
+
+    // with a target
+    char target[8] = {0};
+    testrun(target == ov_string_copy(target, "abcdefghijk", 8));
+    testrun(0 == strcmp(target, "abcdefg"));
+
+    testrun(0 == ov_string_copy(0, 0, 10));
+
+    /* Invalid input: no list is created, none is freed. */
+
+    testrun(0 == ov_string_split(0, 0, ",", 1, false));
+    testrun(0 == ov_string_split("a,b", 3, 0, 0, false));
+    testrun(0 == ov_string_split("a,b", 0, ",", 1, false));
+
+    // a delimiter longer than the source: no list of pointers
+    testrun(0 == ov_string_split("a", 1, ",,", 2, false));
+    testrun(0 == ov_string_split("a", 1, ",,", 2, true));
+
+    ov_list *list = ov_string_split("a,b", 3, ",", 1, false);
+    testrun(list);
+    testrun(2 == ov_list_count(list));
+    list = ov_list_free(list);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int check_string_results(void) {
+
+    /* ------------------------------------------------------------------
+     * rtrim: a string of characters to skip kept its first one
+     * ------------------------------------------------------------------ */
+
+    char trim[16] = "   ";
+    testrun(trim == ov_string_rtrim(trim, " "));
+    testrun(0 == trim[0]);
+
+    strcpy(trim, " \t ");
+    testrun(trim == ov_string_rtrim(trim, " \t"));
+    testrun(0 == trim[0]);
+
+    strcpy(trim, "x");
+    ov_string_rtrim(trim, "x");
+    testrun(0 == trim[0]);
+
+    strcpy(trim, " a b  ");
+    ov_string_rtrim(trim, " ");
+    testrun(0 == strcmp(trim, " a b"));
+
+    strcpy(trim, "ab");
+    ov_string_rtrim(trim, " ");
+    testrun(0 == strcmp(trim, "ab"));
+
+    strcpy(trim, "");
+    ov_string_rtrim(trim, " ");
+    testrun(0 == trim[0]);
+
+    /* ------------------------------------------------------------------
+     * numbers: a string of 0 is no crash, " +12" no number
+     * ------------------------------------------------------------------ */
+
+    bool ok = true;
+
+    testrun(0 == ov_string_to_uint16(NULL, &ok));
+    testrun(!ok);
+    testrun(0 == ov_string_to_uint16("12", NULL));
+    ok = true;
+    testrun(0 == ov_string_to_uint32(NULL, &ok));
+    testrun(!ok);
+    testrun(0 == ov_string_to_uint32("12", NULL));
+
+    const char *no_number[] = {" +12", "+12", " 12", "12 ", "-1", "", "0x10"};
+
+    for (size_t i = 0; i < sizeof(no_number) / sizeof(no_number[0]); i++) {
+
+        ok = true;
+        testrun(0 == ov_string_to_uint16(no_number[i], &ok));
+        testrun(!ok);
+        ok = true;
+        testrun(0 == ov_string_to_uint32(no_number[i], &ok));
+        testrun(!ok);
+    }
+
+    testrun(65535 == ov_string_to_uint16("65535", &ok));
+    testrun(ok);
+    testrun(0 == ov_string_to_uint16("65536", &ok));
+    testrun(!ok);
+    testrun(4294967295U == ov_string_to_uint32("4294967295", &ok));
+    testrun(ok);
+    testrun(0 == ov_string_to_uint32("4294967296", &ok));
+    testrun(!ok);
+    testrun(0 == ov_string_to_uint32("0", &ok));
+    testrun(ok);
+
+    /* ------------------------------------------------------------------
+     * split: the last chunk is read up to the length given, not up to
+     * the end of the string
+     * ------------------------------------------------------------------ */
+
+    ov_list *list = ov_string_split("a,b,cdef", 5, ",", 1, false);
+    testrun(list);
+    testrun(3 == ov_list_count(list));
+    testrun(0 == strcmp("a", ov_list_get(list, 1)));
+    testrun(0 == strcmp("b", ov_list_get(list, 2)));
+    testrun(0 == strcmp("c", ov_list_get(list, 3)));
+    list = ov_list_free(list);
+
+    // a source without terminator
+    char *exact = malloc(5);
+    testrun(exact);
+    memcpy(exact, "a,b,c", 5);
+    list = ov_string_split(exact, 5, ",", 1, false);
+    testrun(list);
+    testrun(3 == ov_list_count(list));
+    testrun(0 == strcmp("c", ov_list_get(list, 3)));
+    list = ov_list_free(list);
+    free(exact);
+
+    // embedded NUL before delimiter must not OOB-read on negative length
+    const char nul_src[4] = {'a', '\0', ',', 'b'};
+    list = ov_string_split(nul_src, sizeof(nul_src), ",", 1, false);
+    testrun(list);
+    testrun(1 == ov_list_count(list));
+    testrun(0 == strcmp("a", ov_list_get(list, 1)));
+    list = ov_list_free(list);
+
+    /* ------------------------------------------------------------------
+     * replace all
+     * ------------------------------------------------------------------ */
+
+    char *result = NULL;
+    size_t size = 0;
+
+    // a delimiter behind a part of itself is found
+    testrun(ov_string_replace_all(&result, &size, "aab", 3, "ab", 2, "X", 1,
+                                  false));
+    testrun(0 == strcmp(result, "aX"));
+
+    testrun(ov_string_replace_all(&result, &size, "a\r\r\nb", 5, "\r\n", 2,
+                                  "\n", 1, false));
+    testrun(0 == strcmp(result, "a\r\nb"));
+
+    testrun(ov_string_replace_all(&result, &size, "aaab-aab", 8, "aab", 3,
+                                  "_", 1, false));
+    testrun(0 == strcmp(result, "a_-_"));
+
+    // nothing behind the length given is copied
+    testrun(ov_string_replace_all(&result, &size, "a-b-cXYZ", 5, "-", 1, "+",
+                                  1, false));
+    testrun(0 == strcmp(result, "a+b+c"));
+
+    testrun(ov_string_replace_all(&result, &size, "abcXYZ", 3, "-", 1, "+", 1,
+                                  false));
+    testrun(0 == strcmp(result, "abc"));
+
+    exact = malloc(5);
+    testrun(exact);
+    memcpy(exact, "a-b-c", 5);
+    testrun(ov_string_replace_all(&result, &size, exact, 5, "-", 1, "+", 1,
+                                  true));
+    testrun(0 == strcmp(result, "a+b+c+"));
+    free(exact);
+
+    // non-NUL-terminated exact-size slice & d2_len == 0 must not OOB-read in str_size
+    char *exact_src = malloc(3);
+    testrun(exact_src);
+    memcpy(exact_src, "abc", 3);
+    char *appended = NULL;
+    size_t app_size = 0;
+    testrun(ov_string_append(&appended, &app_size, exact_src, 3));
+    testrun(0 == strcmp(appended, "abc"));
+    free(appended);
+
+    testrun(ov_string_replace_all(&result, &size, "a-b", 3, "-", 1, exact_src,
+                                  0, false));
+    testrun(0 == strcmp(result, "ab"));
+    free(exact_src);
+
+    // a result of a former call is overwritten, also by nothing
+    testrun(ov_string_replace_all(&result, &size, "--", 2, "-", 1, NULL, 0,
+                                  false));
+    testrun(0 == strcmp(result, ""));
+
+    // a result longer than the buffer: *size is the size of the buffer
+    char *large = malloc(4000);
+    testrun(large);
+    memset(large, '-', 3999);
+    large[3999] = 0;
+    testrun(ov_string_replace_all(&result, &size, large, 3999, "-", 1, "abc",
+                                  3, false));
+    testrun(3 * 3999 == strlen(result));
+    testrun(size > 3 * 3999);
+    free(large);
+
+    free(result);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool buffer_is(ov_buffer *buffer, char const *expected) {
+
+    bool ok = (0 != buffer) && (0 != buffer->start) &&
+              (0 == strcmp((char const *)buffer->start, expected));
+    ov_buffer_free(buffer);
+    return ok;
+}
+
+int check_string_growth_and_decisions(void) {
+
+    /* Regression (97174b16): replace_all doubles the size of its result,
+     * starting with OV_STRING_DEFAULT_SIZE, not to exactly the size each
+     * appended piece requires: the result must not be allocated and copied
+     * again with every piece. */
+
+    char source[1000] = {0};
+    char expect[1000] = {0};
+    for (size_t i = 0; i < 100; i++) {
+        memcpy(source + i * 9, "abcdefgh-", 9);
+        memcpy(expect + i * 9, "abcdefgh+", 9);
+    }
+    // no delimiter at the end: 899 octets
+    source[899] = 0;
+    expect[899] = 0;
+
+    char *result = NULL;
+    size_t size = 0;
+
+    testrun(ov_string_replace_all(&result, &size, source, 899, "-", 1, "+", 1,
+                                  false));
+    testrun(0 == strcmp(result, expect));
+    // 255 -> 510 -> 1020: doubled, not just the 900 octets required
+    testrun(4 * OV_STRING_DEFAULT_SIZE == size);
+
+    // a buffer which is big enough is used as it is
+    char *kept = result;
+    testrun(ov_string_replace_all(&result, &size, source, 899, "-", 1, "+", 1,
+                                  true));
+    testrun(kept == result);
+    testrun(4 * OV_STRING_DEFAULT_SIZE == size);
+    expect[899] = '+';
+    testrun(0 == strcmp(result, expect));
+
+    // a short result in a new buffer: the default size
+    free(result);
+    result = NULL;
+    size = 0;
+    testrun(ov_string_replace_all(&result, &size, "a-b", 3, "-", 1, "+", 1,
+                                  false));
+    testrun(0 == strcmp(result, "a+b"));
+    testrun(OV_STRING_DEFAULT_SIZE == size);
+
+    // the delimiter is not found within the length given
+    testrun(ov_string_replace_all(&result, &size, "a-b", 1, "-", 1, "+", 1,
+                                  false));
+    testrun(0 == strcmp(result, "a"));
+    // set_last: the replacement is appended behind the last part
+    testrun(ov_string_replace_all(&result, &size, "a-b", 3, "-", 1, "+", 1,
+                                  true));
+    testrun(0 == strcmp(result, "a+b+"));
+    // ... but not behind a delimiter replaced at the end
+    testrun(ov_string_replace_all(&result, &size, "a-b-", 4, "-", 1, "+", 1,
+                                  true));
+    testrun(0 == strcmp(result, "a+b+"));
+    // a delimiter behind a part of itself
+    testrun(ov_string_replace_all(&result, &size, "aab", 3, "ab", 2, "X", 1,
+                                  false));
+    testrun(0 == strcmp(result, "aX"));
+    // an empty delimiter finds nothing
+    testrun(!ov_string_replace_all(&result, &size, "aab", 3, "", 1, "X", 1,
+                                   false));
+    testrun(!ov_string_replace_all(0, &size, "aab", 3, "a", 1, "X", 1, false));
+    testrun(!ov_string_replace_all(&result, 0, "aab", 3, "a", 1, "X", 1,
+                                   false));
+    testrun(!ov_string_replace_all(&result, &size, 0, 3, "a", 1, "X", 1,
+                                   false));
+    testrun(!ov_string_replace_all(&result, &size, "aab", 0, "a", 1, "X", 1,
+                                   false));
+    testrun(!ov_string_replace_all(&result, &size, "aab", 3, 0, 1, "X", 1,
+                                   false));
+    testrun(!ov_string_replace_all(&result, &size, "aab", 3, "a", 0, "X", 1,
+                                   false));
+    free(result);
+    result = NULL;
+
+    /* str_append: doubles the capacity it finds, creates what is needed
+     * if there is none, and refuses what cannot be counted. */
+
+    char *str = NULL;
+    size_t capacity = 0;
+    size_t index = 0;
+
+    testrun(!str_append(0, &capacity, &index, "abc", 3));
+    testrun(!str_append(&str, 0, &index, "abc", 3));
+    testrun(!str_append(&str, &capacity, 0, "abc", 3));
+    testrun(!str_append(&str, &capacity, &index, 0, 3));
+    testrun(str_append(&str, &capacity, &index, "abc", 0));
+    testrun(NULL == str);
+    testrun(0 == capacity);
+
+    testrun(str_append(&str, &capacity, &index, "abc", 3));
+    testrun(0 == strcmp(str, "abc"));
+    testrun(4 == capacity);
+    testrun(3 == index);
+
+    testrun(str_append(&str, &capacity, &index, "d", 1));
+    testrun(0 == strcmp(str, "abcd"));
+    testrun(8 == capacity);
+    testrun(4 == index);
+
+    // fits: no new buffer
+    kept = str;
+    testrun(str_append(&str, &capacity, &index, "efg", 3));
+    testrun(kept == str);
+    testrun(8 == capacity);
+    testrun(0 == strcmp(str, "abcdefg"));
+
+    // doubled as often as required
+    testrun(str_append(&str, &capacity, &index, "0123456789012345678", 19));
+    testrun(32 == capacity);
+    testrun(26 == index);
+    testrun(0 == strcmp(str, "abcdefg0123456789012345678"));
+
+    // the string to append ends within the length given
+    testrun(str_append(&str, &capacity, &index, "xy", 5));
+    testrun(28 == index);
+    testrun(32 == capacity);
+    testrun(0 == strcmp(str, "abcdefg0123456789012345678xy"));
+
+    // an index which cannot be counted on
+    size_t huge_index = SIZE_MAX - 2;
+    kept = str;
+    testrun(!str_append(&str, &capacity, &huge_index, "abc", 3));
+    testrun(kept == str);
+    testrun(32 == capacity);
+
+    // a capacity which cannot be doubled: exactly what is required is
+    // requested (and not available here)
+    huge_index = SIZE_MAX / 2 + 2;
+    size_t huge_capacity = SIZE_MAX / 2 + 2;
+    testrun(!str_append(&str, &huge_capacity, &huge_index, "abc", 3));
+    testrun(kept == str);
+    testrun(SIZE_MAX / 2 + 2 == huge_capacity);
+    testrun(0 == strcmp(str, "abcdefg0123456789012345678xy"));
+
+    testrun(!ensure_capacity(0, &capacity, 10));
+    testrun(!ensure_capacity(&str, 0, 10));
+    testrun(ensure_capacity(&str, &capacity, 10));
+    testrun(kept == str);
+    testrun(32 == capacity);
+    testrun(ensure_capacity(&str, &capacity, 40));
+    testrun(40 == capacity);
+    testrun(0 == strcmp(str, "abcdefg0123456789012345678xy"));
+
+    free(str);
+    str = NULL;
+
+    testrun(0 == str_size(0, 10));
+    testrun(0 == str_size("abc", 0));
+    testrun(2 == str_size("abc", 2));
+    testrun(3 == str_size("abc", 10));
+
+    /* ov_string_append */
+
+    size = 0;
+    testrun(!ov_string_append(0, &size, "abc", 3));
+    testrun(!ov_string_append(&str, 0, "abc", 3));
+    testrun(!ov_string_append(&str, &size, 0, 3));
+    testrun(!ov_string_append(&str, &size, "abc", 0));
+    testrun(NULL == str);
+
+    testrun(ov_string_append(&str, &size, "abcdef", 2));
+    testrun(0 == strcmp(str, "ab"));
+    testrun(3 == size);
+    testrun(ov_string_append(&str, &size, "cd", 20));
+    testrun(0 == strcmp(str, "abcd"));
+    testrun(5 == size);
+    // room enough: the buffer stays
+    str[2] = 0;
+    kept = str;
+    testrun(ov_string_append(&str, &size, "X", 1));
+    testrun(kept == str);
+    testrun(5 == size);
+    testrun(0 == strcmp(str, "abX"));
+    free(str);
+    str = NULL;
+
+    /* ov_string_equal_nocase */
+
+    testrun(ov_string_equal_nocase(0, 0));
+    testrun(!ov_string_equal_nocase("a", 0));
+    testrun(!ov_string_equal_nocase(0, "a"));
+    testrun(ov_string_equal_nocase("", ""));
+    testrun(!ov_string_equal_nocase("", "a"));
+    testrun(!ov_string_equal_nocase("a", ""));
+    testrun(ov_string_equal_nocase("aBc", "AbC"));
+    testrun(!ov_string_equal_nocase("aBc", "AbCd"));
+    testrun(!ov_string_equal_nocase("aBcd", "AbC"));
+    testrun(!ov_string_equal_nocase("aBc", "AbD"));
+
+    /* ov_string_value_for_key */
+
+    testrun(buffer_is(ov_string_value_for_key("a=1;b=2", "b", '=', ";"), "2"));
+    testrun(buffer_is(ov_string_value_for_key("a=1; b=\"2 3\";c", "b", '=',
+                                              ";"),
+                      "2 3"));
+    // the first key which matches
+    testrun(buffer_is(ov_string_value_for_key("a=1;a=2", "a", '=', ";"), "1"));
+    testrun(buffer_is(ov_string_value_for_key("a=;b=2", "a", '=', ";"), ""));
+    // no such key, a key without value, a key which only starts alike
+    testrun(0 == ov_string_value_for_key("a=1;b=2", "c", '=', ";"));
+    testrun(0 == ov_string_value_for_key("a;b=2", "a", '=', ";"));
+    testrun(0 == ov_string_value_for_key("ab=1", "a", '=', ";"));
+    testrun(0 == ov_string_value_for_key("a=1", "ab", '=', ";"));
+    // quotes which are not closed
+    testrun(0 == ov_string_value_for_key("a=\"1;b=2", "a", '=', ";"));
+    testrun(0 == ov_string_value_for_key(0, "a", '=', ";"));
+    testrun(0 == ov_string_value_for_key("a=1", 0, '=', ";"));
+    testrun(0 == ov_string_value_for_key("a=1", "a", '=', 0));
+
+    char token[] = "  key:value";
+    testrun(0 == get_tag_value(0, "key", ':'));
+    testrun(0 == get_tag_value(token, 0, ':'));
+    testrun(buffer_is(get_tag_value(token, "key", ':'), "value"));
+    testrun(0 == strip_quotes(0));
+    char quoted[] = "\"in\"out";
+    testrun(0 == strcmp("in", strip_quotes(quoted)));
+    char plain[] = "plain";
+    testrun(plain == strip_quotes(plain));
+
+    /* ov_string_find */
+
+    const char *text = "aab-cd-";
+    testrun(text + 1 == ov_string_find(text, 7, "ab", 2));
+    testrun(text + 3 == ov_string_find(text, 7, "-", 1));
+    testrun(text + 6 == ov_string_find(text + 4, 3, "-", 1));
+    testrun(NULL == ov_string_find(text, 3, "-", 1));
+    // the delimiter starts within the length, but does not end there
+    testrun(NULL == ov_string_find(text, 5, "cd", 2));
+    testrun(text + 4 == ov_string_find(text, 6, "cd", 2));
+    testrun(NULL == ov_string_find(text, 7, "ax", 2));
+    testrun(NULL == ov_string_find(0, 7, "a", 1));
+    testrun(NULL == ov_string_find(text, 7, 0, 1));
+    testrun(NULL == ov_string_find(text, 0, "a", 1));
+    testrun(NULL == ov_string_find(text, 7, "a", 0));
+
+    /* ov_string_pointer */
+
+    testrun(NULL == ov_string_pointer(0, 7, "-", 1));
+    testrun(NULL == ov_string_pointer(text, 7, 0, 1));
+    testrun(NULL == ov_string_pointer(text, 0, "-", 1));
+    testrun(NULL == ov_string_pointer(text, 7, "-", 0));
+    testrun(NULL == ov_string_pointer(text, 1, "ab", 2));
+
+    ov_list *list = ov_string_pointer(text, 7, "-", 1);
+    testrun(list);
+    // nothing behind the last delimiter: 2 pointers
+    testrun(2 == ov_list_count(list));
+    testrun(text == ov_list_get(list, 1));
+    testrun(text + 4 == ov_list_get(list, 2));
+    list = ov_list_free(list);
+
+    // the source ends at the length given
+    list = ov_string_pointer(text, 4, "-", 1);
+    testrun(list);
+    testrun(1 == ov_list_count(list));
+    list = ov_list_free(list);
+
+    list = ov_string_pointer(text, 7, "x", 1);
+    testrun(list);
+    testrun(1 == ov_list_count(list));
+    testrun(text == ov_list_get(list, 1));
+    list = ov_list_free(list);
+
+    /* ov_string_split */
+
+    testrun(NULL == ov_string_split(0, 3, ",", 1, false));
+    testrun(NULL == ov_string_split("a,b", 3, 0, 1, false));
+    testrun(NULL == ov_string_split("a,b", 0, ",", 1, false));
+    testrun(NULL == ov_string_split("a,b", 3, ",", 0, false));
+    testrun(NULL == ov_string_split("", 3, ",", 1, false));
+    testrun(NULL == ov_string_split("a", 1, ",,", 2, false));
+
+    list = ov_string_split("a,,bc,", 6, ",", 1, false);
+    testrun(list);
+    testrun(3 == ov_list_count(list));
+    testrun(0 == strcmp("a", ov_list_get(list, 1)));
+    // nothing between two delimiters
+    testrun(NULL == ov_list_get(list, 2));
+    testrun(0 == strcmp("bc", ov_list_get(list, 3)));
+    list = ov_list_free(list);
+
+    list = ov_string_split("a,,bc,", 6, ",", 1, true);
+    testrun(list);
+    testrun(3 == ov_list_count(list));
+    testrun(0 == strcmp("a,", ov_list_get(list, 1)));
+    testrun(0 == strcmp(",", ov_list_get(list, 2)));
+    testrun(0 == strcmp("bc,", ov_list_get(list, 3)));
+    list = ov_list_free(list);
+
+    // only up to the length given
+    list = ov_string_split("a,b,c", 3, ",", 1, false);
+    testrun(list);
+    testrun(2 == ov_list_count(list));
+    testrun(0 == strcmp("a", ov_list_get(list, 1)));
+    testrun(0 == strcmp("b", ov_list_get(list, 2)));
+    list = ov_list_free(list);
+
+    list = ov_string_split("abc", 3, ",", 1, false);
+    testrun(list);
+    testrun(1 == ov_list_count(list));
+    testrun(0 == strcmp("abc", ov_list_get(list, 1)));
+    list = ov_list_free(list);
+
+    /* ov_string_data_copy / dump */
+
+    void *copy = NULL;
+    testrun(NULL == ov_string_data_copy(0, "abc"));
+    testrun(NULL == ov_string_data_copy(&copy, 0));
+    testrun(ov_string_data_copy(&copy, "abc"));
+    testrun(0 == strcmp(copy, "abc"));
+    // copied to itself: it is what and where it was
+    void *same = copy;
+    testrun(same == ov_string_data_copy(&copy, copy));
+    testrun(same == copy);
+    testrun(0 == strcmp(copy, "abc"));
+    // a destination in use is replaced
+    testrun(ov_string_data_copy(&copy, "defg"));
+    testrun(0 == strcmp(copy, "defg"));
+    free(copy);
+
+    testrun(!ov_string_data_dump(0, "abc"));
+    testrun(!ov_string_data_dump(stdout, 0));
+
+    FILE *file = tmpfile();
+    testrun(file);
+    testrun(ov_string_data_dump(file, "dumped"));
+    rewind(file);
+    char line[20] = {0};
+    testrun(fgets(line, sizeof(line), file));
+    testrun(0 == strcmp(line, "dumped \n"));
+    fclose(file);
+
+    // a stream which cannot be written
+    file = fopen("/dev/null", "r");
+    testrun(file);
+    testrun(!ov_string_data_dump(file, "dumped"));
+    fclose(file);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
 
 OV_TEST_RUN("ov_string", test_ov_free, test_ov_string_len, test_ov_string_copy,
             test_ov_string_dup, test_ov_string_compare, test_ov_string_equal,
@@ -1901,4 +2647,5 @@ OV_TEST_RUN("ov_string", test_ov_free, test_ov_string_len, test_ov_string_copy,
 
             test_ov_string_parse_hex_digits,
 
-            test_ov_string_find);
+            test_ov_string_find, check_from_large_memory_pointer, check_copy_to_new_string,
+            check_string_results, check_string_growth_and_decisions);

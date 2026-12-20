@@ -37,31 +37,31 @@
 #include <ov_format/ov_format_ogg_opus.h>
 #include <ov_format/ov_format_registry.h>
 #include <ov_pcm16s/ov_pcm_resampler.h>
-#include <ov_test/ov_test.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <sys/resource.h>
 #include <sys/time.h>
+#include <unistd.h>
 
 /*----------------------------------------------------------------------------*/
 
-_Noreturn static void usage(char const *cmd) {
+_Noreturn static void usage(char const *cmd, int exit_code) {
 
-    fprintf(stderr,
+    FILE *out = (EXIT_SUCCESS == exit_code) ? stdout : stderr;
+
+    fprintf(out,
             "\n"
             "    USAGE:\n"
             "        %s [-O] OGG_FILE_NAME\n\n"
             "    Tries to open OGG file, verify it and\n"
-            "    copy payload to another OGG\n\n"
+            "    copy payload to another OGG: OGG_FILE_NAME.out\n"
+            "    (overwritten if it exists)\n\n"
             "    Options\n\n"
-            "      -O   Read as OGG Opus instead of plain OGG\n\n\n",
+            "      -O   Read as OGG Opus instead of plain OGG\n"
+            "      -h   Print this help\n\n\n",
             cmd);
 
-    fprintf(stderr, "\n"
-                    "\n"
-                    "\n");
-
-    exit(EXIT_FAILURE);
+    exit(exit_code);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -77,13 +77,32 @@ static bool process_ogg(ov_format *ogg, ov_format *out) {
         total += chunk->length;
         fprintf(stdout, "Chunk %zu: Read %zu bytes\n", c++, chunk->length);
 
-        ov_format_payload_write_chunk(out, chunk);
+        // What could not be written was lost, and still success
+        ssize_t written = ov_format_payload_write_chunk(out, chunk);
+
+        if ((0 > written) || ((size_t)written != chunk->length)) {
+            fprintf(stderr, "Could not write chunk %zu\n", c - 1);
+            chunk = ov_buffer_free(chunk);
+            return false;
+        }
 
         chunk = ov_buffer_free(chunk);
         chunk = ov_format_payload_read_chunk(ogg, 100);
     };
 
     fprintf(stdout, "Read %zu bytes\n", total);
+
+    // A page which could not be read ended the copy as if it were the end
+    if (ov_format_has_more_data(ogg)) {
+        fprintf(stderr, "Could not read all of the input\n");
+        return false;
+    }
+
+    // ... as did a file which was cut off, or damaged somewhere
+    if (!ov_format_ogg_end_reached(ogg)) {
+        fprintf(stderr, "The input has no end, or pages which are damaged\n");
+        return false;
+    }
 
     return true;
 }
@@ -97,15 +116,35 @@ static ov_format *create_format(char const *fpath, bool opus,
 
     if (0 != fpath) {
 
-        format = ov_format_as(ov_format_open(fpath, mode),
-                              OV_FORMAT_OGG_TYPE_STRING, 0, 0);
+        /* What could not be wrapped is still ours: the file (and its
+         * descriptor) and the ogg layer were lost if a wrap failed. */
+
+        ov_format *file = ov_format_open(fpath, mode);
+
+        format = ov_format_as(file, OV_FORMAT_OGG_TYPE_STRING, 0, 0);
+
+        if (0 == format) {
+            file = ov_format_close(file);
+            fprintf(stderr, "Could not access %s as OGG\n",
+                    ov_string_sanitize(fpath));
+            return 0;
+        }
 
         if (opus) {
 
             fprintf(stdout, "Accessing %s as OGG OPUS\n",
                     ov_string_sanitize(fpath));
 
-            format = ov_format_as(format, OV_FORMAT_OGG_OPUS_TYPE_STRING, 0, 0);
+            ov_format *ogg = format;
+
+            format = ov_format_as(ogg, OV_FORMAT_OGG_OPUS_TYPE_STRING, 0, 0);
+
+            if (0 == format) {
+                ogg = ov_format_close(ogg);
+                fprintf(stderr, "Could not access %s as OGG OPUS\n",
+                        ov_string_sanitize(fpath));
+                return 0;
+            }
 
         } else {
 
@@ -130,21 +169,33 @@ typedef struct {
 
 } configuration;
 
-configuration parse_arguments(int argc, char const **argv) {
+static configuration parse_arguments(int argc, char const **argv) {
 
     int c = 0;
 
     configuration args = {0};
 
-    while ((c = getopt(argc, (char **)argv, "O")) != -1) {
+    while ((c = getopt(argc, (char **)argv, "hO")) != -1) {
 
         switch (c) {
 
         case 'O':
             args.opus = true;
             break;
+
+        case 'h':
+            usage(argv[0], EXIT_SUCCESS);
+
+        default:
+            // unknown options were ignored
+            usage(argv[0], EXIT_FAILURE);
         };
     };
+
+    // Further arguments were ignored
+    if (optind + 1 != argc) {
+        usage(argv[0], EXIT_FAILURE);
+    }
 
     args.infile = argv[optind];
 
@@ -162,22 +213,42 @@ int main(int argc, char const **argv) {
 
     if (0 == args.infile) {
 
-        usage(argv[0]);
+        usage(argv[0], EXIT_FAILURE);
 
     } else {
 
         char outfile[PATH_MAX + 1] = {0};
-        snprintf(outfile, sizeof(outfile), "%s.out", args.infile);
-        outfile[sizeof(outfile) - 1] = 0;
 
-        ov_format *out = create_format(outfile, args.opus, OV_WRITE);
+        // A truncated name was another file to overwrite
+        if (sizeof(outfile) <=
+            (size_t)snprintf(outfile, sizeof(outfile), "%s.out", args.infile)) {
+            fprintf(stderr, "File name too long\n");
+            return EXIT_FAILURE;
+        }
+
+        /* The output was created (an existing one truncated) before the
+         * input was found to be no OGG */
         ov_format *in = create_format(args.infile, args.opus, OV_READ);
+        ov_format *out =
+            (0 == in) ? 0 : create_format(outfile, args.opus, OV_WRITE);
 
-        process_ogg(in, out);
+        int result = EXIT_FAILURE;
 
-        out = ov_format_close(out);
+        if ((0 != in) && (0 != out) && process_ogg(in, out)) {
+            result = EXIT_SUCCESS;
+        }
+
+        /* (the last page is written by the close: a failure there is a
+         * failure of the conversion) */
+        bool closed = true;
+        out = ov_format_close_checked(out, &closed);
         in = ov_format_close(in);
 
-        return EXIT_SUCCESS;
+        if (!closed) {
+            fprintf(stderr, "Could not finish %s\n", outfile);
+            result = EXIT_FAILURE;
+        }
+
+        return result;
     }
 }

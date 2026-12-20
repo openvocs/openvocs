@@ -1,11 +1,11 @@
 {
 	"ldap" : 
 	{
-		"host" : "ldap.dmz1sec.office",
-		"user" :  "uid=toepfer,ou=people,dc=ldap,dc=rb",
+		"host" : "ldap.example.org",
+		"user" :  "cn=admin,dc=example,dc=org",
 		"filter" : "VoCSRoleExtension",
 		"password" : "",
-		"base" : "ou=project,dc=ldap,dc=rb",
+		"base" : "ou=project,dc=example,dc=org",
 		"timeout (usec)" : 5000000
 	},
 

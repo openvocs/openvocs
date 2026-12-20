@@ -111,14 +111,26 @@
 #include <limits.h>
 #include <stdbool.h>
 
-#include <ov_base/ov_json.h>
+#include <ov_value/ov_value.h>
 #include <ov_base/ov_memory_pointer.h>
 
+/* The declarations here have no restrict, which C++ does not know; the
+ * definitions keep it (a qualifier of a parameter itself is not part of
+ * the function type) */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** Maximum length of a file format parameter name, including NUL. */
 #define OV_FILE_FORMAT_PARAMETER_NAME_MAX 255
+/** Maximum length of a file format type name, including NUL. */
 #define OV_FILE_FORMAT_TYPE_NAME_MAX 255
+/** Maximum length of a MIME type string, including NUL. */
 #define OV_FILE_FORMAT_MIME_MAX 255
 
+/** Maximum length of a single file extension string, including NUL. */
 #define OV_FILE_EXT_STRING_MAX 255
+/** Maximum number of chained extensions extracted from a file path. */
 #define OV_FILE_EXT_MAX 20
 
 /*
@@ -132,6 +144,7 @@
  *      ------------------------------------------------------------------------
  */
 
+/** Opaque registry mapping file format names and extensions to handlers/MIME. */
 typedef struct ov_file_format_registry_struct ov_file_format_registry;
 typedef struct ov_file_format_parameter ov_file_format_parameter;
 typedef struct ov_file_desc ov_file_desc;
@@ -141,28 +154,28 @@ typedef struct ov_file_format_desc ov_file_format_desc;
 
 /*----------------------------------------------------------------------------*/
 
+/** Registration parameters describing a file format, MIME type, and handler. */
 struct ov_file_format_parameter {
 
-    /* Mandatory unique name */
-
+    /** Mandatory unique format name. */
     char name[OV_FILE_FORMAT_PARAMETER_NAME_MAX];
 
-    /* Optional (recommended) parameter input for MIME type */
+    /** Optional (recommended) MIME type string. */
     char mime[OV_FILE_FORMAT_MIME_MAX];
 
-    /* Optional (recommended) format handler */
+    /** Optional (recommended) ov_format handler callbacks. */
     ov_format_handler handler;
 };
 
 /*----------------------------------------------------------------------------*/
 
+/** Basic file metadata extracted from a filesystem path. */
 struct ov_file_desc {
 
-    /*  content length of the file in bytes */
-
+    /** Content length of the file in bytes, or -1 on error. */
     ssize_t bytes;
 
-    /*  array of file extensions (byte) strings with last to first order
+    /** Array of file extensions (byte strings) in last-to-first order.
      *
      *  e.g.    path/file.data.gzip.1
      *
@@ -176,11 +189,12 @@ struct ov_file_desc {
 
 /*----------------------------------------------------------------------------*/
 
+/** File metadata paired with its resolved MIME type. */
 struct ov_file_format_desc {
 
-    ov_file_desc desc;
+    ov_file_desc desc; /**< File size and parsed extension list. */
 
-    /* MIME type/subtype e.g. audio/opus video/ogg text/html */
+    /** MIME type/subtype, e.g. audio/opus, video/ogg, text/html. */
     char mime[OV_FILE_FORMAT_MIME_MAX];
 };
 
@@ -192,6 +206,7 @@ struct ov_file_format_desc {
  *      ------------------------------------------------------------------------
  */
 
+/** Cast a generic pointer to an ov_file_format_registry if valid. */
 ov_file_format_registry *ov_file_format_registry_cast(void *data);
 
 /*----------------------------------------------------------------------------*/
@@ -225,7 +240,7 @@ ov_format *ov_file_format_as(ov_format *f, char const *file_type, void *options,
     @returns desc with parsed extensions of the file
     @returns empty empty desc with (bytes == -1) on error
 */
-ov_file_desc ov_file_desc_from_path(const char *restrict path);
+ov_file_desc ov_file_desc_from_path(const char *path);
 
 /*----------------------------------------------------------------------------*/
 
@@ -235,10 +250,12 @@ ov_file_desc ov_file_desc_from_path(const char *restrict path);
     NOTE This will actually validate the whole file encoding.
     NOTE This will return true for ASCII encoded file, whoever the default
     for openvocs SHOULD be UTF-8 to support non US/latin character sets.
+    NOTE Only regular files are checked (false for FIFOs, devices, ...).
+    An empty file is valid UTF-8.
 
     @param path path to file to check
 */
-bool ov_file_encoding_is_utf8(const char *restrict path);
+bool ov_file_encoding_is_utf8(const char *path);
 
 /*----------------------------------------------------------------------------*/
 
@@ -254,7 +271,7 @@ bool ov_file_encoding_is_utf8(const char *restrict path);
 */
 ov_file_format_desc
 ov_file_format_get_desc(const ov_file_format_registry *registry,
-                        const char *restrict path);
+                        const char *path);
 
 /*
  *      ------------------------------------------------------------------------
@@ -298,13 +315,18 @@ ov_file_format_get_ext(const ov_file_format_registry *registry,
 
     @param registry     pointer some registry (if *registry == NULL)
                         a new register will be created.
-    @param parameter    parameter for the format
+    @param parameter    parameter for the format. parameter.name is the
+                        format type in the format registry: at most
+                        OV_FORMAT_TYPE_MAX_STR_LEN chars.
     @param ext_size     size of (optional) ext_array (may be 0)
     @param ext_array    (optional) ext_array to register the
                         format for some file extensions e.g. .json .gzip .png
 
     NOTE ext_array is used to register some handler for several extensions
     e.g. { "htm", "html "} or { "jpg", "jpeg" }
+
+    NOTE Everything is checked before the registry is changed: if this
+    fails, the registry is as it was (unless memory ran out).
 */
 bool ov_file_format_register(ov_file_format_registry **registry,
                              ov_file_format_parameter parameter,
@@ -347,13 +369,14 @@ bool ov_file_format_free_registry(ov_file_format_registry **registry);
 
     @param registry     instance to create / fill
     @param path         path! to load
-                        (will actually try to load all files from path with ext)
+                        (will actually try to load all files from path with
+                        ext, and fails with the first one which is not valid)
     @param ext          (optional) ext to load e.g. "json" or "mime" to
                         organize files in a file and identify them as config
                         files for the mime registry.
 */
 bool ov_file_format_register_from_json_from_path(
-    ov_file_format_registry **registry, const char *restrict path,
+    ov_file_format_registry **registry, const char *path,
     const char *ext);
 
 /*----------------------------------------------------------------------------*/
@@ -362,14 +385,14 @@ bool ov_file_format_register_from_json_from_path(
     This function will parse some JSON object to the required data for
     ov_file_format.
 
-    Valid input without ov_json_object_get(input, name):
+    Valid input without ov_value_object_get(input, name):
 
             {
                 "mime" : "image/jpeg",
                 "extension" : [ "jpg" , "jpeg" ]
             }
 
-    Valid input with ov_json_object_get(input, name):
+    Valid input with ov_value_object_get(input, name):
 
         {
             "name" : {
@@ -384,7 +407,7 @@ bool ov_file_format_register_from_json_from_path(
 
     @param input        json object to check
     @param name         format name to set / search
-    @param parameter    pointer to parameter struct
+    @param paramter     pointer to parameter struct
     @param size         pointer to be set to size of extensions
                         NOTE will be checked before setting the array and
                         changed to the actual size of the array elements.
@@ -404,8 +427,8 @@ bool ov_file_format_register_from_json_from_path(
 
     NOTE this function requires "mime" to be set within the JSON object!
 */
-bool ov_file_format_register_values_from_json(
-    const ov_json_value *input, const char *name,
+bool ov_file_format_register_values_from_value(
+    const ov_value *input, const char *name,
     ov_file_format_parameter *paramter, size_t *size, char *array[]);
 
 /*----------------------------------------------------------------------------*/
@@ -418,7 +441,6 @@ bool ov_file_format_register_values_from_json(
             "extension" : [ "jpg" , "jpeg" ]
         }
 
-    @param json     optional JSON instance
     @param param    parameter to use (NOTE will create mime if present)
     @param size     size of extensions array (NOTE will fail if size == 0)
     @param array    extension array (NOTE will stop if array[i] == 0) without
@@ -428,8 +450,12 @@ bool ov_file_format_register_values_from_json(
 
     NOTE this function allows "mime" to NOT be set within the JSON object!
 */
-ov_json_value *
-ov_file_format_register_values_to_json(ov_file_format_parameter param,
+ov_value *
+ov_file_format_register_values_to_value(ov_file_format_parameter param,
                                        size_t size, char const *array[]);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* ov_file_format_h */

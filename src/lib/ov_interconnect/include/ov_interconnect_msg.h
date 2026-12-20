@@ -30,19 +30,68 @@
 #ifndef ov_interconnect_msg_h
 #define ov_interconnect_msg_h
 
-#include <ov_base/ov_json.h>
+#include <ov_value/ov_value.h>
 
-ov_json_value *ov_interconnect_msg_register(const char *name, const char *pass);
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/** Create a signaling register message with instance name and password. */
+ov_value *ov_interconnect_msg_register(const char *name, const char *pass);
 
 /*----------------------------------------------------------------------------*/
 
-ov_json_value *ov_interconnect_msg_connect_media(const char *name,
+/**
+ *  Request of the client role for a media session.
+ *
+ *  @param name         loop name of the media session
+ *  @param codec        codec name to negotiate
+ *  @param host         media address of the sender
+ *  @param port         media port of the sender (1 ... 65535)
+ *  @param fingerprint  fingerprint of the certificate the sender uses for
+ *                      DTLS ("sha-256 AB:CD:.."), the receiver verifies the
+ *                      DTLS handshake against it. MAY be NULL only for
+ *                      instances which run without encryption: the
+ *                      parameter is not set then, and the request is
+ *                      refused by an instance with encryption.
+ */
+ov_value *ov_interconnect_msg_connect_media(const char *name,
                                                  const char *codec,
                                                  const char *host,
-                                                 uint32_t port);
+                                                 uint32_t port,
+                                                 const char *fingerprint);
 
 /*----------------------------------------------------------------------------*/
 
-ov_json_value *ov_interconnect_msg_connect_loops();
+/** Key of a connect_media request (parameter) and of its response: what
+ * the sender adds to the key of the keepalives of the session, as hex. */
+#define OV_INTERCONNECT_MSG_KEEPALIVE_KEY "keepalive_key"
+
+/**
+ *  Set OV_INTERCONNECT_MSG_KEEPALIVE_KEY of the parameter of a connect_media
+ *  request, or of the response to it.
+ *
+ *  @param object   parameter or response object
+ *  @param part     bytes of the sender
+ *  @param size     number of bytes (1 ... 64)
+ */
+bool ov_interconnect_msg_set_keepalive_key(ov_value *object,
+                                           const uint8_t *part, size_t size);
+
+/*----------------------------------------------------------------------------*/
+
+/**
+ *  Read OV_INTERCONNECT_MSG_KEEPALIVE_KEY of object.
+ *
+ *  @returns false if there is none, or if it is no hex string of exactly
+ *  size bytes. A remote without it does not sign its keepalives.
+ */
+bool ov_interconnect_msg_get_keepalive_key(const ov_value *object,
+                                           uint8_t *part, size_t size);
+
+/*----------------------------------------------------------------------------*/
+
+/** Create a signaling connect_loops message to announce loops to a peer. */
+ov_value *ov_interconnect_msg_connect_loops(void);
 
 #endif /* ov_interconnect_msg_h */

@@ -35,7 +35,10 @@
 
 char const *OV_FORMAT_IPV4_TYPE_STRING = "ipv4";
 
-static const uint32_t IPV4_MAGIC_BYTES = 0xA1BCDE;
+/* Not the magic bytes of another format: ethernet, linux_sll, ipv4 and rtp
+ * shared 0xA1BCDE, and the getter of one took the data of another for its
+ * own */
+static const uint32_t IPV4_MAGIC_BYTES = 0x1F4A4A40;
 
 /*----------------------------------------------------------------------------*/
 
@@ -48,6 +51,12 @@ typedef struct {
     uint32_t magic_bytes;
     ov_format_ipv4_header header;
 
+    /* The header as read, for its checksum */
+    uint8_t const *raw_header;
+
+    /* The last read gave a packet - all above belongs to it */
+    bool valid;
+
 } ipv4_data;
 
 /*----------------------------------------------------------------------------*/
@@ -57,22 +66,29 @@ static ipv4_data *as_ipv4_data(void *data) {
     if (0 == data)
         return 0;
 
-    ipv4_data *ipv4_data = data;
-
-    if (IPV4_MAGIC_BYTES != ipv4_data->magic_bytes)
+    if (IPV4_MAGIC_BYTES != ov_magic_u32(data))
         return 0;
 
-    return ipv4_data;
+    return (ipv4_data *)data;
 }
 
 /*----------------------------------------------------------------------------*/
+/* Read without a cast: the octets of a frame are not aligned */
+static uint16_t rd16(uint8_t const *ptr) {
+
+    uint16_t value = 0;
+    memcpy(&value, ptr, sizeof(value));
+    return ntohs(value);
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool get_ipv4_header_unsafe(ov_format_ipv4_header *out, uint8_t **rd_ptr,
                                    size_t *length) {
 
     OV_ASSERT(0 != out);
     OV_ASSERT(0 != rd_ptr);
     OV_ASSERT(0 != *rd_ptr);
-    OV_ASSERT(0 != length);
     OV_ASSERT(0 != length);
 
     ov_format_ipv4_header hdr = {0};
@@ -84,18 +100,14 @@ static bool get_ipv4_header_unsafe(ov_format_ipv4_header *out, uint8_t **rd_ptr,
     }
 
     uint8_t *ptr = *rd_ptr;
-    OV_ASSERT(0 != ptr);
-
-    size_t read_octets = 0;
 
     uint8_t byte = *ptr;
     ptr += 1;
 
-    /* Right shift portable because we deal with unsigned type here */
     if ((byte >> 4) != 4) {
 
         ov_log_error("Wrong version in IPv4 header. Expected 4, got %" PRIu8,
-                     byte >> 4);
+                     (uint8_t)(byte >> 4));
         goto error;
     }
 
@@ -106,61 +118,73 @@ static bool get_ipv4_header_unsafe(ov_format_ipv4_header *out, uint8_t **rd_ptr,
         ov_log_error("IHL of IPv4 header too small, must be at least 5, but "
                      "found only to be %" PRIu8,
                      ihl);
+
         goto error;
     }
 
-    /* next byte ignored */
+    // DSCP / ECN
     ptr += 1;
 
     hdr.header_length_octets = sizeof(uint32_t) * ihl;
 
-    hdr.total_length_octets = ntohs(*(uint16_t *)ptr);
+    /* The header may be longer than what is there: the length of the
+     * payload became some huge number then. */
+
+    if (hdr.header_length_octets > *length) {
+
+        ov_log_error("IPv4 header of %zu octets, but only %zu octets there",
+                     hdr.header_length_octets, *length);
+        goto error;
+    }
+
+    hdr.total_length_octets = rd16(ptr);
     ptr += 2;
 
-    if (hdr.header_length_octets > hdr.total_length_octets) {
+    /* A total length of 0 is what a capture of a packet which the network
+     * card is to segment (TSO) or has merged (LRO/GRO) shows: the packet is
+     * all that is there then */
+
+    if ((0 != hdr.total_length_octets) &&
+        (hdr.header_length_octets > hdr.total_length_octets)) {
 
         ov_log_error("Total length of IP packet too small, must be at least "
-                     "%zu "
-                     "bytes, but found only to be %" PRIu8,
+                     "%zu bytes, but found only to be %" PRIu16,
                      hdr.header_length_octets, hdr.total_length_octets);
 
         goto error;
     }
 
-    /* Skip the next 4 bytes as we are not interested in them ... */
+    // Identification
+    ptr += 2;
 
-    ptr += 4;
+    /* Flags and fragment offset: a fragment is no packet, its payload is
+     * not what the protocol field says. Reassembly is not done. */
+
+    uint16_t fragment = rd16(ptr);
+    ptr += 2;
+
+    if (0 != (fragment & 0x3fff)) {
+
+        ov_log_error("IPv4 fragments are not supported");
+        goto error;
+    }
 
     hdr.time_to_live = *ptr;
-
     ++ptr;
 
     hdr.protocol = *ptr;
-
     ++ptr;
 
-    hdr.header_checksum = ntohs(*(uint16_t *)ptr);
-
+    hdr.header_checksum = rd16(ptr);
     ptr += 2;
 
     memcpy(hdr.src_ip, ptr, 4);
-
     ptr += 4;
-
     memcpy(hdr.dst_ip, ptr, 4);
-
     ptr += 4;
 
-    /* Just skip any options etc. */
-
-    read_octets = hdr.header_length_octets;
-
-    /*************************************************************************
-                             Update out parameters
-     ************************************************************************/
-
-    *rd_ptr += read_octets;
-    *length -= read_octets;
+    *rd_ptr += hdr.header_length_octets;
+    *length -= hdr.header_length_octets;
 
     memcpy(out, &hdr, sizeof(hdr));
 
@@ -190,6 +214,13 @@ static ov_buffer impl_next_chunk(ov_format *f, size_t requested_bytes,
         goto error;
     }
 
+    /* Nothing of the packet before stays: its header must not be handed
+     * out after a packet which could not be read */
+
+    rdata->header = (ov_format_ipv4_header){0};
+    rdata->raw_header = 0;
+    rdata->valid = false;
+
     ov_buffer buf = ov_format_payload_read_chunk_nocopy(f, 0);
 
     if (0 == buf.start) {
@@ -197,21 +228,40 @@ static ov_buffer impl_next_chunk(ov_format *f, size_t requested_bytes,
         goto error;
     }
 
-    if (!get_ipv4_header_unsafe(&rdata->header, &buf.start, &buf.length)) {
+    uint8_t const *raw_header = buf.start;
+    ov_format_ipv4_header header = {0};
+
+    if (!get_ipv4_header_unsafe(&header, &buf.start, &buf.length)) {
 
         goto error;
     }
 
-    if (buf.length != rdata->header.total_length_octets -
-                          rdata->header.header_length_octets) {
+    size_t payload_octets = buf.length;
 
-        ov_log_error("IPv4 paket corrupt - header length(%zu) + payload length "
-                     "(%zu) do not match packet length (%" PRIu16,
-                     rdata->header.header_length_octets, buf.length,
-                     rdata->header.total_length_octets);
+    if (0 != header.total_length_octets) {
+
+        payload_octets =
+            header.total_length_octets - header.header_length_octets;
+    }
+
+    if (buf.length < payload_octets) {
+
+        ov_log_error("IPv4 packet corrupt - header length (%zu) + payload "
+                     "length (%zu) are less than packet length (%" PRIu16 ")",
+                     header.header_length_octets, buf.length,
+                     header.total_length_octets);
 
         goto error;
     }
+
+    /* More than the packet is the padding of the frame below (an ethernet
+     * frame has 60 octets at least): cut off, the packet is not refused. */
+
+    buf.length = payload_octets;
+
+    rdata->header = header;
+    rdata->raw_header = raw_header;
+    rdata->valid = true;
 
     payload = buf;
 
@@ -229,9 +279,8 @@ static ssize_t impl_write_chunk(ov_format *f, ov_buffer const *chunk,
     UNUSED(chunk);
     UNUSED(data);
 
-    TODO("Implement");
-
-    return false;
+    ov_log_error("ipv4 format is read only - cannot write");
+    return -1;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -242,7 +291,9 @@ static void *impl_create_data(ov_format *f, void *options) {
     UNUSED(options);
 
     ipv4_data *rdata = calloc(1, sizeof(ipv4_data));
-    OV_ASSERT(0 != rdata);
+
+    if (0 == rdata)
+        return 0;
 
     rdata->magic_bytes = IPV4_MAGIC_BYTES;
 
@@ -303,6 +354,10 @@ bool ov_format_ipv4_get_header(ov_format const *f, ov_format_ipv4_header *hdr) {
         goto error;
     }
 
+    if (!rdata->valid) {
+        goto error;
+    }
+
     memcpy(hdr, &rdata->header, sizeof(ov_format_ipv4_header));
 
     return true;
@@ -314,12 +369,53 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+bool ov_format_ipv4_checksum_valid(ov_format const *f) {
+
+    ipv4_data *rdata = as_ipv4_data(ov_format_get_custom_data(f));
+
+    if (0 == rdata) {
+
+        ov_log_error("Expected IPV4 format");
+        goto error;
+    }
+
+    if ((!rdata->valid) || (0 == rdata->raw_header)) {
+        goto error;
+    }
+
+    /* RFC 791 / RFC 1071: the one's complement sum over the header, its
+     * checksum included, is 0xffff */
+
+    uint32_t sum = 0;
+
+    for (size_t i = 0; i + 1 < rdata->header.header_length_octets; i += 2) {
+        sum += rd16(rdata->raw_header + i);
+    }
+
+    while (sum > 0xffff) {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+
+    return 0xffff == sum;
+
+error:
+
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
 char *ov_format_ipv4_ip_to_string(uint8_t *ip, char *out_buf,
                                   size_t out_buf_len) {
 
-    static char ip_string[4 * 3 + 4] = {0};
+    /* One per thread: two threads shared one buffer */
+    static _Thread_local char ip_string[4 * 3 + 4] = {0};
 
     if (0 == ip)
+        goto error;
+
+    // nothing to write into, not even the terminating 0
+    if ((0 != out_buf) && (0 == out_buf_len))
         goto error;
 
     if (0 == out_buf) {

@@ -1,3 +1,66 @@
 openvocs tools
 
 This folder contains small tools used for openvocs development.
+Each tool is a folder of its own, all of them are built with make
+(src/tools/makefile), the binaries are in build/bin. ov_rtp_cli is built on
+Linux only. ov_source_file is no tool but the
+library of ov_source (build/lib).
+
+The tools of the next two sections exit with 0 on success (and for -h or
+-v), with 1 otherwise.
+
+Tools with a config (-c <config file>, -v prints the version)
+
+    ov_stun_server              STUN server (binding requests only) at the
+                                UDP sockets of its config, default
+                                config/default_config.json (127.0.0.1).
+                                Stops at SIGINT / SIGTERM.
+    ov_stun_client              Sends a binding request to each STUN server
+                                of its config, prints the mapped address,
+                                fails if some server did not answer.
+    ov_config_load_check        Prints a config file (JSON, TOML, YAML) as JSON.
+    ov_domain_config_verify     Checks the domain config of a file.
+    ov_file_access_check        Checks a file can be accessed (-c <file>).
+
+Tools which connect to a service
+
+    ov_interconnect_command     Bridges two loops at the cc socket of an
+                                interconnect: -i <host> -p <port>
+                                -f <password file> -a <loop> -b <loop>
+                                -o on|off
+
+    The password is read from the first line of the file given with -f,
+    "-f -" reads it from stdin. The password given with -x is visible to
+    anybody listing the processes of the host, use -f. The connection is
+    plain TCP: use the tools at the host of the service.
+
+Other tools (see -h of each)
+
+    ov_bin_to_csv, ov_cc_log (prints the log messages ov_cc
+    stored), ov_jitter, ov_ldap_role_import,
+    ov_ldap_user_import, ov_mc_cli,
+    ov_mc_socket_debug (prints the RTP frames of a multicast group:
+    -i <group> -p <port>), ov_ogg, ov_password, ov_pcap_analyser,
+    ov_resample, ov_rtp_cli, ov_sip_replay, ov_source,
+    ov_test_mc, ov_timestamp, ov_wav_to_pcm
+
+    ov_ldap_user_import and ov_ldap_role_import read the password of the
+    LDAP user from the first line of stdin (not echoed on a terminal) if
+    their config has none: keep it out of the config.
+
+Experiments
+
+    Programs to try something out, not built by make and no part of a
+    release. Build them with
+
+        make experiments -C src/tools
+
+    ov_ldap_test                Authentication of a user by ov_ldap:
+                                HOST USER_DN_TREE USER
+    ov_ldap_test_auth           Bind and search with libldap:
+                                HOST USER_DN ADMIN_DN BASE
+    ov_ssl_membio_testing       OpenSSL memory BIOs
+    ov_test_coredump            Crashes on purpose to test core dumps
+
+    The LDAP experiments read their passwords from stdin (not echoed on a
+    terminal), none is an argument.

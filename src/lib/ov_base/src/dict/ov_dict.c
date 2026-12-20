@@ -38,7 +38,11 @@
         ------------------------------------------------------------------------
 */
 #include "../../include/ov_dict.h"
+#include "../../include/ov_random.h"
 #include "../../include/ov_utils.h"
+#include "../function_sets/ov_hash_seed.h"
+#include <pthread.h>
+#include <string.h>
 
 /*
  *      ------------------------------------------------------------------------
@@ -48,8 +52,8 @@
  *      ------------------------------------------------------------------------
  */
 
-const uint16_t IMPL_DEFAULT_DICT_TYPE = 0xaffe;
-const uint64_t IMPL_DEFAULT_SLOTS = 100;
+static const uint16_t IMPL_DEFAULT_DICT_TYPE = 0xaffe;
+static const uint64_t IMPL_DEFAULT_SLOTS = 100;
 
 typedef struct dict_pair dict_pair;
 
@@ -57,7 +61,15 @@ struct dict_pair {
 
     void *key;
     void *value;
+    uint64_t hash;
     dict_pair *next;
+    /* A pair removed while the dict is iterated stays linked, so the
+     * iterator never reads freed memory. It is absent for all lookups and
+     * unlinked and freed when the last iteration ends. */
+    bool removed;
+    /* Set on the pairs a clear found, so a pair set by a destructor while
+     * the clear runs is told apart from them (impl_dict_clear). */
+    bool cleared;
 };
 
 /*---------------------------------------------------------------------------*/
@@ -65,7 +77,12 @@ struct dict_pair {
 typedef struct {
 
     ov_dict public;
-    dict_pair *items;
+    dict_pair **buckets;
+    size_t capacity;
+    size_t count;
+    uint32_t iterating;
+    /* Number of pairs marked removed but still linked (see dict_pair). */
+    size_t removed;
 
 } DefaultDict;
 
@@ -74,6 +91,68 @@ typedef struct {
       (IMPL_DEFAULT_DICT_TYPE == ((ov_dict *)x)->type))                        \
          ? (DefaultDict *)(x)                                                  \
          : 0)
+
+/*
+ *      ------------------------------------------------------------------------
+ *
+ *                        PER-PROCESS KEYED HASHING
+ *
+ *      ------------------------------------------------------------------------
+ */
+
+static pthread_once_t g_dict_seed_once = PTHREAD_ONCE_INIT;
+static uint64_t g_dict_k0 = 0;
+static uint64_t g_dict_k1 = 0;
+
+static void init_dict_seed(void) {
+
+    uint64_t keys[2] = {0};
+
+    if (!ov_hash_seed(keys, 2, ov_random_bytes_with_zeros))
+        ov_log_warning("No random bytes for the hash key of dicts - "
+                       "using a key made up from time and addresses");
+
+    g_dict_k0 = keys[0];
+    g_dict_k1 = keys[1];
+}
+
+static inline uint64_t mix64(uint64_t x) {
+
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+static bool dict_calculate_hash(const ov_dict *self, const void *key,
+                                uint64_t *hash) {
+
+    if (!self || !hash)
+        return false;
+
+    if (!ov_dict_config_is_valid(&self->config))
+        return false;
+
+    pthread_once(&g_dict_seed_once, init_dict_seed);
+
+    /* Upgrade the default 8-bit Pearson C-string hash to full 64-bit keyed
+     * SipHash-2-4 so dynamic rehashing scales beyond 256 buckets and resists
+     * hash-flooding DoS without altering dict->config.key.hash. */
+    if (self->config.key.hash == ov_hash_pearson_c_string) {
+        if (!key) {
+            *hash = 0;
+        } else {
+            const char *s = (const char *)key;
+            *hash = ov_hash_siphash24((const uint8_t *)s, strlen(s), g_dict_k0,
+                                      g_dict_k1);
+        }
+        return true;
+    }
+
+    uint64_t raw = self->config.key.hash(key);
+    *hash = mix64(raw ^ g_dict_k0) ^ g_dict_k1;
+    return true;
+}
 
 /*
  *      ------------------------------------------------------------------------
@@ -100,35 +179,34 @@ static bool impl_dict_for_each(ov_dict *self, void *data,
 
 /*---------------------------------------------------------------------------*/
 
-static bool dict_calculate_slot(const ov_dict *self, const void *key,
-                                size_t *slot) {
+static bool dict_rehash(DefaultDict *d, size_t new_capacity) {
 
-    if (!self || !slot)
+    if (!d || (new_capacity <= d->capacity))
         return false;
 
-    if (!ov_dict_config_is_valid(&self->config))
+    if (new_capacity > (SIZE_MAX / sizeof(dict_pair *)))
         return false;
 
-    *slot = (self->config.key.hash(key) % self->config.slots);
+    dict_pair **new_buckets = calloc(new_capacity, sizeof(dict_pair *));
+    if (!new_buckets)
+        return false;
+
+    for (size_t i = 0; i < d->capacity; i++) {
+
+        dict_pair *pair = d->buckets[i];
+        while (pair) {
+            dict_pair *next = pair->next;
+            size_t slot = (size_t)(pair->hash % new_capacity);
+            pair->next = new_buckets[slot];
+            new_buckets[slot] = pair;
+            pair = next;
+        }
+    }
+
+    free(d->buckets);
+    d->buckets = new_buckets;
+    d->capacity = new_capacity;
     return true;
-}
-
-/*---------------------------------------------------------------------------*/
-
-static dict_pair *get_start_pair_at_slot(const ov_dict *self, size_t slot) {
-
-    if (!self)
-        goto error;
-
-    DefaultDict *d = AS_DEFAULT_DICT(self);
-    if (!d || !d->items)
-        goto error;
-
-    dict_pair *pair = (dict_pair *)&d->items[slot];
-    return pair;
-
-error:
-    return NULL;
 }
 
 /*
@@ -144,7 +222,7 @@ ov_dict *ov_dict_cast(const void *data) {
     if (!data)
         return NULL;
 
-    if (*(uint16_t *)data != OV_DICT_MAGIC_BYTE)
+    if (ov_magic_u16(data) != OV_DICT_MAGIC_BYTE)
         return NULL;
 
     return (ov_dict *)data;
@@ -199,9 +277,11 @@ ov_dict *ov_dict_create(ov_dict_config config) {
     if (!ov_dict_config_is_valid(&config))
         goto error;
 
-    dict = calloc(1, sizeof(DefaultDict));
-    if (!dict)
+    DefaultDict *default_dict = calloc(1, sizeof(DefaultDict));
+    if (!default_dict)
         goto error;
+
+    dict = (ov_dict *)default_dict;
 
     if (!ov_dict_set_magic_bytes(dict))
         goto error;
@@ -226,38 +306,47 @@ ov_dict *ov_dict_create(ov_dict_config config) {
     if (!d)
         goto error;
 
+    if (dict->config.slots > (SIZE_MAX / sizeof(dict_pair *)))
+        goto error;
+
     // set custom data
-    d->items = calloc(dict->config.slots + 1, sizeof(dict_pair));
-    if (!d->items)
+    d->capacity = (size_t)dict->config.slots;
+    d->count = 0;
+    d->iterating = 0;
+    d->buckets = calloc(d->capacity, sizeof(dict_pair *));
+    if (!d->buckets)
         goto error;
 
     return dict;
 error:
-    return impl_dict_free(dict);
+    /* impl_dict_free refuses a dict without slots: free it here, the
+     * caller must not get a dict which fails on its first use. */
+    if (dict)
+        free(dict);
+    return NULL;
 }
 
 /*---------------------------------------------------------------------------*/
 
 bool ov_dict_is_set(const ov_dict *self, const void *key) {
 
-    if (!self)
+    DefaultDict *d = AS_DEFAULT_DICT(self);
+    if (!d || !d->buckets || (0 == d->capacity))
         goto error;
 
-    size_t slot = 0;
-
-    if (!dict_calculate_slot(self, key, &slot))
+    uint64_t hash = 0;
+    if (!dict_calculate_hash(self, key, &hash))
         goto error;
 
-    dict_pair *pair = get_start_pair_at_slot(self, slot);
+    dict_pair *pair = d->buckets[(size_t)(hash % d->capacity)];
 
-    OV_ASSERT(0 != pair);
+    while (pair) {
 
-    while (pair->next) {
+        if (!pair->removed && (pair->hash == hash) &&
+            self->config.key.match(key, pair->key))
+            return true;
 
         pair = pair->next;
-
-        if (self->config.key.match(key, pair->key))
-            return true;
     }
 error:
     return false;
@@ -267,8 +356,8 @@ error:
 
 static bool count_keys(const void *key, void *value, void *data) {
 
-    if (!key)
-        return true;
+    // key 0 is a key like any other (e.g. of an intptr dict)
+    UNUSED(key);
 
     if (!data)
         goto error;
@@ -293,6 +382,13 @@ int64_t ov_dict_count(const ov_dict *self) {
     if (!self)
         goto error;
 
+    DefaultDict *d = AS_DEFAULT_DICT(self);
+    if (d) {
+        if (!d->buckets)
+            goto error;
+        return (int64_t)d->count;
+    }
+
     intptr_t counter = 0;
 
     if (!self->for_each((ov_dict *)self, &counter, count_keys))
@@ -306,29 +402,77 @@ error:
 
 /*---------------------------------------------------------------------------*/
 
-static bool key_is_empty(const void *key, void *value, void *data) {
+static bool impl_dict_is_empty(const ov_dict *self) {
 
-    if (!key)
-        return true;
+    DefaultDict *d = AS_DEFAULT_DICT(self);
+    if (!d || !d->buckets)
+        return false;
 
-    if (value || data) { /* unused */
-    };
-    return false;
+    return (0 == d->count);
 }
 
 /*---------------------------------------------------------------------------*/
 
-static bool impl_dict_is_empty(const ov_dict *self) {
+/* Drops the key of a pair (and its value if free_value is set). While the
+ * dict is iterated, the pair itself stays linked and is only marked
+ * removed: the iterator (or the callback) may still hold a pointer to it
+ * or to its successor. Otherwise it is freed, the caller has unlinked it. */
+static void dict_pair_drop(DefaultDict *d, dict_pair *pair, bool free_value) {
 
-    if (!self)
-        goto error;
+    ov_dict *self = &d->public;
 
-    if (!self->for_each((ov_dict *)self, NULL, key_is_empty))
-        goto error;
+    /* Detach key/value and update dict state BEFORE invoking user destructors
+     * so re-entrant dict operations from a free() callback cannot double-free
+     * or underflow d->count. */
+    void *old_key = pair->key;
+    void *old_val = pair->value;
 
-    return true;
-error:
-    return false;
+    pair->key = NULL;
+    pair->value = NULL;
+
+    if (d->iterating > 0) {
+        pair->removed = true;
+        d->removed++;
+    } else {
+        free(pair);
+    }
+
+    d->count--;
+
+    if (self->config.key.data_function.free)
+        self->config.key.data_function.free(old_key);
+
+    if (free_value && self->config.value.data_function.free)
+        self->config.value.data_function.free(old_val);
+}
+
+/*---------------------------------------------------------------------------*/
+
+/* Unlinks and frees all pairs removed during an iteration. Only called
+ * once no iteration is running any more. */
+static void dict_purge_removed(DefaultDict *d) {
+
+    if ((0 != d->iterating) || (0 == d->removed))
+        return;
+
+    for (size_t i = 0; i < d->capacity; i++) {
+
+        dict_pair **pp = &d->buckets[i];
+
+        while (*pp) {
+
+            dict_pair *pair = *pp;
+
+            if (pair->removed) {
+                *pp = pair->next;
+                free(pair);
+            } else {
+                pp = &pair->next;
+            }
+        }
+    }
+
+    d->removed = 0;
 }
 
 /*---------------------------------------------------------------------------*/
@@ -339,38 +483,54 @@ static bool impl_dict_clear(ov_dict *self) {
         goto error;
 
     DefaultDict *d = AS_DEFAULT_DICT(self);
-    if (!d || !d->items)
+    if (!d || !d->buckets)
         goto error;
 
-    // walk all slots
-    for (size_t i = 0; i < self->config.slots; i++) {
+    /* The destructors may set keys. Setting the count to 0 after they ran
+     * would leave a pair set in a bucket already walked, counted 0, and
+     * its delete would wrap the count. A set may also resize the buckets
+     * under the walk.
+     *
+     * So the clear runs as an iteration: dropped pairs stay linked (marked
+     * removed) and the buckets keep their size. Only the pairs found
+     * before are dropped, pairs set meanwhile stay and are counted. */
 
-        dict_pair *start = (dict_pair *)&d->items[i];
-        dict_pair *pair = NULL;
-        dict_pair *next = start;
+    d->iterating++;
 
-        // walk all overflow lists
-        while (next) {
+    for (size_t i = 0; i < d->capacity; i++) {
+        for (dict_pair *pair = d->buckets[i]; pair; pair = pair->next)
+            pair->cleared = !pair->removed;
+    }
+
+    for (size_t i = 0; i < d->capacity; i++) {
+
+        dict_pair *pair = d->buckets[i];
+
+        while (pair) {
+
+            dict_pair *next = pair->next;
+
+            // a destructor may have dropped it already (del, clear)
+            if (pair->cleared && !pair->removed)
+                dict_pair_drop(d, pair, true);
 
             pair = next;
-            next = pair->next;
+        }
+    }
 
-            if (self->config.key.data_function.free)
-                self->config.key.data_function.free(pair->key);
+    d->iterating--;
+    dict_purge_removed(d);
 
-            if (self->config.value.data_function.free)
-                self->config.value.data_function.free(pair->value);
-
-            if (pair == start) {
-
-                pair->key = NULL;
-                pair->value = NULL;
-                pair->next = NULL;
-
-            } else {
-
-                free(pair);
-            }
+    if ((0 == d->iterating) && (0 == d->count) &&
+        (d->capacity > self->config.slots) &&
+        (d->capacity > 64) &&
+        (self->config.slots <= (SIZE_MAX / sizeof(dict_pair *)))) {
+        dict_pair **shrunk =
+            calloc((size_t)self->config.slots, sizeof(dict_pair *));
+        if (shrunk) {
+            free(d->buckets);
+            d->buckets = shrunk;
+            d->capacity = (size_t)self->config.slots;
         }
     }
 
@@ -386,14 +546,25 @@ static ov_dict *impl_dict_free(ov_dict *self) {
     if (!self)
         goto error;
 
-    if (!self->clear(self))
-        return self;
-
     DefaultDict *d = AS_DEFAULT_DICT(self);
     if (!d)
         return self;
 
-    free(d->items);
+    /* Freeing the dict from within for_each would pull the buckets away
+     * under the running iteration, so it is refused. */
+    if (d->iterating > 0)
+        return self;
+
+    /* A clear keeps the pairs which destructors set while it ran: they
+     * are cleared as well, nothing is left in the buckets freed. */
+    do {
+
+        if (!self->clear(self))
+            return self;
+
+    } while (0 < d->count);
+
+    free(d->buckets);
     free(self);
     return NULL;
 error:
@@ -412,7 +583,7 @@ struct data_container {
 
 static bool check_value_at_key(const void *key, void *value, void *data) {
 
-    if (!key || !value)
+    if (!value)
         return true;
 
     if (!data)
@@ -433,8 +604,8 @@ static bool check_value_at_key(const void *key, void *value, void *data) {
 
 static bool key_collector(const void *key, void *value, void *data) {
 
-    if (!key || !value)
-        return true;
+    // all keys: also key 0 and keys with value 0
+    UNUSED(value);
 
     if (!data)
         return false;
@@ -488,24 +659,23 @@ error:
 
 static void *impl_dict_get(const ov_dict *self, const void *key) {
 
-    if (!self)
+    DefaultDict *d = AS_DEFAULT_DICT(self);
+    if (!d || !d->buckets || (0 == d->capacity))
         goto error;
 
-    size_t slot = 0;
-
-    if (!dict_calculate_slot(self, key, &slot))
+    uint64_t hash = 0;
+    if (!dict_calculate_hash(self, key, &hash))
         goto error;
 
-    dict_pair *pair = get_start_pair_at_slot(self, slot);
+    dict_pair *pair = d->buckets[(size_t)(hash % d->capacity)];
 
-    OV_ASSERT(0 != pair);
+    while (pair) {
 
-    while (pair->next) {
+        if (!pair->removed && (pair->hash == hash) &&
+            self->config.key.match(key, pair->key))
+            return pair->value;
 
         pair = pair->next;
-
-        if (self->config.key.match(key, pair->key))
-            return pair->value;
     }
 error:
     return NULL;
@@ -519,36 +689,29 @@ static bool dict_pair_replace_value(ov_dict *self, dict_pair *pair, void *value,
     if (!self || !pair)
         return false;
 
+    /* Setting the stored value again replaces nothing. Freeing or
+     * returning it as replaced would leave the dict with a dangling
+     * value. */
+    if (pair->value == value) {
+
+        if (replaced)
+            *replaced = NULL;
+
+        return true;
+    }
+
+    void *old_val = pair->value;
+    pair->value = value;
+
     if (replaced) {
 
-        *replaced = pair->value;
+        *replaced = old_val;
 
     } else {
 
         if (self->config.value.data_function.free)
-            self->config.value.data_function.free(pair->value);
+            self->config.value.data_function.free(old_val);
     }
-
-    pair->value = value;
-    return true;
-}
-
-/*---------------------------------------------------------------------------*/
-
-static bool dict_pair_push_value(dict_pair *pair, void *key, void *value) {
-
-    if (!pair)
-        return false;
-
-    // ensure to be at the end of the list
-    while (pair->next) {
-
-        pair = pair->next;
-    }
-
-    pair->next = calloc(1, sizeof(dict_pair));
-    pair->next->key = key;
-    pair->next->value = value;
 
     return true;
 }
@@ -558,10 +721,9 @@ static bool dict_pair_push_value(dict_pair *pair, void *key, void *value) {
 static bool impl_dict_set(ov_dict *self, void *key, void *value,
                           void **replaced) {
 
-    if (!self)
+    DefaultDict *d = AS_DEFAULT_DICT(self);
+    if (!d || !d->buckets || (0 == d->capacity))
         goto error;
-
-    size_t slot = 0;
 
     if (self->config.key.validate_input)
         if (!self->config.key.validate_input(key))
@@ -571,30 +733,70 @@ static bool impl_dict_set(ov_dict *self, void *key, void *value,
         if (!self->config.value.validate_input(value))
             return false;
 
-    if (!dict_calculate_slot(self, key, &slot))
+    uint64_t hash = 0;
+    if (!dict_calculate_hash(self, key, &hash))
         goto error;
 
-    dict_pair *pair = get_start_pair_at_slot(self, slot);
+    size_t slot = (size_t)(hash % d->capacity);
+    dict_pair *pair = d->buckets[slot];
 
-    OV_ASSERT(0 != pair);
+    while (pair) {
 
-    while (pair->next) {
+        if (!pair->removed && (pair->hash == hash) &&
+            self->config.key.match(key, pair->key)) {
 
-        pair = pair->next;
-
-        if (self->config.key.match(key, pair->key)) {
-
-            // delete old key value
-            if (self->config.key.data_function.free)
-                self->config.key.data_function.free(pair->key);
-
+            /* Replace the stored key, unless it is the very same pointer
+             * (e.g. taken from ov_dict_get_keys): freeing it would leave
+             * the dict with a dangling key. */
+            void *old_key = (pair->key != key) ? pair->key : NULL;
             pair->key = key;
 
-            return dict_pair_replace_value(self, pair, value, replaced);
+            /* Set while a clear runs (by a destructor): the pair stays,
+             * as a pair set new would. */
+            pair->cleared = false;
+
+            bool done = dict_pair_replace_value(self, pair, value, replaced);
+
+            /* The old key is freed last: its destructor may use the dict
+             * (get, set, remove), the pair is complete by then and not
+             * touched any more here. */
+            if (old_key && self->config.key.data_function.free)
+                self->config.key.data_function.free(old_key);
+
+            return done;
+        }
+
+        pair = pair->next;
+    }
+
+    // Grow bucket table dynamically at load factor >= 1.0 (when not iterating)
+    if ((0 == d->iterating) && (d->count >= d->capacity)) {
+        size_t new_cap = (d->capacity < 8) ? 8 : 0;
+        if ((0 == new_cap) &&
+            (d->capacity <= (SIZE_MAX / 2 / sizeof(dict_pair *))))
+            new_cap = d->capacity * 2;
+        if (new_cap > d->capacity) {
+            dict_rehash(d, new_cap);
+            slot = (size_t)(hash % d->capacity);
         }
     }
 
-    return dict_pair_push_value(pair, key, value);
+    dict_pair *node = calloc(1, sizeof(dict_pair));
+    if (!node)
+        goto error;
+
+    node->key = key;
+    node->value = value;
+    node->hash = hash;
+    node->next = d->buckets[slot];
+    d->buckets[slot] = node;
+    d->count++;
+
+    // a new key replaces nothing
+    if (replaced)
+        *replaced = NULL;
+
+    return true;
 
 error:
     return false;
@@ -622,40 +824,33 @@ error:
 
 static void *impl_dict_remove(ov_dict *self, const void *key) {
 
-    if (!self)
+    DefaultDict *d = AS_DEFAULT_DICT(self);
+    if (!d || !d->buckets || (0 == d->capacity))
         goto error;
 
-    size_t slot = 0;
-
-    if (!dict_calculate_slot(self, key, &slot))
+    uint64_t hash = 0;
+    if (!dict_calculate_hash(self, key, &hash))
         goto error;
 
     void *value = NULL;
+    size_t slot = (size_t)(hash % d->capacity);
+    dict_pair **pp = &d->buckets[slot];
 
-    dict_pair *pair = get_start_pair_at_slot(self, slot);
-    dict_pair *drop = NULL;
+    while (*pp) {
 
-    OV_ASSERT(0 != pair);
+        dict_pair *drop = *pp;
+        if (!drop->removed && (drop->hash == hash) && self->config.key.match(key, drop->key)) {
 
-    // item somewhere in overflow list ?
-
-    while (pair->next) {
-
-        if (self->config.key.match(key, pair->next->key)) {
-
-            drop = pair->next;
             value = drop->value;
 
-            drop->value = NULL;
-            if (self->config.key.data_function.free)
-                self->config.key.data_function.free(drop->key);
+            if (0 == d->iterating)
+                *pp = drop->next;
 
-            pair->next = drop->next;
-            free(drop);
+            dict_pair_drop(d, drop, false);
             break;
         }
 
-        pair = pair->next;
+        pp = &drop->next;
     }
 
     return value;
@@ -673,29 +868,36 @@ static bool impl_dict_for_each(ov_dict *self, void *data,
         goto error;
 
     DefaultDict *d = AS_DEFAULT_DICT(self);
-    if (!d || !d->items)
+    if (!d || !d->buckets)
         goto error;
 
-    // walk all slots
-    for (size_t i = 0; i < self->config.slots; i++) {
+    d->iterating++;
 
-        dict_pair *pair = (dict_pair *)&d->items[i];
+    // walk all buckets
+    for (size_t i = 0; i < d->capacity; i++) {
 
-        OV_ASSERT(0 != pair);
+        dict_pair *pair = d->buckets[i];
 
-        // walk all overflow lists
-        while (pair->next) {
+        while (pair) {
+
+            /* The callback MAY delete any key or clear the dict. Pairs
+             * removed during the iteration stay linked (marked removed)
+             * until the iteration ends, so pair->next is valid after the
+             * callback. Keys set during the iteration may or may not be
+             * visited, the bucket table is not resized while iterating. */
+            if (!pair->removed &&
+                !function(pair->key, pair->value, data)) {
+                d->iterating--;
+                dict_purge_removed(d);
+                goto error;
+            }
 
             pair = pair->next;
-
-            if (NULL == pair)
-                continue;
-
-            if (!function(pair->key, pair->value, data))
-                goto error;
         }
     }
 
+    d->iterating--;
+    dict_purge_removed(d);
     return true;
 
 error:
@@ -803,6 +1005,11 @@ void *ov_dict_free(void *data) {
 
 static bool copy_dict_content(const void *key, void *value, void *data) {
 
+    /* Initialize before the first goto error: the error path frees k and v,
+     * they must not be read uninitialized when jumping over the code. */
+    void *k = NULL;
+    void *v = NULL;
+
     ov_dict *dict = ov_dict_cast(data);
     if (!dict)
         goto error;
@@ -811,14 +1018,12 @@ static bool copy_dict_content(const void *key, void *value, void *data) {
     if (!key)
         return true;
 
-    if (!dict->config.key.data_function.dump)
+    // copying requires copy functions
+    if (!dict->config.key.data_function.copy)
         goto error;
 
     if (!dict->config.value.data_function.copy)
         goto error;
-
-    void *k = NULL;
-    void *v = NULL;
 
     if (!dict->config.key.data_function.copy(&k, key))
         goto error;
@@ -859,7 +1064,7 @@ void *ov_dict_copy(void **destination, const void *data) {
         goto error;
 
     if (!ov_dict_is_valid(dict))
-        return false;
+        goto error;
 
     if (!dict->config.key.data_function.copy)
         goto error;
@@ -879,6 +1084,11 @@ void *ov_dict_copy(void **destination, const void *data) {
     if (!copy)
         goto error;
 
+    /* Not into itself: the clear below would empty the source, nothing
+     * would be copied and the empty dict returned as the copy. */
+    if (copy == dict)
+        return NULL;
+
     if (!copy->clear(copy))
         goto error;
 
@@ -897,6 +1107,9 @@ error:
     if (created) {
         ov_dict_free(*destination);
         *destination = NULL;
+    } else if (copy) {
+        // no part of the source is left as its copy
+        copy->clear(copy);
     }
 
     return NULL;
@@ -929,18 +1142,18 @@ static bool dump_dict_content(const void *key, void *value, void *data) {
     if (!d->dict->config.key.data_function.dump)
         goto error;
 
-    if (!fprintf(d->stream, "\nkey:\t"))
+    if (0 > fprintf(d->stream, "\nkey:\t"))
         goto error;
 
     if (!d->dict->config.key.data_function.dump(d->stream, key))
         goto error;
 
-    if (!fprintf(d->stream, "val:\t"))
+    if (0 > fprintf(d->stream, "val:\t"))
         goto error;
 
     if (!value) {
 
-        if (!fprintf(d->stream, "(null)\n"))
+        if (0 > fprintf(d->stream, "(null)\n"))
             goto error;
 
     } else if (d->dict->config.value.data_function.dump) {
@@ -948,10 +1161,10 @@ static bool dump_dict_content(const void *key, void *value, void *data) {
         if (!d->dict->config.value.data_function.dump(d->stream, value))
             goto error;
 
-        if (!fprintf(d->stream, "\n"))
+        if (0 > fprintf(d->stream, "\n"))
             goto error;
 
-    } else if (!fprintf(d->stream, "%p\n", value)) {
+    } else if (0 > fprintf(d->stream, "%p\n", value)) {
 
         goto error;
     }
@@ -976,9 +1189,9 @@ bool ov_dict_dump(FILE *stream, const void *data) {
     if (!ov_dict_is_valid(dict))
         return false;
 
-    size_t count = ov_dict_count(dict);
+    size_t count = (size_t)ov_dict_count(dict);
 
-    if (!fprintf(stream, "\nDICT %p with %zu entries\n", dict, count))
+    if (0 > fprintf(stream, "\nDICT %p with %zu entries\n", dict, count))
         goto error;
 
     struct dump_data d = {.stream = stream, .dict = dict};
@@ -993,7 +1206,7 @@ error:
 
 /*---------------------------------------------------------------------------*/
 
-ov_data_function ov_dict_data_functions() {
+ov_data_function ov_dict_data_functions(void) {
 
     ov_data_function func = {
 
@@ -1091,28 +1304,23 @@ bool ov_dict_for_each(ov_dict *dict, void *data,
 static ov_list *dict_load_factor(const ov_dict *dict) {
 
     DefaultDict *d = AS_DEFAULT_DICT(dict);
-    if (!d || !d->items)
+    if (!d || !d->buckets)
         goto error;
 
     ov_list *list = ov_list_create((ov_list_config){0});
+    if (!list)
+        goto error;
 
-    // walk all slots
-    for (size_t i = 0; i < dict->config.slots; i++) {
+    // walk all buckets
+    for (size_t i = 0; i < d->capacity; i++) {
 
-        dict_pair *start = (dict_pair *)&d->items[i];
-        dict_pair *pair = NULL;
-        dict_pair *next = start;
-
+        dict_pair *pair = d->buckets[i];
         intptr_t counter = 0;
 
-        // walk all overflow lists
-        while (next) {
-
-            pair = next;
-            next = pair->next;
-
-            if (pair->key)
+        while (pair) {
+            if (!pair->removed)
                 counter++;
+            pair = pair->next;
         }
 
         ov_list_push(list, (void *)counter);
@@ -1141,7 +1349,7 @@ bool ov_dict_dump_load_factor(FILE *stream, const ov_dict *dict) {
     for (uint64_t i = 0; i < counter; i++) {
 
         intptr_t items = (intptr_t)ov_list_get(list, i + 1);
-        items_count += items;
+        items_count += (uint64_t)items;
         if (0 == items)
             continue;
 
@@ -1152,7 +1360,7 @@ bool ov_dict_dump_load_factor(FILE *stream, const ov_dict *dict) {
     fprintf(stream,
             "\n----------------------\n"
             "items %" PRIu64 " average per slot %" PRIu64 "\n",
-            items_count, items_count / counter);
+            items_count, counter ? (items_count / counter) : 0);
 
     return true;
 error:

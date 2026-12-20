@@ -39,6 +39,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "ov_constants.h"
 #include <ov_arch/ov_arch_compile.h>
@@ -46,7 +47,38 @@
 
 /*----------------------------------------------------------------------------*/
 
+/** Return x if non-zero, otherwise return default value y. */
 #define OV_OR_DEFAULT(x, y) ((0 == (x)) ? (y) : (x))
+
+/*----------------------------------------------------------------------------*/
+
+/**
+ * Read a leading 16-bit magic value from an arbitrary object pointer without
+ * violating C strict-aliasing rules.
+ *
+ * @param vptr pointer to inspect (may be NULL)
+ * @returns leading uint16_t value, or 0 if vptr is NULL
+ */
+static inline uint16_t ov_magic_u16(const void *vptr) {
+    uint16_t val = 0;
+    if (vptr)
+        memcpy(&val, vptr, sizeof(val));
+    return val;
+}
+
+/**
+ * Read a leading 32-bit magic value from an arbitrary object pointer without
+ * violating C strict-aliasing rules.
+ *
+ * @param vptr pointer to inspect (may be NULL)
+ * @returns leading uint32_t value, or 0 if vptr is NULL
+ */
+static inline uint32_t ov_magic_u32(const void *vptr) {
+    uint32_t val = 0;
+    if (vptr)
+        memcpy(&val, vptr, sizeof(val));
+    return val;
+}
 
 /*----------------------------------------------------------------------------*/
 
@@ -73,7 +105,9 @@
  */
 
 #define OV_UTILS_AS_TYPE(vptr, magic_bytes_32bit)                              \
-    (0 != vptr) && (magic_bytes_32bit == *((uint32_t *)vptr)) ? vptr : 0;
+    (((0 != (vptr)) && ((uint32_t)(magic_bytes_32bit) == ov_magic_u32(vptr)))  \
+         ? (vptr)                                                              \
+         : 0)
 
 /*----------------------------------------------------------------------------*/
 
@@ -84,13 +118,29 @@
 
 /*----------------------------------------------------------------------------*/
 
+/** Expand and stringify preprocessor token x. */
 #define TO_STR(x) __TO_STR_HELPER(x)
 
 /*----------------------------------------------------------------------------*/
 
+/**
+ * Marks a case which falls through to the next one on purpose, as a
+ * statement of its own: `OV_FALLTHROUGH;`. Unlike a comment it is seen by
+ * the compiler, so -Wimplicit-fallthrough finds the ones which are none.
+ */
+#if defined(__clang__) || (defined(__GNUC__) && (__GNUC__ >= 7))
+#define OV_FALLTHROUGH __attribute__((fallthrough))
+#else
+#define OV_FALLTHROUGH ((void)0)
+#endif
+
+/*----------------------------------------------------------------------------*/
+
+/** Assert that condition cond holds, logging a backtrace on failure. */
 #define OV_ASSERT(cond) OV_ASSERT_INTERNAL(cond)
 
 #undef assert
+/** Disallow standard assert() in favor of OV_ASSERT(). */
 #define assert(x) _Static_assert(0, "Trying to use 'assert'")
 
 /*----------------------------------------------------------------------------*/
@@ -119,9 +169,10 @@
     while (0) {                                                                \
     }
 
+/** Print msg to stderr and abort the process immediately. */
 #define OV_PANIC(msg)                                                          \
     do {                                                                       \
-        fprintf(stderr, msg);                                                  \
+        fputs(msg, stderr);                                                    \
         abort();                                                               \
     } while (0)
 
@@ -282,15 +333,23 @@ void *ov_free(void *vptr);
 
 /*----------------------------------------------------------------------------*/
 
-bool ov_utils_init_random_generator();
+/**
+ * Seeds random() of the C library with a value from the OS CSPRNG.
+ *
+ * @note random() is NOT suitable for keys, ids, nonces or anything else
+ * security relevant, use ov_random for that.
+ *
+ * @returns false if no seed could be obtained, random() is left as it was
+ */
+bool ov_utils_init_random_generator(void);
 
 /*****************************************************************************
                                  POINTER ARRAYS
  ****************************************************************************/
 
 /**
- * Search an array of pointer for pointer_to_remove and set it to 0 if found.
- * @return true if the pointer was found and set to 0, false otherwise
+ * Set the first free entry (0) of an array of pointers to pointer_to_add.
+ * @return true if there was one, false otherwise
  */
 bool ov_utils_add_to_array(void *array, size_t array_length,
                            void *pointer_to_add);
@@ -319,6 +378,7 @@ bool ov_utils_is_in_array(void const *array, size_t array_length,
 
 struct ov_result;
 
+/** Internal helper backing ov_cond_valid*() macros. */
 bool ov_cond_valid_internal(char const *file, ov_log_level loglevel,
                             char const *function, size_t line,
                             struct ov_result *result, bool condition,
@@ -326,6 +386,7 @@ bool ov_cond_valid_internal(char const *file, ov_log_level loglevel,
 
 /*----------------------------------------------------------------------------*/
 
+/** Internal helper backing ov_ptr_valid*() macros. */
 bool ov_ptr_valid_internal(char const *file, ov_log_level loglevel,
                            char const *function, size_t line,
                            struct ov_result *result, void const *ptr,
@@ -361,7 +422,12 @@ bool ov_ptr_valid_internal(char const *file, ov_log_level loglevel,
 
 /* Unfortunately, unknown since when this has been supported... */
 
+#if defined(__clang__)
+/* Apple clang reports __GNUC__ 4.2, but knows the message */
+#define DEPRECATED_INTERNAL_IMPL(message) __attribute__((deprecated(message)))
+#else
 #define DEPRECATED_INTERNAL_IMPL(message) __attribute__((deprecated))
+#endif
 
 #define WARNING_INTERNAL_IMPL(message) __attribute__((warning(message)))
 
@@ -369,7 +435,7 @@ bool ov_ptr_valid_internal(char const *file, ov_log_level loglevel,
                                      CLANG
   ----------------------------------------------------------------------------*/
 
-#elif define(__clang__)
+#elif defined(__clang__)
 
 #define TEST_MISSING_INTERNAL_IMPL __attribute__((warning("UNIT Test missing")))
 
@@ -408,17 +474,23 @@ bool ov_ptr_valid_internal(char const *file, ov_log_level loglevel,
 
 #else
 
+/** Internal helper: no-op in release builds (aborts in DEBUG builds). */
 #define EXIT_ON_DEBUG_INTERNAL // NOTHING TO DO
 
+/** Internal helper backing DEPRECATED(). */
 #define DEPRECATED_INTERNAL(message)
 
+/** Internal helper backing TEST_MISSING. */
 #define TEST_MISSING_INTERNAL
 
+/** Internal helper backing WARNING(). */
 #define WARNING_INTERNAL(message)
 
+/** Internal helper backing NOT_IN_RELEASE(). */
 #define NOT_IN_RELEASE_INTERNAL(msg)                                           \
     fprintf(stderr, "%s:%i  %s\n", __FILE__, __LINE__, msg)
 
+/** Internal helper backing TODO(). */
 #define TODO_INTERNAL(message)
 
 #endif /* DEBUG */
@@ -455,17 +527,19 @@ bool ov_ptr_valid_internal(char const *file, ov_log_level loglevel,
 
 #else
 
+/** Compile code only when PARANOID is defined (no-op otherwise). */
 #define PARANOID_CODE(code)
 
 #endif /* PARANOID */
 
 /*----------------------------------------------------------------------------*/
 
+/** Internal implementation macro for OV_ASSERT(). */
 #define OV_ASSERT_INTERNAL(cond)                                               \
     do {                                                                       \
         bool _our_internal_condition = cond;                                   \
         if (!_our_internal_condition) {                                        \
-            ov_log_error("Condition " TO_STR(cond) " does not hold");          \
+            ov_log_error("Condition %s does not hold", TO_STR(cond));          \
             char *_our_internal_backtrace =                                    \
                 ov_arch_compile_backtrace(OV_MAX_BACKTRACE_DEPTH);             \
             if (0 != _our_internal_backtrace) {                                \
@@ -479,6 +553,7 @@ bool ov_ptr_valid_internal(char const *file, ov_log_level loglevel,
         }                                                                      \
     } while (0)
 
+/** Internal stringification helper backing TO_STR(). */
 #define __TO_STR_HELPER(x) #x
 
 /*----------------------------------------------------------------------------*/

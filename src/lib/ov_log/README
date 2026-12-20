@@ -1,3 +1,5 @@
-ov_log is a simple independent log module, which may be compiled as standalone, **OR** with dependency to forward logging to the journal of systemd. Therefore it is an independent module within the openvocs library.
+ov_log is the low-level logging module for openvocs (Layer 1, below ov_base). It depends only on ov_arch, plus optional libsystemd on Linux to forward log entries to the systemd journal.
 
-DEVELOPMENT IDEA: This way the logging destination may be changed by relinking.
+Features include thread-safe and fork-safe logging, per-global/module/function severity thresholds and output descriptors, plain text and RFC 8259 JSON formats with log-injection and control-sequence escaping, UTF-8-safe truncation, log file rotation (ov_log_rotate), and runtime muting.
+
+ov_log_forward keeps all messages of the process, whatever the level of the outputs is, in a limited queue, once ov_log_forward_start() was called. Each message has a uuid of its own (version 4), the pid, the name of the application, the host and the time in UTC. ov_log knows no network: ov_core_client (ov_app) takes the messages from there and sends them to ov_cc.

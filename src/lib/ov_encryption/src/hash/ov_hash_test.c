@@ -43,7 +43,7 @@
  *      ------------------------------------------------------------------------
  */
 
-int test_ov_hash_function_to_string() {
+int test_ov_hash_function_to_string(void) {
 
     char *expect = NULL;
 
@@ -72,7 +72,7 @@ int test_ov_hash_function_to_string() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_hash_function_to_RFC8122_string() {
+int test_ov_hash_function_to_RFC8122_string(void) {
 
     char *expect = NULL;
 
@@ -99,7 +99,7 @@ int test_ov_hash_function_to_RFC8122_string() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_hash_function_from_string() {
+int test_ov_hash_function_from_string(void) {
 
     char *src = "md5";
 
@@ -129,7 +129,7 @@ int test_ov_hash_function_from_string() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_hash_function_to_EVP() {
+int test_ov_hash_function_to_EVP(void) {
 
     testrun(EVP_sha1() == (EVP_MD *)ov_hash_function_to_EVP(OV_HASH_SHA1));
     testrun(EVP_sha256() == (EVP_MD *)ov_hash_function_to_EVP(OV_HASH_SHA256));
@@ -142,7 +142,7 @@ int test_ov_hash_function_to_EVP() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_hash_string() {
+int test_ov_hash_string(void) {
     uint8_t *src = (uint8_t *)"some test data set to check";
     size_t src_len = strlen((char *)src);
     uint8_t *result = NULL;
@@ -416,7 +416,7 @@ int test_ov_hash_string() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_hash() {
+int test_ov_hash(void) {
 
     const char *src[] = {"some test data set to check", "string2", "string3",
                          "some other string\r\n",
@@ -857,6 +857,153 @@ int test_ov_hash() {
 
 /*----------------------------------------------------------------------------*/
 
+int check_hash_of_bytes(void) {
+
+    /* ov_hash_string hashes the bytes it gets. It used to hash them as a
+     * string: the hash ended at the first 0. */
+
+    uint8_t one[4] = {'a', 0, 'b', 'c'};
+    uint8_t two[4] = {'a', 0, 'x', 'y'};
+
+    uint8_t hash_one[OV_SHA256_SIZE] = {0};
+    uint8_t hash_two[OV_SHA256_SIZE] = {0};
+    uint8_t *ptr = hash_one;
+    size_t len = sizeof(hash_one);
+
+    testrun(ov_hash_string(OV_HASH_SHA256, one, 4, &ptr, &len));
+    testrun(OV_SHA256_SIZE == len);
+
+    ptr = hash_two;
+    testrun(ov_hash_string(OV_HASH_SHA256, two, 4, &ptr, &len));
+    testrun(0 != memcmp(hash_one, hash_two, sizeof(hash_one)));
+
+    // what openssl says
+    uint8_t expect[EVP_MAX_MD_SIZE] = {0};
+    unsigned int expect_len = 0;
+
+    testrun(1 == EVP_Digest(one, 4, expect, &expect_len, EVP_sha256(), NULL));
+    testrun(OV_SHA256_SIZE == expect_len);
+    testrun(0 == memcmp(expect, hash_one, expect_len));
+
+    // only the bytes it gets
+    testrun(1 == EVP_Digest(one, 1, expect, &expect_len, EVP_sha256(), NULL));
+    ptr = hash_two;
+    testrun(ov_hash_string(OV_HASH_SHA256, one, 1, &ptr, &len));
+    testrun(0 == memcmp(expect, hash_two, expect_len));
+
+    // too big for a copy on the stack
+    size_t big_size = 64 * 1024 * 1024;
+    uint8_t *big = calloc(1, big_size);
+    testrun(big);
+    big[big_size - 1] = 1;
+
+    testrun(1 ==
+            EVP_Digest(big, big_size, expect, &expect_len, EVP_sha256(), NULL));
+    ptr = hash_two;
+    testrun(ov_hash_string(OV_HASH_SHA256, big, big_size, &ptr, &len));
+    testrun(0 == memcmp(expect, hash_two, expect_len));
+    free(big);
+
+    // a result which is too small is not written
+    uint8_t small[OV_SHA256_SIZE] = {0};
+    ptr = small;
+    len = OV_SHA256_SIZE - 1;
+    testrun(!ov_hash_string(OV_HASH_SHA256, one, 4, &ptr, &len));
+    for (size_t i = 0; i < sizeof(small); i++) {
+        testrun(0 == small[i]);
+    }
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int check_sha224_sha384(void) {
+
+    /* Hash functions of RFC 8122 fingerprints */
+
+    const char *names[] = {"sha224", "SHA224", "sha-224", "Sha-224"};
+
+    for (size_t i = 0; i < 4; i++) {
+        testrun(OV_HASH_SHA224 ==
+                ov_hash_function_from_string(names[i], strlen(names[i])));
+    }
+
+    const char *names384[] = {"sha384", "SHA384", "sha-384", "Sha-384"};
+
+    for (size_t i = 0; i < 4; i++) {
+        testrun(OV_HASH_SHA384 ==
+                ov_hash_function_from_string(names384[i], strlen(names384[i])));
+    }
+
+    testrun(OV_HASH_UNSPEC == ov_hash_function_from_string("sha-999", 7));
+    testrun(OV_HASH_UNSPEC == ov_hash_function_from_string("sha999", 6));
+
+    // names of the length of a name
+    testrun(OV_HASH_UNSPEC == ov_hash_function_from_string("md4", 3));
+    testrun(OV_HASH_UNSPEC == ov_hash_function_from_string("sha2", 4));
+    testrun(OV_HASH_UNSPEC == ov_hash_function_from_string("sha-2", 5));
+    testrun(OV_HASH_UNSPEC == ov_hash_function_from_string("sha1", 3));
+    testrun(OV_HASH_MD5 == ov_hash_function_from_string("md5sum", 3));
+    testrun(OV_HASH_SHA1 == ov_hash_function_from_string("SHA1", 4));
+    testrun(OV_HASH_SHA1 == ov_hash_function_from_string("Sha-1", 5));
+
+    testrun(0 == strcmp("sha224", ov_hash_function_to_string(OV_HASH_SHA224)));
+    testrun(0 == strcmp("sha384", ov_hash_function_to_string(OV_HASH_SHA384)));
+    testrun(0 == strcmp("sha-224",
+                        ov_hash_function_to_RFC8122_string(OV_HASH_SHA224)));
+    testrun(0 == strcmp("sha-384",
+                        ov_hash_function_to_RFC8122_string(OV_HASH_SHA384)));
+
+    testrun(EVP_sha224() == ov_hash_function_to_EVP(OV_HASH_SHA224));
+    testrun(EVP_sha384() == ov_hash_function_to_EVP(OV_HASH_SHA384));
+
+    testrun(28 == OV_SHA224_SIZE);
+    testrun(48 == OV_SHA384_SIZE);
+
+    // every function can be found by both of its names
+    for (int f = OV_HASH_SHA1; f <= OV_HASH_SHA384; f++) {
+
+        const char *name = ov_hash_function_to_string(f);
+        const char *rfc = ov_hash_function_to_RFC8122_string(f);
+        testrun(name);
+        testrun(rfc);
+
+        testrun((ov_hash_function)f ==
+                ov_hash_function_from_string(name, strlen(name)));
+        testrun((ov_hash_function)f ==
+                ov_hash_function_from_string(rfc, strlen(rfc)));
+    }
+
+    // "abc", FIPS 180
+    const char *abc[] = {"abc"};
+    uint8_t hash[EVP_MAX_MD_SIZE] = {0};
+    uint8_t *ptr = hash;
+    size_t len = sizeof(hash);
+
+    testrun(ov_hash(OV_HASH_SHA224, abc, 1, &ptr, &len));
+    testrun(28 == len);
+    testrun(0x23 == hash[0]);
+    testrun(0x09 == hash[1]);
+    testrun(0xa7 == hash[27]);
+
+    len = sizeof(hash);
+    testrun(ov_hash(OV_HASH_SHA384, abc, 1, &ptr, &len));
+    testrun(48 == len);
+    testrun(0xcb == hash[0]);
+    testrun(0x00 == hash[1]);
+    testrun(0xa7 == hash[47]);
+
+    // an array with a missing string
+    const char *missing[] = {"abc", NULL};
+    len = sizeof(hash);
+    testrun(!ov_hash(OV_HASH_SHA256, missing, 2, &ptr, &len));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -865,7 +1012,7 @@ int test_ov_hash() {
  *      ------------------------------------------------------------------------
  */
 
-int all_tests() {
+int all_tests(void) {
 
     testrun_init();
     testrun_test(test_ov_hash_function_to_string);
@@ -875,6 +1022,8 @@ int all_tests() {
 
     testrun_test(test_ov_hash_string);
     testrun_test(test_ov_hash);
+    testrun_test(check_hash_of_bytes);
+    testrun_test(check_sha224_sha384);
 
     return testrun_counter;
 }

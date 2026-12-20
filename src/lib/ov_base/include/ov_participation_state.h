@@ -19,7 +19,7 @@
 
         ------------------------------------------------------------------------
 *//**
-
+        @file           ov_participation_state.h
         @author Michael J. Beer, DLR/GSOC
         @copyright (c) 2024 German Aerospace Center DLR e.V. (GSOC)
 
@@ -29,19 +29,22 @@
 #define OV_PARTICIPATION_STATE_H
 /*----------------------------------------------------------------------------*/
 
+/** Audio loop participation state of a client or endpoint. */
 typedef enum {
 
-    OV_PARTICIPATION_STATE_NONE = 0,
-    OV_PARTICIPATION_STATE_RECV,
-    OV_PARTICIPATION_STATE_RECV_OFF,
-    OV_PARTICIPATION_STATE_SEND,
-    OV_PARTICIPATION_STATE_SEND_OFF,
-    OV_PARTICIPATION_STATE_PTT,
-    OV_PARTICIPATION_STATE_PTT_OFF
+    OV_PARTICIPATION_STATE_NONE = 0, /**< Not participating in the loop. */
+    OV_PARTICIPATION_STATE_RECV,     /**< Receiving audio from the loop. */
+    OV_PARTICIPATION_STATE_RECV_OFF, /**< Receive temporarily turned off. */
+    OV_PARTICIPATION_STATE_SEND,     /**< Sending audio into the loop. */
+    OV_PARTICIPATION_STATE_SEND_OFF, /**< Send temporarily turned off. */
+    OV_PARTICIPATION_STATE_PTT,      /**< Push-to-talk active. */
+    OV_PARTICIPATION_STATE_PTT_OFF   /**< Push-to-talk inactive. */
 
 } ov_participation_state;
 
+/** Return the string representation of a participation state, or NULL. */
 char const *ov_participation_state_to_string(ov_participation_state state);
+/** Parse a participation state string into an ov_participation_state enum value. */
 ov_participation_state ov_participation_state_from_string(char const *state);
 
 /*----------------------------------------------------------------------------*/

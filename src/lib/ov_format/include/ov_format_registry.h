@@ -19,6 +19,7 @@
 
         ------------------------------------------------------------------------
 *//**
+        @file           ov_format_registry.h
 
         @author Michael J. Beer, DLR/GSOC
         @copyright (c) 2020 German Aerospace Center DLR e.V. (GSOC)
@@ -32,15 +33,13 @@
         In that case, just pass 0 as registry pointer whereever there is one
         required.
 
-        This registry is currently *NOT* thread-safe, but:
+        The global registry is thread safe: it is locked while a type is
+        registered, unregistered, looked up (ov_format_as) or the registry is
+        cleared.
 
-        In 'normal' operations, it is only read and neither the registry
-        nor the handlers are modified. 
-
-        Typically, new handlers will be inserted into the registry at
-        start-up, and the registry torn down only before process termination.
-
-        As long as you use it like that, there should be no need to syncronize.
+        A local registry is NOT locked: whoever shares one between threads
+        has to synchronize. Typically handlers are inserted at start-up and
+        the registry is only read afterwards, which needs no lock.
 
         If you want to use a local registry instead of the global one, create one
         using ov_format_registry_create and pass its pointer into the registry
@@ -54,8 +53,13 @@
 
 #include "ov_format.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /*----------------------------------------------------------------------------*/
 
+/** Opaque registry mapping format type names to ov_format_handler tables. */
 typedef struct ov_format_registry_struct ov_format_registry;
 
 /**
@@ -69,7 +73,10 @@ typedef struct ov_format_registry_struct ov_format_registry;
  *                 ov_format_as(my_file, "ogg", 0, registry),
  *                 "matroska", 0, registry);
  *
+ * @param f underlying format object to wrap
+ * @param format_type registered format type name
  * @param options format specific option pointer. If in doubt, use 0
+ * @param registry format registry to use, or 0 for global registry
  */
 ov_format *ov_format_as(ov_format *f, char const *format_type, void *options,
                         ov_format_registry *registry);
@@ -82,7 +89,7 @@ ov_format *ov_format_as(ov_format *f, char const *format_type, void *options,
  * pointers, the resp. functionality will be disabled with this handler. E.g. if
  * handler.next_chunk == 0, reading will not be possible with this handler.
  *
- * @param format_type must not be 0
+ * @param format_type must not be 0, at most OV_FORMAT_TYPE_MAX_STR_LEN chars
  * @param handler see above
  * @param registry if 0, global registry will be used
  */
@@ -107,18 +114,25 @@ bool ov_format_registry_unregister_type(char const *format_type,
 
 /**
  * Tries to dispose of registry.
- * If registry is 0, the global registry will be cleared.
+ * If registry is 0 (or the global registry), the global registry will be
+ * cleared.
  * @return 0 on success, registry (or something != 0 if registry is 0) otherwise
  */
 ov_format_registry *ov_format_registry_clear(ov_format_registry *registry);
 
 /*----------------------------------------------------------------------------*/
 
-ov_format_registry *ov_format_registry_create();
+/** Allocate and initialize a new local format registry. */
+ov_format_registry *ov_format_registry_create(void);
 
 /*----------------------------------------------------------------------------*/
 
+/** Register the built-in default network/capture format handlers in `registry`. */
 bool ov_format_registry_register_default(ov_format_registry *registry);
 
 /*----------------------------------------------------------------------------*/
+#ifdef __cplusplus
+}
+#endif
+
 #endif

@@ -29,28 +29,39 @@
 */
 #include "../include/ov_ice_pair.h"
 
+#include <errno.h>
+#include <ov_base/ov_time.h>
+#include <ov_base/ov_utils.h>
+#include <ov_encryption/ov_dtls.h>
+#include <ov_encryption/ov_dtls_cookie.h>
+#include <strings.h>
+
 #include <openssl/conf.h>
 #include <openssl/err.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
 
-#include <ov_stun/ov_stun_attributes_rfc5245.h> // RFC ICE
-#include <ov_stun/ov_stun_attributes_rfc5389.h> // RFC STUN
-#include <ov_stun/ov_stun_attributes_rfc8489.h>
-#include <ov_stun/ov_stun_attributes_rfc8656.h>
-#include <ov_stun/ov_stun_binding.h>
-#include <ov_stun/ov_stun_frame.h>
-#include <ov_stun/ov_turn_allocate.h>
-#include <ov_stun/ov_turn_channel_bind.h>
-#include <ov_stun/ov_turn_create_permission.h>
-#include <ov_stun/ov_turn_data.h>
-#include <ov_stun/ov_turn_permission.h>
-#include <ov_stun/ov_turn_refresh.h>
-#include <ov_stun/ov_turn_send.h>
+#include "../include/ov_stun_attributes_rfc5245.h" // RFC ICE
+#include "../include/ov_stun_attributes_rfc5389.h" // RFC STUN
+#include "../include/ov_stun_attributes_rfc8489.h"
+#include "../include/ov_stun_attributes_rfc8656.h"
+#include "../include/ov_stun_binding.h"
+#include "../include/ov_stun_frame.h"
+#include "../include/ov_stun_ice_auth.h"
+#include "../include/ov_turn_allocate.h"
+#include "../include/ov_turn_channel_bind.h"
+#include "../include/ov_turn_create_permission.h"
+#include "../include/ov_turn_data.h"
+#include "../include/ov_turn_permission.h"
+#include "../include/ov_turn_refresh.h"
+#include "../include/ov_turn_send.h"
 
 #include <ov_encryption/ov_hash.h>
 
-static const char *label_extractor_srtp = "EXTRACTOR-dtls_srtp";
+#include "ov_ice_internal.h"
+#include "ov_ice_session_internal.h"
+
+/* SRTP key export is consolidated in ov_encryption/ov_dtls.h */
 
 #define OV_ICE_SSL_ERROR_STRING_BUFFER_SIZE 200
 
@@ -93,7 +104,9 @@ bool ov_ice_pair_calculate_priority(ov_ice_pair *pair,
         min = g;
     }
 
-    pair->priority = (0x100000000 * min) + (2 * max) + add;
+    /* In 64 bit: twice the priority of a host candidate does not fit 32 */
+
+    pair->priority = ((uint64_t)min << 32) + (2 * (uint64_t)max) + add;
     return true;
 }
 /*
@@ -104,163 +117,138 @@ bool ov_ice_pair_calculate_priority(ov_ice_pair *pair,
  *      ------------------------------------------------------------------------
  */
 
-static char *fingerprint_format_RFC8122(const char *source, size_t length) {
-
-    /*
-    hash-func              =  "sha-1" / "sha-224" / "sha-256" /
-                         "sha-384" / "sha-512" /
-                         "md5" / "md2" / token
-                         ; Additional hash functions can only come
-                         ; from updates to RFC 3279
-
-    fingerprint            =  2UHEX *(":" 2UHEX)
-                         ; Each byte in upper-case hex, separated
-                         ; by colons.
-
-    UHEX                   =  DIGIT / %x41-46 ; A-F uppercase
-    */
-
-    char *fingerprint = NULL;
-
-    if (!source)
-        return NULL;
-
-    size_t hex_len = 2 * length + 1;
-    char hex[hex_len + 1];
-    memset(hex, 0, hex_len);
-    uint8_t *ptr = (uint8_t *)hex;
-
-    if (!ov_convert_binary_to_hex((uint8_t *)source, length, &ptr, &hex_len))
-        goto error;
-
-    size_t size = hex_len + length;
-    fingerprint = calloc(size + 1, sizeof(char));
-
-    for (size_t i = 0; i < length; i++) {
-
-        fingerprint[(i * 3) + 0] = toupper(hex[(i * 2) + 0]);
-        fingerprint[(i * 3) + 1] = toupper(hex[(i * 2) + 1]);
-        if (i < length - 1)
-            fingerprint[(i * 3) + 2] = ':';
-    }
-
-    return fingerprint;
-
-error:
-    if (fingerprint)
-        free(fingerprint);
-    return NULL;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static char *X509_fingerprint_create(const X509 *cert, ov_hash_function type) {
-
-    unsigned char mdigest[EVP_MAX_MD_SIZE] = {0};
-    unsigned int mdigest_size = 0;
-
-    char *fingerprint = NULL;
-
-    const EVP_MD *func = ov_hash_function_to_EVP(type);
-    if (!func || !cert)
-        return NULL;
-
-    if (0 < X509_digest(cert, func, mdigest, &mdigest_size)) {
-        fingerprint = fingerprint_format_RFC8122((char *)mdigest, mdigest_size);
-    }
-
-    return fingerprint;
-}
+/* RFC 8122 fingerprinting is consolidated in ov_encryption/ov_dtls.h */
 
 /*----------------------------------------------------------------------------*/
 
 static bool create_turn_permission(ov_ice_pair *pair);
 
+/* Retry of a permission request which failed or was not answered */
+#define OV_ICE_PAIR_PERMISSION_RETRY_USEC (10 * 1000 * 1000)
+/* Renewal of a permission the server confirmed (it lasts 5 minutes) */
+#define OV_ICE_PAIR_PERMISSION_RENEW_USEC (4ULL * 60 * 1000 * 1000)
+
 /*----------------------------------------------------------------------------*/
 
 static bool renew_permission(uint32_t timer, void *data) {
 
-    ov_ice_pair *pair = (ov_ice_pair *)data;
-    OV_ASSERT(pair->timer.permission_renew == timer);
+    UNUSED(timer);
+
+    ov_ice_pair *pair = ov_ice_pair_cast(data);
+    if (!pair)
+        return false;
+
     pair->timer.permission_renew = OV_TIMER_INVALID;
 
-    return create_turn_permission(pair);
+    if (create_turn_permission(pair))
+        return true;
+
+    /* A failed renewal (no transaction, no send) is tried again soon,
+     * well within the 5 minutes the current permission lasts: else one
+     * transient failure ends the relayed media of the pair. */
+
+    if (!pair->local || (OV_ICE_RELAYED != pair->local->type) ||
+        !pair->local->base)
+        return false;
+
+    ov_event_loop *loop =
+        ov_ice_get_event_loop(pair->local->base->stream->session->ice);
+    if (!loop)
+        return false;
+
+    pair->timer.permission_renew = loop->timer.set(
+        loop, OV_ICE_PAIR_PERMISSION_RETRY_USEC, pair, renew_permission);
+
+    return (OV_TIMER_INVALID != pair->timer.permission_renew);
 }
 
 /*----------------------------------------------------------------------------*/
 
 static bool create_turn_permission(ov_ice_pair *pair) {
 
+    /* The TURN server forwards what the remote candidate sends to the
+     * relayed address only with a permission, which lasts 5 minutes (RFC
+     * 5766 8): it is created again every 4. */
+
     uint8_t buffer[OV_UDP_PAYLOAD_OCTETS] = {0};
     uint8_t *next = NULL;
 
-    if (!pair)
-        goto error;
-    if (!pair->local)
-        goto error;
-    if (pair->local->type != OV_ICE_RELAYED)
+    if (!pair || !pair->local || !pair->remote)
         goto error;
 
-    ov_ice *ice = pair->local->base->stream->session->ice;
-    ov_event_loop *loop = ov_ice_get_event_loop(ice);
+    if (pair->local->type != OV_ICE_RELAYED)
+        goto error;
 
     const ov_ice_candidate *local = pair->local;
     const ov_ice_candidate *remote = pair->remote;
 
-    if (!local->turn.nonce || !local->turn.realm)
-        goto timer_set;
+    if (!local->base)
+        goto error;
+
+    ov_ice *ice = local->base->stream->session->ice;
+    ov_event_loop *loop = ov_ice_get_event_loop(ice);
+
+    if (!local->turn.key_valid || !local->turn.nonce || !local->turn.realm)
+        goto error;
 
     struct sockaddr_storage address = {0};
+    struct sockaddr_storage dest = {0};
 
     if (!ov_socket_fill_sockaddr_storage(&address,
                                          local->base->local.data.sa.ss_family,
                                          remote->addr, remote->port))
         goto error;
 
-    if (!ov_ice_transaction_create(ice, pair->transaction_id, 13, pair))
-        goto error;
-
-    if (!ov_turn_create_permission(
-            buffer, OV_UDP_PAYLOAD_OCTETS, &next, pair->transaction_id, NULL, 0,
-            (uint8_t *)local->server.auth.user, strlen(local->server.auth.user),
-            (uint8_t *)local->turn.realm, strlen(local->turn.realm),
-            (uint8_t *)local->turn.nonce, strlen(local->turn.nonce),
-            (uint8_t *)local->server.auth.pass, strlen(local->server.auth.pass),
-            &address, true))
-        goto error;
-
-    struct sockaddr_storage dest = {0};
-
     if (!ov_socket_fill_sockaddr_storage(
             &dest, local->base->local.data.sa.ss_family,
             local->server.socket.host, local->server.socket.port))
         goto error;
 
+    // one request at a time
+    ov_ice_transaction_unset(ice, pair->permission_transaction_id);
+
+    if (!ov_ice_transaction_create(ice, pair->permission_transaction_id, 13, pair))
+        goto error;
+
+    if (!ov_turn_create_permission(
+            buffer, OV_UDP_PAYLOAD_OCTETS, &next, pair->permission_transaction_id, NULL, 0,
+            (uint8_t *)local->server.auth.user, strlen(local->server.auth.user),
+            (uint8_t *)local->turn.realm, strlen(local->turn.realm),
+            (uint8_t *)local->turn.nonce, strlen(local->turn.nonce),
+            local->turn.key, sizeof(local->turn.key), &address, true)) {
+
+        ov_ice_transaction_unset(ice, pair->permission_transaction_id);
+        goto error;
+    }
+
     socklen_t len = sizeof(struct sockaddr_in);
     if (dest.ss_family == AF_INET6)
         len = sizeof(struct sockaddr_in6);
 
-    ssize_t out = sendto(local->base->socket, buffer, next - buffer, 0,
+    ssize_t out = sendto(local->base->socket, buffer, (size_t)(next - buffer), 0,
                          (struct sockaddr *)&dest, len);
 
-    if (out <= 0) {
+    if (out <= 0)
+        ov_ice_transaction_unset(ice, pair->permission_transaction_id);
 
-        ov_ice_transaction_unset(ice, pair->transaction_id);
-    }
+    /* Sent again soon, unless the server confirms the permission
+     * (ov_ice_pair_turn_permission_confirmed): a request which was not
+     * sent, or not answered, is no permission for 4 minutes. */
 
-timer_set:
-    pair->timer.permission_renew =
-        loop->timer.set(loop, 4 * 1000 * 1000, pair, renew_permission);
+    if (OV_TIMER_INVALID != pair->timer.permission_renew)
+        loop->timer.unset(loop, pair->timer.permission_renew, NULL);
 
-    if (OV_TIMER_INVALID == pair->timer.permission_renew)
-        pair->state = OV_ICE_PAIR_FAILED;
+    pair->timer.permission_renew = loop->timer.set(
+        loop, OV_ICE_PAIR_PERMISSION_RETRY_USEC, pair, renew_permission);
 
-    return true;
-
-    return true;
+    return (OV_TIMER_INVALID != pair->timer.permission_renew);
 error:
     return false;
 }
+
+/*----------------------------------------------------------------------------*/
+
+static void *pair_destroy(ov_ice_pair *pair);
 
 /*----------------------------------------------------------------------------*/
 
@@ -270,24 +258,31 @@ ov_ice_pair *ov_ice_pair_create(ov_ice_stream *stream,
 
     ov_ice_pair *pair = NULL;
 
-    if (!stream || !local || !remote)
+    if (!stream || !local || !remote || !local->base)
         goto error;
 
-    ov_socket_configuration config = (ov_socket_configuration){
-        .type = remote->transport, .port = remote->port};
+    /* Both candidates of a pair are of the same IP version. The address of
+     * the remote candidate is given by the peer: it is compared as what it
+     * is, an address. (A socket was created for the comparison, which
+     * resolved names - and blocked while it did so.) */
 
-    memcpy(config.host, remote->addr, OV_HOST_NAME_MAX);
+    int family = ov_ice_candidate_address_family(remote);
 
-    int socket = ov_socket_create(config, true, NULL);
-    if (socket < 0)
+    if ((AF_UNSPEC == family) ||
+        (family != local->base->local.data.sa.ss_family))
         goto error;
-    if (!ov_sockets_are_similar(socket, local->base->socket)) {
-        close(socket);
+
+    size_t pairs = 0;
+    for (ov_ice_pair *p = stream->pairs; p; p = ov_node_next(p))
+        pairs++;
+
+    if (pairs >= OV_ICE_PAIRS_MAX)
         goto error;
-    }
-    close(socket);
 
     pair = calloc(1, sizeof(ov_ice_pair));
+    if (!pair)
+        goto error;
+
     pair->node.type = OV_ICE_PAIR_MAGIC_BYTES;
 
     pair->state = OV_ICE_PAIR_FROZEN;
@@ -298,6 +293,9 @@ ov_ice_pair *ov_ice_pair_create(ov_ice_stream *stream,
     pair->success_count = 0;
 
     if (!ov_ice_pair_calculate_priority(pair, stream->session))
+        goto error;
+
+    if (!ov_node_push((void **)&stream->pairs, pair))
         goto error;
 
     switch (local->type) {
@@ -313,9 +311,6 @@ ov_ice_pair *ov_ice_pair_create(ov_ice_stream *stream,
         break;
     }
 
-    if (!ov_node_push((void **)&stream->pairs, pair))
-        goto error;
-
     ov_log_info("ICE session %s|%i created pair %s:%i remote %s:%i %s:%i %s",
                 stream->session->uuid, stream->index, pair->local->addr,
                 pair->local->port, pair->remote->addr, pair->remote->port,
@@ -325,7 +320,7 @@ ov_ice_pair *ov_ice_pair_create(ov_ice_stream *stream,
     return pair;
 
 error:
-    ov_ice_pair_free(pair);
+    pair_destroy(pair);
     return NULL;
 }
 
@@ -359,13 +354,107 @@ const char *ov_ice_pair_state_to_string(ov_ice_pair_state state) {
 ov_ice_pair *ov_ice_pair_cast(const void *data) {
 
     if (!data)
-        goto error;
+        return NULL;
 
-    ov_node *node = (ov_node *)data;
-
-    if (node->type == OV_ICE_PAIR_MAGIC_BYTES)
+    if (ov_magic_u16(data) == OV_ICE_PAIR_MAGIC_BYTES)
         return (ov_ice_pair *)data;
-error:
+
+    return NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static void dtls_reset(ov_ice_pair *pair) {
+
+    /* Drop the DTLS association of the pair, and what was derived of it */
+
+    if (!pair)
+        return;
+
+    if (pair->stream && pair->stream->session &&
+        (OV_TIMER_INVALID != pair->timer.handshake)) {
+
+        ov_event_loop *loop = ov_ice_get_event_loop(pair->stream->session->ice);
+
+        if (loop)
+            loop->timer.unset(loop, pair->timer.handshake, NULL);
+    }
+
+    pair->timer.handshake = OV_TIMER_INVALID;
+
+    if (pair->dtls.ssl) {
+
+        // frees the BIOs as well
+        SSL_free(pair->dtls.ssl);
+    }
+
+    pair->dtls.ssl = NULL;
+    pair->dtls.read = NULL;
+    pair->dtls.write = NULL;
+    pair->dtls.handshaked = false;
+    pair->dtls.verified = false;
+    pair->dtls.handshake_deadline_usec = 0;
+
+    pair->srtp.ready = false;
+    pair->srtp.profile = ov_data_pointer_free(pair->srtp.profile);
+
+    OPENSSL_cleanse(&pair->srtp.server, sizeof(pair->srtp.server));
+    OPENSSL_cleanse(&pair->srtp.client, sizeof(pair->srtp.client));
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Frees it without the magic-bytes check, used by create and free (the
+ * analyzer cannot follow the magic bytes through ov_magic_u16 and would
+ * report the partly created instance as leaked) */
+static void *pair_destroy(ov_ice_pair *pair) {
+
+    if (!pair)
+        return NULL;
+
+    if (pair->stream) {
+
+        ov_node_remove_if_included((void **)&pair->stream->pairs, pair);
+        ov_list_remove_if_included(pair->stream->valid, pair);
+        ov_list_remove_if_included(pair->stream->trigger, pair);
+        if (pair == pair->stream->selected)
+            pair->stream->selected = NULL;
+
+        ov_ice *ice = pair->stream->session->ice;
+        ov_event_loop *loop = ov_ice_get_event_loop(ice);
+
+        /* Requests which wait for their answer point to the pair */
+
+        ov_ice_transaction_drop(ice, pair);
+
+        if (OV_TIMER_INVALID != pair->timer.permission_renew) {
+
+            loop->timer.unset(loop, pair->timer.permission_renew, NULL);
+            pair->timer.permission_renew = OV_TIMER_INVALID;
+        }
+
+        if (OV_TIMER_INVALID != pair->timer.keepalive) {
+
+            loop->timer.unset(loop, pair->timer.keepalive, NULL);
+            pair->timer.keepalive = OV_TIMER_INVALID;
+        }
+
+        if (OV_TIMER_INVALID != pair->consent.timer) {
+
+            loop->timer.unset(loop, pair->consent.timer, NULL);
+            pair->consent.timer = OV_TIMER_INVALID;
+        }
+    }
+
+    dtls_reset(pair);
+
+    if (pair->dtls.ctx) {
+        SSL_CTX_free(pair->dtls.ctx);
+        pair->dtls.ctx = NULL;
+    }
+
+    pair->node.type = 0;
+    pair = ov_data_pointer_free(pair);
     return NULL;
 }
 
@@ -377,59 +466,16 @@ void *ov_ice_pair_free(void *self) {
     if (!pair)
         return self;
 
-    pair->srtp.profile = ov_data_pointer_free(pair->srtp.profile);
-
-    if (pair->stream) {
-
-        ov_node_remove_if_included((void **)&pair->stream->pairs, pair);
-        ov_list_remove_if_included(pair->stream->valid, pair);
-        ov_list_remove_if_included(pair->stream->trigger, pair);
-        if (pair == pair->stream->selected)
-            pair->stream->selected = NULL;
-
-        ov_event_loop *loop = ov_ice_get_event_loop(pair->stream->session->ice);
-
-        if (OV_TIMER_INVALID != pair->timer.permission_renew) {
-
-            loop->timer.unset(loop, pair->timer.permission_renew, NULL);
-            pair->timer.permission_renew = OV_TIMER_INVALID;
-        }
-
-        if (OV_TIMER_INVALID != pair->timer.handshake) {
-
-            loop->timer.unset(loop, pair->timer.handshake, NULL);
-            pair->timer.handshake = OV_TIMER_INVALID;
-        }
-
-        if (OV_TIMER_INVALID != pair->timer.keepalive) {
-
-            loop->timer.unset(loop, pair->timer.keepalive, NULL);
-            pair->timer.keepalive = OV_TIMER_INVALID;
-        }
-    }
-
-    if (pair->dtls.ssl) {
-
-        SSL_free(pair->dtls.ssl);
-        pair->dtls.ssl = NULL;
-    }
-
-    if (pair->dtls.ctx) {
-        SSL_CTX_free(pair->dtls.ctx);
-        pair->dtls.ctx = NULL;
-    }
-
-    pair = ov_data_pointer_free(pair);
-    return NULL;
+    return pair_destroy(pair);
 }
 
 /*----------------------------------------------------------------------------*/
 
-static size_t pair_send_turn(const ov_ice_pair *pair, const uint8_t *input,
+static ssize_t pair_send_turn(const ov_ice_pair *pair, const uint8_t *input,
                              size_t size) {
 
     uint8_t buffer[OV_UDP_PAYLOAD_OCTETS] = {0};
-    uint8_t transaction_id[OV_UDP_PAYLOAD_OCTETS] = {0};
+    uint8_t transaction_id[13] = {0};
 
     if (!pair || !input || (size < 1))
         goto error;
@@ -440,8 +486,6 @@ static size_t pair_send_turn(const ov_ice_pair *pair, const uint8_t *input,
     OV_ASSERT(pair->stream);
     OV_ASSERT(pair->stream->session);
     OV_ASSERT(pair->stream->session->ice);
-
-    ov_ice *ice = pair->stream->session->ice;
 
     struct sockaddr_storage dest = {0};
     struct sockaddr_storage turn = {0};
@@ -462,14 +506,14 @@ static size_t pair_send_turn(const ov_ice_pair *pair, const uint8_t *input,
 
     uint8_t *next = NULL;
 
-    if (!ov_ice_transaction_create(ice, transaction_id, 13, NULL))
+    if (!ov_stun_frame_generate_transaction_id(transaction_id))
         goto error;
 
     if (!ov_turn_create_send(buffer, OV_UDP_PAYLOAD_OCTETS, &next,
                              transaction_id, &dest, input, size, false))
         goto error;
 
-    ssize_t out = sendto(base->socket, buffer, next - buffer, 0,
+    ssize_t out = sendto(base->socket, buffer, (size_t)(next - buffer), 0,
                          (struct sockaddr *)&turn, len);
 
     return out;
@@ -491,11 +535,12 @@ ssize_t ov_ice_pair_send(ov_ice_pair *pair, const uint8_t *buffer,
     if (!pair->remote)
         goto error;
 
-    if (OV_ICE_TURN_SERVER == pair->local->server.type)
-        return pair_send_turn(pair, buffer, size);
-
     ov_ice_base *base = pair->local->base;
-    OV_ASSERT(base);
+    if (!base)
+        goto error;
+
+    if (OV_ICE_RELAYED == pair->local->type)
+        return pair_send_turn(pair, buffer, size);
 
     struct sockaddr_storage dest = {0};
 
@@ -519,508 +564,535 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-bool ov_ice_pair_handshake_passive(ov_ice_pair *pair, const uint8_t *buffer,
-                                   size_t size) {
+/*
+ *      ------------------------------------------------------------------------
+ *
+ *      #DTLS
+ *
+ *      A stream uses one DTLS association, the one of its selected pair.
+ *      A handshake belongs to the address which started it, and is held by
+ *      a pair of that address until it is done. Whoever completes it is the
+ *      peer of the SDP if, and only if, the certificate it presents has the
+ *      fingerprint of the SDP (RFC 8842 5.1): no keys are used before that
+ *      is checked, in either role, and only a verified association moves to
+ *      the selected pair.
+ *
+ *      ------------------------------------------------------------------------
+ */
+
+static void log_ssl_error(const ov_ice_pair *pair, const char *what) {
 
     char errorstring[OV_ICE_SSL_ERROR_STRING_BUFFER_SIZE] = {0};
-    int errorcode = -1;
-    int n = 0, r = 0;
 
-    if (!pair || !buffer || !size)
-        goto error;
+    unsigned long errorcode = ERR_get_error();
+    ERR_error_string_n(errorcode, errorstring,
+                       OV_ICE_SSL_ERROR_STRING_BUFFER_SIZE);
 
-    ov_ice *ice = pair->stream->session->ice;
-    SSL_CTX *ctx = ov_ice_get_dtls_ctx(ice);
-    ov_ice_config config = ov_ice_get_config(ice);
+    ov_log_error("ICE %s|%i DTLS %s failed at pair %s:%i | %s:%i - %s",
+                 pair->stream->session->uuid, pair->stream->index, what,
+                 pair->local->addr, pair->local->port, pair->remote->addr,
+                 pair->remote->port, errorstring);
 
-    if (pair->dtls.ssl) {
-
-        SSL_free(pair->dtls.ssl);
-        pair->dtls.ssl = NULL;
-    }
-
-    pair->dtls.handshaked = false;
-    pair->dtls.type = OV_ICE_DTLS_PASSIVE;
-    pair->dtls.ssl = SSL_new(ctx);
-    if (!pair->dtls.ssl)
-        goto error;
-
-    SSL_set_accept_state(pair->dtls.ssl);
-
-    r = SSL_set_tlsext_use_srtp(pair->dtls.ssl, config.dtls.srtp.profile);
-    if (0 != r)
-        goto error;
-
-    pair->dtls.read = BIO_new(BIO_s_mem());
-    pair->dtls.write = ov_ice_dtls_filter_pair_bio_create(pair);
-    BIO_set_mem_eof_return(pair->dtls.read, -1);
-    BIO_set_mem_eof_return(pair->dtls.write, -1);
-
-    SSL_set_bio(pair->dtls.ssl, pair->dtls.read, pair->dtls.write);
-    SSL_set_options(pair->dtls.ssl, SSL_OP_COOKIE_EXCHANGE);
-
-    r = BIO_write(pair->dtls.read, buffer, size);
-    if (r < 0)
-        goto error;
-
-    BIO_ADDR *peer_bio = BIO_ADDR_new();
-
-    r = DTLSv1_listen(pair->dtls.ssl, peer_bio);
-
-    if (peer_bio) {
-        BIO_ADDR_free(peer_bio);
-        peer_bio = NULL;
-    }
-
-    if (r >= 1) {
-
-        pair->dtls.handshaked = true;
-        pair->stream->dtls = OV_ICE_COMPLETED;
-
-        ov_log_info("ICE %s|%i completed DTLS on pair %s %s:%i %s:%i",
-                    pair->stream->session->uuid, pair->stream->index,
-                    ov_ice_candidate_type_to_string(pair->local->type),
-                    pair->local->addr, pair->local->port, pair->remote->addr,
-                    pair->remote->port);
-
-        goto done;
-
-    } else if (r == 0) {
-
-        /*
-         *      Non Fatal error, usercode is expected to
-         *      retry operation. (man DTLSv1_listen)
-         */
-
-        SSL_free(pair->dtls.ssl);
-        pair->dtls.ssl = NULL;
-
-    } else {
-
-        n = SSL_get_error(pair->dtls.ssl, r);
-
-        switch (n) {
-
-        case SSL_ERROR_NONE:
-        case SSL_ERROR_WANT_READ:
-        case SSL_ERROR_WANT_CONNECT:
-        case SSL_ERROR_WANT_ACCEPT:
-        case SSL_ERROR_WANT_X509_LOOKUP:
-        case SSL_ERROR_WANT_WRITE:
-            break;
-
-        case SSL_ERROR_ZERO_RETURN:
-            // connection close
-            // ov_log_debug("FD %i connection closed", socket);
-            goto error;
-            break;
-
-        case SSL_ERROR_SYSCALL:
-
-            ov_log_error("socket %i - SSL_ERROR_SYSCALL - "
-                         "errno %d | %s",
-                         socket, errno, strerror(errno));
-            goto error;
-
-            break;
-
-        case SSL_ERROR_SSL:
-
-            errorcode = ERR_get_error();
-            ERR_error_string_n(errorcode, errorstring,
-                               OV_ICE_SSL_ERROR_STRING_BUFFER_SIZE);
-
-            ov_log_error("socket %i - SSL_ERROR_SSL - "
-                         "%s",
-                         socket, errorstring);
-            goto error;
-
-            break;
-
-        default:
-
-            goto error;
-            break;
-        }
-    }
-
-done:
-    return true;
-
-error:
-    if (pair)
-        pair->state = OV_ICE_PAIR_FAILED;
-    return false;
+    ERR_clear_error();
 }
 
 /*----------------------------------------------------------------------------*/
 
-static int dummy_client_hello_cb(SSL *s, int *al, void *arg) {
+bool ov_ice_pair_certificate_matches(const ov_ice_pair *pair, X509 *cert) {
 
-    /*
-     *      At some point @perform_ssl_client_handshake
-     *      may stop with SSL_ERROR_WANT_CLIENT_HELLO_CB,
-     *      so we add some dummy callback, to resume
-     *      standard SSL operation.
-     */
-    if (!s)
-        return SSL_CLIENT_HELLO_ERROR;
+    if (!pair || !cert || !pair->stream)
+        return false;
 
-    if (al || arg) { /* ignore */
-    };
-    return SSL_CLIENT_HELLO_SUCCESS;
+    return ov_dtls_verify_peer_fingerprint(cert,
+                                           pair->stream->remote.fingerprint);
 }
 
 /*----------------------------------------------------------------------------*/
 
-static int check_cert(ov_ice_pair *pair) {
-
-    char hash_finger[OV_ICE_DTLS_FINGERPRINT_MAX] = {0};
-
-    OV_ASSERT(pair);
-    OV_ASSERT(pair->dtls.ssl);
+static bool fingerprint_matches(ov_ice_pair *pair) {
 
     if (!pair || !pair->dtls.ssl)
-        goto error;
-
-    int r = 0;
+        return false;
 
     X509 *cert = SSL_get_peer_certificate(pair->dtls.ssl);
-    if (!cert) {
+    if (!cert)
+        return false;
 
-        ov_log_debug("Get peer certificate failed for pair %s:%i | %s:%i",
-                     pair->local->addr, pair->local->port, pair->remote->addr,
-                     pair->remote->port);
-
-        goto close;
-    }
-
-    r = SSL_get_verify_result(pair->dtls.ssl);
-    if (r != X509_V_OK) {
-
-        ov_log_debug("Verify peer certificate failed for pair %s:%i | %s:%i",
-                     pair->local->addr, pair->local->port, pair->remote->addr,
-                     pair->remote->port);
-
-        goto close;
-    }
-
-    char *finger = X509_fingerprint_create(cert, OV_HASH_SHA256);
-
-    if (!finger) {
-
-        ov_log_debug("Fingerprint peer certificate failed for pair %s:%i | "
-                     "%s:%i",
-                     pair->local->addr, pair->local->port, pair->remote->addr,
-                     pair->remote->port);
-
-        X509_free(cert);
-        goto close;
-    }
+    bool result = ov_ice_pair_certificate_matches(pair, cert);
 
     X509_free(cert);
+    return result;
+}
 
-    if (!snprintf(hash_finger, OV_ICE_DTLS_FINGERPRINT_MAX, "%s %s",
-                  ov_hash_function_to_RFC8122_string(OV_HASH_SHA256), finger)) {
+/*---------------------------------------------------------------------------*/
 
-        finger = ov_data_pointer_free(finger);
-        goto close;
-    }
+static bool export_srtp_keys(ov_ice_pair *pair) {
 
-    finger = ov_data_pointer_free(finger);
+    if (!pair || !pair->dtls.ssl)
+        return false;
 
-    if (0 != strcmp(hash_finger, pair->stream->remote.fingerprint)) {
+    uint32_t keylen = OV_ICE_SRTP_KEY_MAX;
+    uint32_t saltlen = OV_ICE_SRTP_SALT_MAX;
 
-        ov_log_debug("Fingerprint verification failed for pair %s:%i | %s:%i",
-                     pair->local->addr, pair->local->port, pair->remote->addr,
-                     pair->remote->port);
+    const char *profile_name = ov_dtls_export_srtp_keys(
+        pair->dtls.ssl, &keylen, &saltlen, pair->srtp.server.key,
+        pair->srtp.server.salt, pair->srtp.client.key, pair->srtp.client.salt);
+    if (!profile_name)
+        return false;
 
-        goto close;
-    }
+    pair->srtp.key_len = keylen;
+    pair->srtp.salt_len = saltlen;
 
-    return 1;
+    pair->srtp.profile = ov_data_pointer_free(pair->srtp.profile);
+    pair->srtp.profile = ov_string_dup(profile_name);
+    if (!pair->srtp.profile)
+        return false;
 
-close:
-    return 0;
-error:
-    return -1;
+    pair->srtp.ready = true;
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
 
-static bool perform_ssl_client_handshake_triggered(uint32_t id, void *userdata);
+/* A passive handshake which is not done within this time is dropped, with
+ * the association of its pair only */
+#define OV_ICE_PAIR_HANDSHAKE_USEC (15ULL * 1000 * 1000)
+
+/* An active handshake which failed is started again after this time */
+#define OV_ICE_PAIR_HANDSHAKE_RETRY_USEC (1000ULL * 1000)
+
+static bool handshake_timer(uint32_t id, void *userdata);
 
 /*----------------------------------------------------------------------------*/
 
-static bool perform_ssl_client_handshake(ov_ice_pair *pair) {
+/* true if the association of the pair, which is gone, is to be started
+ * again by us: nobody else does. The peer, passive, waits for a ClientHello,
+ * and select_pair started one only when the pair was selected. */
+static bool handshake_active_is_to_retry(const ov_ice_pair *pair) {
 
-    char errorstring[OV_ICE_SSL_ERROR_STRING_BUFFER_SIZE] = {0};
-    int errorcode = -1, r = 0, n = 0;
+    const ov_ice_stream *stream = pair->stream;
 
-    bool shutdown = true;
+    return !pair->dtls.ssl && (OV_ICE_DTLS_ACTIVE == pair->dtls.type) &&
+           stream && (stream->selected == pair) &&
+           (OV_ICE_DTLS_ACTIVE == stream->type) &&
+           (OV_ICE_COMPLETED != stream->dtls) &&
+           (0 != stream->remote.fingerprint[0]) &&
+           (pair->handshake_attempts < OV_ICE_PAIR_HANDSHAKE_ACTIVE_MAX);
+}
 
-    OV_ASSERT(pair);
-    if (!pair)
-        goto error;
+/*----------------------------------------------------------------------------*/
+
+static void handshake_active_retry(ov_ice_pair *pair) {
+
+    if (!handshake_active_is_to_retry(pair) ||
+        (OV_TIMER_INVALID != pair->timer.handshake))
+        return;
 
     ov_event_loop *loop = ov_ice_get_event_loop(pair->stream->session->ice);
-    ov_ice_config config = ov_ice_get_config(pair->stream->session->ice);
+    if (!loop)
+        return;
+
+    pair->timer.handshake = loop->timer.set(
+        loop, OV_ICE_PAIR_HANDSHAKE_RETRY_USEC, pair, handshake_timer);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool handshake_timer_set(ov_ice_pair *pair) {
+
+    ov_ice *ice = pair->stream->session->ice;
+    ov_event_loop *loop = ov_ice_get_event_loop(ice);
+    ov_ice_config config = ov_ice_get_config(ice);
+
+    if (OV_TIMER_INVALID != pair->timer.handshake)
+        return true;
+
+    pair->timer.handshake = loop->timer.set(
+        loop, config.dtls.reconnect_interval_usec, pair, handshake_timer);
+
+    return (OV_TIMER_INVALID != pair->timer.handshake);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The timer of an association which is not done is its deadline as well:
+ * without it the association is kept for as long as the session. If it
+ * cannot be set, the association is dropped at once. */
+static void handshake_timer_set_or_reset(ov_ice_pair *pair) {
+
+    if (!handshake_timer_set(pair))
+        dtls_reset(pair);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool handshake_done(ov_ice_pair *pair) {
+
+    ov_ice_stream *stream = pair->stream;
+
+    if (0 == stream->remote.fingerprint[0]) {
+
+        /* The peer was faster than its answer: nothing to check the
+         * certificate with yet. The association is kept unverified until then
+         * (ov_ice_pair_fingerprint_known), no longer than its deadline. It was
+         * dropped, while the peer was done: there was no audio. */
+
+        return true;
+    }
+
+    if (!fingerprint_matches(pair)) {
+
+        /* Someone completed a handshake, but not with the certificate of
+         * the SDP: not the peer. Nothing of this association is used. */
+
+        ov_log_error("ICE %s|%i DTLS fingerprint of peer does not match SDP "
+                     "at pair %s:%i | %s:%i - dropping DTLS",
+                     stream->session->uuid, stream->index, pair->local->addr,
+                     pair->local->port, pair->remote->addr, pair->remote->port);
+
+        dtls_reset(pair);
+        return false;
+    }
+
+    if (!export_srtp_keys(pair)) {
+
+        ov_log_error("ICE %s|%i no SRTP keys of DTLS at pair %s:%i | %s:%i",
+                     stream->session->uuid, stream->index, pair->local->addr,
+                     pair->local->port, pair->remote->addr, pair->remote->port);
+
+        dtls_reset(pair);
+        return false;
+    }
+
+    pair->dtls.verified = true;
+    stream->dtls = OV_ICE_COMPLETED;
 
     if (OV_TIMER_INVALID != pair->timer.handshake) {
 
+        ov_event_loop *loop = ov_ice_get_event_loop(stream->session->ice);
         loop->timer.unset(loop, pair->timer.handshake, NULL);
         pair->timer.handshake = OV_TIMER_INVALID;
     }
 
-    r = SSL_connect(pair->dtls.ssl);
+    ov_log_info("ICE %s|%i completed DTLS on pair %s %s:%i %s:%i",
+                stream->session->uuid, stream->index,
+                ov_ice_candidate_type_to_string(pair->local->type),
+                pair->local->addr, pair->local->port, pair->remote->addr,
+                pair->remote->port);
 
-    switch (r) {
+    if (stream->selected && (pair != stream->selected)) {
 
-    case 1:
+        /* Done over another pair than the selected one (e.g. the pair was
+         * selected while the handshake was running): the certificate is the
+         * one of the SDP, so it is the association of the peer, and moves
+         * to the selected pair, as a verified one does when a pair is
+         * selected afterwards. An association the selected pair had is
+         * replaced: this is a new one of the peer (RFC 5763 6.6), which no
+         * longer has the old keys. Nobody else gets here: a handshake is
+         * not completed with replayed datagrams. */
 
-        r = check_cert(pair);
-        switch (r) {
-
-        case 1:
-            goto success;
-
-        case 0:
-            goto close;
-        default:
-            OV_ASSERT(1 == 0);
-            goto error;
+        if (!ov_ice_pair_adopt_dtls(stream->selected, pair)) {
+            dtls_reset(pair);
+            return false;
         }
+    }
+
+    if (stream->selected && stream->selected->dtls.verified)
+        ov_ice_stream_cb_selected_srtp_ready(stream);
+
+    ov_ice_session_update(stream->session);
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Starts the window of passive DTLS 1.3 handshakes again once it is over */
+static void passive_window_update(ov_ice_pair *pair) {
+
+    uint64_t now = ov_time_get_current_time_usecs();
+
+    if (now - pair->passive_handshake_window >=
+        OV_ICE_PAIR_HANDSHAKE_PASSIVE_WINDOW_USEC) {
+        pair->passive_handshake_window = now;
+        pair->passive_handshake_attempts = 0;
+    }
+}
+
+/* A passive DTLS 1.3 handshake counts once the peer returned our cookie: it
+ * receives at its address. ClientHellos which only claim the address of the
+ * peer (spoofed) do not use up its attempts: 5 of them in the window had kept
+ * the peer from any handshake at the pair. */
+static void count_passive_handshake(ov_ice_pair *pair) {
+
+    if (!pair->passive_handshake_uncounted || !pair->dtls.ssl ||
+        !ov_dtls_cookie_is_returned(pair->dtls.ssl))
+        return;
+
+    pair->passive_handshake_uncounted = false;
+    passive_window_update(pair);
+    pair->passive_handshake_attempts++;
+}
+
+static bool handshake_continue(ov_ice_pair *pair) {
+
+    if (!pair || !pair->dtls.ssl)
+        return false;
+
+    if (pair->dtls.verified)
+        return true;
+
+    ERR_clear_error();
+
+    int r = SSL_do_handshake(pair->dtls.ssl);
+
+    count_passive_handshake(pair);
+
+    if (1 == r)
+        return handshake_done(pair);
+
+    switch (SSL_get_error(pair->dtls.ssl, r)) {
+
+    case SSL_ERROR_WANT_READ:
+    case SSL_ERROR_WANT_WRITE:
+    case SSL_ERROR_WANT_CONNECT:
+    case SSL_ERROR_WANT_ACCEPT:
+    case SSL_ERROR_WANT_X509_LOOKUP:
+    case SSL_ERROR_WANT_ASYNC:
+    case SSL_ERROR_WANT_ASYNC_JOB:
+    case SSL_ERROR_WANT_CLIENT_HELLO_CB:
+
+        // to be continued with the next packet, or by the timer
+        return true;
 
     default:
-
-        n = SSL_get_error(pair->dtls.ssl, r);
-        switch (n) {
-
-        case SSL_ERROR_NONE:
-            OV_ASSERT(1 == 0);
-            break;
-
-        case SSL_ERROR_ZERO_RETURN:
-            // ov_log_debug("SSL_ERROR_ZERO_RETURN");
-            goto close;
-            break;
-
-        case SSL_ERROR_WANT_READ:
-            // ov_log_debug("SSL_ERROR_WANT_READ");
-            break;
-        case SSL_ERROR_WANT_WRITE:
-            // ov_log_debug("SSL_ERROR_WANT_WRITE");
-            break;
-        case SSL_ERROR_WANT_CONNECT:
-            // ov_log_debug("SSL_ERROR_WANT_CONNECT");
-            break;
-        case SSL_ERROR_WANT_X509_LOOKUP:
-            // ov_log_debug("SSL_ERROR_WANT_X509_LOOKUP");
-            break;
-        case SSL_ERROR_WANT_ASYNC:
-            // ov_log_debug("SSL_ERROR_WANT_ASYNC");
-            break;
-        case SSL_ERROR_WANT_ASYNC_JOB:
-            // ov_log_debug("SSL_ERROR_WANT_ASYNC_JOB");
-            break;
-        case SSL_ERROR_WANT_CLIENT_HELLO_CB:
-            // ov_log_debug("SSL_ERROR_WANT_CLIENT_HELLO_CB");
-            goto call_again_later;
-            break;
-
-        case SSL_ERROR_SYSCALL:
-            goto close;
-            break;
-
-        case SSL_ERROR_SSL:
-            errorcode = ERR_get_error();
-            ERR_error_string_n(errorcode, errorstring,
-                               OV_ICE_SSL_ERROR_STRING_BUFFER_SIZE);
-
-            shutdown = false;
-
-            goto close;
-            break;
-
-        case SSL_ERROR_WANT_ACCEPT:
-            break;
-        }
         break;
     }
 
-call_again_later:
-
-    /*
-     *      Handshake not successfull, but also not failed yet.
-     *      Need to recall the function. This will be done
-     *      via a timed callback.
-     */
-
-    pair->timer.handshake =
-        loop->timer.set(loop, config.dtls.reconnect_interval_usec, pair,
-                        perform_ssl_client_handshake_triggered);
-
-    if (OV_TIMER_INVALID == pair->timer.handshake)
-        goto error;
-
-success:
-    return true;
-
-close:
-
-    if (shutdown)
-        SSL_shutdown(pair->dtls.ssl);
-
-error:
-    if (pair)
-        pair->state = OV_ICE_PAIR_FAILED;
+    log_ssl_error(pair, "handshake");
+    dtls_reset(pair);
     return false;
 }
 
 /*----------------------------------------------------------------------------*/
 
-bool perform_ssl_client_handshake_triggered(uint32_t id, void *userdata) {
+static bool handshake_timer(uint32_t id, void *userdata) {
 
-    if (!userdata)
-        return false;
-
-    ov_ice_pair *pair = (ov_ice_pair *)(userdata);
-    OV_ASSERT(id == pair->timer.handshake);
-    pair->timer.handshake = OV_TIMER_INVALID;
-
-    // handshake function MUST reset any timer if required
-    return perform_ssl_client_handshake(pair);
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool srtp_unset_data(ov_ice_pair *pair) {
-
+    ov_ice_pair *pair = ov_ice_pair_cast(userdata);
     if (!pair)
         return false;
 
-    pair->srtp.ready = false;
-    pair->srtp.profile = ov_data_pointer_free(pair->srtp.profile);
-    pair->srtp.key_len = OV_ICE_SRTP_KEY_MAX;
-    pair->srtp.salt_len = OV_ICE_SRTP_SALT_MAX;
+    UNUSED(id);
+    pair->timer.handshake = OV_TIMER_INVALID;
 
-    memset(pair->srtp.server.key, 0, OV_ICE_SRTP_KEY_MAX);
-    memset(pair->srtp.client.key, 0, OV_ICE_SRTP_KEY_MAX);
-    memset(pair->srtp.server.salt, 0, OV_ICE_SRTP_SALT_MAX);
-    memset(pair->srtp.client.salt, 0, OV_ICE_SRTP_SALT_MAX);
+    if (!pair->dtls.ssl) {
+
+        // a retry, see handshake_active_retry
+        if (handshake_active_is_to_retry(pair))
+            ov_ice_pair_handshake_active(pair);
+
+        return true;
+    }
+
+    if (pair->dtls.verified)
+        return true;
+
+    ov_ice *ice = pair->stream->session->ice;
+
+    /* A handshake which is completed here completes the session, which
+     * calls out */
+
+    ov_ice_callback_enter(ice);
+
+    /* Send the last flight again, if it is time to do so. OpenSSL gives up
+     * after some attempts. */
+
+    /* Bound passive DTLS handshakes (e.g. DTLS 1.3 HRR where OpenSSL does
+     * not retransmit and DTLSv1_handle_timeout() stays 0) so an uncompleted
+     * handshake cannot pin the stream's DTLS slot indefinitely. */
+    if ((0 != pair->dtls.handshake_deadline_usec) &&
+        (ov_time_get_current_time_usecs() >=
+         pair->dtls.handshake_deadline_usec)) {
+
+        dtls_reset(pair);
+
+    } else if (0 > DTLSv1_handle_timeout(pair->dtls.ssl)) {
+
+        log_ssl_error(pair, "retransmission");
+        dtls_reset(pair);
+
+    } else if (handshake_continue(pair) && pair->dtls.ssl &&
+               !pair->dtls.verified) {
+
+        handshake_timer_set_or_reset(pair);
+    }
+
+    if (!pair->dtls.ssl)
+        handshake_active_retry(pair);
+
+    ov_ice_callback_leave(ice);
 
     return true;
 }
-/*---------------------------------------------------------------------------*/
 
-static bool
-srtp_get_key_length_of_profile(const SRTP_PROTECTION_PROFILE *profile,
-                               uint32_t *keylen, uint32_t *saltlen) {
+/*----------------------------------------------------------------------------*/
 
-    if (!profile || !keylen || !saltlen)
+static bool dtls_create(ov_ice_pair *pair, SSL_CTX *ctx,
+                        ov_ice_dtls_type type) {
+
+    if (!pair || !ctx)
+        return false;
+
+    dtls_reset(pair);
+
+    pair->dtls.type = type;
+    pair->passive_handshake_uncounted = false;
+
+    pair->dtls.ssl = SSL_new(ctx);
+    if (!pair->dtls.ssl)
         goto error;
 
-    if (!profile->id)
+    BIO *read = BIO_new(BIO_s_mem());
+    BIO *write = ov_ice_dtls_filter_pair_bio_create(pair);
+
+    if (!read || !write) {
+        BIO_free(read);
+        BIO_free(write);
         goto error;
+    }
 
-    switch (profile->id) {
+    BIO_set_mem_eof_return(read, -1);
 
-    case SRTP_AES128_CM_SHA1_80:
-        *keylen = 16;
-        *saltlen = 14;
-        break;
+    // the BIOs are of the SSL from here on
+    SSL_set_bio(pair->dtls.ssl, read, write);
 
-    case SRTP_AES128_CM_SHA1_32:
-        *keylen = 16;
-        *saltlen = 14;
-        break;
+    pair->dtls.read = read;
+    pair->dtls.write = write;
 
-    case SRTP_AEAD_AES_128_GCM:
-        *keylen = 16;
-        *saltlen = 12;
-        break;
+    switch (type) {
 
-    case SRTP_AEAD_AES_256_GCM:
-        *keylen = 32;
-        *saltlen = 12;
+    case OV_ICE_DTLS_ACTIVE:
+        SSL_set_connect_state(pair->dtls.ssl);
         break;
 
     default:
-        goto error;
+        SSL_set_accept_state(pair->dtls.ssl);
+        SSL_set_options(pair->dtls.ssl, SSL_OP_COOKIE_EXCHANGE);
+        break;
     }
 
     return true;
 error:
+    dtls_reset(pair);
     return false;
 }
 
-/*---------------------------------------------------------------------------*/
+/*----------------------------------------------------------------------------*/
 
-static const char *get_srtp_keys(ov_ice_pair *pair, uint32_t *key_len,
-                                 uint32_t *salt_len, uint8_t *server_key,
-                                 uint8_t *server_salt, uint8_t *client_key,
-                                 uint8_t *client_salt) {
+bool ov_ice_pair_handshake_passive(ov_ice_pair *pair, const uint8_t *buffer,
+                                   size_t size) {
 
-    size_t size = 2 * OV_ICE_SRTP_KEY_MAX + 2 * OV_ICE_SRTP_SALT_MAX + 1;
-    uint8_t buffer[size];
-    memset(buffer, 0, size);
-
-    if (!pair || !pair->dtls.ssl || !key_len || !salt_len || !server_key ||
-        !server_salt || !client_key || !client_salt)
+    if (!pair || !buffer || !size || (size > INT_MAX))
         goto error;
 
-    uint32_t keylen = 0;
-    uint32_t saltlen = 0;
+    ov_ice *ice = pair->stream->session->ice;
 
-    SRTP_PROTECTION_PROFILE *profile =
-        SSL_get_selected_srtp_profile(pair->dtls.ssl);
-    if (!srtp_get_key_length_of_profile(profile, &keylen, &saltlen))
+    /* Each packet is a new start, until one has a cookie we handed out:
+     * no state is kept for whoever did not show to receive at its
+     * address. */
+
+    if (!dtls_create(pair, ov_ice_get_dtls_ctx(ice), OV_ICE_DTLS_PASSIVE))
         goto error;
 
-    if (keylen > *key_len)
+    if (0 >= BIO_write(pair->dtls.read, buffer, (int)size)) {
+        dtls_reset(pair);
         goto error;
+    }
 
-    if (saltlen > *salt_len)
+#ifdef DTLS1_3_VERSION
+    /* Route genuine DTLS 1.3 ClientHellos via SSL_do_handshake() to negotiate
+     * DTLS 1.3 + hybrid PQC (X25519MLKEM768); route DTLS 1.2 ClientHellos and
+     * malformed packets through DTLSv1_listen() to preserve stateless cookie
+     * exchange and prevent DTLS slot seizure. */
+    if (ov_dtls_client_hello_offers_dtls13(buffer, size)) {
+        /* Counted in a window: counted for the lifetime of the pair, 5
+         * handshakes broken off refused DTLS 1.3 at it for good. Counted
+         * once our cookie is returned (count_passive_handshake). */
+        passive_window_update(pair);
+
+        if (pair->passive_handshake_attempts >=
+            OV_ICE_PAIR_HANDSHAKE_PASSIVE_MAX) {
+            dtls_reset(pair);
+            goto error;
+        }
+        pair->passive_handshake_uncounted = true;
+
+        if (!handshake_continue(pair))
+            return true;
+
+        if (pair->dtls.ssl) {
+
+            /* handshaked: the handshake started, not done (see
+             * ov_ice_pair.h): what the address sends goes to this
+             * association from now on - the HelloRetryRequest is answered
+             * by it, without a cookie checked so far. The deadline below
+             * bounds how long it is kept. */
+            pair->dtls.handshaked = true;
+            if (!pair->dtls.verified) {
+                pair->dtls.handshake_deadline_usec =
+                    ov_time_get_current_time_usecs() +
+                    OV_ICE_PAIR_HANDSHAKE_USEC;
+                handshake_timer_set_or_reset(pair);
+            }
+        }
+
+        return true;
+    }
+#endif
+    BIO_ADDR *peer_bio = BIO_ADDR_new();
+    if (!peer_bio) {
+        dtls_reset(pair);
         goto error;
+    }
 
-    /*      The total length of keying material obtained
-            should be equal to two times the sum of
-            the master key length and the salt length
-            as defined for the protection profile in use.
+    ERR_clear_error();
 
-            This provides the client write master key,
-            the server write master key,
-            the client write master salt and
-            the server write master salt in that order.
+    int r = DTLSv1_listen(pair->dtls.ssl, peer_bio);
 
-    */
+    BIO_ADDR_free(peer_bio);
 
-    if (1 != SSL_export_keying_material(
-                 pair->dtls.ssl, buffer, size, label_extractor_srtp,
-                 strlen(label_extractor_srtp), NULL, 0, 0))
-        goto error;
+    if (r < 1) {
 
-    *key_len = keylen;
-    *salt_len = saltlen;
+        /* 0: a HelloVerifyRequest was sent, the peer is to answer with the
+         * cookie. < 0: no ClientHello at all. */
 
-    uint8_t *ptr = buffer;
+        ERR_clear_error();
+        dtls_reset(pair);
+        return true;
+    }
 
-    if (!memcpy(client_key, ptr, keylen))
-        return false;
-    ptr += keylen;
-    if (!memcpy(server_key, ptr, keylen))
-        return false;
-    ptr += keylen;
-    if (!memcpy(client_salt, ptr, saltlen))
-        return false;
-    ptr += saltlen;
-    if (!memcpy(server_salt, ptr, saltlen))
-        return false;
-    ptr += saltlen;
+    pair->dtls.handshaked = true;
 
-    return profile->name;
+    // the answer to the ClientHello
+    if (!handshake_continue(pair))
+        return true;
+
+    if (pair->dtls.ssl && !pair->dtls.verified) {
+
+        /* As for DTLS 1.3 above: whoever returned the cookie and nothing
+         * else kept the association as long as OpenSSL sent its flight
+         * again. It is given the same time, then the association of this
+         * pair is dropped (handshake_timer). */
+
+        pair->dtls.handshake_deadline_usec =
+            ov_time_get_current_time_usecs() + OV_ICE_PAIR_HANDSHAKE_USEC;
+
+        handshake_timer_set_or_reset(pair);
+    }
+
+    return true;
+
 error:
-    return NULL;
+    return false;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -1028,177 +1100,444 @@ error:
 bool ov_ice_pair_dtls_io(ov_ice_pair *pair, const uint8_t *buffer,
                          size_t size) {
 
-    char buf[OV_ICE_SSL_BUFFER_SIZE] = {0};
+    char buf[OV_ICE_SSL_BUFFER_SIZE];
 
-    int r = 0;
-    ssize_t out = 0;
-
-    if (!pair || !buffer || size < 1)
+    if (!pair || !buffer || (size < 1) || (size > INT_MAX))
         goto error;
 
-    r = BIO_write(pair->dtls.read, buffer, size);
-    if (r < 0)
+    if (!pair->dtls.ssl || !pair->dtls.read)
         goto error;
 
-    if (!SSL_is_init_finished(pair->dtls.ssl)) {
+    /* Cap buffered unread bytes so a peer cannot grow the memory BIO
+     * unbounded while still allowing fragmented DTLS 1.3 PQC ClientHellos. */
+    if (BIO_ctrl_pending(pair->dtls.read) > 65536) {
+        dtls_reset(pair);
+        goto error;
+    }
 
-        switch (pair->dtls.type) {
+    if (0 >= BIO_write(pair->dtls.read, buffer, (int)size))
+        goto error;
 
-        case OV_ICE_DTLS_PASSIVE:
+    if (!pair->dtls.verified) {
 
-            r = SSL_do_handshake(pair->dtls.ssl);
+        handshake_continue(pair);
 
-            if (SSL_is_init_finished(pair->dtls.ssl)) {
-                pair->dtls.handshaked = true;
-            }
+        // an alert of the peer, or a certificate not of the SDP
+        if (!pair->dtls.ssl)
+            handshake_active_retry(pair);
 
-            break;
+        return true;
+    }
 
-        case OV_ICE_DTLS_ACTIVE:
-            perform_ssl_client_handshake(pair);
-            break;
-        }
+    /* Nothing is expected over DTLS itself, but alerts and retransmissions
+     * of the peer are to be processed */
 
-        srtp_unset_data(pair);
+    for (;;) {
+        ERR_clear_error();
 
-        const char *profile =
-            get_srtp_keys(pair, &pair->srtp.key_len, &pair->srtp.salt_len,
-                          pair->srtp.server.key, pair->srtp.server.salt,
-                          pair->srtp.client.key, pair->srtp.client.salt);
-
-        if (profile) {
-
-            pair->srtp.ready = true;
-            pair->srtp.profile = ov_data_pointer_free(pair->srtp.profile);
-            pair->srtp.profile = strdup(profile);
-
-            if (pair == pair->stream->selected)
-                ov_ice_stream_cb_selected_srtp_ready(pair->stream);
-        }
-
-    } else {
-
-        out = SSL_read(pair->dtls.ssl, buf, OV_ICE_SSL_BUFFER_SIZE);
+        int out = SSL_read(pair->dtls.ssl, buf, OV_ICE_SSL_BUFFER_SIZE);
 
         if (out > 0) {
-            ov_log_debug("%zi bytes of unexpected SSL data received at pair "
+            ov_log_debug("%i bytes of unexpected SSL data received at pair "
                          "%s:%i | %s:%i",
                          out, pair->local->addr, pair->local->port,
                          pair->remote->addr, pair->remote->port);
+            continue;
         }
+
+        int err = SSL_get_error(pair->dtls.ssl, out);
+        bool no_reason = (0 > out) && (0 == ERR_peek_error());
+        ERR_clear_error();
+
+        if ((SSL_ERROR_SYSCALL == err) && no_reason) {
+
+            /* A record nobody of the association wrote. OpenSSL 3.1 (as of
+             * openSUSE Leap 15) reads nothing any more afterwards: the media
+             * goes on with its keys, else whoever knows the address of the
+             * peer ends it with one datagram. What is not read is dropped. */
+            (void)BIO_reset(pair->dtls.read);
+            break;
+        }
+
+        if (SSL_ERROR_WANT_READ == err || SSL_ERROR_WANT_WRITE == err)
+            break;
+
+        if (SSL_ERROR_ZERO_RETURN == err || SSL_ERROR_SSL == err ||
+            SSL_ERROR_SYSCALL == err) {
+            dtls_reset(pair);
+            goto error;
+        }
+        break;
     }
 
     return true;
 
 error:
     return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_ice_pair_dtls_is_unfinished(const ov_ice_pair *pair) {
+
+    return pair && pair->dtls.ssl && !pair->dtls.verified &&
+           (OV_ICE_DTLS_PASSIVE == pair->dtls.type);
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_ice_pair_dtls_has_client_hello(const ov_ice_pair *pair,
+                                       const uint8_t *buffer, size_t size) {
+
+    uint8_t random[OV_DTLS_CLIENT_RANDOM_SIZE] = {0};
+
+    if (!pair || !pair->dtls.ssl)
+        return false;
+
+    const uint8_t *hello = ov_dtls_client_hello_random(buffer, size);
+    if (!hello)
+        return false;
+
+    if ((sizeof(random) !=
+         SSL_get_client_random(pair->dtls.ssl, random, sizeof(random))) ||
+        (0 != memcmp(random, hello, sizeof(random))))
+        return false;
+
+    /* The random alone is read by whoever reads along. A ClientHello which
+     * returns a cookie (DTLS 1.2) is one of the handshake of the pair only
+     * if the cookie is one of the address of the pair: the association was
+     * started with such a cookie, the client sends it again with each
+     * ClientHello of the handshake. The ClientHello of the peer which
+     * returns the cookie of another address is not one of it. */
+
+    uint16_t message_seq = 0;
+    const uint8_t *cookie = NULL;
+    size_t cookie_len = 0;
+
+    if (!ov_dtls_client_hello_cookie(buffer, size, &message_seq, &cookie,
+                                     &cookie_len) ||
+        !cookie)
+        return true;
+
+    if (!pair->remote || !pair->stream || !pair->stream->session)
+        return false;
+
+    return ov_ice_dtls_cookie_store_verify(
+        ov_ice_get_dtls_cookies(pair->stream->session->ice), pair->remote->addr,
+        pair->remote->port, cookie, cookie_len);
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_ice_pair_dtls_hello_is_own(const ov_ice_pair *pair,
+                                   const uint8_t *buffer, size_t size) {
+
+    uint16_t message_seq = 0;
+    const uint8_t *cookie = NULL;
+    size_t cookie_len = 0;
+
+    if (!pair || !pair->remote || !pair->stream || !pair->stream->session)
+        return false;
+
+    if (!ov_dtls_client_hello_cookie(buffer, size, &message_seq, &cookie,
+                                     &cookie_len))
+        return false;
+
+    if (0 == message_seq)
+        return true;
+
+    if (!cookie)
+        return false;
+
+    return ov_ice_dtls_cookie_store_verify(
+        ov_ice_get_dtls_cookies(pair->stream->session->ice), pair->remote->addr,
+        pair->remote->port, cookie, cookie_len);
 }
 
 /*----------------------------------------------------------------------------*/
 
 bool ov_ice_pair_handshake_active(ov_ice_pair *pair) {
 
-    char errorstring[OV_ICE_SSL_ERROR_STRING_BUFFER_SIZE] = {0};
-    int errorcode = -1;
-    int r = 0;
-
     if (!pair)
         goto error;
 
-    ov_ice_config config = ov_ice_get_config(pair->stream->session->ice);
+    ov_ice *ice = pair->stream->session->ice;
 
+    // no fingerprint, nothing to identify the peer with
     if (0 == pair->stream->remote.fingerprint[0])
         goto error;
 
-    if (pair->dtls.ssl) {
+    // each one counts, also one which could not be created
+    pair->handshake_attempts++;
 
-        SSL_free(pair->dtls.ssl);
-        pair->dtls.ssl = NULL;
+    if (!dtls_create(pair, ov_ice_get_dtls_client_ctx(ice), OV_ICE_DTLS_ACTIVE))
+        goto error;
+
+    // sends the ClientHello
+    if (!handshake_continue(pair))
+        goto error;
+
+    if (!handshake_timer_set(pair)) {
+        dtls_reset(pair);
+        goto error;
     }
-
-    pair->dtls.handshaked = false;
-    pair->dtls.type = OV_ICE_DTLS_ACTIVE;
-
-    pair->dtls.ctx = SSL_CTX_new(DTLS_client_method());
-    if (!pair->dtls.ctx)
-        goto error;
-
-    if (1 != SSL_CTX_set_min_proto_version(pair->dtls.ctx, DTLS1_2_VERSION))
-        goto error;
-
-    // use default SSL verify
-    SSL_CTX_set_verify(pair->dtls.ctx, SSL_VERIFY_PEER, NULL);
-
-    // load verify data path from ov_ice_ssl config
-
-    const char *file = NULL;
-    const char *path = NULL;
-
-    if (0 != config.dtls.ca.file[0])
-        file = config.dtls.ca.file;
-
-    if (0 != config.dtls.ca.path[0])
-        path = config.dtls.ca.path;
-
-    if (file || path) {
-
-        r = SSL_CTX_load_verify_locations(pair->dtls.ctx, file, path);
-
-        if (r != 1) {
-
-            errorcode = ERR_get_error();
-            ERR_error_string_n(errorcode, errorstring,
-                               OV_ICE_SSL_ERROR_STRING_BUFFER_SIZE);
-
-            ov_log_error("SSL_CTX_load_verify_locations failed "
-                         "at socket %i | %s",
-                         socket, errorstring);
-            goto error;
-        }
-    }
-
-    // create the DTLS session context
-    pair->dtls.ssl = SSL_new(pair->dtls.ctx);
-    if (!pair->dtls.ssl)
-        goto error;
-
-    r = SSL_set_tlsext_use_srtp(pair->dtls.ssl, config.dtls.srtp.profile);
-    if (0 != r)
-        goto error;
-
-    pair->dtls.read = BIO_new(BIO_s_mem());
-    pair->dtls.write = ov_ice_dtls_filter_pair_bio_create(pair);
-    BIO_set_mem_eof_return(pair->dtls.read, -1);
-    BIO_set_mem_eof_return(pair->dtls.write, -1);
-
-    SSL_set_bio(pair->dtls.ssl, pair->dtls.read, pair->dtls.write);
-
-    SSL_set_options(pair->dtls.ssl, SSL_OP_COOKIE_EXCHANGE);
-    SSL_set_connect_state(pair->dtls.ssl);
-    SSL_CTX_set_client_hello_cb(pair->dtls.ctx, dummy_client_hello_cb, NULL);
-
-    ov_event_loop *loop = ov_ice_get_event_loop(pair->stream->session->ice);
-    pair->timer.handshake =
-        loop->timer.set(loop, config.dtls.reconnect_interval_usec, pair,
-                        perform_ssl_client_handshake_triggered);
-
-    if (OV_TIMER_INVALID == pair->timer.handshake)
-        goto error;
 
     return true;
 error:
     if (pair)
-        pair->state = OV_ICE_PAIR_FAILED;
+        handshake_active_retry(pair);
     return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+void ov_ice_pair_fingerprint_known(ov_ice_pair *pair) {
+
+    if (!pair || !pair->dtls.ssl || pair->dtls.verified ||
+        !SSL_is_init_finished(pair->dtls.ssl))
+        return;
+
+    /* Not at once: the answer is still processed, and whoever is told that
+     * the session is completed may drop it */
+
+    ov_event_loop *loop = ov_ice_get_event_loop(pair->stream->session->ice);
+
+    if (OV_TIMER_INVALID != pair->timer.handshake)
+        loop->timer.unset(loop, pair->timer.handshake, NULL);
+
+    pair->timer.handshake = loop->timer.set(loop, 1, pair, handshake_timer);
+
+    if (OV_TIMER_INVALID == pair->timer.handshake)
+        dtls_reset(pair);
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_ice_pair_adopt_dtls(ov_ice_pair *pair, ov_ice_pair *from) {
+
+    if (!pair || !from || (pair == from) || !from->dtls.ssl)
+        return false;
+
+    if (pair->stream != from->stream)
+        return false;
+
+    dtls_reset(pair);
+
+    ov_event_loop *loop = ov_ice_get_event_loop(pair->stream->session->ice);
+
+    if (OV_TIMER_INVALID != from->timer.handshake) {
+        loop->timer.unset(loop, from->timer.handshake, NULL);
+        from->timer.handshake = OV_TIMER_INVALID;
+    }
+
+    pair->dtls.ssl = from->dtls.ssl;
+    pair->dtls.read = from->dtls.read;
+    pair->dtls.write = from->dtls.write;
+    pair->dtls.type = from->dtls.type;
+    pair->dtls.handshaked = from->dtls.handshaked;
+    pair->dtls.verified = from->dtls.verified;
+    pair->dtls.handshake_deadline_usec = from->dtls.handshake_deadline_usec;
+
+    pair->srtp.ready = from->srtp.ready;
+    pair->srtp.profile = from->srtp.profile;
+    pair->srtp.key_len = from->srtp.key_len;
+    pair->srtp.salt_len = from->srtp.salt_len;
+    pair->srtp.server = from->srtp.server;
+    pair->srtp.client = from->srtp.client;
+
+    from->dtls.ssl = NULL;
+    from->srtp.profile = NULL;
+    dtls_reset(from);
+
+    // what the association sends goes over the new pair
+    BIO_set_data(pair->dtls.write, pair);
+
+    if (!pair->dtls.verified)
+        handshake_timer_set_or_reset(pair);
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool send_keepalive(uint32_t id, void *userdata) {
+
+    /* A Binding Indication over the selected pair (RFC 8445 11): what
+     * keeps the bindings of NATs on the path when no media is sent. There
+     * is no answer to it. */
+
+    uint8_t buffer[64] = {0};
+    uint8_t transaction_id[13] = {0};
+
+    UNUSED(id);
+
+    ov_ice_pair *pair = ov_ice_pair_cast(userdata);
+    if (!pair)
+        return false;
+
+    pair->timer.keepalive = OV_TIMER_INVALID;
+
+    // the pair of the media only
+    if (!pair->stream || (pair->stream->selected != pair))
+        return true;
+
+    size_t size = sizeof(buffer);
+
+    if (ov_stun_frame_generate_transaction_id(transaction_id) &&
+        ov_stun_frame_set_indication(buffer, size) &&
+        ov_stun_frame_set_method(buffer, size, STUN_BINDING) &&
+        ov_stun_frame_set_magic_cookie(buffer, size) &&
+        ov_stun_frame_set_transaction_id(buffer, size, transaction_id) &&
+        ov_stun_frame_set_length(buffer, size,
+                                 (uint16_t)ov_stun_fingerprint_encoding_length()) &&
+        ov_stun_add_fingerprint(buffer, size, buffer + 20, NULL)) {
+
+        ov_ice_pair_send(pair, buffer,
+                         20 + ov_stun_fingerprint_encoding_length());
+    }
+
+    return ov_ice_pair_keepalive_start(pair);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool consent_check(uint32_t id, void *userdata);
+
+/*----------------------------------------------------------------------------*/
+
+static bool consent_set_timer(ov_ice_pair *pair) {
+
+    ov_ice *ice = pair->stream->session->ice;
+    ov_event_loop *loop = ov_ice_get_event_loop(ice);
+
+    uint64_t min = 0;
+    uint64_t max = 0;
+    uint64_t timeout = 0;
+
+    if (!loop || !ov_ice_i_consent(ice, &min, &max, &timeout))
+        return false;
+
+    // randomized, the checks of many sessions do not go out at once
+    uint64_t interval = (max > min) ? ov_random_range(min, max) : min;
+
+    pair->consent.timer = loop->timer.set(loop, interval, pair, consent_check);
+    return (OV_TIMER_INVALID != pair->consent.timer);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool consent_check(uint32_t id, void *userdata) {
+
+    /* Consent freshness (RFC 7675): media goes to the selected pair only as
+     * long as the peer answers our checks. The keepalive (an Indication)
+     * gets no answer: a peer which was gone kept the session completed
+     * forever, its media went to an address nobody listens at. */
+
+    UNUSED(id);
+
+    ov_ice_pair *pair = ov_ice_pair_cast(userdata);
+    if (!pair)
+        return false;
+
+    pair->consent.timer = OV_TIMER_INVALID;
+
+    // the pair of the media only
+    if (!pair->stream || (pair->stream->selected != pair))
+        return true;
+
+    ov_ice_stream *stream = pair->stream;
+    ov_ice_session *session = stream->session;
+
+    if (OV_ICE_FAILED == session->state)
+        return true;
+
+    uint64_t min = 0;
+    uint64_t max = 0;
+    uint64_t timeout = 0;
+
+    if (!ov_ice_i_consent(session->ice, &min, &max, &timeout))
+        return false;
+
+    uint64_t now = ov_time_get_current_time_usecs();
+
+    if (now - pair->consent.last_usec >= timeout) {
+
+        ov_log_error("ICE %s|%i consent of the peer lost - session failed",
+                     session->uuid, stream->index);
+
+        stream->state = OV_ICE_FAILED;
+        ov_ice_session_i_fail(session);
+        return true;
+    }
+
+    /* A send which fails is a check without answer: the consent is lost by
+     * its timeout, not by one lost datagram */
+    ov_ice_pair_send_stun_binding_request(pair);
+
+    if (!consent_set_timer(pair)) {
+        stream->state = OV_ICE_FAILED;
+        ov_ice_session_i_fail(session);
+    }
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+void ov_ice_pair_i_consent_granted(ov_ice_pair *pair) {
+
+    if (pair)
+        pair->consent.last_usec = ov_time_get_current_time_usecs();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool consent_start(ov_ice_pair *pair) {
+
+    if (OV_TIMER_INVALID != pair->consent.timer)
+        return true;
+
+    // granted with the check which selected the pair
+    ov_ice_pair_i_consent_granted(pair);
+    return consent_set_timer(pair);
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_ice_pair_keepalive_start(ov_ice_pair *pair) {
+
+    if (!pair || !pair->stream || !pair->stream->session)
+        return false;
+
+    if (!consent_start(pair))
+        ov_log_error("ICE %s|%i no consent checks at the pair selected",
+                     pair->stream->session->uuid, pair->stream->index);
+
+    if (OV_TIMER_INVALID != pair->timer.keepalive)
+        return true;
+
+    ov_ice *ice = pair->stream->session->ice;
+    ov_event_loop *loop = ov_ice_get_event_loop(ice);
+    ov_ice_config config = ov_ice_get_config(ice);
+
+    if (!loop)
+        return false;
+
+    uint64_t interval = config.limits.stun.keepalive_usecs;
+    if (0 == interval)
+        interval = OV_ICE_DEFAULT_KEEPALIVE_USECS;
+
+    pair->timer.keepalive =
+        loop->timer.set(loop, interval, pair, send_keepalive);
+
+    return (OV_TIMER_INVALID != pair->timer.keepalive);
 }
 
 /*----------------------------------------------------------------------------*/
 
 bool ov_ice_pair_send_stun_binding_request(ov_ice_pair *pair) {
 
-    size_t size = OV_UDP_PAYLOAD_OCTETS;
     uint8_t buffer[OV_UDP_PAYLOAD_OCTETS] = {0};
-    uint8_t *ptr = buffer;
 
     if (!pair)
         goto error;
@@ -1207,120 +1546,51 @@ bool ov_ice_pair_send_stun_binding_request(ov_ice_pair *pair) {
     ov_ice_stream *stream = base->stream;
     ov_ice_session *session = stream->session;
 
+    /* A check of the peer may be faster than its credentials: the pair failed
+     * for good. It is checked once they are there. */
+    if ((0 == stream->remote.user[0]) || (0 == stream->remote.pass[0])) {
+
+        if (OV_ICE_PAIR_SUCCESS != pair->state)
+            pair->state = OV_ICE_PAIR_WAITING;
+
+        return true;
+    }
+
     if (!ov_ice_transaction_create(session->ice, pair->transaction_id, 13,
                                    pair))
         goto error;
 
-    bool usecandidate = false;
+    // a 487 to the request switches to the opposite of this role
+    ov_ice_transaction_set_controlling(session->ice, pair->transaction_id,
+                                       session->controlling);
 
-    if (session->controlling)
-        usecandidate = pair->nominated;
+    bool usecandidate = session->controlling ? pair->nominated : false;
 
-    const char *user = stream->uuid;
-    const char *pass = stream->local.pass;
-    const char *peer_user = stream->remote.user;
-    const char *peer_pass = stream->remote.pass;
+    /* PRIORITY: the priority the local candidate had as peer reflexive
+     * candidate (RFC 8445 7.1.1) - same local preference and component,
+     * type preference of a peer reflexive candidate. */
+    uint32_t priority_prflx =
+        (110u << 24) | (pair->local->priority & 0x00FFFFFF);
 
-    if (!user || !pass || !peer_user || !peer_pass)
+    size_t encoded = ov_stun_ice_encode_binding_request(
+        buffer, sizeof(buffer), pair->transaction_id, stream->uuid,
+        stream->remote.user, stream->remote.pass, priority_prflx,
+        session->controlling, session->tiebreaker, usecandidate);
+
+    if (0 == encoded) {
+        ov_ice_transaction_unset(session->ice, pair->transaction_id);
         goto error;
-
-    size_t required = 20; // header
-    size_t len = 0;
-
-    char username[513] = {0};
-
-    if (!snprintf(username, 513, "%s:%s", peer_user, user))
-        goto error;
-
-    required += ov_stun_message_integrity_encoding_length();
-    required += ov_stun_fingerprint_encoding_length();
-    required += ov_stun_ice_priority_encoding_length();
-
-    len =
-        ov_stun_username_encoding_length((uint8_t *)username, strlen(username));
-
-    if (0 == len)
-        goto error;
-
-    required += len;
-
-    if (usecandidate)
-        required += ov_stun_ice_use_candidate_encoding_length();
-
-    if (session->controlling) {
-        required += ov_stun_ice_controlling_encoding_length();
-    } else {
-        required += ov_stun_ice_controlled_encoding_length();
     }
 
-    /*
-     *      Prepare the buffer
-     */
+    errno = 0;
+    ssize_t out = ov_ice_pair_send(pair, buffer, encoded);
 
-    if (required > OV_UDP_PAYLOAD_OCTETS)
-        goto error;
+    /* No room right now is a check which got lost: it is repeated. The pair
+     * failed for good with it. */
+    const bool lost = (out < 0) && ((EAGAIN == errno) || (EWOULDBLOCK == errno) ||
+                                    (ENOBUFS == errno) || (EINTR == errno));
 
-    size = required;
-    uint8_t *start = buffer;
-
-    /*
-     *      Write content to the buffer.
-     */
-
-    if (!ov_stun_frame_set_request(ptr, size))
-        goto error;
-
-    if (!ov_stun_frame_set_method(ptr, size, STUN_BINDING))
-        goto error;
-
-    if (!ov_stun_frame_set_magic_cookie(ptr, size))
-        goto error;
-
-    if (!ov_stun_frame_set_length(ptr, size, size - 20))
-        goto error;
-
-    if (!ov_stun_frame_set_transaction_id(ptr, size, pair->transaction_id))
-        goto error;
-
-    ptr = buffer + 20;
-
-    if (session->controlling) {
-
-        if (!ov_stun_ice_controlling_encode(ptr, size - (ptr - start), &ptr,
-                                            session->tiebreaker))
-            goto error;
-
-    } else {
-
-        if (!ov_stun_ice_controlled_encode(ptr, size - (ptr - start), &ptr,
-                                           session->tiebreaker))
-            goto error;
-    }
-
-    if (usecandidate) {
-
-        if (!ov_stun_ice_use_candidate_encode(ptr, size - (ptr - start), &ptr))
-            goto error;
-    }
-
-    if (!ov_stun_ice_priority_encode(ptr, size - (ptr - start), &ptr,
-                                     pair->priority))
-        goto error;
-
-    if (!ov_stun_username_encode(ptr, size - (ptr - start), &ptr,
-                                 (uint8_t *)username, strlen(username)))
-        goto error;
-
-    if (!ov_stun_add_message_integrity(start, size, ptr, &ptr,
-                                       (uint8_t *)peer_pass, strlen(peer_pass)))
-        goto error;
-
-    if (!ov_stun_add_fingerprint(start, size, ptr, &ptr))
-        goto error;
-
-    ssize_t out = ov_ice_pair_send(pair, start, ptr - start);
-
-    if (out < 0) {
+    if ((out < 0) && !lost) {
 
         ov_ice_transaction_unset(session->ice, pair->transaction_id);
         goto error;
@@ -1332,6 +1602,7 @@ bool ov_ice_pair_send_stun_binding_request(ov_ice_pair *pair) {
                      pair->remote->addr, pair->remote->port);
 
     pair->progress_count++;
+    pair->last_check_usec = ov_time_get_current_time_usecs();
 
     if (pair->state != OV_ICE_PAIR_SUCCESS)
         pair->state = OV_ICE_PAIR_PROGRESS;
@@ -1348,13 +1619,33 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+bool ov_ice_pair_turn_permission_confirmed(ov_ice_pair *pair) {
+
+    /* The permission lasts 5 minutes (RFC 8656 9), it is created again
+     * every 4 */
+
+    if (!pair || !pair->local || (OV_ICE_RELAYED != pair->local->type) ||
+        !pair->local->base)
+        return false;
+
+    ov_event_loop *loop =
+        ov_ice_get_event_loop(pair->local->base->stream->session->ice);
+    if (!loop)
+        return false;
+
+    if (OV_TIMER_INVALID != pair->timer.permission_renew)
+        loop->timer.unset(loop, pair->timer.permission_renew, NULL);
+
+    pair->timer.permission_renew = loop->timer.set(
+        loop, OV_ICE_PAIR_PERMISSION_RENEW_USEC, pair, renew_permission);
+
+    return (OV_TIMER_INVALID != pair->timer.permission_renew);
+}
+
+/*----------------------------------------------------------------------------*/
+
 bool ov_ice_pair_create_turn_permission(ov_ice_pair *pair) {
 
-    if (!pair)
-        goto error;
-
-    TODO("... to be implemented.");
-
-error:
-    return false;
+    /* Called again after a 438 (Stale Nonce), with the new nonce */
+    return create_turn_permission(pair);
 }

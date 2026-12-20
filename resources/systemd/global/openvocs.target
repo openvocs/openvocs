@@ -1,0 +1,12 @@
+[Unit]
+Description=openvocs
+Wants=network-online.target
+After=network-online.target
+
+# ov_cc has the configuration of ov_cc_vocs, ov_cc_ice_proxy,
+# ov_cc_mixer and ov_cc_vad. Wants: each one is a package of its own, the ones
+# of another host are not installed here.
+Wants=ov_cc.service ov_cc_vocs.service ov_cc_ice_proxy.service ov_cc_mixer.target ov_cc_vad.service
+
+[Install]
+WantedBy=multi-user.target

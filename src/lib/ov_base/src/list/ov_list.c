@@ -37,11 +37,11 @@
 
 #define MAGIC_BYTE OV_LIST_MAGIC_BYTE
 
-#define DEFAULT_LIST_ITEM_RATE 100
 #define DEFAULT_LIST_SHRINK false
 
 /* include default implementation */
 #include "../../include/ov_vector_list.h"
+#include "../../include/ov_utils.h"
 
 /*
  *      ------------------------------------------------------------------------
@@ -68,7 +68,7 @@ ov_list *ov_list_cast(const void *data) {
     if (!data)
         return NULL;
 
-    if (*(uint16_t *)data != MAGIC_BYTE)
+    if (ov_magic_u16(data) != MAGIC_BYTE)
         return NULL;
 
     return (ov_list *)data;
@@ -85,8 +85,10 @@ ov_list *ov_list_create(ov_list_config config) {
     if (!ov_vector_list_set_shrink(list, DEFAULT_LIST_SHRINK))
         goto error;
 
-    if (!ov_vector_list_set_rate(list, DEFAULT_LIST_ITEM_RATE))
-        goto error;
+    /* The rate of the vector is not set: the default one (100 items) is
+     * doubled when the list grows. Set here, the same 100 would be a rate
+     * of the caller's, which is kept, and n pushes would copy n * n / 200
+     * pointers. */
 
     return list;
 
@@ -138,6 +140,7 @@ void *ov_list_copy(void **destination, const void *source) {
 
     ov_list *orig = ov_list_cast(source);
     ov_list *copy = NULL;
+    bool created = false;
 
     if (!orig || !orig->copy)
         return NULL;
@@ -148,16 +151,33 @@ void *ov_list_copy(void **destination, const void *source) {
         if (!copy)
             return NULL;
 
+        // a copy holds the items of the source, not its former ones too
+        if ((copy == orig) || !copy->clear || !copy->clear(copy))
+            return NULL;
+
     } else {
 
         *destination = ov_list_create(orig->config);
         copy = *destination;
+        if (!copy)
+            return NULL;
+        created = true;
     }
 
-    if (!orig->copy(orig, copy))
-        return NULL;
+    if (orig->copy(orig, copy))
+        return copy;
 
-    return copy;
+    /* The items copied up to the failure are taken out of the destination
+     * again: no part of the source is left there, reported as no copy. A
+     * destination made here is freed. */
+
+    if (created) {
+        *destination = ov_list_free(copy);
+    } else if (copy->clear) {
+        copy->clear(copy);
+    }
+
+    return NULL;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -178,7 +198,7 @@ bool ov_list_dump(FILE *stream, const void *data) {
     if (!list->count)
         return false;
 
-    if (!fprintf(stream, "LIST %p has %zu items\n", list, list->count(list)))
+    if (fprintf(stream, "LIST %p has %zu items\n", list, list->count(list)) <= 0)
         return false;
 
     return true;
@@ -186,7 +206,7 @@ bool ov_list_dump(FILE *stream, const void *data) {
 
 /*----------------------------------------------------------------------------*/
 
-ov_data_function ov_list_data_functions() {
+ov_data_function ov_list_data_functions(void) {
 
     ov_data_function function = {
 
@@ -218,7 +238,7 @@ error:
 
 /*---------------------------------------------------------------------------*/
 
-ov_list_default_implementations ov_list_get_default_implementations() {
+ov_list_default_implementations ov_list_get_default_implementations(void) {
 
     return (ov_list_default_implementations){
         .copy = list_copy,
@@ -239,7 +259,13 @@ static bool list_copy_each(void *item, void *destination_list) {
         if (!dest->config.item.copy(&new_item, item))
             return false;
 
-    return dest->push(dest, new_item);
+    if (!dest->push(dest, new_item)) {
+        if (new_item && dest->config.item.free)
+            dest->config.item.free(new_item);
+        return false;
+    }
+
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -399,6 +425,10 @@ void *ov_list_remove(ov_list *list, size_t pos) {
 bool ov_list_delete(ov_list *list, size_t pos) {
 
     if (!list || !list->remove || !list->config.item.free)
+        return false;
+
+    // nothing is there
+    if ((0 == pos) || (pos > ov_list_count(list)))
         return false;
 
     void *item = list->remove(list, pos);

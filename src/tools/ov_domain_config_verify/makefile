@@ -38,8 +38,12 @@ OV_FLAGS       += `pkg-config --cflags openssl`
 OV_LIBS       = -L$(OV_LIBDIR)
 
 OV_LIBS       += -l ov_log$(OV_EDITION)
+OV_LIBS       += -l ov_rtp$(OV_EDITION)
+OV_LIBS       += -l ov_net$(OV_EDITION)
+OV_LIBS       += -l ov_value$(OV_EDITION)
 OV_LIBS       += -l ov_base$(OV_EDITION)
-OV_LIBS       += -l ov_core$(OV_EDITION)
+OV_LIBS       += -l ov_io$(OV_EDITION)
+OV_LIBS       += -l ov_http$(OV_EDITION)
 OV_LIBS       += -l ov_os$(OV_EDITION)
 
 OV_LIBS       += `pkg-config --libs openssl`

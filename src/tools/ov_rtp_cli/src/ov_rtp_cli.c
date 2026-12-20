@@ -7,35 +7,32 @@
   you may not use this file except in compliance with the License.
   You may obtain a copy of the License at
 
-http://www.apache.org/licenses/LICENSE-2.0
+  http://www.apache.org/licenses/LICENSE-2.0
 
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
 
-This file is part of the openvocs project. http://openvocs.org
+  This file is part of the openvocs project. http://openvocs.org
 
- ***/
+***/
 /**
 
   This is a test client for sending/receiving RTP streams.
-  It will function in one of 4 modes:
+  It will function in one of 3 modes:
 
   - PCM  GENERATION: Generates PCM data and sends it as RTP to some socket -
- default if no other mode is selected
+                     default if no other mode is selected
   - FILE GENERATION: Loops over content of a file and sends it as RTP to some
- socket - triggered by switch -a
-  - PULSE AUDIO OUTPUT: Receives RTP frames and plays them to a pa server -
- triggered by switch -d
+                     socket - triggered by switch -a
   - FILE OUTPUT: Receives RTP frames and writes the payload to a file -
- triggered by switch -o
+                 triggered by switch -o
 
   See parse_command_line_args of a thorough list of possible command line
   switches / arguments.
 
-  \file               ov_test_rtp_client.c
   \author             Michael J. Beer, DLR/GSOC <michael.beer@dlr.de>
   \date               2018-09-03
 
@@ -49,6 +46,7 @@ This file is part of the openvocs project. http://openvocs.org
 
  **/
 /*---------------------------------------------------------------------------*/
+#include <errno.h>
 #include <getopt.h>
 #include <math.h>
 #include <unistd.h>
@@ -56,13 +54,13 @@ This file is part of the openvocs project. http://openvocs.org
 #include <ov_base/ov_utils.h>
 
 #include <ov_base/ov_registered_cache.h>
-#include <ov_base/ov_rtp_frame.h>
+#include <ov_rtp/ov_rtp_frame.h>
 #include <ov_base/ov_string.h>
 #include <ov_base/ov_utils.h>
 
 #include "ov_rtp_client.h"
 #include "ov_rtp_client_opt.h"
-#include <ov_base/ov_config_log.h>
+#include <ov_value/ov_config_log.h>
 #include <ov_codec/ov_codec_factory.h>
 
 /*---------------------------------------------------------------------------*/
@@ -76,36 +74,50 @@ This file is part of the openvocs project. http://openvocs.org
 
 /*----------------------------------------------------------------------------*/
 
-static void setup_logging() {
+static void setup_logging(void) {
 
-    const char LOG_FILE_TEMPLATE[] = "/tmp/rtp_cli.log_";
+    /* The log files were /tmp/rtp_cli.log_<pid>: a name anybody could
+     * create before, e.g. as a link to a file of the user, which the log
+     * appended to. They go to a directory only the user can access. */
+
+    char dir[] = "/tmp/rtp_cli.log.XXXXXX";
 
     char cfg[1024] = {0};
+
+    if (0 == mkdtemp(dir)) {
+
+        fprintf(stderr, "Could not create log directory: %s - log to console\n",
+                strerror(errno));
+        return;
+    }
 
     int retval = snprintf(cfg, sizeof(cfg),
                           "{"
                           "\"systemd\" : true,"
                           "\"file\" : {"
-                          "\"file\" : \"%s%ld\","
+                          "\"file\" : \"%s/rtp_cli.log\","
                           "\"messages_per_file\" : 10000,"
                           "\"num_files\" : 4"
                           "}"
                           "}",
-                          LOG_FILE_TEMPLATE, (long)getpid());
+                          dir);
 
-    ov_json_value *jcfg = ov_json_value_from_string(cfg, ov_string_len(cfg));
+    ov_value *jcfg = 0;
 
-    if ((0 > retval) || (0 == jcfg) || (!ov_config_log_from_json(jcfg))) {
+    if ((0 < retval) && ((size_t)retval < sizeof(cfg))) {
+        jcfg = ov_value_json_parse(cfg, ov_string_len(cfg), ov_value_config_default(), NULL);
+    }
+
+    if ((0 == jcfg) || (!ov_config_log_from_value(jcfg))) {
 
         fprintf(stderr, "Could not setup logging - log to console\n");
 
     } else {
 
-        fprintf(stdout, "Logging to %s%ld\n", LOG_FILE_TEMPLATE,
-                (long)getpid());
+        fprintf(stdout, "Logging to %s/rtp_cli.log\n", dir);
     }
 
-    jcfg = ov_json_value_free(jcfg);
+    jcfg = ov_value_free(jcfg);
 }
 
 /******************************************************************************
@@ -120,13 +132,14 @@ static const ov_rtp_client_parameters default_client_parameters = {
 
     .multicast_group = 0,
 
-    .local_if = "0.0.0.0",
+    /* 0: 127.0.0.1 to receive, 0.0.0.0 to send, see default_local_if */
+    .local_if = 0,
     .local_port = 0,
     .remote_if = "127.0.0.1",
     .remote_port = 55555,
 
     .max_jitter_usec = 0,
-    .ssrc_id = 0,
+    .ssrc_id = 12345,
     .sequence_number = 0,
 
 };
@@ -145,48 +158,59 @@ static const ov_rtp_client_audio_parameters default_audio_parameters = {
  *                      COMMAND LINDE ARGUMENT HANDLING
  ******************************************************************************/
 
-static void set_out_to_pulse(ov_rtp_client_parameters *cp,
-                             ov_rtp_client_audio_parameters *ap,
-                             char const *server_name) {
+/**
+ * Receiving listens on the loopback only, unless told otherwise.
+ * Sending binds to any interface, otherwise no other host could be reached.
+ */
+static char const *default_local_if(operation_mode mode) {
 
-    cp->mode = RECEIVE;
-
-    ap->receive.pa_server = 0;
-
-    if (0 != strcmp(server_name, "-")) {
-        ap->receive.pa_server = (char *)server_name;
-    }
+    return (RECEIVE == mode) ? "127.0.0.1" : "0.0.0.0";
 }
 
 /*----------------------------------------------------------------------------*/
 
-static void set_in_from_pulse(ov_rtp_client_parameters *cp,
-                              ov_rtp_client_audio_parameters *ap,
-                              char const *server_name) {
+static bool parse_number(char opt, char const *arg, uint64_t min, uint64_t max,
+                         uint64_t *out) {
 
-    cp->mode = SEND;
+    bool ok = false;
+    uint64_t value = ov_string_to_uint32(arg, &ok);
 
-    ap->send.type = OV_PULSEAUDIO;
-    ap->send.pulse.server = 0;
+    if ((!ok) || (value < min) || (value > max)) {
 
-    if (0 != strcmp(server_name, "-")) {
-        ap->send.pulse.server = (char *)server_name;
+        fprintf(stderr,
+                "Invalid value for -%c: '%s' - expected a number "
+                "between %" PRIu64 " and %" PRIu64 "\n",
+                opt, arg, min, max);
+        return false;
     }
+
+    *out = value;
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
 
+/**
+ * @return false on an invalid command line. Exits (0) after printing the help.
+ */
 static bool parse_command_line_args(int argc, char **argv,
                                     ov_rtp_client_parameters *cp,
                                     ov_rtp_client_audio_parameters *ap) {
 
-    struct option *longoptions = calloc(
-        1, sizeof(struct ov_rtp_client_opt_entry) * ov_rtp_client_opt_size());
+    const size_t num_opts = ov_rtp_client_opt_size();
 
-    char *optstring = calloc(1, ov_rtp_client_opt_size() * 2 + 1);
+    /* The array of options must end with an entry of 0 */
+    struct option *longoptions = calloc(num_opts + 1, sizeof(struct option));
+
+    char *optstring = calloc(1, num_opts * 2 + 1);
     size_t optstring_index = 0;
 
-    for (size_t i = 0; i < ov_rtp_client_opt_size(); ++i) {
+    if ((0 == longoptions) || (0 == optstring)) {
+        fprintf(stderr, "Out of memory\n");
+        goto error;
+    }
+
+    for (size_t i = 0; i < num_opts; ++i) {
 
         struct option opt = {
             .name = OV_RTP_CLIENT_OPTIONS[i].lopt,
@@ -207,10 +231,12 @@ static bool parse_command_line_args(int argc, char **argv,
 
     optstring[optstring_index] = 0;
 
-    bool ok = true;
     int c = 0;
     int index = -1;
-    uint32_t uint32_value = 0;
+    uint64_t value = 0;
+
+    /* Options selecting the mode - only one of them makes sense */
+    size_t num_mode_options = 0;
 
     while (-1 !=
            (c = getopt_long(argc, argv, optstring, longoptions, &index))) {
@@ -219,7 +245,9 @@ static bool parse_command_line_args(int argc, char **argv,
         case OPT_HELP:
 
             ov_rtp_client_print_help(stdout);
-            exit(1);
+            free(longoptions);
+            free(optstring);
+            exit(EXIT_SUCCESS);
 
         case OPT_RHOST:
 
@@ -227,7 +255,10 @@ static bool parse_command_line_args(int argc, char **argv,
             break;
 
         case OPT_RPORT:
-            cp->remote_port = ov_string_to_uint16(optarg, &ok);
+            /* RTCP is sent to the port + 1 */
+            if (!parse_number(c, optarg, 1, UINT16_MAX - 1, &value))
+                goto error;
+            cp->remote_port = (uint16_t)value;
             break;
 
         case OPT_LISTENIF:
@@ -237,32 +268,34 @@ static bool parse_command_line_args(int argc, char **argv,
                         "BEWARE: Multicast is going to be used - if you "
                         "select a specific local interface (%s), multicast "
                         "might not be receivable.\nIf in doubt, don't set "
-                        "the local interface",
+                        "the local interface\n",
                         cp->local_if);
             }
             break;
 
         case OPT_LPORT:
-            cp->local_port = ov_string_to_uint16(optarg, &ok);
+            /* RTCP is bound to the port + 1 */
+            if (!parse_number(c, optarg, 0, UINT16_MAX - 1, &value))
+                goto error;
+            cp->local_port = (uint16_t)value;
             break;
 
         case OPT_INTERVAL:
-            ap->general_config.frame_length_usecs =
-                ov_string_to_uint16(optarg, &ok);
+            if (!parse_number(c, optarg, 1000, UINT16_MAX, &value))
+                goto error;
+            ap->general_config.frame_length_usecs = value;
             break;
 
         case OPT_JITTER:
-            cp->max_jitter_usec = ov_string_to_uint16(optarg, &ok);
+            if (!parse_number(c, optarg, 0, UINT16_MAX, &value))
+                goto error;
+            cp->max_jitter_usec = (int64_t)value;
             break;
 
         case OPT_SAMPLERATE:
-            uint32_value = ov_string_to_uint16(optarg, &ok);
-            if (0 == uint32_value) {
-
-                fprintf(stderr, "Cowardly refusing to set sample rate to 0\n");
-                exit(EXIT_FAILURE);
-            }
-            ap->general_config.sample_rate_hertz = uint32_value;
+            if (!parse_number(c, optarg, 1, 192000, &value))
+                goto error;
+            ap->general_config.sample_rate_hertz = value;
             break;
 
         case OPT_CODEC:
@@ -270,42 +303,44 @@ static bool parse_command_line_args(int argc, char **argv,
             break;
 
         case OPT_TONEFREQ:
-            ap->send.sinusoids.frequency_hertz =
-                ov_string_to_uint16(optarg, &ok);
+            if (!parse_number(c, optarg, 0, UINT16_MAX, &value))
+                goto error;
+            ap->send.sinusoids.frequency_hertz = value;
             break;
 
         case OPT_WOBBLEFREQ:
-            ap->send.sinusoids.wobble.frequency_disp_hertz =
-                ov_string_to_uint16(optarg, &ok);
+            if (!parse_number(c, optarg, 0, UINT16_MAX, &value))
+                goto error;
+            ap->send.sinusoids.wobble.frequency_disp_hertz = value;
             break;
 
         case OPT_WOBBLEPERIOD:
-            ap->send.sinusoids.wobble.period_secs =
-                ov_string_to_uint16(optarg, &ok);
+            if (!parse_number(c, optarg, 0, UINT16_MAX, &value))
+                goto error;
+            ap->send.sinusoids.wobble.period_secs = value;
             break;
 
         case OPT_SSID:
-            cp->ssrc_id = (uint32_t)ov_string_to_uint32(optarg, &ok);
+            if (!parse_number(c, optarg, 0, UINT32_MAX, &value))
+                goto error;
+            cp->ssrc_id = (uint32_t)value;
             break;
 
         case OPT_PAYLOAD_TYPE:
-            cp->payload_type = ov_string_to_uint16(optarg, &ok);
-            break;
-
-        case OPT_PULSEOUT:
-            set_out_to_pulse(cp, ap, optarg);
-            break;
-
-        case OPT_PULSEIN:
-            set_in_from_pulse(cp, ap, optarg);
+            /* 7 bit in the RTP header */
+            if (!parse_number(c, optarg, 0, 127, &value))
+                goto error;
+            cp->payload_type = (uint8_t)value;
             break;
 
         case OPT_OUTPUTFILE:
+            ++num_mode_options;
             cp->mode = RECEIVE;
             ap->receive.file_name = optarg;
             break;
 
         case OPT_INPUTFILE:
+            ++num_mode_options;
             cp->mode = SEND;
             ap->send.type = OV_FROM_FILE;
             ap->send.file.file_name = optarg;
@@ -314,6 +349,14 @@ static bool parse_command_line_args(int argc, char **argv,
 
         case OPT_SEND_SDES:
 
+            /* the CNAME of an RTCP SDES is 255 octets at most */
+            if ((0 == optarg[0]) || (255 < strlen(optarg))) {
+                fprintf(stderr,
+                        "Invalid value for -%c: expected 1 to 255 "
+                        "characters\n",
+                        c);
+                goto error;
+            }
             cp->sdes = optarg;
             break;
 
@@ -330,15 +373,36 @@ static bool parse_command_line_args(int argc, char **argv,
             break;
 
         default:
-            fprintf(stderr, "Unknown command line option %c\n", c);
-            exit(EXIT_FAILURE);
+            fprintf(stderr, "Invalid command line - see -h\n");
+            goto error;
         };
     };
+
+    if (optind < argc) {
+        fprintf(stderr, "Unexpected argument '%s' - see -h\n", argv[optind]);
+        goto error;
+    }
+
+    if (1 < num_mode_options) {
+        fprintf(stderr, "Only one of -a and -o can be used\n");
+        goto error;
+    }
+
+    if (0 == cp->local_if) {
+        cp->local_if = default_local_if(cp->mode);
+    }
 
     free(longoptions);
     free(optstring);
 
     return true;
+
+error:
+
+    free(longoptions);
+    free(optstring);
+
+    return false;
 }
 
 /*---------------------------------------------------------------------------*/
@@ -349,11 +413,6 @@ int main(int argc, char *argv[]) {
 
     int retval = EXIT_SUCCESS;
 
-    setup_logging();
-
-    ov_rtp_frame_enable_caching(100);
-    ov_buffer_enable_caching(100);
-
     ov_rtp_client_parameters client_parameters = default_client_parameters;
     ov_rtp_client_audio_parameters audio_parameters = default_audio_parameters;
 
@@ -362,6 +421,11 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "Could not parse command line\n");
         goto error;
     }
+
+    setup_logging();
+
+    ov_rtp_frame_enable_caching(100);
+    ov_buffer_enable_caching(100);
 
     fprintf(stdout, "Client configuration:\n");
     ov_rtp_client_parameters_print(stdout, &client_parameters, 4);

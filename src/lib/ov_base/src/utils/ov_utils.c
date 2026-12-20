@@ -31,8 +31,10 @@
         ------------------------------------------------------------------------
 */
 #include "../../include/ov_utils.h"
-#include "ov_result.h"
+#include "../../include/ov_random.h"
+#include "../../include/ov_result.h"
 #include <math.h>
+#include <string.h>
 #include <time.h>
 
 /*---------------------------------------------------------------------------*/
@@ -52,10 +54,24 @@ void *ov_free(void *vptr) {
 
 /*----------------------------------------------------------------------------*/
 
-bool ov_utils_init_random_generator() {
+bool ov_utils_init_random_generator(void) {
 
-    time_t t;
-    srandom(time(&t));
+    /* Seeds random() of the C library from random bytes, not the time in
+     * seconds: that is guessable, and the same for all processes started
+     * within the same second.
+     *
+     * random() is not suitable for anything security relevant however it
+     * is seeded, use ov_random for that. */
+
+    uint8_t seed[sizeof(unsigned int)] = {0};
+
+    if (!ov_random_bytes_with_zeros(seed, sizeof(seed)))
+        return false;
+
+    unsigned int value = 0;
+    memcpy(&value, seed, sizeof(value));
+
+    srandom(value);
     return true;
 }
 
@@ -70,7 +86,7 @@ static ssize_t get_empty_array_entry(void **array, size_t array_length) {
 
     for (size_t index = 0; array_length > index; ++index) {
         if (0 == array[index])
-            return index;
+            return (ssize_t)index;
     }
 
 error:
@@ -152,8 +168,9 @@ bool ov_cond_valid_internal(char const *file, ov_log_level loglevel,
 
     if (!condition) {
 
-        ov_log_ng(loglevel, file, function, line, msg);
-        ov_result_set(result, error_code, msg);
+        // msg is content, not a format: a % in it read arguments not given
+        ov_log_ng(loglevel, file, function, line, "%s", msg ? msg : "");
+        ov_result_set(result, (int)error_code, msg);
     }
 
     return condition;
@@ -168,8 +185,10 @@ bool ov_ptr_valid_internal(char const *file, ov_log_level loglevel,
 
     if (0 == ptr) {
 
-        ov_log_ng(loglevel, file, function, line, "%s: 0 pointer", msg);
-        ov_result_set(result, error_code, msg);
+        // NULL for %s is undefined behaviour
+        ov_log_ng(loglevel, file, function, line, "%s: 0 pointer",
+                  msg ? msg : "");
+        ov_result_set(result, (int)error_code, msg);
 
         return false;
 

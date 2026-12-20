@@ -2,6 +2,7 @@
         ------------------------------------------------------------------------
 
         Copyright 2017 German Aerospace Center DLR e.V. (GSOC)
+        Copyright (c) 2026 Spacecomms GmbH
 
         Licensed under the Apache License, Version 2.0 (the "License");
         you may not use this file except in compliance with the License.
@@ -30,7 +31,7 @@
 
 #ifndef OV_SWAP_16
 
-#error("Unsupported Architecture");
+#error "Unsupported Architecture"
 
 #endif
 
@@ -49,28 +50,8 @@ bool ov_byteorder_swap_bytes_16_bit(int16_t *array,
 
     for (size_t i = 0; i < number_16_bit_words; i++) {
 
-        array[i] = OV_SWAP_16(array[i]);
-    };
-
-    return true;
-
-error:
-
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-bool ov_byteorder_swap_bytes_64_bit(int64_t *array,
-                                    size_t number_64_bit_words) {
-
-    if (0 == array)
-        goto error;
-
-    for (size_t i = 0; i < number_64_bit_words; i++) {
-
-        array[i] = OV_SWAP_64(array[i]);
-    };
+        array[i] = (int16_t)OV_SWAP_16((uint16_t)array[i]);
+    }
 
     return true;
 
@@ -84,13 +65,15 @@ error:
 bool ov_byteorder_from_little_endian_16_bit(int16_t *array,
                                             size_t number_16_bit_words) {
 
+    if (0 == array)
+        return false;
+
 #if OV_BYTE_ORDER == OV_BIG_ENDIAN
 
     return ov_byteorder_swap_bytes_16_bit(array, number_16_bit_words);
 
 #else
 
-    __UNUSED(array);
     __UNUSED(number_16_bit_words);
 
     return true;
@@ -103,13 +86,15 @@ bool ov_byteorder_from_little_endian_16_bit(int16_t *array,
 bool ov_byteorder_from_big_endian_16_bit(int16_t *array,
                                          size_t number_16_bit_words) {
 
+    if (0 == array)
+        return false;
+
 #if OV_BYTE_ORDER == OV_LITTLE_ENDIAN
 
     return ov_byteorder_swap_bytes_16_bit(array, number_16_bit_words);
 
 #else
 
-    __UNUSED(array);
     __UNUSED(number_16_bit_words);
 
     return true;
@@ -122,13 +107,15 @@ bool ov_byteorder_from_big_endian_16_bit(int16_t *array,
 bool ov_byteorder_to_little_endian_16_bit(int16_t *array,
                                           size_t number_16_bit_words) {
 
+    if (0 == array)
+        return false;
+
 #if OV_BYTE_ORDER == OV_BIG_ENDIAN
 
     return ov_byteorder_swap_bytes_16_bit(array, number_16_bit_words);
 
 #else
 
-    __UNUSED(array);
     __UNUSED(number_16_bit_words);
 
     return true;
@@ -141,13 +128,15 @@ bool ov_byteorder_to_little_endian_16_bit(int16_t *array,
 bool ov_byteorder_to_big_endian_16_bit(int16_t *array,
                                        size_t number_16_bit_words) {
 
+    if (0 == array)
+        return false;
+
 #if OV_BYTE_ORDER == OV_LITTLE_ENDIAN
 
     return ov_byteorder_swap_bytes_16_bit(array, number_16_bit_words);
 
 #else
 
-    __UNUSED(array);
     __UNUSED(number_16_bit_words);
 
     return true;

@@ -1,0 +1,20 @@
+
+
+OPTIONS sip:bob@example.com SIP/2.0
+v: SIP/2.0/TCP 127.0.0.1:5060;branch=z9hG4bKc1
+f: <sip:alice@example.com>;tag=1
+t: <sip:bob@example.com>
+i: compact-1@example.com
+CSeq: 1 OPTIONS
+l: 0
+
+INVITE sip:bob@example.com SIP/2.0
+Via: SIP/2.0/UDP 10.0.0.1:5060;branch=z9hG4bK1
+Record-Route: <sip:p1.example.com;lr>, <sip:p2.example.com;lr>
+From: <sip:alice@example.com>;tag=a1
+To: <sip:bob@example.com>
+Call-ID: dlg-1@example.com
+CSeq: 1 INVITE
+Contact: <sip:alice@10.0.0.1:5060>
+Content-Length: 0
+

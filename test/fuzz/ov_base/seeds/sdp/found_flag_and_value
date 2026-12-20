@@ -1,0 +1,19 @@
+v=0
+o=- 4611731400430051336 2 IN IP4 1207..0.1
+s=-
+t=0 0
+a=group:BUNDLE 0
+m=audio 9 UDP/TLS/RTP/SAVPF 111
+c=IN IP4 0.0.0A:BB:CC
+a=setup:actpass
+a=mid:0
+a=sendrecv
+a=rtcp-mux
+a=rtpmap:111 opux
+a=rtpmap:111 oice-pwd:ndrecv
+a=rtcp-mux
+a=rtpmap:111 opux
+a=rtpmap
+a=mid:0===============================
+a=se:111 oice-pwd:0mux
+a=rtpmap:111 ondidate:1 1audio 122252543 192.168

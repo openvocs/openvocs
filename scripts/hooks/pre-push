@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+#
+#       ------------------------------------------------------------------------
+#
+#       Copyright 2026 German Aerospace Center DLR e.V. (GSOC)
+#
+#       Licensed under the Apache License, Version 2.0 (the "License");
+#       you may not use this file except in compliance with the License.
+#       You may obtain a copy of the License at
+#
+#               http://www.apache.org/licenses/LICENSE-2.0
+#
+#       Unless required by applicable law or agreed to in writing, software
+#       distributed under the License is distributed on an "AS IS" BASIS,
+#       WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#       See the License for the specific language governing permissions and
+#       limitations under the License.
+#
+#       This file is part of the openvocs project. http://openvocs.org
+#
+#       ------------------------------------------------------------------------
+#
+#       Runs scripts/ci.sh plain for each commit pushed (scripts/install_hooks.sh
+#       installs it): what is pushed builds and passes the tests.
+#
+#       The tests run on the pushed commit itself, in a worktree of their own
+#       in the git directory (ov-pre-push), not on what else is changed in the
+#       working tree. Its build is kept for the next push.
+#
+#       OV_PRE_PUSH=asan   run scripts/ci.sh asan instead
+#       OV_PRE_PUSH=skip   push without a test, once
+#
+#       ------------------------------------------------------------------------
+
+set -u
+
+step="${OV_PRE_PUSH:-plain}"
+
+if [ "$step" = "skip" ]; then
+    echo "[HOOK   ] OV_PRE_PUSH=skip: pushing without running the tests"
+    exit 0
+fi
+
+root="$(git rev-parse --show-toplevel)" || exit 1
+common="$(git rev-parse --git-common-dir)" || exit 1
+common="$(cd "$common" && pwd)"
+tree="$common/ov-pre-push"
+zero="0000000000000000000000000000000000000000"
+
+# lines of stdin: <local ref> <local sha> <remote ref> <remote sha>
+tested=""
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+
+    # a deleted branch
+    [ "$local_sha" = "$zero" ] && continue
+    case " $tested " in *" $local_sha "*) continue ;; esac
+
+    echo "[HOOK   ] scripts/ci.sh $step for ${local_ref#refs/heads/} (${local_sha:0:8})"
+
+    if [ -d "$tree/.git" ] || [ -f "$tree/.git" ]; then
+        git -C "$tree" checkout -q --force --detach "$local_sha" || exit 1
+    else
+        git worktree prune
+        git worktree add -q --detach "$tree" "$local_sha" || exit 1
+    fi
+
+    # the submodules of the commit, if there are some
+    git -C "$tree" submodule -q update --init --recursive 2> /dev/null
+
+    # the build of the worktree, not one of an env.sh sourced before, nor
+    # the repository git gives the hook (GIT_DIR, ...)
+    if ! (cd "$tree" && env -u OPENVOCS_ROOT -u GIT_DIR -u GIT_WORK_TREE \
+        -u GIT_INDEX_FILE ./scripts/ci.sh "$step"); then
+        echo "[HOOK   ] ${local_sha:0:8} FAILS scripts/ci.sh $step, not pushed"
+        echo "          logs in $tree/build/ci; to push anyway: OV_PRE_PUSH=skip git push"
+        exit 1
+    fi
+
+    tested="$tested $local_sha"
+
+done
+
+exit 0

@@ -37,7 +37,14 @@ Copyright   2017        German Aerospace Center DLR e.V.,
 /* Ensures same memory content on all archictectures */
 static const uint8_t MAGIC_NUMBER_CHARS[] = {'r', 'a', 'w', 0};
 
-#define MAGIC_NUMBER (*(uint32_t *)MAGIC_NUMBER_CHARS)
+/* The chars are not necessarily aligned like an uint32_t - copy them */
+static uint32_t magic_number(void) {
+    uint32_t magic = 0;
+    memcpy(&magic, MAGIC_NUMBER_CHARS, sizeof(magic));
+    return magic;
+}
+
+#define MAGIC_NUMBER magic_number()
 
 /******************************************************************************
  * RAW CODEC struct
@@ -55,7 +62,7 @@ struct ov_codec_raw_struct {
  ******************************************************************************/
 
 static ov_codec *impl_codec_create(uint32_t ssid,
-                                   const ov_json_value *parameters);
+                                   const ov_value *parameters);
 
 static ov_codec *impl_free(ov_codec *self);
 
@@ -66,44 +73,50 @@ static int32_t impl_decode(ov_codec *self, uint64_t seq_number,
                            const uint8_t *input, size_t length, uint8_t *output,
                            size_t max_out_length);
 
-static ov_json_value *impl_get_parameters(const ov_codec *self);
+static ov_value *impl_get_parameters(const ov_codec *self);
 
 /******************************************************************************
  * PUBLIC FUNCTIONS
  ******************************************************************************/
 
-const char *ov_codec_raw_id() { return (char *)MAGIC_NUMBER_CHARS; }
+const char *ov_codec_raw_id(void) { return (char *)MAGIC_NUMBER_CHARS; }
 
 /*---------------------------------------------------------------------------*/
 
 ov_codec_generator ov_codec_raw_install(ov_codec_factory *factory) {
 
-    if (0 == factory)
-        goto error;
-
+    // (0: the default factory)
     return ov_codec_factory_install_codec(factory, ov_codec_raw_id(),
                                           impl_codec_create);
-
-error:
-
-    return 0;
 }
 
 /******************************************************************************
  * PRIVATE FUNCTIONS
  ******************************************************************************/
 
+static const char *impl_type_id(const ov_codec *codec) {
+    UNUSED(codec);
+    return ov_codec_raw_id();
+}
+
 static ov_codec *impl_codec_create(uint32_t ssid,
-                                   const ov_json_value *parameters) {
+                                   const ov_value *parameters) {
 
     UNUSED(ssid);
     UNUSED(parameters);
 
-    ov_codec *codec = calloc(1, sizeof(struct ov_codec_raw_struct));
+    struct ov_codec_raw_struct *raw =
+        calloc(1, sizeof(struct ov_codec_raw_struct));
+
+    if (0 == raw) {
+        return 0;
+    }
+
+    ov_codec *codec = (ov_codec *)raw;
 
     *codec = (ov_codec){
         .type = MAGIC_NUMBER,
-        .type_id = ov_codec_raw_id,
+        .type_id = impl_type_id,
         .free = impl_free,
         .encode = impl_encode,
         .decode = impl_decode,
@@ -121,14 +134,11 @@ static ov_codec *impl_free(ov_codec *self) {
         return 0;
 
     if (MAGIC_NUMBER != self->type) {
-
-        ov_log_error("Called on invalid codec");
-        goto error;
+        return self;
     }
 
+    self->type = 0;
     free(self);
-
-error:
 
     return 0;
 }
@@ -149,31 +159,21 @@ static int32_t impl_encode(ov_codec *self, const uint8_t *input, size_t length,
         goto error;
 
     if (MAGIC_NUMBER != self->type) {
-
-        ov_log_error("Wrong codec type received");
         goto error;
     }
 
-    if (length > max_out_length) {
-
-        ov_log_error("Output buffer not large enough. Input is %zu, "
-                     "output %zu",
-                     length, max_out_length);
+    if ((length > max_out_length) || (length > INT32_MAX)) {
         goto error;
     }
 
-    if (output != memcpy(output, input, length)) {
+    /* Output and input may be the same buffer or overlap (in place) */
+    memmove(output, input, length);
 
-        ov_log_error("Severe error: Could not copy input to output "
-                     "buffer");
-        goto error;
-    }
-
-    return length;
+    return (int32_t)length;
 
 error:
 
-    return 0;
+    return -1;
 }
 
 /*---------------------------------------------------------------------------*/
@@ -193,17 +193,10 @@ static int32_t impl_decode(ov_codec *self, uint64_t seq_number,
         goto error;
 
     if (MAGIC_NUMBER != self->type) {
-
-        ov_log_error("Wrong codec type received");
         goto error;
     }
 
     struct ov_codec_raw_struct *c = (struct ov_codec_raw_struct *)self;
-
-    if (1 + c->last_seq_number != seq_number) {
-
-        ov_log_warning("Package Loss detected");
-    }
 
     int32_t written_bytes =
         impl_encode(self, input, length, output, max_out_length);
@@ -217,41 +210,25 @@ static int32_t impl_decode(ov_codec *self, uint64_t seq_number,
 
 error:
 
-    return 0;
+    return -1;
 }
 
 /*---------------------------------------------------------------------------*/
 
-static ov_json_value *impl_get_parameters(const ov_codec *self) {
+static ov_value *impl_get_parameters(const ov_codec *self) {
 
     if (0 == self)
         goto error;
     if (MAGIC_NUMBER != self->type) {
-
-        ov_log_error("Called on invalid codec");
         goto error;
     }
 
     /* This codec is not parametrized */
-    return ov_json_object();
+    return ov_value_object();
 
 error:
 
     return 0;
-}
-
-/*****************************************************************************
-                            SO PLUGIN Hooks for testing
- ****************************************************************************/
-
-char const *openvocs_plugin_codec_id() { return "test_codec"; }
-
-/*----------------------------------------------------------------------------*/
-
-ov_codec *openvocs_plugin_codec_create(uint32_t ssid,
-                                       const ov_json_value *parameters) {
-
-    return impl_codec_create(ssid, parameters);
 }
 
 /*----------------------------------------------------------------------------*/

@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+#
+#       ------------------------------------------------------------------------
+#
+#       Copyright 2026 German Aerospace Center DLR e.V. (GSOC)
+#
+#       Licensed under the Apache License, Version 2.0 (the "License");
+#       you may not use this file except in compliance with the License.
+#       You may obtain a copy of the License at
+#
+#               http://www.apache.org/licenses/LICENSE-2.0
+#
+#       Unless required by applicable law or agreed to in writing, software
+#       distributed under the License is distributed on an "AS IS" BASIS,
+#       WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#       See the License for the specific language governing permissions and
+#       limitations under the License.
+#
+#       This file is part of the openvocs project. http://openvocs.org
+#
+#       ------------------------------------------------------------------------
+#
+#       Checks a commit before it is made (scripts/install_hooks.sh installs
+#       it):
+#
+#       - no whitespace errors and no conflict markers in what is staged
+#       - no commit of more than OV_COMMIT_MAX_FILES files (default 40): a
+#         commit is one change, which a reviewer can follow
+#       - no files of build/
+#
+#       Once, for a commit which has to be large: OV_COMMIT_MAX_FILES=0 git commit
+#
+#       ------------------------------------------------------------------------
+
+set -u
+
+failed=0
+
+if ! git diff --cached --check; then
+    echo "[HOOK   ] whitespace errors or conflict markers in the staged changes"
+    failed=1
+fi
+
+max="${OV_COMMIT_MAX_FILES:-40}"
+files="$(git diff --cached --name-only | wc -l | tr -d ' ')"
+
+if [ "$max" != "0" ] && [ "$files" -gt "$max" ]; then
+    echo "[HOOK   ] $files files staged, more than $max: is this one change?"
+    echo "          git diff --cached --stat | tail -1; split it, or for once:"
+    echo "          OV_COMMIT_MAX_FILES=0 git commit ..."
+    failed=1
+fi
+
+if git diff --cached --name-only | grep -q '^build/'; then
+    echo "[HOOK   ] files of build/ staged:"
+    git diff --cached --name-only | grep '^build/' | head -5 | sed 's/^/          /'
+    failed=1
+fi
+
+exit $failed

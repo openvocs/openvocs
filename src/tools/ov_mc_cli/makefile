@@ -31,14 +31,13 @@ OV_TARGET            = $(OV_EXECUTABLE)
 
 #-----------------------------------------------------------------------------
 
-# OV_FLAGS       = `pkg-config --cflags libpulse`
-
-#-----------------------------------------------------------------------------
-
 OV_LIBS        = -L$(OV_LIBDIR)
 OV_LIBS       += -lm
 OV_LIBS       += -l ov_arch$(OV_EDITION)
 OV_LIBS       += -l ov_log$(OV_EDITION)
+OV_LIBS       += -l ov_rtp$(OV_EDITION)
+OV_LIBS       += -l ov_net$(OV_EDITION)
+OV_LIBS       += -l ov_value$(OV_EDITION)
 OV_LIBS       += -l ov_base$(OV_EDITION)
 OV_LIBS       += -l ov_os$(OV_EDITION)
 OV_LIBS       += -l ov_pcm16s$(OV_EDITION)

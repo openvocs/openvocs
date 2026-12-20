@@ -1,0 +1,16 @@
+title = "openvocs"
+port = 8443
+hex = 0xff
+pi = 3.14
+date = 2026-12-09T15:25:00Z
+inline = { a = 1, b = "ok" }
+
+[server]
+host = "127.0.0.1"
+tags = ["a", "b"]
+
+[[peers]]
+name = "alpha"
+
+[[peers]]
+name = "beta"

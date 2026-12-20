@@ -1,0 +1,46 @@
+# Default config of all services which are daemons of ov_cc (ov_cc_vocs,
+# ov_cc_ice_proxy, ov_cc_mixer, ov_cc_vad, ov_cc_interconnect). It is the same for
+# each of them: how to connect to ov_cc.
+# Whatever else a service needs is set at ov_cc, see README.
+#
+# Relative paths are taken from the working directory: start the services in
+# the root of the repository.
+
+# Mixer, VAD and interconnect: the interface of the network of the loops (an
+# IPv4 address of this host), where their multicast groups are joined. Without,
+# the one of the routing table; set it on a host with several networks.
+# multicast:
+#   interface: 10.1.0.5
+
+log:
+  systemd: false
+  file: stdout
+  level: info
+
+control:
+  # Name of the service at ov_cc, the hostname if not set. Several services of
+  # a type at one host need a name each, and so a config file each.
+  # name: some_name
+
+  # socket for daemons of ov_cc
+  socket:
+    host: 127.0.0.1
+    port: 11600
+    type: TLS
+
+  # name within the certificate of ov_cc
+  domain: localhost
+
+  # Own certificate, and the CA of the one of ov_cc. These are the test
+  # certificates of the repository, the keys are public: to be replaced for
+  # anything but local development.
+  certificate:
+    certificate: ./resources/certificate/one.crt
+    key: ./resources/certificate/one.key
+    ca:
+      file: ./resources/certificate/openvocs.test.crt
+
+  # user of the DB of ov_cc, and the file with the password
+  login:
+    user: admin
+    path: ./src/service/config/password

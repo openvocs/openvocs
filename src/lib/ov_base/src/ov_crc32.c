@@ -29,6 +29,7 @@
 */
 
 #include "../include/ov_crc32.h"
+#include <pthread.h>
 #include "../include/ov_utils.h"
 
 /*----------------------------------------------------------------------------*/
@@ -47,20 +48,12 @@ static uint32_t reflect_bits(uint32_t n) {
 
 /*----------------------------------------------------------------------------*/
 
-void print_table(FILE *out, uint32_t lookup[0xff]) {
-
-    for (size_t i = 0; i < 0xff; ++i) {
-        fprintf(out, "%zu: %" PRIu32 "    ", i, lookup[i]);
-    }
-}
-
-/*----------------------------------------------------------------------------*/
 
 static uint32_t calc_lookup_entry(uint32_t i, uint32_t poly) {
 
     uint32_t r = (i << 24) & 0xffffff00;
 
-    for (size_t i = 0; i < 8; ++i) {
+    for (size_t bit = 0; bit < 8; ++bit) {
 
         if (0x80000000 == (r & 0x80000000)) {
             r = (r << 1) ^ poly;
@@ -79,7 +72,7 @@ static uint32_t calc_lookup_entry_reflected(uint32_t i, uint32_t poly) {
     // Performance of this function does not matter too much
     uint32_t r = i;
 
-    for (size_t i = 0; i < 8; ++i) {
+    for (size_t bit = 0; bit < 8; ++bit) {
 
         if (1 == (r & 1)) {
             r = (r >> 1) & 0x7fffffff;
@@ -131,7 +124,6 @@ static uint32_t crc32_straight_in(uint32_t crc, uint8_t const *data,
         //     fprintf(stderr, "%" PRIu8 " ", data[i]);
         crc = (crc << 8) ^ lookup[data[i] ^ ((crc >> 24) & 0x000000ff)];
     }
-    fprintf(stderr, "\n");
 
     return crc;
 }
@@ -187,30 +179,36 @@ uint32_t ov_crc32_posix(uint8_t const *data, size_t len_octets) {
 
 /*----------------------------------------------------------------------------*/
 
+static uint32_t g_ogg_table[0x100] = {0};
+static pthread_once_t g_ogg_table_once = PTHREAD_ONCE_INIT;
+
+static void init_ogg_table(void) {
+    ov_crc32_generate_table_for(0x04c11db7, false, g_ogg_table);
+}
+
+static uint32_t g_zlib_table[0x100] = {0};
+static pthread_once_t g_zlib_table_once = PTHREAD_ONCE_INIT;
+
+static void init_zlib_table(void) {
+    ov_crc32_generate_table_for(0x04c11db7, true, g_zlib_table);
+}
+
+/*----------------------------------------------------------------------------*/
+
 uint32_t ov_crc32_ogg(uint32_t init, uint8_t const *data, size_t len_octets) {
 
-    static bool initialized = false;
-    static uint32_t lookup[0x100] = {0};
+    // once, also if several threads get here first at the same time
+    pthread_once(&g_ogg_table_once, init_ogg_table);
 
-    if (!initialized) {
-        ov_crc32_generate_table_for(0x04c11db7, false, lookup);
-        initialized = true;
-    }
-
-    return ov_crc32_sum(init, data, len_octets, false, false, lookup);
+    return ov_crc32_sum(init, data, len_octets, false, false, g_ogg_table);
 }
 
 /*----------------------------------------------------------------------------*/
 
 uint32_t ov_crc32_zlib(uint32_t init, uint8_t const *data, size_t len_octets) {
 
-    static uint32_t table[0x100] = {0};
-    static bool initialized = false;
-
-    if (!initialized) {
-        ov_crc32_generate_table_for(0x04c11db7, true, table);
-        initialized = true;
-    }
+    pthread_once(&g_zlib_table_once, init_zlib_table);
+    uint32_t *table = g_zlib_table;
 
     return 0xffffffff ^
            ov_crc32_sum(0xffffffff ^ init, data, len_octets, true, true, table);

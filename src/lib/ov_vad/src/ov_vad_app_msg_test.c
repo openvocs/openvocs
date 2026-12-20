@@ -38,8 +38,38 @@
  *      ------------------------------------------------------------------------
  */
 
-int test_case() {
-    testrun(1 == 1);
+#include <ov_base/ov_config_keys.h>
+
+int test_ov_vad_app_msg_register(void) {
+
+    ov_value *msg = ov_vad_app_msg_register();
+    testrun(0 != msg);
+
+    char const *event = ov_value_api_get_event(msg);
+    testrun(0 != event);
+    testrun(0 == strcmp(OV_KEY_REGISTER, event));
+
+    // A request, not a response
+    testrun(0 == ov_value_api_get_response(msg));
+
+    msg = ov_value_free(msg);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_ov_vad_app_msg_loops(void) {
+
+    ov_value *msg = ov_vad_app_msg_loops();
+    testrun(0 != msg);
+
+    char const *event = ov_value_api_get_event(msg);
+    testrun(0 != event);
+    testrun(0 == strcmp(OV_KEY_LOOPS, event));
+    testrun(0 == ov_value_api_get_response(msg));
+
+    msg = ov_value_free(msg);
 
     return testrun_log_success();
 }
@@ -54,10 +84,11 @@ int test_case() {
  *      ------------------------------------------------------------------------
  */
 
-int all_tests() {
+int all_tests(void) {
 
     testrun_init();
-    testrun_test(test_case);
+    testrun_test(test_ov_vad_app_msg_register);
+    testrun_test(test_ov_vad_app_msg_loops);
 
     return testrun_counter;
 }

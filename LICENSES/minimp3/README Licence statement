@@ -1,0 +1,6 @@
+The values of the tables of ISO 11172-3 and 13818-3 within the library ov_mp3
+(src/lib/ov_mp3/src/ov_mp3_tables.c) were taken from minimp3:
+https://github.com/lieff/minimp3
+
+minimp3 is dedicated to the public domain, CC0 1.0 Universal:
+https://creativecommons.org/publicdomain/zero/1.0/

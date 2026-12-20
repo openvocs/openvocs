@@ -42,6 +42,9 @@ typedef struct {
 
     void *options;
 
+    // the token handed out last: nobody freed the tokens
+    char *token;
+
 } ft_tokenizer_data;
 
 const uint32_t tokenizer_magic_bytes = 0x11ff22ee;
@@ -97,6 +100,9 @@ finish:
     token_length = next_char - start + 1;
     allocated = calloc(token_length, sizeof(char));
 
+    free(ftd->token);
+    ftd->token = allocated;
+
     memcpy(allocated, start, token_length - 1);
 
     allocated[token_length - 1] = 0;
@@ -138,6 +144,7 @@ static void *ft_tokenizer_create_data(ov_format *f, void *options) {
 static void *ft_tokenizer_free_data(void *data) {
 
     if (0 != data) {
+        free(((ft_tokenizer_data *)data)->token);
         free(data);
         data = 0;
     }
@@ -235,7 +242,7 @@ static bool handler_is_in_registry(char const *type,
                                      TESTS
  ****************************************************************************/
 
-static int test_ov_format_as() {
+static int test_ov_format_as(void) {
 
     testrun(0 == ov_format_as(0, 0, 0, 0));
 
@@ -429,7 +436,17 @@ static int test_ov_format_as() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_format_registry_register_type() {
+static ssize_t other_write_chunk(ov_format *f, ov_buffer const *chunk,
+                                 void *data) {
+    UNUSED(f);
+    UNUSED(chunk);
+    UNUSED(data);
+    return -1;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int test_ov_format_registry_register_type(void) {
 
     ov_format_handler ft_test = {0};
 
@@ -455,7 +472,19 @@ int test_ov_format_registry_register_type() {
     testrun(handler_is_in_registry("hoenir", 0));
     testrun(handler_is_in_registry("huginn", 0));
 
-    testrun(!ov_format_registry_register_type("huginn", ft_test, 0));
+    // the same handler once more is no error ...
+    testrun(ov_format_registry_register_type("huginn", ft_test, 0));
+
+    // ... another handler for a name which is taken is
+    ov_format_handler other = ft_test;
+    other.write_chunk = other_write_chunk;
+
+    testrun(!ov_format_registry_register_type("huginn", other, 0));
+
+    ov_format_handler *registered =
+        ov_dict_get((ov_dict *)g_format_registry, "huginn");
+    testrun(0 != registered);
+    testrun(0 == registered->write_chunk);
 
     testrun(handler_is_in_registry("hoenir", 0));
     testrun(handler_is_in_registry("huginn", 0));
@@ -488,7 +517,7 @@ int test_ov_format_registry_register_type() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_format_registry_unregister_type() {
+int test_ov_format_registry_unregister_type(void) {
 
     ov_format_handler ft_test = {0};
 
@@ -503,7 +532,8 @@ int test_ov_format_registry_unregister_type() {
 
     testrun(ov_format_registry_register_type("huginn", ft_test, 0));
 
-    testrun(!ov_format_registry_register_type("huginn", ft_test, 0));
+    // the same handler once more is no error
+    testrun(ov_format_registry_register_type("huginn", ft_test, 0));
 
     testrun(handler_is_in_registry("huginn", 0));
 
@@ -530,7 +560,7 @@ int test_ov_format_registry_unregister_type() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_format_registry_clear() {
+int test_ov_format_registry_clear(void) {
 
     testrun(0 == ov_format_registry_clear(0));
 
@@ -623,7 +653,7 @@ int test_ov_format_registry_clear() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_format_registry_create() {
+int test_ov_format_registry_create(void) {
 
     ov_format_registry *registry = ov_format_registry_create();
 
@@ -669,7 +699,41 @@ int test_ov_format_registry_create() {
 
 /*----------------------------------------------------------------------------*/
 
+static int check_clear_global_explicitly(void) {
+
+    ov_format_handler handler = {0};
+
+    testrun(ov_format_registry_register_type("odin", handler, 0));
+    testrun(0 != g_format_registry);
+
+    /* The global registry passed as itself is freed and is no longer the
+     * global registry: the next use of it uses no freed memory */
+
+    testrun(0 == ov_format_registry_clear(g_format_registry));
+    testrun(0 == g_format_registry);
+
+    testrun(ov_format_registry_register_type("odin", handler, 0));
+    testrun(0 == ov_format_registry_clear(0));
+
+    /* The limit of a type name */
+
+    char type[OV_FORMAT_TYPE_MAX_STR_LEN + 2] = {0};
+    memset(type, 't', OV_FORMAT_TYPE_MAX_STR_LEN);
+
+    testrun(ov_format_registry_register_type(type, handler, 0));
+
+    type[OV_FORMAT_TYPE_MAX_STR_LEN] = 't';
+    testrun(!ov_format_registry_register_type(type, handler, 0));
+
+    testrun(0 == ov_format_registry_clear(0));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 OV_TEST_RUN("ov_format_registry", test_ov_format_as,
             test_ov_format_registry_register_type,
             test_ov_format_registry_unregister_type,
-            test_ov_format_registry_clear, test_ov_format_registry_create);
+            test_ov_format_registry_clear, test_ov_format_registry_create,
+            check_clear_global_explicitly);

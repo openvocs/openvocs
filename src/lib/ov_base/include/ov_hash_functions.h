@@ -2,6 +2,7 @@
         ------------------------------------------------------------------------
 
         Copyright 2018 German Aerospace Center DLR e.V. (GSOC)
+        Copyright (c) 2026 Spacecomms GmbH
 
         Licensed under the Apache License, Version 2.0 (the "License");
         you may not use this file except in compliance with the License.
@@ -78,5 +79,15 @@ uint64_t ov_hash_uint64(const void *uint64);
         Returns the content of int64.
 */
 uint64_t ov_hash_int64(const void *int64);
+
+/**
+        Seeded 64-bit hash function for NUL-terminated C strings.
+        Uses a per-process random seed so untrusted keys cannot trigger
+        predictable bucket collisions across large tables.
+
+        @param c_string zero-terminated array of bytes
+        @return 64-bit hash value (0 for NULL)
+ */
+uint64_t ov_hash_c_string_64(const void *c_string);
 
 #endif /* ov_hash_functions_h */

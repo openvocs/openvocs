@@ -39,7 +39,7 @@ bool ov_endian_write_uint16_be(uint8_t *buffer, size_t buffer_size,
     if (!buffer || buffer_size < 2)
         goto error;
 
-    buffer[1] = number;
+    buffer[1] = (uint8_t)number;
     buffer[0] = number >> 8;
 
     if (next)
@@ -58,9 +58,9 @@ bool ov_endian_write_uint32_be(uint8_t *buffer, size_t buffer_size,
     if (!buffer || buffer_size < 4)
         goto error;
 
-    buffer[3] = number;
-    buffer[2] = number >> 8;
-    buffer[1] = number >> 16;
+    buffer[3] = (uint8_t)number;
+    buffer[2] = (uint8_t)(number >> 8);
+    buffer[1] = (uint8_t)(number >> 16);
     buffer[0] = number >> 24;
 
     if (next)
@@ -79,13 +79,13 @@ bool ov_endian_write_uint64_be(uint8_t *buffer, size_t buffer_size,
     if (!buffer || buffer_size < 8)
         goto error;
 
-    buffer[7] = number;
-    buffer[6] = number >> 8;
-    buffer[5] = number >> 16;
-    buffer[4] = number >> 24;
-    buffer[3] = number >> 32;
-    buffer[2] = number >> 40;
-    buffer[1] = number >> 48;
+    buffer[7] = (uint8_t)number;
+    buffer[6] = (uint8_t)(number >> 8);
+    buffer[5] = (uint8_t)(number >> 16);
+    buffer[4] = (uint8_t)(number >> 24);
+    buffer[3] = (uint8_t)(number >> 32);
+    buffer[2] = (uint8_t)(number >> 40);
+    buffer[1] = (uint8_t)(number >> 48);
     buffer[0] = number >> 56;
 
     if (next)
@@ -104,7 +104,7 @@ bool ov_endian_read_uint16_be(const uint8_t *buffer, size_t buffer_size,
     if (!buffer || !number || buffer_size < 2)
         goto error;
 
-    *number = ((uint16_t)buffer[1] << 0) | ((uint16_t)buffer[0] << 8);
+    *number = (uint16_t)(((uint16_t)buffer[1] << 0) | ((uint16_t)buffer[0] << 8));
 
     return true;
 error:

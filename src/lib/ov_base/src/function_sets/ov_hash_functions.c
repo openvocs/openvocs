@@ -2,6 +2,7 @@
         ------------------------------------------------------------------------
 
         Copyright 2018 German Aerospace Center DLR e.V. (GSOC)
+        Copyright (c) 2026 Spacecomms GmbH
 
         Licensed under the Apache License, Version 2.0 (the "License");
         you may not use this file except in compliance with the License.
@@ -33,6 +34,11 @@
         ------------------------------------------------------------------------
 */
 #include "../../include/ov_hash_functions.h"
+#include "../../include/ov_random.h"
+#include "../../include/ov_utils.h"
+#include "ov_hash_seed.h"
+#include <pthread.h>
+#include <string.h>
 
 uint64_t ov_hash_simple_c_string(const void *c_string) {
 
@@ -119,7 +125,7 @@ uint64_t ov_hash_pearson_c_string(const void *c_string) {
 /*----------------------------------------------------------------------------*/
 
 uint64_t ov_hash_intptr(const void *intptr) {
-    uint64_t u64_ptr = (intptr_t)intptr;
+    uint64_t u64_ptr = (uint64_t)((intptr_t)intptr);
     return u64_ptr;
 }
 
@@ -149,4 +155,30 @@ uint64_t ov_hash_int64(const void *int64) {
         return 0;
 
     return (uint64_t)*ptr;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static pthread_once_t g_hash_seed_once = PTHREAD_ONCE_INIT;
+static uint64_t g_hash_seed[2] = {0};
+
+static void init_hash_seed(void) {
+
+    if (!ov_hash_seed(g_hash_seed, 2, ov_random_bytes_with_zeros))
+        ov_log_warning("No random bytes for the seed of string hashes - "
+                       "using a seed made up from time and addresses");
+}
+
+uint64_t ov_hash_c_string_64(const void *c_string) {
+
+    if (0 == c_string)
+        return 0;
+
+    pthread_once(&g_hash_seed_once, init_hash_seed);
+
+    /* Keyed SipHash: who sends the keys cannot put them all into one
+     * bucket */
+    const char *s = c_string;
+    return ov_hash_siphash24((const uint8_t *)s, strlen(s), g_hash_seed[0],
+                             g_hash_seed[1]);
 }

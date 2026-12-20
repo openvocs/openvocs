@@ -54,6 +54,25 @@
         * "data" chunk: See example above
         * "fmt " chunk:
 
+        Only PCM is read and written: format 1, or 0xFFFE (extensible) with
+        the PCM sub-format. Each sample takes 8, 16, 24 or 32 bits.
+
+        Reading
+
+        * The RIFF size must cover the data chunk, a RIFF size beyond the end
+          of the file is tolerated (the file was cut).
+        * Only whole frames (blocks) are handed out: a data chunk whose size
+          is not a multiple of the block size loses its last, partial frame.
+        * Chunks behind the data chunk (LIST/INFO e.g.) are not audio. Use
+          ov_format_wav_has_more_data() to find out whether audio is left.
+
+        Writing
+
+        * The sizes in the headers are updated after each chunk written, a
+          file is a valid WAV file at any time, whether it was closed or not.
+        * More audio than a 32 bit size can state (about 4 GiB) is refused.
+        * A data chunk of odd size gets its pad octet when the format is
+          readied (closed), the RIFF size counts it.
 
         ------------------------------------------------------------------------
 */
@@ -100,9 +119,94 @@ typedef struct {
         // Start of payload in lower layer
         size_t offset;
 
+        // Writing: the pad octet behind a data chunk of odd size is written
+        bool pad_written;
+
     } payload;
 
 } wave_data;
+
+/*----------------------------------------------------------------------------*/
+
+#define WAVE_FORMAT_EXTENSIBLE 0xFFFE
+
+/* The sub-format of WAVE_FORMAT_EXTENSIBLE for PCM:
+ * 00000001-0000-0010-8000-00aa00389b71 */
+static const uint8_t KSDATAFORMAT_SUBTYPE_PCM[16] = {
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71};
+
+/*----------------------------------------------------------------------------*/
+
+/**
+ * Checks PCM parameters as they are read and written: anything else was
+ * accepted, e.g. 0 channels with a block of 0 octets, 4 bits per sample,
+ * float or A-law, though only PCM can be handled.
+ */
+static bool pcm_parameters_valid(ov_format_wav_options const *p,
+                                 uint64_t data_rate) {
+
+    OV_ASSERT(0 != p);
+
+    if (OV_FORMAT_WAV_PCM != p->format) {
+
+        ov_log_error("WAV format 0x%04" PRIx16 " not supported: only PCM",
+                     p->format);
+        return false;
+    }
+
+    if (0 == p->channels) {
+        ov_log_error("WAV without channels");
+        return false;
+    }
+
+    if (0 == p->samplerate_hz) {
+        ov_log_error("WAV with a sample rate of 0");
+        return false;
+    }
+
+    switch (p->bitsPerSample) {
+
+    case 8:
+    case 16:
+    case 24:
+    case 32:
+        break;
+
+    default:
+        ov_log_error("WAV with %" PRIu16
+                     " bits per sample not supported: only 8, 16, 24, 32",
+                     p->bitsPerSample);
+        return false;
+    }
+
+    // Numbers of the file: as int their product overflows
+    uint64_t block = ((uint64_t)p->channels * p->bitsPerSample) / 8;
+
+    if (block != p->blockAlignmentBytes) {
+
+        ov_log_error("WAV block of %" PRIu16 " octets does not fit %" PRIu16
+                     " channels of %" PRIu16 " bits",
+                     p->blockAlignmentBytes, p->channels, p->bitsPerSample);
+        return false;
+    }
+
+    if (data_rate != block * p->samplerate_hz) {
+
+        ov_log_error("WAV data rate %" PRIu64 " does not fit block size and "
+                     "sample rate",
+                     data_rate);
+        return false;
+    }
+
+    if (UINT32_MAX < data_rate) {
+
+        ov_log_error("WAV data rate %" PRIu64 " exceeds 32 bits", data_rate);
+        return false;
+    }
+
+    return true;
+}
 
 #define WAV_MAGIC_BYTES 0x010203aa
 
@@ -113,12 +217,10 @@ static wave_data *as_wave_data(void *data) {
     if (0 == data)
         return 0;
 
-    wave_data *wdata = data;
+    if (WAV_MAGIC_BYTES != ov_magic_u32(data))
+        return 0;
 
-    if (WAV_MAGIC_BYTES != wdata->magic_bytes)
-        return wdata;
-
-    return wdata;
+    return (wave_data *)data;
 }
 
 /*****************************************************************************
@@ -165,7 +267,7 @@ static bool riff_chunk_header_read(uint8_t **in, size_t *length_octets,
         goto error;
     }
 
-    OV_ASSERT(0 != chunk->length);
+    // A chunk may be without content: that is no reason to abort
 
     chunk->data = pos;
 
@@ -221,7 +323,7 @@ static ssize_t read_riff_wav(ov_format *f) {
         goto error;
     }
 
-    if (0 != strncmp(riff_wav.id, "RIFF", 5)) {
+    if (0 != strcmp(riff_wav.id, "RIFF")) {
 
         ov_log_error("RIFF-WAV chunk has wrong type");
         goto error;
@@ -234,8 +336,18 @@ static ssize_t read_riff_wav(ov_format *f) {
         goto error;
     }
 
-    /* Length DOES include "WAVE" denominator - 4 bytes */
-    return riff_wav.length - 4;
+    /* The size counts all behind the size field, the "WAVE" denominator
+     * included. A size below 4 is refused: 4 subtracted as uint32 would
+     * wrap to some 4 billion. */
+
+    if (4 > riff_wav.length) {
+
+        ov_log_error("RIFF size %" PRIu32 " too small for a WAVE file",
+                     riff_wav.length);
+        goto error;
+    }
+
+    return riff_wav.length;
 
 error:
 
@@ -246,6 +358,31 @@ error:
                                    CALLBACKS
  ****************************************************************************/
 
+/**
+ * Skip octets of a chunk, and the pad octet behind a chunk of odd length.
+ * To read 0 octets from the lower layer is to read all there is: nothing is
+ * read for nothing to skip.
+ */
+static bool skip_chunk_remainder(ov_format *f, size_t octets,
+                                 size_t chunk_length) {
+
+    uint64_t to_skip = (uint64_t)octets + (uint64_t)(chunk_length & 0x01);
+
+    while (to_skip > 0) {
+        size_t step = (to_skip > (uint64_t)SIZE_MAX) ? SIZE_MAX : (size_t)to_skip;
+        ov_buffer skipped = ov_format_payload_read_chunk_nocopy(f, step);
+        if ((0 == skipped.start) || (0 == skipped.length) ||
+            ((uint64_t)skipped.length > to_skip)) {
+            return false;
+        }
+        to_skip -= (uint64_t)skipped.length;
+    }
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool set_wdata_from_fmt_chunk(ov_format *f,
                                      size_t fmt_chunk_length_bytes,
                                      wave_data *wdata) {
@@ -253,22 +390,39 @@ static bool set_wdata_from_fmt_chunk(ov_format *f,
     OV_ASSERT(0 != f);
     OV_ASSERT(0 != wdata);
 
-    if (16 < fmt_chunk_length_bytes) {
+    /* 16 octets are read, 40 for WAVE_FORMAT_EXTENSIBLE, whose sub-format
+     * tells whether it is PCM. What follows is skipped. */
 
+    if (16 > fmt_chunk_length_bytes) {
+
+        ov_log_error("Malformed fmt chunk: %zu octets", fmt_chunk_length_bytes);
         return false;
     }
+
+    const size_t fmt_octets_read =
+        (40 < fmt_chunk_length_bytes) ? 40 : fmt_chunk_length_bytes;
+
+    uint8_t fmt_octets[40] = {0};
 
     ov_buffer fmt_chunk =
-        ov_format_payload_read_chunk_nocopy(f, fmt_chunk_length_bytes);
+        ov_format_payload_read_chunk_nocopy(f, fmt_octets_read);
 
-    if ((0 == fmt_chunk.start) ||
-        (fmt_chunk_length_bytes != fmt_chunk.length)) {
+    if ((0 == fmt_chunk.start) || (fmt_octets_read != fmt_chunk.length)) {
 
         return false;
     }
 
-    uint8_t *ptr = fmt_chunk.start;
-    size_t len = fmt_chunk.length;
+    // The next read from the lower layer may reuse what fmt_chunk points to
+    memcpy(fmt_octets, fmt_chunk.start, fmt_octets_read);
+
+    if (!skip_chunk_remainder(f, fmt_chunk_length_bytes - fmt_octets_read,
+                              fmt_chunk_length_bytes)) {
+
+        return false;
+    }
+
+    uint8_t *ptr = fmt_octets;
+    size_t len = fmt_octets_read;
 
     bool ok = ov_file_get_16(&wdata->parameters.format, &ptr, &len,
                              OV_FILE_LITTLE_ENDIAN);
@@ -289,18 +443,43 @@ static bool set_wdata_from_fmt_chunk(ov_format *f,
     ok = ok && ov_file_get_16(&wdata->parameters.bitsPerSample, &ptr, &len,
                               OV_FILE_LITTLE_ENDIAN);
 
-    if (data_rate != wdata->parameters.blockAlignmentBytes *
-                         wdata->parameters.samplerate_hz) {
+    if (!ok) {
 
-        ov_log_error("Malformed fmt chunk: calculated data rate does not fit");
+        ov_log_error("Malformed fmt chunk: too short");
         goto error;
     }
 
-    if (wdata->parameters.blockAlignmentBytes <
-        (wdata->parameters.channels * wdata->parameters.bitsPerSample) / 8) {
+    if (WAVE_FORMAT_EXTENSIBLE == wdata->parameters.format) {
 
-        ov_log_error("Malformed fmt chunk: calculated block size does not "
-                     "fit");
+        /* cbSize (2), valid bits (2), channel mask (4), sub-format (16) */
+
+        uint16_t extension_size = 0;
+
+        if ((40 > fmt_octets_read) ||
+            (!ov_file_get_16(&extension_size, &ptr, &len,
+                             OV_FILE_LITTLE_ENDIAN)) ||
+            (22 > extension_size)) {
+
+            ov_log_error("Malformed fmt chunk: WAVE_FORMAT_EXTENSIBLE without "
+                         "its extension");
+            goto error;
+        }
+
+        if (0 != memcmp(fmt_octets + 24, KSDATAFORMAT_SUBTYPE_PCM,
+                        sizeof(KSDATAFORMAT_SUBTYPE_PCM))) {
+
+            ov_log_error("WAVE_FORMAT_EXTENSIBLE with a sub-format other than "
+                         "PCM not supported");
+            goto error;
+        }
+
+        // It is PCM, which is what whoever reads needs to know
+        wdata->parameters.format = OV_FORMAT_WAV_PCM;
+    }
+
+    if (!pcm_parameters_valid(&wdata->parameters, data_rate)) {
+
+        ov_log_error("Malformed or unsupported fmt chunk");
         goto error;
     }
 
@@ -318,16 +497,27 @@ static bool read_wave(ov_format *f, wave_data *wdata) {
     OV_ASSERT(0 != f);
     OV_ASSERT(0 != wdata);
 
-    ssize_t file_length = read_riff_wav(f);
+    ssize_t riff_size = read_riff_wav(f);
 
-    if (0 > file_length) {
+    if (0 > riff_size) {
 
         goto error;
     }
 
+    /* Position within the file: behind "RIFF", its size and "WAVE". The
+     * RIFF size covers all behind the size field. */
+
+    uint64_t position = 12;
+    const uint64_t riff_end = 8 + (uint64_t)riff_size;
+
     struct riff_chunk chunk = {0};
 
     bool fmt_chunk_read = false;
+
+    /* Cap skipped/preceding chunks before "data" to prevent CPU-heavy loops
+     * on crafted WAV files with thousands of tiny dummy chunks. */
+    static const size_t MAX_CHUNKS_BEFORE_DATA = 1024;
+    size_t chunks_before_data = 0;
 
     while (true) {
 
@@ -336,7 +526,14 @@ static bool read_wave(ov_format *f, wave_data *wdata) {
             goto error;
         }
 
+        position += 8;
+
         if (0 == strcmp("fmt ", chunk.id)) {
+
+            if (++chunks_before_data > MAX_CHUNKS_BEFORE_DATA) {
+                ov_log_error("Too many chunks before 'data' chunk");
+                goto error;
+            }
 
             fmt_chunk_read = set_wdata_from_fmt_chunk(f, chunk.length, wdata);
 
@@ -345,6 +542,8 @@ static bool read_wave(ov_format *f, wave_data *wdata) {
                 ov_log_error("Could not read 'fmt ' chunk");
                 goto error;
             }
+
+            position += (uint64_t)chunk.length + (chunk.length & 0x01);
 
             continue;
         }
@@ -358,17 +557,64 @@ static bool read_wave(ov_format *f, wave_data *wdata) {
                 goto error;
             }
 
-            wdata->payload.length_bytes = chunk.length;
+            /* A RIFF size smaller than what it contains is an error. One
+             * larger than the file is tolerated: the file was cut, there
+             * is less audio than the data chunk states. */
+
+            /* Written to a pipe, where nobody goes back to set the sizes
+             * (ffmpeg, sox): the audio ends with the file */
+
+            const bool unknown = (UINT32_MAX == chunk.length);
+
+            if (!unknown && (position + chunk.length > riff_end)) {
+
+                ov_log_error("RIFF size %zd smaller than the data chunk "
+                             "(ends at %" PRIu64 ")",
+                             riff_size, position + chunk.length);
+                goto error;
+            }
+
+            /* Only whole frames: the frame which is cut off at the end
+             * would shift all channels of whoever reads, and a sample which
+             * is cut off is noise. */
+
+            size_t block = wdata->parameters.blockAlignmentBytes;
+            OV_ASSERT(0 < block);
+
+            wdata->payload.length_bytes = chunk.length - (chunk.length % block);
             wdata->payload.bytes_read = 0;
+
+            if (!unknown && (wdata->payload.length_bytes != chunk.length)) {
+
+                ov_log_warning("WAV data chunk of %" PRIu32
+                               " octets is no multiple of %zu octet frames - "
+                               "last %zu octets dropped",
+                               chunk.length, block, chunk.length % block);
+            }
 
             break;
         }
 
+        if (++chunks_before_data > MAX_CHUNKS_BEFORE_DATA) {
+            ov_log_error("Too many unknown chunks before 'data' chunk");
+            goto error;
+        }
+
+        position += (uint64_t)chunk.length + (chunk.length & 0x01);
+
         /* Default: Ignore ignore chunk */
 
-        ov_log_info("Ignoring chunk %s with %zu bytes", chunk.id, chunk.length);
+        ov_log_info("Ignoring chunk %s with %" PRIu32 " bytes", chunk.id,
+                    chunk.length);
 
-        ov_format_payload_read_chunk_nocopy(f, chunk.length);
+        /* A chunk without content does not read all that is left, and the
+         * pad octet behind a chunk of odd length is skipped, it is not the
+         * start of the next chunk. */
+
+        if (!skip_chunk_remainder(f, chunk.length, chunk.length)) {
+            ov_log_error("File ends within chunk %s", chunk.id);
+            goto error;
+        }
     }
 
     return true;
@@ -382,8 +628,6 @@ error:
 
 static ov_buffer impl_next_chunk(ov_format *f, size_t requested_bytes,
                                  void *data) {
-
-    UNUSED(requested_bytes);
 
     ov_buffer payload = {0};
 
@@ -400,12 +644,45 @@ static ov_buffer impl_next_chunk(ov_format *f, size_t requested_bytes,
     size_t bytes_available =
         wdata->payload.length_bytes - wdata->payload.bytes_read;
 
-    if (bytes_available < bytes_to_read) {
+    /* Nothing is left of the data chunk: to read 0 octets from the lower
+     * layer is to read all there is, the chunks behind the data chunk were
+     * audio. "All there is" is all of the data chunk. */
+
+    if (0 == bytes_available) {
+        goto error;
+    }
+
+    if ((0 == bytes_to_read) || (bytes_available < bytes_to_read)) {
 
         bytes_to_read = bytes_available;
     }
 
     ov_buffer buf = ov_format_payload_read_chunk_nocopy(f, bytes_to_read);
+
+    if ((0 != buf.start) && (buf.length > bytes_to_read)) {
+        buf.length = bytes_to_read;
+    }
+
+    if ((0 == buf.start) ||
+        ((buf.length < bytes_to_read) && (!ov_format_has_more_data(f)))) {
+
+        /* The file ends before the data chunk does: there is no more audio
+         * than that, and of it only whole frames. */
+
+        size_t block = wdata->parameters.blockAlignmentBytes;
+        size_t available = wdata->payload.bytes_read + buf.length;
+        size_t whole = available - (available % block);
+
+        buf.length = (whole > wdata->payload.bytes_read)
+                         ? whole - wdata->payload.bytes_read
+                         : 0;
+
+        wdata->payload.length_bytes = wdata->payload.bytes_read + buf.length;
+
+        if (0 == buf.length) {
+            goto error;
+        }
+    }
 
     wdata->payload.bytes_read += buf.length;
 
@@ -418,49 +695,13 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-static ssize_t impl_write_chunk(ov_format *f, ov_buffer const *chunk,
-                                void *data) {
-
-    if (0 == f) {
-
-        ov_log_error("No format to write to");
-        goto error;
-    }
-
-    if ((0 == chunk) || (0 == chunk->start)) {
-
-        ov_log_error("No chunk to write out");
-        goto error;
-    }
-
-    wave_data *wdata = as_wave_data(data);
-
-    if (0 == wdata) {
-        ov_log_error("Expected wave format");
-        goto error;
-    }
-
-    ssize_t bytes_written = ov_format_payload_write_chunk(f, chunk);
-
-    if (0 > bytes_written) {
-
-        goto error;
-    }
-
-    wdata->payload.bytes_written += (size_t)bytes_written;
-
-    return bytes_written;
-
-error:
-
-    return -1;
-}
-
-/*----------------------------------------------------------------------------*/
-
 static void *create_data_reading(ov_format *f) {
 
     wave_data *wdata = calloc(1, sizeof(wave_data));
+
+    if (0 == wdata) {
+        return 0;
+    }
 
     OV_ASSERT(0 != wdata);
 
@@ -493,6 +734,23 @@ error:
 #define PAYLOAD_SIZE_OFFSET                                                    \
     ((size_t)MASTER_RIFF_CHUNK_LENGTH + FMT_CHUNK_LENGTH + 4)
 
+/* The RIFF size counts "WAVE", the fmt chunk and the header of the data
+ * chunk besides the audio */
+#define RIFF_SIZE_WITHOUT_PAYLOAD                                              \
+    ((size_t)4 + FMT_CHUNK_LENGTH + DATA_RIFF_HEADER_LENGTH)
+
+/* The most audio a WAV file can take: the RIFF size is a 32 bit number,
+ * and there must be room for the pad octet behind audio of odd size */
+#define MAX_PAYLOAD_OCTETS ((size_t)UINT32_MAX - RIFF_SIZE_WITHOUT_PAYLOAD - 1)
+
+static void write_le32(uint8_t *out, uint32_t value) {
+
+    value = OV_H32TOLE(value);
+    memcpy(out, &value, sizeof(value));
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool write_wav_headers(ov_format *f, ov_format_wav_options *opts,
                               size_t *bytes_written_ptr) {
 
@@ -500,6 +758,7 @@ static bool write_wav_headers(ov_format *f, ov_format_wav_options *opts,
     OV_ASSERT(0 != opts);
     OV_ASSERT(0 != bytes_written_ptr);
 
+    // checked before: fits into 32 bits
     uint32_t data_rate = opts->samplerate_hz * opts->blockAlignmentBytes;
 
     uint8_t out[MASTER_RIFF_CHUNK_LENGTH + FMT_CHUNK_LENGTH +
@@ -513,8 +772,12 @@ static bool write_wav_headers(ov_format *f, ov_format_wav_options *opts,
 
     uint8_t *ptr = out;
 
-    /* xxxx will be filled with actual length of RIFF chunk payload */
-    memcpy(ptr, "RIFFxxxxWAVEfmt ", 16);
+    /* The sizes are those of a file without audio, not placeholders: a
+     * file left by a recorder which crashed must not claim some 1.48 GB of
+     * audio. */
+
+    memcpy(ptr, "RIFF____WAVEfmt ", 16);
+    write_le32(ptr + 4, RIFF_SIZE_WITHOUT_PAYLOAD);
     ptr += 16;
     out_length_remaining -= 16;
 
@@ -536,8 +799,9 @@ static bool write_wav_headers(ov_format *f, ov_format_wav_options *opts,
     ov_file_write_16(&ptr, &out_length_remaining,
                      OV_H16TOLE(opts->bitsPerSample));
 
-    /* XXXX will be replaced by payload length upon closure */
-    memcpy(ptr, "dataXXXX", 8);
+    // updated with each chunk written
+    memcpy(ptr, "data", 4);
+    write_le32(ptr + 4, 0);
 
     ptr += 8;
     out_length_remaining -= 8;
@@ -567,6 +831,10 @@ static void *create_data_writing(ov_format *f, ov_format_wav_options *opts) {
 
     wave_data *wdata = calloc(1, sizeof(wave_data));
 
+    if (0 == wdata) {
+        return 0;
+    }
+
     if (0 == f) {
         ov_log_error("No lower layer");
         goto error;
@@ -581,7 +849,30 @@ static void *create_data_writing(ov_format *f, ov_format_wav_options *opts) {
         opts = &default_options;
     }
 
-    if (!write_wav_headers(f, opts, &wdata->payload.offset)) {
+    /* Only PCM, with the numbers a reader accepts: no block size which
+     * does not fit (our reader refuses it), no data rate which wraps in 32
+     * bits, no float or A-law with a fmt chunk which lacks what these
+     * formats require. A block size of 0 is calculated. */
+
+    wdata->parameters = *opts;
+
+    if (0 == wdata->parameters.blockAlignmentBytes) {
+
+        uint64_t block = ((uint64_t)opts->channels * opts->bitsPerSample) / 8;
+        wdata->parameters.blockAlignmentBytes =
+            (UINT16_MAX < block) ? 0 : (uint16_t)block;
+    }
+
+    if (!pcm_parameters_valid(
+            &wdata->parameters,
+            (uint64_t)wdata->parameters.blockAlignmentBytes *
+                wdata->parameters.samplerate_hz)) {
+
+        ov_log_error("Cannot write WAV with these options");
+        goto error;
+    }
+
+    if (!write_wav_headers(f, &wdata->parameters, &wdata->payload.offset)) {
 
         goto error;
     }
@@ -617,60 +908,192 @@ static void *impl_create_data(ov_format *f, void *options) {
 
 /*----------------------------------------------------------------------------*/
 
+static bool overwrite_size(ov_format *f, size_t offset, uint32_t size) {
+
+    uint8_t octets[4] = {0};
+    write_le32(octets, size);
+
+    ov_buffer buf = {
+
+        .start = octets,
+        .length = sizeof(octets),
+
+    };
+
+    ssize_t written = ov_format_payload_overwrite(f, offset, &buf);
+
+    return (0 <= written) && (buf.length == (size_t)written);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/**
+ * Sets the sizes in the headers to what was written, not only when the
+ * format is closed: a file of a recorder which crashed holds the sizes of
+ * what it wrote.
+ */
+static bool update_sizes(ov_format *f, wave_data *wdata) {
+
+    OV_ASSERT(0 != f);
+    OV_ASSERT(0 != wdata);
+
+    /* Writes beyond the maximum are refused before */
+    OV_ASSERT(MAX_PAYLOAD_OCTETS >= wdata->payload.bytes_written);
+
+    uint32_t payload_size = (uint32_t)wdata->payload.bytes_written;
+    uint32_t pad = wdata->payload.pad_written ? 1 : 0;
+
+    if ((!overwrite_size(f, PAYLOAD_SIZE_OFFSET, payload_size)) ||
+        (!overwrite_size(f, MASTER_RIFF_SIZE_OFFSET,
+                         RIFF_SIZE_WITHOUT_PAYLOAD + payload_size + pad))) {
+
+        ov_log_error("Could not update the sizes in the WAV headers");
+        return false;
+    }
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool ready_data_write_nocheck(ov_format *f, wave_data *wdata) {
 
     OV_ASSERT(0 != f);
     OV_ASSERT(0 != wdata);
 
-    /* Update sizes */
+    /* A chunk of odd size is followed by a pad octet, which the RIFF size
+     * counts, the size of the data chunk does not. */
 
-    uint32_t payload_size = wdata->payload.bytes_written;
+    if ((0 != (wdata->payload.bytes_written & 0x01)) &&
+        (!wdata->payload.pad_written)) {
 
-    uint32_t size = OV_H32TOLE(payload_size);
+        uint8_t pad = 0;
 
-    ov_buffer buf = {
+        ov_buffer buf = {
+            .start = &pad,
+            .length = 1,
+        };
 
-        .start = (uint8_t *)&size,
-        .length = sizeof(size),
+        if (1 != ov_format_payload_write_chunk(f, &buf)) {
 
-    };
+            ov_log_error("Could not write the pad octet of the WAV data");
+            return false;
+        }
 
-    ssize_t written = ov_format_payload_overwrite(f, PAYLOAD_SIZE_OFFSET, &buf);
-
-    if ((0 > written) || (buf.length != (size_t)written)) {
-
-        ov_log_error("Could not update payload size");
-        goto error;
+        wdata->payload.pad_written = true;
     }
 
-    size = OV_H32TOLE(4 + DATA_RIFF_HEADER_LENGTH + FMT_CHUNK_LENGTH +
-                      payload_size);
-
-    written = ov_format_payload_overwrite(f, MASTER_RIFF_SIZE_OFFSET, &buf);
-
-    if ((0 > written) || (buf.length != (size_t)written)) {
-
-        ov_log_error("Could not update payload size");
-        goto error;
-    }
-
-    return true;
-
-error:
-
-    return false;
+    return update_sizes(f, wdata);
 }
 
 /*----------------------------------------------------------------------------*/
 
-ssize_t impl_overwrite(ov_format *f, size_t offset, ov_buffer const *chunk,
-                       void *data) {
+static ssize_t impl_write_chunk(ov_format *f, ov_buffer const *chunk,
+                                void *data) {
+
+    if (0 == f) {
+
+        ov_log_error("No format to write to");
+        goto error;
+    }
+
+    if ((0 == chunk) || (0 == chunk->start)) {
+
+        ov_log_error("No chunk to write out");
+        goto error;
+    }
+
+    wave_data *wdata = as_wave_data(data);
+
+    if (0 == wdata) {
+        ov_log_error("Expected wave format");
+        goto error;
+    }
+
+    /* Refused before it is written: the file stays a valid WAV file, the
+     * sizes never are what is left of them in 32 bits. */
+
+    if (chunk->length > MAX_PAYLOAD_OCTETS - wdata->payload.bytes_written) {
+
+        ov_log_error("WAV file full: %zu octets of audio, %zu more would "
+                     "exceed the 32 bit sizes of WAV",
+                     wdata->payload.bytes_written, chunk->length);
+        goto error;
+    }
+
+    if (0 == chunk->length) {
+        return 0;
+    }
+
+    ov_buffer remainder = *chunk;
+    ssize_t bytes_written = 0;
+
+    if (wdata->payload.pad_written) {
+
+        /* The format was readied (ov_format_get_memory e.g.) with audio of
+         * odd size, whose pad octet is written: the audio continues in
+         * it. */
+
+        ov_buffer first = {.start = chunk->start, .length = 1};
+
+        if (1 != ov_format_payload_overwrite(f,
+                                             wdata->payload.offset +
+                                                 wdata->payload.bytes_written,
+                                             &first)) {
+            goto error;
+        }
+
+        wdata->payload.pad_written = false;
+        wdata->payload.bytes_written += 1;
+        bytes_written = 1;
+
+        remainder.start += 1;
+        remainder.length -= 1;
+    }
+
+    if (0 < remainder.length) {
+
+        ssize_t written = ov_format_payload_write_chunk(f, &remainder);
+
+        if (0 > written) {
+
+            update_sizes(f, wdata);
+            goto error;
+        }
+
+        wdata->payload.bytes_written += (size_t)written;
+        bytes_written += written;
+    }
+
+    if (!update_sizes(f, wdata)) {
+        goto error;
+    }
+
+    return bytes_written;
+
+error:
+
+    return -1;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static ssize_t impl_overwrite(ov_format *f, size_t offset,
+                              ov_buffer const *chunk, void *data) {
 
     wave_data *wdata = as_wave_data(data);
 
     if (0 == wdata) {
 
         ov_log_error("Require wave data");
+        goto error;
+    }
+
+    if ((0 == chunk) || (offset > wdata->payload.bytes_written) ||
+        (chunk->length > wdata->payload.bytes_written - offset) ||
+        (wdata->payload.offset > SIZE_MAX - offset)) {
+
+        ov_log_error("WAV overwrite offset/length out of payload bounds");
         goto error;
     }
 
@@ -710,7 +1133,25 @@ static bool impl_ready_format(ov_format *f, void *data) {
 
 error:
 
-    return data;
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool impl_has_more_data(ov_format const *f, void *data) {
+
+    /* Not only the lower layer is asked, which still has the chunks behind
+     * the data chunk (LIST/INFO e.g.): behind the audio there is no more
+     * data, for the WAV and each format stacked on it. */
+
+    wave_data *wdata = as_wave_data(data);
+
+    if ((0 == f) || (0 == wdata) || (OV_READ != f->mode)) {
+        return false;
+    }
+
+    return (wdata->payload.bytes_read < wdata->payload.length_bytes) &&
+           ov_format_has_more_data(f);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -740,6 +1181,7 @@ bool ov_format_wav_install(ov_format_registry *registry) {
         .ready_format = impl_ready_format,
         .create_data = impl_create_data,
         .free_data = impl_free_data,
+        .has_more_data = impl_has_more_data,
     };
 
     return ov_format_registry_register_type(OV_FORMAT_WAV_TYPE_STRING, handler,
@@ -771,6 +1213,26 @@ bool ov_format_wav_get_header(ov_format *fmt, ov_format_wav_options *options) {
 error:
 
     return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_format_wav_has_more_data(ov_format const *fmt) {
+
+    /* The wave format somewhere in the stack. The same as
+     * ov_format_has_more_data(wav), which knows of the end of the audio
+     * through the handler. */
+
+    ov_format const *wav = ov_format_get(fmt, OV_FORMAT_WAV_TYPE_STRING);
+    wave_data *wdata = as_wave_data(ov_format_get_custom_data(wav));
+
+    if (0 == wdata) {
+
+        ov_log_error("Expected to be called with wave format");
+        return false;
+    }
+
+    return ov_format_has_more_data(wav);
 }
 
 /*----------------------------------------------------------------------------*/

@@ -30,16 +30,25 @@
 #ifndef ov_vocs_json_h
 #define ov_vocs_json_h
 
-#include <ov_base/ov_json.h>
+#include <ov_value/ov_value.h>
 
-const char *ov_vocs_json_get_id(const ov_json_value *val);
-bool ov_vocs_json_set_id(ov_json_value *val, const char *id);
+/** Return the string value of the "id" member of val, or NULL if absent. */
+const char *ov_vocs_json_get_id(const ov_value *val);
 
-bool ov_vocs_json_set_session_id(ov_json_value *val, const char *id);
+/** Set the "id" string member of object val to id. */
+bool ov_vocs_json_set_id(ov_value *val, const char *id);
 
-const char *ov_vocs_json_get_name(const ov_json_value *val);
-const char *ov_vocs_json_get_domain_id(const ov_json_value *project);
+/** Set the "session" string member of object val to id. */
+bool ov_vocs_json_set_session_id(ov_value *val, const char *id);
 
-bool ov_vocs_json_is_admin_user(const ov_json_value *val, const char *user);
+/** Return the string value of the "name" member of val, or NULL if absent. */
+const char *ov_vocs_json_get_name(const ov_value *val);
+
+/** Find the domain ID in domains that owns project by pointer identity, or NULL. */
+const char *ov_vocs_json_get_domain_id(const ov_value *domains,
+                                       const ov_value *project);
+
+/** Return true if user is listed in val["roles"]["admin"]["users"]. */
+bool ov_vocs_json_is_admin_user(const ov_value *val, const char *user);
 
 #endif /* ov_vocs_json_h */

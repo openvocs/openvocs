@@ -1,0 +1,10 @@
+defaults: &d
+  retries: 3
+  timeout: 15
+service:
+  <<: *d
+  timeout: 60
+  note: |
+    hello
+    world
+  items: [1, 2.5, true, null, "ok"]

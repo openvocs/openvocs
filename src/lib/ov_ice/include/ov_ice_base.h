@@ -30,6 +30,7 @@
 #ifndef ov_ice_base_h
 #define ov_ice_base_h
 
+/** ICE base transport address (local socket) associated with a stream. */
 typedef struct ov_ice_base ov_ice_base;
 
 #include "ov_ice_candidate.h"
@@ -37,24 +38,40 @@ typedef struct ov_ice_base ov_ice_base;
 
 #include <ov_base/ov_id.h>
 #include <ov_base/ov_node.h>
-#include <ov_base/ov_socket.h>
+#include <ov_net/ov_socket.h>
 
+/** ICE base transport socket and associated gathered candidates. */
 struct ov_ice_base {
 
-    ov_node node;
-    ov_id uuid;
+    ov_node node; /**< Intrusive list node for linking bases in a stream. */
+    ov_id uuid;   /**< Unique identifier of this base. */
 
-    ov_ice_stream *stream;
+    ov_ice_stream *stream; /**< Owning ICE stream. */
 
-    int socket;
+    int socket; /**< Bound local UDP socket file descriptor. */
 
     struct {
 
-        ov_socket_data data;
+        ov_socket_data data; /**< Local bound socket address information. */
 
-    } local;
+    } local; /**< Local socket endpoint data. */
 
-    ov_list *candidates;
+    ov_list *candidates; /**< List of local candidates gathered through this base. */
+
+    /** Set while a packet is processed which arrived within a Data
+     * indication of the TURN server of this (relayed) candidate: whatever
+     * is answered goes the same way. */
+    ov_ice_candidate *relay;
+
+    uint64_t stun_unauth_refill_usec; /**< Last unauth STUN token refill (usec). */
+    uint32_t stun_unauth_tokens;      /**< Remaining unauth STUN response tokens. */
+
+    struct {
+
+        uint64_t logged_usec; /**< Time of the last log message. */
+        uint64_t count;       /**< Packets since. */
+
+    } foreign; /**< DTLS packets of addresses which are no candidates. */
 };
 
 /*
@@ -65,13 +82,26 @@ struct ov_ice_base {
  *      ------------------------------------------------------------------------
  */
 
+/** Create a new ICE base for the given stream and local socket. */
 ov_ice_base *ov_ice_base_create(ov_ice_stream *stream, int socket);
+/** Cast a generic pointer to ov_ice_base after verifying magic bytes. */
 ov_ice_base *ov_ice_base_cast(const void *data);
+/** Free an ov_ice_base instance and close its socket. */
 void *ov_ice_base_free(void *self);
 
+/** Send a STUN Binding request from base to gather a server-reflexive candidate. */
 bool ov_ice_base_send_stun_binding_request(ov_ice_base *base,
                                            ov_ice_candidate *candidate);
+/** Send a TURN Allocate request from base to gather a relayed candidate. */
 bool ov_ice_base_send_turn_allocate_request(ov_ice_base *base,
                                             ov_ice_candidate *candidate);
+
+/**
+ *  Take realm and nonce of a challenge (401, 438) of a TURN server and
+ *  derive the key of the long term credential for `candidate`.
+ */
+bool ov_ice_base_turn_challenge(ov_ice_candidate *candidate,
+                                const uint8_t *buffer, size_t length,
+                                uint8_t *attr[], size_t attr_size);
 
 #endif /* ov_ice_base_h */

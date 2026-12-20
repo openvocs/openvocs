@@ -87,7 +87,7 @@
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_utf8_last_valid() {
+int test_ov_utf8_last_valid(void) {
 
     size_t length = 100;
     uint8_t *buffer = calloc(length, sizeof(uint8_t));
@@ -914,7 +914,58 @@ int test_ov_utf8_last_valid() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_utf8_validate_sequence() {
+int test_ov_utf8_last_valid_blocks(void) {
+
+    /* ASCII is read in blocks of 8 bytes: a byte which is none at each
+     * position of text of each length, from each alignment */
+
+    uint8_t buffer[48];
+
+    for (size_t shift = 0; shift < 8; shift++) {
+
+        uint8_t *text = buffer + shift;
+
+        for (size_t length = 1; length <= 40; length++) {
+
+            memset(buffer, 0x80, sizeof(buffer));
+            memset(text, 'a', length);
+
+            /* what follows the text is not read */
+            testrun(text + length == ov_utf8_last_valid(text, length, false));
+            testrun(text + length - 1 ==
+                    ov_utf8_last_valid(text, length, true));
+            testrun(ov_utf8_validate_sequence(text, length));
+
+            for (size_t i = 0; i < length; i++) {
+
+                text[i] = 0xff;
+                testrun(text + i == ov_utf8_last_valid(text, length, false));
+                testrun((0 == i ? NULL : text + i - 1) ==
+                        ov_utf8_last_valid(text, length, true));
+                testrun(!ov_utf8_validate_sequence(text, length));
+                text[i] = 'a';
+
+                if (i + 1 == length)
+                    continue;
+
+                /* U+00FC, also across the border of two blocks */
+                text[i] = 0xC3;
+                text[i + 1] = 0xBC;
+                testrun(ov_utf8_validate_sequence(text, length));
+                testrun((i + 2 == length ? text + i : text + length - 1) ==
+                        ov_utf8_last_valid(text, length, true));
+                text[i] = 'a';
+                text[i + 1] = 'a';
+            }
+        }
+    }
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_ov_utf8_validate_sequence(void) {
 
     uint8_t *buffer = calloc(100, sizeof(uint8_t));
 
@@ -1274,7 +1325,7 @@ int test_ov_utf8_validate_sequence() {
 
 /*----------------------------------------------------------------------------*/
 
-int testall_ov_utf8_validate_sequence() {
+int testall_ov_utf8_validate_sequence(void) {
 
     uint8_t *buffer = calloc(100, sizeof(uint8_t));
 
@@ -1467,7 +1518,7 @@ int testall_ov_utf8_validate_sequence() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_utf8_encode_code_point() {
+int test_ov_utf8_encode_code_point(void) {
 
     uint64_t i = 0;
     uint64_t value = 0;
@@ -1671,7 +1722,7 @@ int test_ov_utf8_encode_code_point() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_utf8_decode_code_point() {
+int test_ov_utf8_decode_code_point(void) {
 
     uint64_t bytes = 0;
     uint8_t *buffer = calloc(100, sizeof(uint8_t));
@@ -1693,8 +1744,12 @@ int test_ov_utf8_decode_code_point() {
     buffer[0] = 1;
     testrun(1 == ov_utf8_decode_code_point(buffer, 1, &bytes));
     testrun(bytes == 1);
+    // (bytes tells the error: it kept what it was)
     testrun(0 == ov_utf8_decode_code_point(NULL, 1, &bytes));
+    testrun(bytes == 0);
+    bytes = 3;
     testrun(0 == ov_utf8_decode_code_point(buffer, 0, &bytes));
+    testrun(bytes == 0);
     testrun(0 == ov_utf8_decode_code_point(buffer, 1, NULL));
 
     // failure case ascii wrong
@@ -1933,7 +1988,41 @@ int test_ov_utf8_decode_code_point() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_utf8_generate_random_buffer() {
+int check_random_buffer_source(void) {
+
+    /* The buffer used random(), which nothing seeds: every process got the
+     * same sequence. It MUST NOT come from random(): the sequence of
+     * random() is the same with and without generating a buffer in
+     * between. */
+
+    uint8_t one[400] = {0};
+    uint8_t two[400] = {0};
+    uint8_t *buffer = one;
+    size_t size_one = sizeof(one);
+    size_t size_two = sizeof(two);
+
+    srandom(1);
+    long expect = random();
+
+    srandom(1);
+    testrun(ov_utf8_generate_random_buffer(&buffer, &size_one, 100));
+    testrun(expect == random());
+    testrun(ov_utf8_validate_sequence(one, size_one));
+
+    // same state of random(), different content
+    srandom(1);
+    buffer = two;
+    testrun(ov_utf8_generate_random_buffer(&buffer, &size_two, 100));
+    testrun(ov_utf8_validate_sequence(two, size_two));
+
+    testrun((size_one != size_two) || (0 != memcmp(one, two, size_one)));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_ov_utf8_generate_random_buffer(void) {
 
     uint8_t *array[1000] = {0};
     size_t sizes[1000] = {0};
@@ -1997,11 +2086,12 @@ int test_ov_utf8_generate_random_buffer() {
  *      ------------------------------------------------------------------------
  */
 
-int all_tests() {
+int all_tests(void) {
 
     testrun_init();
 
     testrun_test(test_ov_utf8_last_valid);
+    testrun_test(test_ov_utf8_last_valid_blocks);
     testrun_test(test_ov_utf8_validate_sequence);
 
     testrun_test(testall_ov_utf8_validate_sequence);
@@ -2011,6 +2101,7 @@ int all_tests() {
     testrun_test(test_ov_utf8_decode_code_point);
 
     testrun_test(test_ov_utf8_generate_random_buffer);
+    testrun_test(check_random_buffer_source);
 
     return testrun_counter;
 }

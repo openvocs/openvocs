@@ -26,8 +26,8 @@
         ------------------------------------------------------------------------
 */
 
-#include <stdbool.h>
+#include "../include/ov_trace.h"
 
 bool ov_trace_active = false;
 
-void ov_trace_activate() { ov_trace_active = true; }
+void ov_trace_activate(void) { ov_trace_active = true; }

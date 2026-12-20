@@ -38,7 +38,7 @@
  *      ------------------------------------------------------------------------
  */
 
-int test_case() {
+int test_case(void) {
     testrun(1 == 1);
 
     return testrun_log_success();
@@ -54,7 +54,7 @@ int test_case() {
  *      ------------------------------------------------------------------------
  */
 
-int all_tests() {
+int all_tests(void) {
 
     testrun_init();
     testrun_test(test_case);

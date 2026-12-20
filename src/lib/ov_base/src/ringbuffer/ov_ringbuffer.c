@@ -56,7 +56,10 @@ struct internal_ringbuffer {
 
     ov_ringbuffer public_stuff;
 
+    /* slots in use (one more than the elements held), and slots there
+     * are: a buffer out of the cache MAY have more than it needs */
     size_t capacity;
+    size_t allocated;
 
     /* access indices - point to the content entry to access NEXT */
     /* read == write -> buffer empty */
@@ -88,17 +91,20 @@ ringbuffer_get_statistics(const ov_ringbuffer *self);
 
 /*----------------------------------------------------------------------------*/
 
-// static struct internal_ringbuffer *as_internal_ringbuffer(void *vptr) {
-//
-//     if(0 == vptr) return 0;
-//
-//     struct internal_ringbuffer *rb = (struct internal_ringbuffer *) vptr;
-//
-//     if(OV_RINGBUFFER_MAGIC_BYTES != rb->public_stuff.magic_bytes) return 0;
-//
-//     return rb;
-//
-// }
+static const struct internal_ringbuffer *
+as_internal_ringbuffer_const(const void *vptr) {
+
+    if (0 == vptr)
+        return 0;
+
+    const struct internal_ringbuffer *rb =
+        (const struct internal_ringbuffer *)vptr;
+
+    if (OV_RINGBUFFER_MAGIC_BYTES != rb->public_stuff.magic_bytes)
+        return 0;
+
+    return rb;
+}
 
 /*----------------------------------------------------------------------------*/
 
@@ -247,6 +253,11 @@ static bool ringbuffer_clear(ov_ringbuffer *self) {
         drop_element_nocheck(internal, i);
     }
 
+    /* Empty is read == write: reset both, else pop returns the empty
+     * slots between them before the elements inserted next. */
+    internal->read = 0;
+    internal->write = 0;
+
     return true;
 
 error:
@@ -260,35 +271,23 @@ static struct internal_ringbuffer *new_buffer_create(size_t capacity) {
 
     struct internal_ringbuffer *buffer = 0;
 
-    if (0 == capacity)
+    if ((0 == capacity) || (capacity > SIZE_MAX / sizeof(void *) - 1))
         goto error;
 
     capacity = 1 + capacity;
 
     buffer = calloc(1, sizeof(struct internal_ringbuffer));
-
-    buffer->public_stuff = (ov_ringbuffer){
-
-        .magic_bytes = OV_RINGBUFFER_MAGIC_BYTES,
-        .capacity = ringbuffer_capacity,
-        .pop = ringbuffer_pop,
-        .insert = ringbuffer_insert,
-        .free = ringbuffer_free,
-        .clear = ringbuffer_clear,
-        .get_statistics = ringbuffer_get_statistics,
-
-    };
-
-    buffer->capacity = capacity;
-
-    /* To be overwritten by caller if required */
-    buffer->free_element = free_element_dummy;
+    if (0 == buffer)
+        goto error;
 
     buffer->content = calloc(capacity, sizeof(void *));
-    buffer->read = 0;
-    buffer->write = 0;
+    if (0 == buffer->content) {
+        free(buffer);
+        goto error;
+    }
 
-    OV_ASSERT(1 < buffer->capacity);
+    buffer->capacity = capacity;
+    buffer->allocated = capacity;
 
     return buffer;
 
@@ -308,6 +307,9 @@ ov_ringbuffer *ov_ringbuffer_create(size_t capacity,
                                                          void *element_to_free),
                                     void *additional_arg) {
 
+    if ((0 == capacity) || (capacity > SIZE_MAX / sizeof(void *) - 1))
+        goto error;
+
     struct internal_ringbuffer *buffer = ov_registered_cache_get(g_cache);
 
     if (0 == buffer) {
@@ -319,17 +321,46 @@ ov_ringbuffer *ov_ringbuffer_create(size_t capacity,
         goto error;
     }
 
-    if (capacity + 1 > buffer->capacity) {
+    if (capacity + 1 > buffer->allocated) {
 
-        buffer->content =
+        void **content =
             realloc(buffer->content, (capacity + 1) * sizeof(void *));
-        buffer->capacity = 1 + capacity;
-        memset(buffer->content, 0, buffer->capacity * sizeof(void *));
 
-        buffer->free_element = free_element_dummy;
+        if (0 == content) {
+
+            free(buffer->content);
+            free(buffer);
+            goto error;
+        }
+
+        buffer->content = content;
+        buffer->allocated = capacity + 1;
     }
 
+    /* A buffer out of the cache is a new buffer: nothing of its former
+     * owner is kept (capacity, free function, indices, statistics). */
+
+    buffer->public_stuff = (ov_ringbuffer){
+
+        .magic_bytes = OV_RINGBUFFER_MAGIC_BYTES,
+        .capacity = ringbuffer_capacity,
+        .pop = ringbuffer_pop,
+        .insert = ringbuffer_insert,
+        .free = ringbuffer_free,
+        .clear = ringbuffer_clear,
+        .get_statistics = ringbuffer_get_statistics,
+
+    };
+
+    buffer->capacity = capacity + 1;
+    memset(buffer->content, 0, buffer->allocated * sizeof(void *));
+
+    buffer->read = 0;
+    buffer->write = 0;
+    buffer->statistics = (ov_ringbuffer_statistics){0};
+
     buffer->additional_arg = additional_arg;
+    buffer->free_element = free_element_dummy;
 
     if (0 != free_element) {
         buffer->free_element = free_element;
@@ -407,18 +438,20 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-void *void_ptr_free(void *void_ptr) {
+/* Frees a buffer out of the cache: it is empty, and MUST NOT go back to
+ * the cache its free would put it to. */
+static void *cached_ringbuffer_free(void *void_ptr) {
 
-    ov_ringbuffer *rb = (ov_ringbuffer *)void_ptr;
+    struct internal_ringbuffer *internal = void_ptr;
 
-    if (OV_RINGBUFFER_MAGIC_BYTES != rb->magic_bytes) {
+    if ((0 == internal) ||
+        (OV_RINGBUFFER_MAGIC_BYTES != internal->public_stuff.magic_bytes)) {
 
-        goto error;
+        return 0;
     }
 
-    return rb->free(rb);
-
-error:
+    free(internal->content);
+    free(internal);
 
     return 0;
 }
@@ -453,7 +486,7 @@ bool ov_ringbuffer_insert(ov_ringbuffer *self, void *element) {
 void *ov_ringbuffer_pop(ov_ringbuffer *self) {
 
     if (ov_ptr_valid(self, "Cannot pop element - no ringbuffer") &&
-        ov_ptr_valid(self->insert,
+        ov_ptr_valid(self->pop,
                      "Cannot pop element - ringbuffer does not have "
                      "pop method")) {
         return self->pop(self);
@@ -466,14 +499,32 @@ void *ov_ringbuffer_pop(ov_ringbuffer *self) {
 
 /*----------------------------------------------------------------------------*/
 
+bool ov_ringbuffer_is_full(const ov_ringbuffer *self) {
+
+    const struct internal_ringbuffer *internal =
+        as_internal_ringbuffer_const(self);
+    if (0 == internal)
+        return false;
+
+    if (internal->capacity <= 1)
+        return true;
+
+    return ((internal->write + 1) % internal->capacity) == internal->read;
+}
+
+/*----------------------------------------------------------------------------*/
+
 void ov_ringbuffer_enable_caching(size_t capacity) {
 
     ov_registered_cache_config cfg = {
-        .item_free = void_ptr_free,
+        .item_free = cached_ringbuffer_free,
         .capacity = capacity,
     };
 
-    g_cache = ov_registered_cache_extend("ringbuffer", cfg);
+    // (NULL: the one which is there stays)
+    ov_registered_cache *cache = ov_registered_cache_extend("ringbuffer", cfg);
+    if (cache)
+        g_cache = cache;
 }
 
 /*----------------------------------------------------------------------------*/

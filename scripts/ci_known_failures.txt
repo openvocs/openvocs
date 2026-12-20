@@ -1,0 +1,9 @@
+# Test programs which are known to fail in a step of scripts/ci.sh.
+#
+#       <step> <library>/<test program>
+#
+# A step fails for each failing test which is not listed for it, and says so
+# if a listed test passes: remove it then. Nothing is to be added to make a
+# pipeline green - a new failure is to be fixed.
+#
+# None at the moment.

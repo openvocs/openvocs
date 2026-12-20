@@ -27,7 +27,7 @@
         @brief          Some access header to makefile based version
                         and build number management.
 
-        @NOTE           header only implementation.
+        @note           header only implementation.
 
         ------------------------------------------------------------------------
 */
@@ -59,6 +59,7 @@
 #error "Must provide -D OV_VERSION_COMPILER=value while compiling."
 #endif
 
+/** Openvocs copyright and Apache 2.0 license notice string. */
 #define OV_COPYRIGHT                                                           \
     "Copyright (c) 2020 German Aerospace Center DLR e.V. (GSOC)\n"             \
     "\n"                                                                       \
@@ -107,19 +108,24 @@
 
 /*----------------------------------------------------------------------------*/
 
-inline const char *ov_version() { return OV_VERSION; }
+/** Return the compile-time version string (OV_VERSION). */
+inline const char *ov_version(void) { return OV_VERSION; }
 
 /*----------------------------------------------------------------------------*/
 
-inline const char *ov_version_build_id() { return OV_VERSION_BUILD_ID; }
+/** Return the compile-time build identifier string (OV_VERSION_BUILD_ID). */
+inline const char *ov_version_build_id(void) { return OV_VERSION_BUILD_ID; }
 
 /*----------------------------------------------------------------------------*/
 
-inline const char *ov_version_build_date() { return OV_VERSION_BUILD_DATE; }
+/** Return the compile-time build date string (OV_VERSION_BUILD_DATE). */
+inline const char *ov_version_build_date(void) { return OV_VERSION_BUILD_DATE; }
 
 /*----------------------------------------------------------------------------*/
 
-char const *ov_version_additional_info();
+/** Return optional additional version info string set at runtime. */
+char const *ov_version_additional_info(void);
+/** Set optional additional runtime version info string. */
 bool ov_version_set_additional_info(char const *additional_info);
 
 #endif /* ov_version_h */

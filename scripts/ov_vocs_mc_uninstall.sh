@@ -32,11 +32,15 @@
 #
 #------------------------------------------------------------------------------
 
-systemctl disable ov_mc_mixer.target
-systemctl disable ov_mc_ice_proxy.service
-systemctl disable ov_mc_vocs.service
-systemctl disable ov_mc.target
+systemctl disable ov_cc_mixer.target
+systemctl disable ov_cc_vad.service
+systemctl disable ov_cc_ice_proxy.service
+systemctl disable ov_cc_vocs.service
+systemctl disable ov_cc.service
+systemctl disable openvocs.target
 
-rm /etc/systemd/system/ov_*
+# the units of the packages, and the ones up to 4.5.4
+rm -f /usr/lib/systemd/system/openvocs.target /usr/lib/systemd/system/ov_cc* \
+    /etc/systemd/system/openvocs.target /etc/systemd/system/ov_*
 systemctl daemon-reload
 

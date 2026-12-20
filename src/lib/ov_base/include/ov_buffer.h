@@ -29,7 +29,7 @@
 
         @brief          Definition of a standard buffer.
 
-                        @NOTE @CONVENTION
+                        @note @CONVENTION
 
                         if capacity == 0 start has not been allocated by us
                         if capacity  > 0 start is allocated and
@@ -53,22 +53,27 @@
 
 /*----------------------------------------------------------------------------*/
 
+/** Magic byte identifying an ov_buffer instance. */
 #define OV_BUFFER_MAGIC_BYTE 0xBBBB
 
 /*----------------------------------------------------------------------------*/
 
+/** Standard byte buffer with optional owned capacity. */
 typedef struct {
 
-    uint16_t magic_byte;
+    uint16_t magic_byte; /**< Magic byte identifying this buffer type. */
 
-    uint8_t *start;  // start of data
-    size_t length;   // length of data
-    size_t capacity; // allocated capacity (if 0 start is pointer)
+    uint8_t *start;  /**< Start of data. */
+    size_t length;   /**< Length of data in bytes. */
+    size_t capacity; /**< Allocated capacity in bytes (if 0, start is non-owning pointer). */
 
 } ov_buffer;
 
+/** Return the length of the buffer in bytes, or negative on error. */
 ssize_t ov_buffer_len(ov_buffer const *self);
+/** Return a read-only pointer to the buffer data, or NULL on error. */
 uint8_t const *ov_buffer_data(ov_buffer const *self);
+/** Return a mutable pointer to the buffer data, or NULL on error. */
 uint8_t *ov_buffer_data_mutable(ov_buffer *self);
 
 /*
@@ -88,7 +93,13 @@ ov_buffer *ov_buffer_create(size_t size);
 /*----------------------------------------------------------------------------*/
 
 /**
-        Create a buffer and copy data with length size to buffer.
+        Create a buffer and copy string into it.
+
+        The buffer is zero terminated, but the terminating 0 is NOT counted
+        in length: length == strlen(string).
+        (Unlike ov_buffer_from_strlist, whose length counts it.)
+
+        @returns NULL if string is NULL
 */
 ov_buffer *ov_buffer_from_string(const char *string);
 
@@ -97,6 +108,13 @@ ov_buffer *ov_buffer_from_string(const char *string);
 /**
  * Appends b2 at the end of b1
  * The result is placed within b1 - no new buffer is created
+ *
+ * If b1 is NULL, a copy of b2 is returned. If b2 is NULL or empty, b1 is
+ * returned unchanged.
+ *
+ * @returns b1 (or the new copy) on success, NULL on failure (size overflow
+ * or out of memory). On failure b1 is unchanged and still owned by the
+ * caller: do not overwrite the only pointer to b1 with the result.
  */
 ov_buffer *ov_buffer_concat(ov_buffer *b1, ov_buffer const *b2);
 
@@ -104,6 +122,10 @@ ov_buffer *ov_buffer_concat(ov_buffer *b1, ov_buffer const *b2);
 
 /**
  * Creates a zero-terminated buffer containing a concatenation of all strings
+ *
+ * The terminating 0 IS counted in length: length == sum of strlen + 1.
+ * (Unlike ov_buffer_from_string, whose length does not count it. Callers
+ * rely on both.)
  */
 #define ov_buffer_from_strlist(...)                                            \
     ov_buffer_from_strlist_internal((char const *[]){__VA_ARGS__, 0})
@@ -153,6 +175,7 @@ bool ov_buffer_shift(ov_buffer *buffer, uint8_t *next);
 
 /*----------------------------------------------------------------------------*/
 
+/** Check whether the buffer contents equal the given reference string. */
 bool ov_buffer_equals(ov_buffer const *self, char const *refstr);
 
 /*----------------------------------------------------------------------------*/
@@ -186,14 +209,20 @@ bool ov_buffer_extend(ov_buffer *buffer, size_t add_bytes);
  *      ------------------------------------------------------------------------
  */
 
+/** Clear the buffer contents without freeing the buffer struct. */
 bool ov_buffer_clear(void *self);
+/** Free the buffer (returning it to cache if caching is enabled). */
 void *ov_buffer_free(void *self);
+/** Copy an ov_buffer into destination. */
 void *ov_buffer_copy(void **destination, const void *self);
+/** Dump the buffer contents to stream. */
 bool ov_buffer_dump(FILE *stream, const void *self);
 
+/** Free the buffer immediately without returning it to the cache. */
 void *ov_buffer_free_uncached(void *self);
 
-ov_data_function ov_buffer_data_functions();
+/** Return the standard ov_data_function callbacks for ov_buffer. */
+ov_data_function ov_buffer_data_functions(void);
 
 /******************************************************************************
  *                                  CACHING
@@ -212,6 +241,7 @@ void ov_buffer_enable_caching(size_t capacity);
                                     INTERNAL
  ****************************************************************************/
 
+/** Internal helper backing ov_buffer_from_strlist(). */
 ov_buffer *ov_buffer_from_strlist_internal(char const **strlist);
 
 #endif /* ov_buffer_h */

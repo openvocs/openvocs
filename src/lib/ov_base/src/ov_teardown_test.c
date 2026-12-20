@@ -47,7 +47,7 @@ static void count_1(void) {
 
 /*----------------------------------------------------------------------------*/
 
-static size_t get_reset_1() {
+static size_t get_reset_1(void) {
 
     size_t c = counter_1;
     counter_1 = 0;
@@ -65,7 +65,7 @@ static void count_2(void) {
 
 /*----------------------------------------------------------------------------*/
 
-static size_t get_reset_2() {
+static size_t get_reset_2(void) {
 
     size_t c = counter_2;
     counter_2 = 0;
@@ -75,7 +75,7 @@ static size_t get_reset_2() {
 
 /*----------------------------------------------------------------------------*/
 
-int ov_teardown_register_test() {
+int ov_teardown_register_test(void) {
 
     /*                                 1                                      */
     testrun(!ov_teardown_register(0, 0));
@@ -168,7 +168,7 @@ int ov_teardown_register_test() {
 
 /*----------------------------------------------------------------------------*/
 
-int ov_teardown_register_multiple_test() {
+int ov_teardown_register_multiple_test(void) {
 
     /*                                 1                                      */
     testrun(!ov_teardown_register_multiple(0, 0));
@@ -261,11 +261,59 @@ int ov_teardown_register_multiple_test() {
 
 /*----------------------------------------------------------------------------*/
 
-bool ov_teardown();
+bool ov_teardown(void);
 
-int ov_teardown_test() { return testrun_log_success(); }
+int ov_teardown_test(void) { return testrun_log_success(); }
+
+/*----------------------------------------------------------------------------*/
+
+static size_t late_calls = 0;
+
+static void count_late(void) { ++late_calls; }
+
+static size_t early_calls = 0;
+
+static void register_late(void) {
+
+    ++early_calls;
+    ov_teardown_register(count_late, "late");
+}
+
+/*----------------------------------------------------------------------------*/
+
+int check_register_during_teardown(void) {
+
+    /* A destructor which registers another one: the new one is called
+     * too, and its entry freed. */
+
+    testrun(ov_teardown());
+
+    late_calls = 0;
+    early_calls = 0;
+    get_reset_1();
+
+    testrun(ov_teardown_register(count_1, "count_1"));
+    testrun(ov_teardown_register(register_late, "register_late"));
+
+    testrun(ov_teardown());
+
+    testrun(1 == early_calls);
+    testrun(1 == late_calls);
+    testrun(1 == get_reset_1());
+
+    // nothing is left
+    testrun(ov_teardown());
+    testrun(1 == early_calls);
+    testrun(1 == late_calls);
+
+    testrun(!ov_teardown_register(0, "none"));
+    testrun(!ov_teardown_register_multiple(0, "none"));
+
+    return testrun_log_success();
+}
 
 /*----------------------------------------------------------------------------*/
 
 OV_TEST_RUN("ov_teardown", ov_teardown_register_test,
-            ov_teardown_register_multiple_test, ov_teardown_test);
+            ov_teardown_register_multiple_test, ov_teardown_test,
+            check_register_during_teardown);

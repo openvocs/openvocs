@@ -1,0 +1,3 @@
+1{"event":"log","uuid":"1","parameter":{"messages":[{"uuid":"0b5e1c9e-4c1f-4d3e-9a55-0d2f6f1c9d11","time":"2026-12-13T10:11:12.123Z","host":"desk","pid":12,"application":"a","level":"info","file":"f","function":"g","line":2,"message":"m"}]}}
+2{"event":"log","uuid":"2","parameter":{"messages":[{"uuid":"x"}]}}
+0{"event":"log","uuid":"3","parameter":{"messages":[]}}

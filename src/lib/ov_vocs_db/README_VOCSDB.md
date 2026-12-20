@@ -44,7 +44,7 @@ The database contains of 3 main components:
 
 1. ov_vocs_db - the inmemory database
 2. ov_vocs_db_persistance - the persistance layer of the database
-3. ov_vocs_db_service - the service layer of the database for external requests
+3. ov_vocs_db_api - the events to read and change the database
 
 Each of the 3 components implements a different set of functions required for overall functionalitiy of the RBAC DB.
 
@@ -58,7 +58,7 @@ This component is implemented to be used directly by some VOCS implementation an
 As persistance component a SNAPSHOT based storage system is used. All data of ov_vocs_db may be persistant within the filesystem and reloaded from the filesystem.
 Snapshots are configurable with timeframe of a 1 sec resolution. Maximum performance of the persistance functionality is storing the DB every second. As changes within the authentication layer and state layer may vary both timespans are configurable independently. It is expected to use the state_snapshot functionaltiy, but to persist authentication data on request during change of the datasets.
 
-### ov_vocs_db_service
+### ov_vocs_db_api
 
 This component implements the remote API used for RBAC control and management.
 It initeracts with the inmemory database as well as the persitance layer and provides functionaly to store and reload the dataset from disk.
@@ -83,7 +83,9 @@ In addition subitems of the entities may be managed CRUD based, with access over
 
 #### Service API
 
-The service API is provided via some websocket based JSON API.
+The events are provided by ov_core (ov_cc) at its websocket, ov_vocs provides
+the ones which read data and those of the user itself. See include/ov_vocs_db_api.h
+for all of them, and for who may use which one.
 
 #### Login
 
@@ -146,7 +148,7 @@ Create some new object. Each object MUST be created in some scope, which is eith
 ##### request
 ```json
 {
-	"event" : "create",
+	"event" : "db_create",
 	"parameter" :
 	{
 	    "type"  : "<domain | project | user | role | loop>",
@@ -163,10 +165,10 @@ Create some new object. Each object MUST be created in some scope, which is eith
 ##### response
 ```json
 {
-	"event":"create",
+	"event":"db_create",
 	"request":
 	{
-		"event":"create",
+		"event":"db_create",
 		"parameter":
 		{
 			"id":"user14",
@@ -192,7 +194,7 @@ Get some entire entity object from the database. The result will contain the who
 ##### request
 ```json
 {
-	"event" : "get",
+	"event" : "db_get",
 	"parameter" :
 	{
 		"type" : "<domain | project | user | role | loop>",
@@ -205,10 +207,10 @@ Get some entire entity object from the database. The result will contain the who
 ##### response
 ```json
 {
-	"event":"get",
+	"event":"db_get",
 	"request":
 	{
-		"event":"get",
+		"event":"db_get",
 		"parameter":
 		{
 			"id":"loop11",
@@ -244,7 +246,7 @@ Update some entity with the content provided. Will add new keys to the stored da
 ##### request
 ```json
 {
-	"event" : "update",
+	"event" : "db_update",
 	"parameter" :
 	{
 	    "type"  : "<domain | project | user | role | loop>",
@@ -257,10 +259,10 @@ Update some entity with the content provided. Will add new keys to the stored da
 ##### response
 ```json
 {
-	"event":"update",
+	"event":"db_update",
 	"request":
 	{
-		"event":"update",
+		"event":"db_update",
 		"parameter":
 		{
 			"data":
@@ -285,7 +287,7 @@ Delete some entity from the DB.
 ##### request
 ```json
 {
-    "event" : "delete",
+    "event" : "db_delete",
     "parameter" :
     {
         "type"  : "<domain | project | user | role | loop>",
@@ -297,10 +299,10 @@ Delete some entity from the DB.
 ##### response
 ```json
 {
-	"event":"delete",
+	"event":"db_delete",
 	"request":
 	{
-		"event":"delete",
+		"event":"db_delete",
 		"parameter":
 		{
 			"id":"user13",
@@ -321,7 +323,7 @@ Get some key of some entity e.g. the users of some project.
 ##### request
 ```json
 {
-    "event" : "get_key",
+    "event" : "db_get_key",
     "parameter" :
     {
         "type"     : "<domain | project | user | role | loop>",
@@ -333,10 +335,10 @@ Get some key of some entity e.g. the users of some project.
 ##### response
 ```json
 {
-	"event":"get_key",
+	"event":"db_get_key",
 	"request":
 	{
-		"event":"get_key",
+		"event":"db_get_key",
 		"parameter":
 		{
 			"id":"loop11",
@@ -364,7 +366,7 @@ Update some key of some entity with some data. E.g. update the users object of s
 ##### request
 ```json
 {
-    "event" : "update_key",
+    "event" : "db_update_key",
     "parameter" :
     {
         "type"  : "<domain | project | user>",
@@ -378,10 +380,10 @@ Update some key of some entity with some data. E.g. update the users object of s
 ##### response
 ```json
 {
-	"event":"update_key",
+	"event":"db_update_key",
 	"request":
 	{
-		"event":"update_key",
+		"event":"db_update_key",
 		"parameter":
 		{
 			"data":null,
@@ -404,7 +406,7 @@ Delete some key of some entity.
 ##### request
 ```json
 {
-    "event" : "delete_key",
+    "event" : "db_delete_key",
     "parameter" :
     {
         "type"  : "<domain | project | user>",
@@ -417,10 +419,10 @@ Delete some key of some entity.
 ##### response
 ```json
 {
-	"event":"delete_key",
+	"event":"db_delete_key",
 	"request":
 	{
-		"event":"delete_key",
+		"event":"db_delete_key",
 		"parameter":
 		{
 			"id":"loop12",
@@ -443,7 +445,7 @@ Get a list of the domains the currently logged in user is admin of.
 ##### request
 ```json
 {
-    "event" : "admin_domains",
+    "event" : "db_get_admin_domains",
 }
 ```
 
@@ -462,16 +464,16 @@ Get a list of the projects the currently logged in user is admin of.
 ##### request
 ```json
 {
-    "event" : "admin_projects",
+    "event" : "db_get_admin_projects",
 }
 ```
 ##### response
 ```json
 "domains": 
 {
-	"event": "admin_projects",
+	"event": "db_get_admin_projects",
 	"request": {
-	"event": "admin_projects",
+	"event": "db_get_admin_projects",
     "uuid": "d49f6f4a-ce6f-6aee-83b6-547f55b758b1"
   },
   "response": {
@@ -487,39 +489,3 @@ Get a list of the projects the currently logged in user is admin of.
   "uuid": "d49f6f4a-ce6f-6aee-83b6-547f55b758b1"
 }
 ```
-
-#### SAVE
-
-Trigger persistance save functionaltiy.
-**NOTE** Logged in user MUST be some domain admin.
-
-##### request
-```json
-{
-    "event" : "save",
-}
-```
-
-#### LOAD
-
-Trigger persistance load functionaltiy.
-**NOTE** Logged in user MUST be some domain admin.
-
-##### request
-```json
-{
-    "event" : "load",
-}
-```
-
-
-
-
-
-
-
-
-
-
-
-

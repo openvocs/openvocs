@@ -1,52 +1,87 @@
-# openvocs services folder
+# openvocs services
 
-## services
+Each directory is one service: a program on top of the libraries in `src/lib`. How they
+work together is told by [docs/ARCHITECTURE.md](../../docs/ARCHITECTURE.md), how to install
+them by the [README of the repository](../../README.md).
 
-* **ov_mixer**  ...
-* **ov_resource_manager**   ...
-* **ov_webgateway** ...
-* **ov_webserver** ...
+| Service | Its job | More |
+|---|---|---|
+| `ov_cc` | control: configurations, users, roles, loops and log messages of all services, web page for admins | [config/README](config/README), [MODULES.md](ov_cc/MODULES.md) |
+| `ov_cc_vocs` | web server and API of the voice clients, manager of the three below | [config/README](config/README) |
+| `ov_cc_ice_proxy` | WebRTC connections of the clients | [README](ov_cc_ice_proxy/README) |
+| `ov_cc_mixer` | mixes the loops of one user, one process for each user at the same time | [README](ov_cc_mixer/README) |
+| `ov_cc_vad` | tells in which loops somebody talks | [README](ov_cc_vad/README) |
+| `ov_cc_interconnect` | connects loops with another instance | [README](ov_cc_interconnect/README) |
+| `ov_mfa` | login with a second factor, not part of the packages | [README](ov_mfa/README) |
 
-## run
+SIP gateway, recorder and PBX are services too, in repositories of their own.
 
-```bash
-.\build\bin\<service name>
+`config` has the config file all services but `ov_cc` and `ov_mfa` use, and tells how
+they get their configuration from `ov_cc`.
+
+## Run
+
+```
+./build/bin/<service> [-c <config file>]
+./build/bin/<service> -v
 ```
 
-### run options
+* `-c` is the config file. Without it the `default_config` of the repository is used
+* `-v` prints the version
 
-Openvocs services support 2 generic command line switches.
+Anything else is refused. Only `ov_cc_mixer` has more options, see its README.
 
-* `-v` ... to print the version of the binary,
-* `-c` ... to a a custom configuration path to load
+## Run all of them for development
 
-Some services MAY support more options. If more options are used
--h may be used to get more information about the binary.
+Build the repository first. The default configs have paths relative to it, so start
+everything in its root directory, each service in a terminal of its own, with the
+environment set:
 
-### auto generate webserver configuration for a specific IP
+```
+source env.sh
+```
 
-1. Create a custom config for the IP 
+1. Prepare the configurations of the services, and the users of `ov_cc_vocs`. This replaces
+   what is there:
 
-run the script *./resources/config/webserver/ov_generate_config.sh* with the IP
+   ```
+   mkdir -p -m 700 /tmp/ov_cc_sessions /tmp/ov_cc_vocs/db
+   sed "s/<hostname>/$(hostname)/" src/service/config/config_store.example.json \
+       > /tmp/ov_cc_sessions/config_store.json
+   cp -R src/service/ov_cc_vocs/config/auth /tmp/ov_cc_vocs/db/
+   ```
 
-e.g.
-`markus@mb16:~/openvocs/code% ./resources/config/webserver/ov_generate_config.sh 192.168.1.54`
+   The services read their password from `/etc/openvocs/services/password_media`, as
+   installed by the packages. Without the packages, copy the one of the example there:
 
-2. Start a webserver (e.g. ov_webserver_auth_example) using the generated config
+   ```
+   sudo install -d -m 755 /etc/openvocs/services
+   sudo install -m 600 -o "$USER" src/service/config/proxy_password \
+       /etc/openvocs/services/password_media
+   ```
 
-e.g.
-`markus@mb16:~/openvocs/code% ./build/bin/ov_webserver_auth_example -c resources/config/webserver/config.json`
+2. Start `ov_cc`, then the others:
 
-3. Use Firefox on your Laptop to access the local webserver via IP 
+   ```
+   ./build/bin/ov_cc
+   ./build/bin/ov_cc_vocs
+   ./build/bin/ov_cc_ice_proxy
+   ./build/bin/ov_cc_mixer
+   ./build/bin/ov_cc_vad
+   ```
 
-e.g. 
-https://192.168.1.54:8001
+   Start `ov_cc_mixer` once more for each further user.
 
-The new certificate needs to be accepted!
+3. Open the pages. The certificate is one for tests, the browser asks to accept it:
 
-4. Use Firefox on a remote maschine to access the webserver via IP over the network 
+   | Page | Address |
+   |---|---|
+   | voice client | https://localhost:1443/app/vocs/ |
+   | web page of `ov_cc` | https://localhost:1445 |
 
-e.g. 
-https://192.168.1.54:8001
+The password of each example user is its name, e.g. `user1` or `admin`. The web page of
+`ov_cc` is for admins, and asks for a second factor, which is registered at the first login.
 
-The new certificate needs to be accepted!
+All of this listens on 127.0.0.1 only, and its passwords are known to everybody. For an
+access over the network install the packages, see the
+[README of the repository](../../README.md).

@@ -28,10 +28,10 @@
 # Local source file overrides
 
 L_TEST_SOURCES = $(wildcard **/**/*_test.c **/*_test.c *_test.c)
-L_TEST_IF_SRC  = $(wildcard **/**/*_test_interface.c **/*_test_test_interface.c)
-L_HEADERS      = $(wildcard **/**/*.h **/*.h *.h)
+L_TEST_IF_SRC  = $(wildcard **/**/*_test_interface.c **/*_test_interface.c)
+L_HEADERS      = $(wildcard include/*.h)
 L_SOURCES_C    = $(wildcard **/**/*.c **/*.c *.c)
-L_SOURCES      = $(filter-out $(L_TEST_SOURCES), $(L_SOURCES_C))
+L_SOURCES      = $(filter-out $(L_TEST_SOURCES) $(L_TEST_IF_SRC), $(L_SOURCES_C))
 
 #-----------------------------------------------------------------------------
 
@@ -47,8 +47,7 @@ OV_LIBS        = -L$(OV_LIBDIR)
 
 OV_LIBS       += -l ov_arch$(OV_EDITION)
 OV_LIBS       += -l ov_log$(OV_EDITION)
-OV_LIBS       += -l ov_test$(OV_EDITION)
-
+OV_TEST_LIBS  += -l ov_test$(OV_EDITION)
 OV_LIBS       += -l m
 OV_LIBS       += -pthread
 

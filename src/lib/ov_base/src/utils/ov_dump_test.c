@@ -94,7 +94,7 @@ int test_ov_dump_binary_as_hex(void) {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_dump_socket_addrinfo() {
+int test_ov_dump_socket_addrinfo(void) {
 
     struct addrinfo data = {0};
 
@@ -121,7 +121,7 @@ int test_ov_dump_socket_addrinfo() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_dump_socket_sockaddr() {
+int test_ov_dump_socket_sockaddr(void) {
 
     struct sockaddr_in v4 = {0};
     struct sockaddr_in6 v6 = {0};
@@ -158,12 +158,14 @@ int test_ov_dump_socket_sockaddr() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_dump_socket_sockaddr_storage() {
+int test_ov_dump_socket_sockaddr_storage(void) {
 
-    struct sockaddr_in v4 = {0};
-    struct sockaddr_in6 v6 = {0};
-
-    struct sockaddr_storage *data = (struct sockaddr_storage *)&v4;
+    /* A sockaddr_storage, as the function takes: a sockaddr_in cast to
+     * sockaddr_storage is smaller than the type it is accessed as */
+    struct sockaddr_storage storage = {0};
+    struct sockaddr_storage *data = &storage;
+    struct sockaddr_in *v4 = (struct sockaddr_in *)&storage;
+    struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)&storage;
 
     testrun(!ov_dump_socket_sockaddr_storage(NULL, NULL));
     testrun(!ov_dump_socket_sockaddr_storage(stdout, NULL));
@@ -175,19 +177,18 @@ int test_ov_dump_socket_sockaddr_storage() {
     data->ss_family = AF_INET;
     testrun(ov_dump_socket_sockaddr_storage(stdout, data));
 
-    data = (struct sockaddr_storage *)&v4;
-    v4.sin_family = AF_INET;
-    v4.sin_port = htons(1234);
-    v4.sin_addr.s_addr = 1;
+    v4->sin_family = AF_INET;
+    v4->sin_port = htons(1234);
+    v4->sin_addr.s_addr = 1;
 
     testrun(ov_dump_socket_sockaddr_storage(stdout, data));
 
-    data = (struct sockaddr_storage *)&v6;
-    v6.sin6_family = AF_INET6;
-    v6.sin6_port = htons(1234);
-    v6.sin6_flowinfo = 1;
-    v6.sin6_scope_id = 2;
-    v6.sin6_addr.s6_addr[1] = 3;
+    storage = (struct sockaddr_storage){0};
+    v6->sin6_family = AF_INET6;
+    v6->sin6_port = htons(1234);
+    v6->sin6_flowinfo = 1;
+    v6->sin6_scope_id = 2;
+    v6->sin6_addr.s6_addr[1] = 3;
 
     testrun(ov_dump_socket_sockaddr_storage(stdout, data));
 
@@ -196,7 +197,7 @@ int test_ov_dump_socket_sockaddr_storage() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_dump_socket_sockaddr_in() {
+int test_ov_dump_socket_sockaddr_in(void) {
 
     struct sockaddr_in data = {0};
 
@@ -218,7 +219,7 @@ int test_ov_dump_socket_sockaddr_in() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_dump_socket_sockaddr_in6() {
+int test_ov_dump_socket_sockaddr_in6(void) {
 
     struct sockaddr_in6 data = {0};
 
@@ -240,6 +241,37 @@ int test_ov_dump_socket_sockaddr_in6() {
     return testrun_log_success();
 }
 
+int check_dump_reports_write_errors(void) {
+
+    /* The result of fprintf is no bool: the negative value of a failed
+     * write is a failure. */
+
+    FILE *readonly = fopen("/dev/null", "r");
+    testrun(readonly);
+
+    struct addrinfo info = {0};
+    struct sockaddr_in v4 = {.sin_family = AF_INET};
+    struct sockaddr_in6 v6 = {.sin6_family = AF_INET6};
+
+    testrun(!ov_dump_socket_sockaddr_in(readonly, &v4));
+    testrun(!ov_dump_socket_sockaddr_in6(readonly, &v6));
+
+    fclose(readonly);
+
+    FILE *writable = fopen("/dev/null", "w");
+    testrun(writable);
+
+    testrun(ov_dump_socket_addrinfo(writable, &info));
+    testrun(ov_dump_socket_sockaddr_in(writable, &v4));
+    testrun(ov_dump_socket_sockaddr_in6(writable, &v6));
+
+    fclose(writable);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -248,7 +280,7 @@ int test_ov_dump_socket_sockaddr_in6() {
  *      ------------------------------------------------------------------------
  */
 
-int all_tests() {
+int all_tests(void) {
 
     testrun_init();
     testrun_test(test_ov_dump_binary_as_hex);
@@ -257,6 +289,7 @@ int all_tests() {
     testrun_test(test_ov_dump_socket_sockaddr_storage);
     testrun_test(test_ov_dump_socket_sockaddr_in);
     testrun_test(test_ov_dump_socket_sockaddr_in6);
+    testrun_test(check_dump_reports_write_errors);
 
     return testrun_counter;
 }

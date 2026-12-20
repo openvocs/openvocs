@@ -1,0 +1,9 @@
+literal: |
+  line 1
+  line 2
+folded: >-
+  hello
+  world
+nums: [0, -42, 3.14, 0x1f, 0o17, .inf, -.inf, .nan]
+quoted: "escaped\n\t\"quote\""
+single: 'it''s fine'

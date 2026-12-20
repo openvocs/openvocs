@@ -74,7 +74,7 @@
         {
             // Replace with actual values or remove if not needed
             // loop: 'general',
-            // user: 'tobias',
+            // user: 'user1',
             from: 0, // Start time (e.g., UNIX timestamp)
             to: 1728395109    // End time
         };
@@ -88,7 +88,8 @@
             }
         }
 
-        let uri = 'https://openvocs.net/audio/'
+        // the vocs this page is served by
+        let uri = 'https://' + window.location.host + '/audio/';
 
         // read json file response.json dummy test response from local file tree
         // let fake_response = [
@@ -115,10 +116,11 @@
         //         // }
         //     ]
 
-        const username = 'tobias';
-        const password = '2simple!';
+        // a test page: the user is asked, no login is part of it
+        const username = window.prompt("user");
+        const password = window.prompt("password");
 
-        const socketUrl = 'wss://openvocs.net/vocs';
+        const socketUrl = 'wss://' + window.location.host + '/vocs';
 
         let websocket = new ov_Websocket("Test Server", socketUrl);
         websocket.log_outgoing_events = true;
@@ -128,7 +130,7 @@
         websocket.addEventListener("disconnected", () => { });
         await websocket.connect();
         await websocket.login(username, password);
-        await websocket.send_event(ov_Websocket.EVENT.AUTHORIZE_ROLE, { role: "developers" });
+        await websocket.send_event(ov_Websocket.EVENT.AUTHORIZE_ROLE, { role: window.prompt("role") });
         let real_result = await websocket.send_event('get_recording', parameter);
 
 

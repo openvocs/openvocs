@@ -1,0 +1,5 @@
+5{"event":"register","uuid":"1","parameter":{"type":"vocs","name":"host1"}}
+5{"event":"log","uuid":"2","parameter":{"messages":[{"uuid":"0b5e1c9e-4c1f-4d3e-9a55-0d2f6f1c9d11","time":"2026-12-13T10:11:12.123456Z","host":"../h","application":"a","pid":1,"level":"info","file":"f","function":"g","line":2,"message":"m"},{"uuid":"x"}]}}
+6{"event":"log","uuid":"3","parameter":{"messages":[]}}
+c5
+5{"event":"log","uuid":"4","parameter":{"messages":{}}}

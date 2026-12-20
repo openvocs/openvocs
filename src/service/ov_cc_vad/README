@@ -1,0 +1,84 @@
+# ov_cc_vad
+
+Voice activity detection of the loops of a vocs instance.
+
+ov_cc_vad is a daemon of ov_cc: it logs in there, registers with type "vad" and
+its name, and starts with the configuration ov_cc has for it. It is kept if the
+connection to ov_cc is lost. Once the configuration is changed at ov_cc, it
+starts again with the new one.
+
+It connects to the VAD socket of the vocs (the manager), logs in, registers and
+asks for the loops. It listens to the multicast group of each loop and tells the
+manager whenever a loop gets active ("vad", on) or inactive again (off). The
+manager may send its own thresholds with the answer to the register.
+
+The manager is ov_cc_vocs, if its configuration has a section "vad". It tells the
+clients which loops are active, and ov_cc_vad the loops again after each change.
+It uses one ov_cc_vad at a time, another one has to wait.
+
+# How to start ov_cc_vad
+
+`./build/bin/ov_cc_vad -c <config file>`
+
+Options:
+
+- `-c <config file>` how to connect to ov_cc, the default is
+  src/service/config/default_config.yaml, see the README there (built for
+  the packages: /etc/openvocs/config.yaml)
+- `-v` prints the version and exits
+
+Any other option or argument is refused: the service does not start (e.g.
+with `-C` instead of `-c`), rather than running with the default
+configuration.
+
+Relative paths are relative to the working directory: start it from the root of
+the repository, or use absolute paths.
+
+SIGINT and SIGTERM (e.g. `systemctl stop`) stop the service.
+
+# How to configure ov_cc_vad
+
+At the web page of ov_cc ("Voice detection"), or with the event
+"set_configuration", see src/service/config/README. The configuration of type
+"vad":
+
+    "vad" :
+    {
+        "socket" : { "host" : "127.0.0.1", "port" : 11603, "type" : "TCP" },
+        "login"  : { "path" : "<password file of the manager>" },
+        "vad"    : { "zero_crossings_rate_hertz" : 10000,
+                     "powerlevel_density_dbfs" : -50 },
+        "limits" : { "activate" : 3, "deactivate" : 25 }
+    }
+
+- socket: the VAD socket of the manager, "vad/socket" of ov_cc_vocs (REQUIRED). If the manager is not
+  there (yet), or the connection is lost, the service connects again. Once
+  back, the manager is told what it missed.
+- login/path: the file with the password of the manager (REQUIRED), at the host
+  of ov_cc_vad. The manager only listens to a VAD which logged in with it. The
+  VAD is not started if the file cannot be read. If the manager refuses the
+  register (e.g. a wrong password), the error is logged, the connection is
+  closed and tried again. Keep the file readable for the services only (e.g.
+  chmod 600).
+- vad: the thresholds, used until the manager tells its own.
+- limits: frames of voice to activate a loop, frames without to deactivate
+  it. Optional "talkers_per_sender": the talkers (SSRCs) one sender address
+  holds in a loop at most, default all 32. The ICE proxy sends for all its
+  clients from one address: a share below the talkers it carries leaves some
+  of them unheard.
+
+## Copyright
+
+    Copyright (c) 2025 German Aerospace Center DLR e.V. (GSOC)
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+            http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.

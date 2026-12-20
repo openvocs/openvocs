@@ -40,8 +40,10 @@
 
 /*---------------------------------------------------------------------------*/
 
+/** Factory function pointer used by the ov_dict interface test suite. */
 extern ov_dict *(*dict_creator)(ov_dict_config);
 
+/** Run all ov_dict interface tests using the given creator function. */
 #define OV_DICT_PERFORM_PERFORM_INTERFACE_TESTS(create)                        \
     do {                                                                       \
                                                                                \
@@ -66,17 +68,26 @@ extern ov_dict *(*dict_creator)(ov_dict_config);
                                      TESTS
  ******************************************************************************/
 
-int test_impl_dict_is_empty();
-int test_impl_dict_clear();
-int test_impl_dict_free();
+/** Interface test for ov_dict::is_empty. */
+int test_impl_dict_is_empty(void);
+/** Interface test for ov_dict::clear. */
+int test_impl_dict_clear(void);
+/** Interface test for ov_dict::free. */
+int test_impl_dict_free(void);
 
-int test_impl_dict_get_keys();
+/** Interface test for ov_dict::get_keys. */
+int test_impl_dict_get_keys(void);
 
-int test_impl_dict_get();
-int test_impl_dict_set();
-int test_impl_dict_del();
-int test_impl_dict_remove();
+/** Interface test for ov_dict::get. */
+int test_impl_dict_get(void);
+/** Interface test for ov_dict::set. */
+int test_impl_dict_set(void);
+/** Interface test for ov_dict::del. */
+int test_impl_dict_del(void);
+/** Interface test for ov_dict::remove. */
+int test_impl_dict_remove(void);
 
-int test_impl_dict_for_each();
+/** Interface test for ov_dict::for_each. */
+int test_impl_dict_for_each(void);
 
 #endif /* ov_dict_test_interface_h */

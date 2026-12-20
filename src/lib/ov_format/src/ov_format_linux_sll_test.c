@@ -62,7 +62,7 @@ static ov_buffer *get_linux_sll_frame(uint16_t packet_type,
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_format_linux_sll_install() {
+static int test_ov_format_linux_sll_install(void) {
 
     ov_buffer ref_payload = {
         .start = (uint8_t *)"abcde",
@@ -104,7 +104,7 @@ static int test_ov_format_linux_sll_install() {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_impl_next_chunk() {
+static int test_impl_next_chunk(void) {
 
     ov_buffer ref_payload = {
         .start = (uint8_t *)"abcde",
@@ -201,7 +201,7 @@ static int test_impl_next_chunk() {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_format_linux_sll_get_header() {
+static int test_ov_format_linux_sll_get_header(void) {
 
     ov_format_linux_sll_header hdr = {0};
 
@@ -255,5 +255,170 @@ static int test_ov_format_linux_sll_get_header() {
 
 /*----------------------------------------------------------------------------*/
 
-OV_TEST_RUN("ov_format_linux_sll", test_ov_format_linux_sll_install,
+/* A copy with exactly as many octets as the frame has: what is read behind
+ * it is seen by the address sanitizer */
+static uint8_t *exact_copy(uint8_t const *frame, size_t length) {
+
+    uint8_t *copy = malloc(length);
+    memcpy(copy, frame, length);
+    return copy;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_short_frames(void) {
+
+    testrun(ov_format_linux_sll_install(0));
+
+    /* The header has 16 octets, all of them are required: the header of a
+     * frame of 8 to 15 octets is not read behind the frame, and the payload
+     * length does not wrap around */
+
+    uint8_t frame[20] = {0, 0, 0, 1, 0, 6, 1, 2, 3, 4,
+                         5, 6, 0, 0, 8, 0, 9, 8, 7, 6};
+
+    for (size_t length = 1; length <= sizeof(frame); length++) {
+
+        uint8_t *copy = exact_copy(frame, length);
+
+        ov_format *mem = ov_format_from_memory(copy, length, OV_READ);
+        ov_format *sll = ov_format_as(mem, "linux_sll", 0, 0);
+        testrun(0 != sll);
+
+        ov_buffer payload = ov_format_payload_read_chunk_nocopy(sll, 0);
+
+        if (length <= 16) {
+
+            testrun(0 == payload.start);
+            testrun(0 == payload.length);
+
+        } else {
+
+            testrun(copy + 16 == payload.start);
+            testrun(length - 16 == payload.length);
+
+            ov_format_linux_sll_header hdr = {0};
+            testrun(ov_format_linux_sll_get_header(sll, &hdr));
+            testrun(0x0800 == hdr.protocol_type);
+            testrun(6 == hdr.link_layer_address_length);
+        }
+
+        ov_format_close(sll);
+        free(copy);
+    }
+
+    ov_format_registry_clear(0);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_sll2(void) {
+
+    testrun(ov_format_linux_sll_install(0));
+
+    /* LINKTYPE_LINUX_SLL2: protocol type, reserved, interface index, ARPHRD
+     * type, packet type, address length, address - 20 octets */
+
+    uint8_t frame[20 + 2] = {0x86, 0xdd, 0, 0, 0,   0,   1,   2,
+                             0,    1,    4, 6, 0xa, 0xb, 0xc, 0xd,
+                             0xe,  0xf,  0, 0, 'h', 'i'};
+
+    ov_format_option_linux_sll options = {.version = 2};
+
+    for (size_t length = 1; length <= sizeof(frame); length++) {
+
+        uint8_t *copy = exact_copy(frame, length);
+
+        ov_format *mem = ov_format_from_memory(copy, length, OV_READ);
+        ov_format *sll = ov_format_as(mem, "linux_sll", &options, 0);
+        testrun(0 != sll);
+
+        ov_buffer payload = ov_format_payload_read_chunk_nocopy(sll, 0);
+
+        ov_format_linux_sll_header hdr = {0};
+
+        if (length <= 20) {
+
+            testrun(0 == payload.start);
+
+            if (length < 20) {
+                testrun(!ov_format_linux_sll_get_header(sll, &hdr));
+            }
+
+        } else {
+
+            testrun(copy + 20 == payload.start);
+            testrun(length - 20 == payload.length);
+
+            testrun(ov_format_linux_sll_get_header(sll, &hdr));
+            testrun(0x86dd == hdr.protocol_type);
+            testrun(0x0102 == hdr.interface_index);
+            testrun(1 == hdr.arphrd_type);
+            testrun(4 == hdr.packet_type);
+            testrun(6 == hdr.link_layer_address_length);
+            testrun(0xa == hdr.link_layer_address[0]);
+        }
+
+        ov_format_close(sll);
+        free(copy);
+    }
+
+    // there is no version 3
+    options.version = 3;
+
+    ov_format *mem = ov_format_from_memory(frame, sizeof(frame), OV_READ);
+    testrun(0 == ov_format_as(mem, "linux_sll", &options, 0));
+    mem = ov_format_close(mem);
+
+    ov_format_registry_clear(0);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_state_after_failed_read(void) {
+
+    testrun(ov_format_linux_sll_install(0));
+
+    uint8_t frame[20] = {0, 0, 0, 1, 0, 6, 1, 2, 3, 4,
+                         5, 6, 0, 0, 8, 0, 9, 8, 7, 6};
+
+    ov_format *buffered = ov_format_buffered(frame, sizeof(frame));
+    ov_format *sll = ov_format_as(buffered, "linux_sll", 0, 0);
+    testrun(0 != sll);
+
+    ov_format_linux_sll_header hdr = {0};
+
+    // nothing read yet
+    testrun(!ov_format_linux_sll_get_header(sll, &hdr));
+
+    ov_buffer payload = ov_format_payload_read_chunk_nocopy(sll, 0);
+    testrun(4 == payload.length);
+    testrun(ov_format_linux_sll_get_header(sll, &hdr));
+    testrun(0x0800 == hdr.protocol_type);
+
+    // too short: the header of the frame before is not handed out
+    testrun(ov_format_buffered_update(buffered, frame, 10));
+
+    payload = ov_format_payload_read_chunk_nocopy(sll, 0);
+    testrun(0 == payload.start);
+
+    hdr = (ov_format_linux_sll_header){0};
+    testrun(!ov_format_linux_sll_get_header(sll, &hdr));
+    testrun(0 == hdr.protocol_type);
+
+    sll = ov_format_close(sll);
+
+    ov_format_registry_clear(0);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+OV_TEST_RUN("ov_format_linux_sll", check_short_frames, check_sll2,
+            check_state_after_failed_read, test_ov_format_linux_sll_install,
             test_impl_next_chunk, test_ov_format_linux_sll_get_header);

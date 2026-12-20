@@ -1,0 +1,17 @@
+1{"event":"authorize","uuid":"1","parameter":{"role":"role1"}}
+3{"event":"authorize","uuid":"1","parameter":{"role":"role2"}}
+0{"event":"authorize","uuid":"1","parameter":{"role":"role1"}}
+1{"event":"media","uuid":"1","parameter":{"type":"request"}}
+-
+1{"event":"media","uuid":"1","parameter":{"type":"request"}}
++
++
+-
+1{"event":"client_switch_loop_state","uuid":"1","parameter":{"loop":"loop1","state":"recv"}}
+-
+m
+s
+1{"event":"client_switch_loop_state","uuid":"1","parameter":{"loop":"loop1","state":"recv"}}
+duser1
+3{"event":"logout","uuid":"1"}
+t

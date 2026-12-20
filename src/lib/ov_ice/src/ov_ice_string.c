@@ -33,29 +33,43 @@
 */
 #include "../include/ov_ice_string.h"
 
-#include <ov_base/ov_sdp_grammar.h>
+#include <ov_base/ov_random.h>
+#include <ov_sdp/ov_sdp_grammar.h>
 #include <ov_base/ov_time.h>
 
 bool ov_ice_string_fill_random(char *buffer, size_t length) {
 
+    /* Used for ice-ufrag and ice-pwd, which MUST be chosen randomly
+     * (RFC 8445, 5.3) and authenticate the connectivity checks.
+     *
+     * This used to reseed random() with the current time in microseconds on
+     * every call: two calls within the same microsecond returned the same
+     * string, and strings were predictable from the time. */
+
+    static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                   "abcdefghijklmnopqrstuvwxyz"
+                                   "0123456789+/";
+
     if (!buffer || length < 1)
         return false;
 
-    srandom(ov_time_get_current_time_usecs());
-    uint64_t number = 0;
+    uint8_t random[64] = {0};
+    size_t done = 0;
 
-    for (size_t i = 0; i < length; i++) {
+    while (done < length) {
 
-        while (true) {
+        size_t chunk = length - done;
+        if (chunk > sizeof(random))
+            chunk = sizeof(random);
 
-            number = random();
-            number = (number * 0xFF) / RAND_MAX;
+        if (!ov_random_bytes_with_zeros(random, chunk))
+            return false;
 
-            if (isalnum(number) || (number == '+') || (number == '/'))
-                break;
-        }
+        // 64 ice-chars, 6 bit of each byte: uniform
+        for (size_t i = 0; i < chunk; i++)
+            buffer[done + i] = alphabet[random[i] & 0x3F];
 
-        buffer[i] = number;
+        done += chunk;
     }
 
     return true;
@@ -77,10 +91,12 @@ bool ov_ice_string_is_ice_char(const char *start, size_t length) {
 
     for (size_t i = 0; i < length; i++) {
 
-        if (!isalnum(start[i]))
-            if (start[i] != '+')
-                if (start[i] != '/')
-                    return false;
+        unsigned char c = (unsigned char)start[i];
+        bool is_alnum = ((c >= '0') && (c <= '9')) ||
+                        ((c >= 'A') && (c <= 'Z')) ||
+                        ((c >= 'a') && (c <= 'z'));
+        if (!is_alnum && (c != '+') && (c != '/'))
+            return false;
     }
 
     return true;
@@ -105,7 +121,8 @@ bool ov_ice_string_is_component_id(const char *start, size_t length) {
 
     for (size_t i = 0; i < length; i++) {
 
-        if (!isdigit(start[i]))
+        unsigned char c = (unsigned char)start[i];
+        if ((c < '0') || (c > '9'))
             return false;
     }
 
@@ -135,7 +152,8 @@ bool ov_ice_string_is_priority(const char *start, size_t length) {
 
     for (size_t i = 0; i < length; i++) {
 
-        if (!isdigit(start[i]))
+        unsigned char c = (unsigned char)start[i];
+        if ((c < '0') || (c > '9'))
             return false;
     }
 
@@ -225,18 +243,22 @@ bool ov_ice_string_is_connection_address(const char *start, size_t length) {
 
 bool ov_ice_string_is_connection_port(const char *start, size_t length) {
 
+    /* The digits of the `length` characters given, nothing else: the
+     * string is not terminated (strtoll read on behind it, and took sign
+     * and spaces as part of a port). */
+
     if (!start || length == 0 || length > 5)
         return false;
 
-    char *next = NULL;
-    int64_t number = 0;
+    uint32_t number = 0;
 
-    number = strtoll(start, &next, 10);
-    if (number == 0)
-        return false;
+    for (size_t i = 0; i < length; i++) {
 
-    if (next != start + length)
-        return false;
+        if ((start[i] < '0') || (start[i] > '9'))
+            return false;
+
+        number = number * 10 + (uint32_t)(start[i] - '0');
+    }
 
     if ((number < 1) || (number > 65535))
         return false;
@@ -345,6 +367,29 @@ bool ov_ice_string_is_ice_options_key(const char *start, size_t length) {
 
     if (0 == strncmp("ice-options", start, length))
         return true;
+
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_ice_string_has_option(const char *options, const char *option) {
+
+    if (!options || !option || (0 == option[0]))
+        return false;
+
+    const size_t length = strlen(option);
+
+    while (0 != *options) {
+
+        options += strspn(options, " ");
+        size_t token = strcspn(options, " ");
+
+        if ((token == length) && (0 == memcmp(options, option, length)))
+            return true;
+
+        options += token;
+    }
 
     return false;
 }

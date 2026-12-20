@@ -1,0 +1,13 @@
+[Unit]
+Description=ov_cc_interconnect
+Wants=network-online.target
+After=network-online.target
+
+# ov_cc_interconnect starts its mixers (ov_cc_mixer) by itself.
+# ov_cc_interconnect_mixer.target is for mixer_process/disabled only: its mixers
+# need a config of their own, ov_cc_interconnect/mixer_config.json, which is not
+# created by ov_config.sh.
+Requires=ov_cc_interconnect.service
+
+[Install]
+WantedBy=multi-user.target

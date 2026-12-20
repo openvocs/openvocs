@@ -1,7 +1,7 @@
 /***
         ------------------------------------------------------------------------
 
-        Copyright (c) 2025 German Aerospace Center DLR e.V. (GSOC)
+        Copyright (c) 2026 Spacecomms GmbH
 
         Licensed under the Apache License, Version 2.0 (the "License");
         you may not use this file except in compliance with the License.
@@ -20,2722 +20,769 @@
         ------------------------------------------------------------------------
 *//**
         @file           ov_vocs.c
-        @author         Töpfer, Markus
-
-        @date           2025-02-03
+        @author         Markus Töpfer
+        @date           2026-12-07
 
 
         ------------------------------------------------------------------------
 */
 #include "../include/ov_vocs.h"
+#include "../include/ov_vocs_api.h"
 
-#include <ov_base/ov_utils.h>
-
-#include <ov_base/ov_dict.h>
-#include <ov_base/ov_timed.h>
-#include <ov_base/ov_event_keys.h>
-#include <ov_base/ov_json_value.h>
-
-#include <ov_core/ov_broadcast_registry.h>
-#include <ov_core/ov_event_api.h>
-#include <ov_core/ov_event_async.h>
-#include <ov_core/ov_event_engine.h>
-#include <ov_core/ov_event_session.h>
-#include <ov_core/ov_cluster.h>
-#include <ov_core/ov_event_broker.h>
-#include <ov_core/ov_socket_storage.h>
-
-#include <ov_os/ov_os.h>
-
-#include "../include/ov_mc_sip_msg.h"
-#include "../include/ov_vocs_loop.h"
+#include <ov_arch/ov_arch_memory.h>
+#include <ov_base/ov_config_keys.h>
 #include <ov_base/ov_error_codes.h>
+#include <ov_base/ov_id.h>
+#include <ov_base/ov_time.h>
+#include <ov_base/ov_utils.h>
+#include <ov_log/ov_log.h>
 
-#define OV_VOCS_MAGIC_BYTES 0x13db
+#include <ov_app/ov_core_admin.h>
+#include <ov_app/ov_core_client.h>
+#include <ov_vocs_db/ov_vocs_db.h>
+#include <ov_vocs_db/ov_vocs_db_changes.h>
+#include <ov_vocs_db/ov_vocs_db_persistance.h>
 
-#define IMPL_TIMEOUT_RESPONSE_USEC 5000 * 1000
-#define IMPL_TIMEOUT_RECONNECT_USEC 1000 * 1000
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define OV_VOCS_MAGIC_BYTES 0x70c5
+
+/* URI of the websocket of the clients */
+#define API_URI "/api"
+
+/* Interval to look for changes of the plugins, as the one of ov_core */
+#define CHECK_USEC 250000
+
+/* Changes not answered are sent again (replaced by tests) */
+#ifndef ANSWER_USEC
+#define ANSWER_USEC (10ULL * 1000 * 1000)
+#endif
+
+/* Time a plugin which changed the DB has to tell so, before an update of the
+ * control replaces it (replaced by tests) */
+#ifndef TELL_USEC
+#define TELL_USEC (3ULL * 1000 * 1000)
+#endif
+
+/*----------------------------------------------------------------------------*/
 
 struct ov_vocs {
 
     uint16_t magic_bytes;
     ov_vocs_config config;
 
-    bool debug;
+    ov_core_client *control;
 
-    ov_mc_backend *backend;
-    ov_mc_frontend *frontend;
-    ov_mc_backend_sip *sip;
-    ov_mc_backend_sip_static *sip_static;
-    ov_vocs_recorder *recorder;
-    ov_mc_backend_vad *vad;
+    /* Users, roles and loops of the control, NULL if none were received */
+    ov_value *auth;
 
-    ov_ldap *ldap;
+    uint32_t timer; // see cb_check
 
-    ov_event_async_store *async;
+    /* What plugins changed, sent to the control. Used by the thread of the
+     * event loop only, but told. */
+    struct {
 
-    ov_broadcast_registry *broadcasts;
-    ov_event_session *user_sessions;
+        atomic_bool told; // by a plugin, not taken yet
+        bool waiting;     // auth is to be applied by some cb_check
+        uint64_t waiting_usec; // since then
 
-    ov_dict *sessions; // sessions spanning over ice proxy and resmgr
-    ov_dict *loops;    // loops aquired (name dict)
-    ov_event_broker *broker; // event broker;
+        // users, roles and loops of the DB, when the last changes were taken
+        ov_value *base;
 
-    ov_socket_storage *connections;
-    ov_cluster *cluster;
+        ov_value *list;     // not confirmed by the control, NULL if there are none
+        char uuid[37];      // of the message with them, empty: not sent yet
 
-    int broker_socket;
+        /* Changes since list was sent. Within list they were sent with another
+         * uuid: if the control had accepted the former message already, its
+         * changes were made twice, and undid what somebody changed there
+         * meanwhile. */
+        ov_value *next;
 
-    ov_client_registry *client_registry;
-    ov_timed *timed;
-};
+        uint64_t sent_usec; // 0: to be sent
 
-/*
- *      ------------------------------------------------------------------------
- *
- *      #BACKEND FUNCTIONS
- *
- *      ------------------------------------------------------------------------
- */
+    } changes;
 
-static void cb_backend_mixer_lost(void *userdata, const char *uuid);
+    /* Whatever is started with a configuration of the control, each NULL if
+     * not started. It is started and stopped as a whole: with an ov_io of its
+     * own, as the domains of an ov_io cannot be changed. */
 
-static void cb_backend_mixer_acquired(void *userdata, const char *uuid,
-                                      const char *session_id,
-                                      uint64_t error_code,
-                                      const char *error_desc);
-
-static void cb_backend_mixer_released(void *userdata, const char *uuid,
-                                      const char *session_id,
-                                      uint64_t error_code,
-                                      const char *error_desc);
-
-static void cb_backend_mixer_join(void *userdata, const char *uuid,
-                                  const char *session_id, const char *loopname,
-                                  uint64_t error_code, const char *error_desc);
-
-static void cb_backend_mixer_leave(void *userdata, const char *uuid,
-                                   const char *session_id, const char *loopname,
-                                   uint64_t error_code, const char *error_desc);
-
-static void cb_backend_mixer_volume(void *userdata, const char *uuid,
-                                    const char *session_id,
-                                    const char *loopname, uint8_t volume,
-                                    uint64_t error_code,
-                                    const char *error_desc);
-
-static void cb_backend_mixer_state(void *userdata, const char *uuid,
-                                   const ov_json_value *state);
-
-/*
- *      ------------------------------------------------------------------------
- *
- *      #SEND EVENTS
- *
- *      ------------------------------------------------------------------------
- */
-
-static bool env_send(ov_vocs *vocs, int socket, const ov_json_value *input) {
-
-    OV_ASSERT(vocs);
-
-    char *msg = ov_json_value_to_string(input);
-    bool result = ov_io_send(vocs->config.io, socket, (ov_memory_pointer){
-        .start = (uint8_t*) msg, 
-        .length = strlen(msg)
-    });
-
-    msg = ov_data_pointer_free(msg);
-    return result;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool send_socket(void *self, int socket, const ov_json_value *input) {
-
-    ov_vocs *vocs = ov_vocs_cast(self);
-    if (!vocs || !input)
-        return false;
-
-    return env_send(vocs, socket, input);
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool send_error_response(ov_vocs *vocs, const ov_json_value *input,
-                                int socket, uint64_t code, const char *desc) {
-
-    bool result = false;
-
-    if (!vocs || !input)
-        goto error;
-
-    if (!desc)
-        desc = OV_ERROR_DESC;
-
-    ov_json_value *out = ov_event_api_create_error_response(input, code, desc);
-    ov_event_api_set_type(out, OV_KEY_UNICAST);
-
-    result = env_send(vocs, socket, out);
-
-    out = ov_json_value_free(out);
-    return result;
-
-error:
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool send_success_response(ov_vocs *vocs, const ov_json_value *input,
-                                  int socket, ov_json_value **response) {
-
-    bool result = false;
-
-    if (!vocs || !input)
-        goto error;
-
-    ov_json_value *out = ov_event_api_create_success_response(input);
-    ov_event_api_set_type(out, OV_KEY_UNICAST);
-
-    if (response && *response) {
-
-        if (ov_json_object_set(out, OV_KEY_RESPONSE, *response))
-            *response = NULL;
-    }
-
-    result = env_send(vocs, socket, out);
-
-    out = ov_json_value_free(out);
-    return result;
-
-error:
-    return false;
-}
-
-/*
- *      ------------------------------------------------------------------------
- *
- *      #BROADCAST FUNCTIONS
- *
- *      ------------------------------------------------------------------------
- */
-
-static bool send_switch_loop_broadcast(ov_vocs *vocs, int socket,
-                                       const char *loop,
-                                       ov_vocs_permission current) {
-
-    ov_json_value *out = NULL;
-    ov_json_value *val = NULL;
-    ov_json_value *par = NULL;
-    ov_json_value *data = NULL;
-
-    if (!vocs || !loop)
-        goto error;
-
-    data = ov_socket_storage_get(vocs->connections, socket);
-    const char *state = ov_vocs_permission_to_string(current);
-    const char *user = ov_json_string_get(ov_json_get(data, "/" OV_KEY_USER));
-    const char *role = ov_json_string_get(ov_json_get(data, "/" OV_KEY_ROLE));
-    const char *client =
-        ov_json_string_get(ov_json_get(data, "/" OV_KEY_CLIENT));
-
-    ov_vocs_loop *l = ov_dict_get(vocs->loops, loop);
-    ov_json_value *participants = ov_vocs_loop_get_participants(l);
-
-    out = ov_event_api_message_create(OV_EVENT_API_SWITCH_LOOP_STATE, NULL, 0);
-
-    if (!ov_event_api_set_type(out, OV_BROADCAST_KEY_LOOP_BROADCAST))
-        goto error;
-
-    par = ov_event_api_set_parameter(out);
-    if (!ov_json_object_set(par, OV_KEY_PARTICIPANTS, participants))
-        goto error;
-
-    val = ov_json_string(loop);
-    if (!ov_json_object_set(par, OV_KEY_LOOP, val))
-        goto error;
-
-    if (user) {
-
-        val = ov_json_string(user);
-        if (!ov_json_object_set(par, OV_KEY_USER, val))
-            goto error;
-    }
-
-    if (role) {
-
-        val = ov_json_string(role);
-        if (!ov_json_object_set(par, OV_KEY_ROLE, val))
-            goto error;
-    }
-
-    if (state) {
-
-        val = ov_json_string(state);
-        if (!ov_json_object_set(par, OV_KEY_STATE, val))
-            goto error;
-    }
-
-    if (client) {
-
-        val = ov_json_string(client);
-        if (!ov_json_object_set(par, OV_KEY_CLIENT, val))
-            goto error;
-    }
-
-    val = NULL;
-
-    ov_event_parameter parameter =
-        (ov_event_parameter){.send.instance = vocs, .send.send = send_socket};
-
-    if (!ov_broadcast_registry_send(vocs->broadcasts, loop, &parameter, out,
-                                    OV_LOOP_BROADCAST))
-        goto error;
-
-    out = ov_json_value_free(out);
-
-    return true;
-
-error:
-    ov_json_value_free(out);
-    ov_json_value_free(val);
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool send_switch_loop_user_broadcast(ov_vocs *vocs, int socket,
-                                            const char *loop,
-                                            ov_vocs_permission current) {
-
-    ov_json_value *out = NULL;
-    ov_json_value *val = NULL;
-    ov_json_value *par = NULL;
-    ov_json_value *data = NULL;
-
-    if (!vocs || !loop)
-        goto error;
-
-    data = ov_socket_storage_get(vocs->connections, socket);
-    const char *user = ov_json_string_get(ov_json_get(data, "/" OV_KEY_USER));
-    const char *role = ov_json_string_get(ov_json_get(data, "/" OV_KEY_ROLE));
-    const char *client =
-        ov_json_string_get(ov_json_get(data, "/" OV_KEY_CLIENT));
-    const char *state = ov_vocs_permission_to_string(current);
-
-    ov_vocs_loop *l = ov_dict_get(vocs->loops, loop);
-    ov_json_value *participants = ov_vocs_loop_get_participants(l);
-
-    out = ov_event_api_message_create(OV_EVENT_API_SWITCH_LOOP_STATE, NULL, 0);
-
-    if (!ov_event_api_set_type(out, OV_BROADCAST_KEY_USER_BROADCAST))
-        goto error;
-
-    par = ov_event_api_set_parameter(out);
-    if (!ov_json_object_set(par, OV_KEY_PARTICIPANTS, participants))
-        goto error;
-
-    val = ov_json_string(loop);
-    if (!ov_json_object_set(par, OV_KEY_LOOP, val))
-        goto error;
-
-    if (user) {
-
-        val = ov_json_string(user);
-        if (!ov_json_object_set(par, OV_KEY_USER, val))
-            goto error;
-    }
-
-    if (role) {
-
-        val = ov_json_string(role);
-        if (!ov_json_object_set(par, OV_KEY_ROLE, val))
-            goto error;
-    }
-
-    if (state) {
-
-        val = ov_json_string(state);
-        if (!ov_json_object_set(par, OV_KEY_STATE, val))
-            goto error;
-    }
-
-    if (client) {
-
-        val = ov_json_string(client);
-        if (!ov_json_object_set(par, OV_KEY_CLIENT, val))
-            goto error;
-    }
-
-    val = NULL;
-
-    ov_event_parameter parameter =
-        (ov_event_parameter){.send.instance = vocs, .send.send = send_socket};
-
-    if (!ov_broadcast_registry_send(vocs->broadcasts, user, &parameter, out,
-                                    OV_USER_BROADCAST))
-        goto error;
-
-    out = ov_json_value_free(out);
-
-    return true;
-
-error:
-    ov_json_value_free(out);
-    ov_json_value_free(val);
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool send_switch_volume_user_broadcast(ov_vocs *vocs, int socket,
-                                              const char *loop,
-                                              uint8_t volume) {
-
-    ov_json_value *out = NULL;
-    ov_json_value *val = NULL;
-    ov_json_value *par = NULL;
-    ov_json_value *data = NULL;
-
-    if (!vocs || !loop)
-        goto error;
-
-    data = ov_socket_storage_get(vocs->connections, socket);
-    const char *user = ov_json_string_get(ov_json_get(data, "/" OV_KEY_USER));
-    const char *role = ov_json_string_get(ov_json_get(data, "/" OV_KEY_ROLE));
-    const char *client =
-        ov_json_string_get(ov_json_get(data, "/" OV_KEY_CLIENT));
-
-    if (!user)
-        goto error;
-
-    out = ov_event_api_message_create(OV_EVENT_API_SWITCH_LOOP_VOLUME, NULL, 0);
-
-    if (!ov_event_api_set_type(out, OV_BROADCAST_KEY_USER_BROADCAST))
-        goto error;
-
-    par = ov_event_api_set_parameter(out);
-
-    val = ov_json_string(loop);
-    if (!ov_json_object_set(par, OV_KEY_LOOP, val))
-        goto error;
-
-    val = ov_json_number(volume);
-    if (!ov_json_object_set(par, OV_KEY_VOLUME, val))
-        goto error;
-
-    if (user) {
-
-        val = ov_json_string(user);
-        if (!ov_json_object_set(par, OV_KEY_USER, val))
-            goto error;
-    }
-
-    if (role) {
-
-        val = ov_json_string(role);
-        if (!ov_json_object_set(par, OV_KEY_ROLE, val))
-            goto error;
-    }
-
-    if (client) {
-
-        val = ov_json_string(client);
-        if (!ov_json_object_set(par, OV_KEY_CLIENT, val))
-            goto error;
-    }
-
-    val = NULL;
-
-    ov_event_parameter parameter =
-        (ov_event_parameter){.send.instance = vocs, .send.send = send_socket};
-
-    if (!ov_broadcast_registry_send(vocs->broadcasts, user, &parameter, out,
-                                    OV_USER_BROADCAST))
-        goto error;
-
-    out = ov_json_value_free(out);
-    return true;
-error:
-    ov_json_value_free(out);
-    ov_json_value_free(val);
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool send_talking_loop_broadcast(ov_vocs *vocs, int socket,
-                                        const char *loop,
-                                        const ov_json_value *state,
-                                        const char *client) {
-
-    ov_json_value *out = NULL;
-    ov_json_value *val = NULL;
-    ov_json_value *par = NULL;
-    ov_json_value *data = NULL;
-
-    if (!vocs || !loop)
-        goto error;
-
-    data = ov_socket_storage_get(vocs->connections, socket);
-    const char *user = ov_json_string_get(ov_json_get(data, "/" OV_KEY_USER));
-    const char *role = ov_json_string_get(ov_json_get(data, "/" OV_KEY_ROLE));
-
-    out = ov_event_api_message_create(OV_EVENT_API_TALKING, NULL, 0);
-
-    if (!ov_event_api_set_type(out, OV_BROADCAST_KEY_LOOP_BROADCAST))
-        goto error;
-
-    par = ov_event_api_set_parameter(out);
-
-    val = ov_json_string(loop);
-    if (!ov_json_object_set(par, OV_KEY_LOOP, val))
-        goto error;
-
-    if (user) {
-
-        val = ov_json_string(user);
-        if (!ov_json_object_set(par, OV_KEY_USER, val))
-            goto error;
-    }
-
-    if (role) {
-
-        val = ov_json_string(role);
-        if (!ov_json_object_set(par, OV_KEY_ROLE, val))
-            goto error;
-    }
-
-    if (state) {
-
-        val = NULL;
-        if (!ov_json_value_copy((void **)&val, state))
-            goto error;
-
-        if (!ov_json_object_set(par, OV_KEY_STATE, val))
-            goto error;
-    }
-
-    if (client) {
-
-        val = ov_json_string(client);
-        if (!ov_json_object_set(par, OV_KEY_CLIENT, val))
-            goto error;
-    }
-
-    val = NULL;
-
-    ov_event_parameter parameter =
-        (ov_event_parameter){.send.instance = vocs, .send.send = send_socket};
-
-    if (!ov_broadcast_registry_send(vocs->broadcasts, loop, &parameter, out,
-                                    OV_LOOP_BROADCAST)) {
-
-        goto error;
-    }
-
-    out = ov_json_value_free(out);
-    return true;
-error:
-    ov_json_value_free(out);
-    ov_json_value_free(val);
-    return false;
-}
-
-/*
- *      ------------------------------------------------------------------------
- *
- *      #DROP EVENTS
- *
- *      ------------------------------------------------------------------------
- */
-
-struct container_drop {
-
-    ov_vocs *vocs;
-    int socket;
-    ov_json_value *data;
+    ov_value *configuration;
+    ov_io *io;
+    ov_vocs_db *db;
+    ov_vocs_db_persistance *persistance;
+    ov_vocs_api *api;
 };
 
 /*----------------------------------------------------------------------------*/
 
-static bool close_participation(const void *key, void *val, void *data) {
+static ov_value *eject(ov_vocs *self) {
 
-    if (!key)
-        return true;
-
-    struct container_drop *c = (struct container_drop *)data;
-    ov_vocs_loop *l = ov_vocs_loop_cast(val);
-
-    const ov_json_value *loops = ov_json_get(data, "/" OV_KEY_LOOPS);
-
-    ov_vocs_permission current = ov_vocs_permission_from_string(
-        ov_json_string_get(ov_json_object_get(loops, (char *)key)));
-
-    ov_vocs_loop_drop_participant(l, c->socket);
-
-    switch (current) {
-
-    case OV_VOCS_NONE:
-        return true;
-
-    default:
-        if (!send_switch_loop_broadcast(c->vocs, c->socket, key,
-                                        OV_VOCS_NONE)) {
-            ov_log_error("failed to send switch loop broadcast %s", key);
-        }
-    }
-
-    return true;
+    ov_value *out = ov_vocs_db_eject(self->db, OV_VOCS_DB_TYPE_AUTH);
+    return out ? out : ov_value_object(); // nothing within yet
 }
 
 /*----------------------------------------------------------------------------*/
 
-static bool drop_connection(ov_vocs *vocs, int socket, bool frontend,
-                            bool backend) {
+/* Take what plugins changed, to be sent to the control
+ * @param now  users, roles and loops of the DB */
+static void take_changes(ov_vocs *self, const ov_value *now) {
 
-    ov_json_value *data = NULL;
+    ov_value *added = ov_vocs_db_changes_create(self->changes.base, now);
 
-    if (!vocs)
-        goto error;
-
-    data = ov_socket_storage_get(vocs->connections, socket);
-    const char *session =
-        ov_json_string_get(ov_json_get(data, "/" OV_KEY_SESSION));
-
-    if (NULL != session) {
-
-        ov_id uuid = {0};
-        ov_id_fill_with_uuid(uuid);
-
-        if (frontend &&
-            !ov_mc_frontend_drop_session(vocs->frontend, uuid, session)) {
-
-            ov_log_error("failed to close %s in ICE proxy", session);
-        }
-
-        if (backend &&
-            !ov_mc_backend_release_mixer(vocs->backend, uuid, session, vocs,
-                                         cb_backend_mixer_released)) {
-
-            ov_log_error("failed to close %s in resmgr", session);
-        }
-
-        ov_dict_del(vocs->sessions, session);
-    }
-
-    ov_event_async_drop(vocs->async, socket);
-    ov_broadcast_registry_unset(vocs->broadcasts, socket);
-
-    struct container_drop container = {
-        .vocs = vocs, .socket = socket, .data = data};
-
-    ov_dict_for_each(vocs->loops, &container, close_participation);
-
-    ov_socket_storage_drop(vocs->connections, socket);
-
-    return true;
-error:
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static void cb_socket_close(void *userdata, int socket) {
-
-    ov_vocs *vocs = ov_vocs_cast(userdata);
-    if (!vocs || socket < 0)
-        goto error;
-
-    ov_json_value *data = ov_socket_storage_get(vocs->connections, socket);
-
-    if (data) {
-        drop_connection(vocs, socket, true, true);
-    }
-
-    ov_client_registry_unregister(vocs->client_registry, socket);
-
-error:
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
-
-void *ov_vocs_get_close_callback(ov_vocs *vocs) {
-
-    if (!vocs)
-        return NULL;
-    return cb_socket_close;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static void async_timedout(void *userdata, ov_event_async_data data) {
-
-    ov_vocs *self = ov_vocs_cast(userdata);
-    if (!self)
-        goto error;
-
-    char *str = ov_json_value_to_string(data.value);
-    ov_log_error("Async timeout - dropping %i | %s", data.socket, str);
-    str = ov_data_pointer_free(str);
-
-    ov_json_value *out = ov_event_api_create_error_response(
-        data.value, OV_ERROR_TIMEOUT, OV_ERROR_DESC_TIMEOUT);
-    env_send(self, data.socket, out);
-    out = ov_json_value_free(out);
-
-    drop_connection(self, data.socket, true, true);
-
-error:
-    ov_event_async_data_clear(&data);
-    return;
-}
-
-/*
- *      ------------------------------------------------------------------------
- *
- *      #BACKEND EVENTS
- *
- *      ------------------------------------------------------------------------
- */
-
-static void cb_backend_mixer_lost(void *userdata, const char *uuid) {
-
-    ov_vocs *vocs = ov_vocs_cast(userdata);
-    if (!vocs || !uuid)
-        goto error;
-
-    intptr_t socket = (intptr_t)ov_dict_get(vocs->sessions, uuid);
-
-    ov_log_error("mixer lost %s", uuid);
-
-    drop_connection(vocs, socket, true, false);
-
-error:
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static void cb_backend_mixer_acquired(void *userdata, const char *uuid,
-                                      const char *session_id,
-                                      uint64_t error_code,
-                                      const char *error_desc) {
-
-    ov_json_value *data = NULL;
-    ov_json_value *orig = NULL;
-
-    ov_id new_uuid = {0};
-
-    ov_vocs *vocs = ov_vocs_cast(userdata);
-    if (!vocs || !uuid || !session_id)
-        goto error;
-
-    intptr_t socket = (intptr_t)ov_dict_get(vocs->sessions, session_id);
-    if (0 == socket)
-        goto drop_mixer_acquisition;
-
-    data = ov_socket_storage_get(vocs->connections, socket);
-
-    ov_event_async_data adata = ov_event_async_unset(vocs->async, uuid);
-    orig = adata.value;
-
-    switch (error_code) {
-
-    case OV_ERROR_NOERROR:
-        break;
-
-    default:
-
-        ov_log_error("acquire mixer failed %i|%s for %s", error_code,
-                     error_desc, session_id);
-
-        drop_connection(vocs, socket, true, false);
-        goto error;
-    }
-
-    ov_json_object_set(data, OV_KEY_MEDIA_READY, ov_json_true());
-
-    if (ov_json_is_true(ov_json_get(data, "/" OV_KEY_ICE))) {
-
-        /* ICE completed already returned, send media ready */
-
-        ov_json_value *out =
-            ov_event_api_message_create(OV_KEY_MEDIA_READY, NULL, 0);
-
-        ov_event_api_set_type(out, OV_KEY_UNICAST);
-
-        if (!ov_event_api_set_parameter(out))
-            goto error;
-
-        env_send(vocs, socket, out);
-        out = ov_json_value_free(out);
-    }
-
-    orig = ov_json_value_free(orig);
-    return;
-
-drop_mixer_acquisition:
-
-    ov_id_fill_with_uuid(new_uuid);
-    ov_mc_backend_release_mixer(vocs->backend, new_uuid, session_id, vocs,
-                                cb_backend_mixer_released);
-
-error:
-    orig = ov_json_value_free(orig);
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static void cb_backend_mixer_released(void *userdata, const char *uuid,
-                                      const char *session_id,
-                                      uint64_t error_code,
-                                      const char *error_desc) {
-
-    ov_vocs *vocs = ov_vocs_cast(userdata);
-    if (!vocs || !uuid || !session_id)
-        goto error;
-
-    intptr_t socket = (intptr_t)ov_dict_get(vocs->sessions, session_id);
-    if (0 == socket)
-        goto error;
-
-    switch (error_code) {
-
-    case OV_ERROR_NOERROR:
-        break;
-
-    default:
-
-        ov_log_error("release mixer failed %i|%s for %s", error_code,
-                     error_desc, session_id);
-
-        goto error;
-    }
-
-    drop_connection(vocs, socket, true, false);
-error:
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool perform_switch_loop_request(ov_vocs *vocs, const char *uuid,
-                                        const char *sess, const char *user,
-                                        const char *role, const char *loop,
-                                        ov_vocs_permission current,
-                                        ov_vocs_permission request) {
-
-    if (!vocs || !uuid || !sess || !loop)
-        goto error;
-
-    ov_socket_configuration multicast =
-        ov_vocs_db_get_multicast_group(vocs->config.db, loop);
-
-    if (0 == multicast.host[0]) {
-        ov_log_error("no multicast group configured for loop %s", loop);
-        goto error;
-    }
-    ov_mc_loop_data data = {0};
-    data.socket = multicast;
-    strncpy(data.name, loop, OV_MC_LOOP_NAME_MAX);
-    data.volume = ov_vocs_db_get_volume(vocs->config.db, user, role, loop);
-
-    switch (current) {
-
-    case OV_VOCS_NONE:
-
-        switch (request) {
-
-        case OV_VOCS_NONE:
-            break;
-
-        case OV_VOCS_RECV:
-        case OV_VOCS_SEND:
-
-            ov_vocs_recorder_join_loop(vocs->recorder, user, role, loop);
-
-            return ov_mc_backend_join_loop(vocs->backend, uuid, sess, data,
-                                           vocs, cb_backend_mixer_join);
-
-            break;
-        }
-
-        break;
-
-    case OV_VOCS_RECV:
-
-        switch (request) {
-
-        case OV_VOCS_NONE:
-
-            ov_vocs_recorder_leave_loop(vocs->recorder, user, role, loop);
-
-            return ov_mc_backend_leave_loop(vocs->backend, uuid, sess, loop,
-                                            vocs, cb_backend_mixer_leave);
-
-            break;
-
-        case OV_VOCS_RECV:
-            break;
-
-        case OV_VOCS_SEND:
-
-            ov_vocs_recorder_talk_on_loop(vocs->recorder, user, role, loop);
-
-            return ov_mc_frontend_talk(vocs->frontend, uuid, sess, true, data);
-
-            break;
-        }
-
-        break;
-
-    case OV_VOCS_SEND:
-
-        switch (request) {
-
-        case OV_VOCS_NONE:
-        case OV_VOCS_RECV:
-
-            ov_vocs_recorder_talk_off_loop(vocs->recorder, user, role, loop);
-
-            return ov_mc_frontend_talk(vocs->frontend, uuid, sess, false, data);
-
-            break;
-
-        case OV_VOCS_SEND:
-            break;
-        }
-
-        break;
-    }
-
-error:
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool set_loop_state_in_data(ov_json_value *data, const char *loop,
-                                   ov_vocs_permission permission) {
-
-    ov_json_value *loops = ov_json_object_get(data, OV_KEY_LOOPS);
-    if (!loops) {
-        loops = ov_json_object();
-        ov_json_object_set(data, OV_KEY_LOOPS, loops);
-    }
-
-    ov_json_object_set(
-        loops, loop, ov_json_string(ov_vocs_permission_to_string(permission)));
-    return true;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static void cb_backend_mixer_join(void *userdata, const char *uuid,
-                                  const char *session_id, const char *loopname,
-                                  uint64_t error_code, const char *error_desc) {
-
-    ov_json_value *out = NULL;
-    ov_json_value *val = NULL;
-    ov_json_value *orig = NULL;
-    ov_json_value *data = NULL;
-
-    ov_vocs *vocs = ov_vocs_cast(userdata);
-    if (!vocs || !loopname || !uuid || !session_id)
-        goto error;
-
-    ov_event_async_data adata = ov_event_async_unset(vocs->async, uuid);
-    orig = adata.value;
-
-    if (!orig)
-        goto switch_off_loop;
-
-    intptr_t socket = (intptr_t)ov_dict_get(vocs->sessions, session_id);
-    data = ov_socket_storage_get(vocs->connections, socket);
-
-    const char *user = ov_json_string_get(ov_json_get(data, "/" OV_KEY_USER));
-    const char *role = ov_json_string_get(ov_json_get(data, "/" OV_KEY_ROLE));
-    const char *client =
-        ov_json_string_get(ov_json_get(data, "/" OV_KEY_CLIENT));
-
-    switch (error_code) {
-
-    case OV_ERROR_NOERROR:
-        break;
-
-    default:
-
-        send_error_response(vocs, orig, socket, error_code, error_desc);
-
-        goto error;
-        break;
-    }
-
-    const char *state = ov_json_string_get(
-        ov_json_get(orig, "/" OV_KEY_PARAMETER "/" OV_KEY_STATE));
-
-    ov_vocs_permission request = ov_vocs_permission_from_string(state);
-    ov_vocs_permission current = OV_VOCS_RECV;
-
-    if (!set_loop_state_in_data(data, loopname, current))
-        goto drop;
-    if (!ov_vocs_db_set_state(vocs->config.db, user, role, loopname, current))
-        goto drop;
-
-    ov_vocs_loop *loop = ov_dict_get(vocs->loops, loopname);
-    if (!loop) {
-
-        loop = ov_vocs_loop_create(loopname);
-        char *name = ov_string_dup(loopname);
-
-        if (!ov_dict_set(vocs->loops, name, loop, NULL)) {
-            loop = ov_vocs_loop_free(loop);
-            name = ov_data_pointer_free(name);
-            goto drop;
-        }
-    }
-
-    if (!ov_vocs_loop_add_participant(loop, socket, client, user, role))
-        goto drop;
-
-    // ensure loop broadcast is registered
-    if (!ov_broadcast_registry_set(vocs->broadcasts, loopname, socket,
-                                   OV_LOOP_BROADCAST))
-        goto drop;
-
-    send_switch_loop_broadcast(vocs, socket, loopname, current);
-
-    if (current != request) {
-
-        OV_ASSERT(request == OV_VOCS_SEND);
-
-        if (!ov_event_async_set(
-                vocs->async, uuid,
-                (ov_event_async_data){.socket = socket,
-                                      .value = orig,
-                                      .timedout.userdata = vocs,
-                                      .timedout.callback = async_timedout},
-                vocs->config.timeout.response_usec)) {
-
-            ov_log_error("failed to reset async");
-            OV_ASSERT(1 == 0);
-            goto drop;
-        }
-
-        orig = NULL;
-
-        if (!perform_switch_loop_request(vocs, uuid, session_id, user, role,
-                                         loopname, current, request)) {
-
-            ov_log_error("Failed to perform talk switch %s session %s|%s|%s",
-                         loopname, session_id, user, role);
-
-            goto drop;
-        }
-
-    } else {
-
-        out = ov_json_object();
-
-        ov_json_value *participants = ov_vocs_loop_get_participants(loop);
-        if (!ov_json_object_set(out, OV_KEY_PARTICIPANTS, participants))
-            goto drop;
-
-        val = ov_json_string(ov_vocs_permission_to_string(current));
-        if (!ov_json_object_set(out, OV_KEY_STATE, val))
-            goto drop;
-
-        val = ov_json_string(loopname);
-        if (!ov_json_object_set(out, OV_KEY_LOOP, val))
-            goto drop;
-
-        val = NULL;
-
-        send_switch_loop_user_broadcast(vocs, socket, loopname, current);
-
-        if (!send_success_response(vocs, orig, socket, &out))
-            goto drop;
-    }
-
-    orig = ov_json_value_free(orig);
-    out = ov_json_value_free(out);
-
-    return;
-
-switch_off_loop:
-    ov_mc_backend_leave_loop(vocs->backend, uuid, session_id, loopname, vocs,
-                             cb_backend_mixer_leave);
-    goto error;
-
-drop:
-    drop_connection(vocs, socket, true, true);
-
-error:
-    out = ov_json_value_free(out);
-    val = ov_json_value_free(val);
-    orig = ov_json_value_free(orig);
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static void cb_backend_mixer_leave(void *userdata, const char *uuid,
-                                   const char *session_id, const char *loopname,
-                                   uint64_t error_code,
-                                   const char *error_desc) {
-
-    ov_json_value *out = NULL;
-    ov_json_value *val = NULL;
-    ov_json_value *orig = NULL;
-    ov_json_value *data = NULL;
-
-    ov_vocs *vocs = ov_vocs_cast(userdata);
-    if (!vocs || !loopname || !uuid || !session_id)
-        goto error;
-
-    ov_event_async_data adata = ov_event_async_unset(vocs->async, uuid);
-    orig = adata.value;
-
-    intptr_t socket = (intptr_t)ov_dict_get(vocs->sessions, session_id);
-    if (0 == socket)
-        goto error;
-
-    data = ov_socket_storage_get(vocs->connections, socket);
-    const char *user = ov_json_string_get(ov_json_get(data, "/" OV_KEY_USER));
-    const char *role = ov_json_string_get(ov_json_get(data, "/" OV_KEY_ROLE));
-
-    if (!orig)
-        goto drop;
-
-    switch (error_code) {
-
-    case OV_ERROR_NOERROR:
-        break;
-
-    default:
-
-        send_error_response(vocs, orig, socket, error_code, error_desc);
-
-        goto error;
-        break;
-    }
-
-    if (!set_loop_state_in_data(data, loopname, OV_VOCS_NONE))
-        goto drop;
-    if (!ov_vocs_db_set_state(vocs->config.db, user, role, loopname,
-                              OV_VOCS_NONE))
-        goto drop;
-
-    ov_vocs_loop *loop = ov_dict_get(vocs->loops, loopname);
-    OV_ASSERT(loop);
-
-    ov_vocs_loop_drop_participant(loop, socket);
-
-    send_switch_loop_broadcast(vocs, socket, loopname, OV_VOCS_NONE);
-
-    out = ov_json_object();
-
-    ov_json_value *participants = ov_vocs_loop_get_participants(loop);
-    if (!ov_json_object_set(out, OV_KEY_PARTICIPANTS, participants))
-        goto drop;
-
-    val = ov_json_string(ov_vocs_permission_to_string(OV_VOCS_NONE));
-    if (!ov_json_object_set(out, OV_KEY_STATE, val))
-        goto drop;
-
-    val = ov_json_string(loopname);
-    if (!ov_json_object_set(out, OV_KEY_LOOP, val))
-        goto drop;
-
-    val = NULL;
-
-    send_switch_loop_user_broadcast(vocs, socket, loopname, OV_VOCS_NONE);
-
-    if (!send_success_response(vocs, orig, socket, &out))
-        goto drop;
-
-    ov_json_value_free(out);
-    ov_json_value_free(orig);
-    return;
-
-drop:
-    drop_connection(vocs, socket, true, true);
-error:
-    ov_json_value_free(val);
-    ov_json_value_free(out);
-    orig = ov_json_value_free(orig);
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static void cb_backend_mixer_volume(void *userdata, const char *uuid,
-                                    const char *session_id,
-                                    const char *loopname, uint8_t volume,
-                                    uint64_t error_code,
-                                    const char *error_desc) {
-
-    ov_json_value *out = NULL;
-    ov_json_value *val = NULL;
-    ov_json_value *orig = NULL;
-    ov_json_value *data = NULL;
-
-    ov_vocs *vocs = ov_vocs_cast(userdata);
-    if (!vocs || !loopname || !uuid || !session_id)
-        goto error;
-
-    ov_event_async_data adata = ov_event_async_unset(vocs->async, uuid);
-    orig = adata.value;
-
-    volume = ov_convert_to_vol_percent(volume, 3);
-
-    intptr_t socket = (intptr_t)ov_dict_get(vocs->sessions, session_id);
-    if (0 == socket)
-        goto error;
-
-    data = ov_socket_storage_get(vocs->connections, socket);
-    const char *user = ov_json_string_get(ov_json_get(data, "/" OV_KEY_USER));
-    const char *role = ov_json_string_get(ov_json_get(data, "/" OV_KEY_ROLE));
-
-    if (!orig)
-        goto drop;
-
-    switch (error_code) {
-
-    case OV_ERROR_NOERROR:
-        break;
-
-    default:
-
-        send_error_response(vocs, orig, socket, error_code, error_desc);
-
-        goto error;
-        break;
-    }
-
-    ov_vocs_db_set_volume(vocs->config.db, user, role, loopname, volume);
-
-    out = ov_json_object();
-    val = ov_json_number(volume);
-
-    if (!ov_json_object_set(out, OV_KEY_VOLUME, val))
-        goto drop;
-
-    val = ov_json_string(loopname);
-    if (!ov_json_object_set(out, OV_KEY_LOOP, val))
-        goto drop;
-
-    send_success_response(vocs, orig, socket, &out);
-
-    out = ov_json_value_free(out);
-    orig = ov_json_value_free(orig);
-    return;
-
-drop:
-    drop_connection(vocs, socket, true, true);
-error:
-    ov_json_value_free(val);
-    ov_json_value_free(out);
-    orig = ov_json_value_free(orig);
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static void cb_backend_mixer_state(void *userdata, const char *uuid,
-                                   const ov_json_value *state) {
-
-    ov_json_value *out = NULL;
-    ov_json_value *val = NULL;
-    ov_json_value *orig = NULL;
-
-    ov_vocs *vocs = ov_vocs_cast(userdata);
-    if (!vocs || !state)
-        goto error;
-
-    ov_event_async_data adata = ov_event_async_unset(vocs->async, uuid);
-    orig = adata.value;
-
-    if (!orig)
-        goto error;
-
-    if (!ov_json_value_copy((void **)&val, state))
-        goto error;
-
-    if (!ov_json_object_set(ov_event_api_get_response(orig), OV_KEY_BACKEND,
-                            val))
-        goto error;
-
-    env_send(vocs, adata.socket, orig);
-
-error:
-    ov_json_value_free(val);
-    ov_json_value_free(out);
-    orig = ov_json_value_free(orig);
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool module_load_backend(ov_vocs *self) {
-
-    OV_ASSERT(self);
-
-    self->config.module.backend.io = self->config.io;
-    self->config.module.backend.loop = self->config.loop;
-    self->config.module.backend.callback.userdata = self;
-    self->config.module.backend.callback.mixer.lost = cb_backend_mixer_lost;
-
-    self->backend = ov_mc_backend_create(self->config.module.backend);
-    if (!self->backend)
-        return false;
-
-    return true;
-}
-
-/*
- *      ------------------------------------------------------------------------
- *
- *      #CLIENT EVENTS
- *
- *      ------------------------------------------------------------------------
- */
-
-#include "ov_vocs_api.inc"
-#include "ov_vocs_cluster_api.inc"
-
-/*----------------------------------------------------------------------------*/
-
-static bool enable_websocket_function(ov_vocs *vocs) {
-
-    if (!vocs)
-        goto error;
-
-    if (!enable_api_auth(vocs))
-        goto error;
-    if (!enable_api_client(vocs))
-        goto error;
-    if (!enable_api_admin(vocs))
-        goto error;
-    if (!enable_api_db(vocs))
-        goto error;
-
-    return true;
-error:
-    return false;
-}
-
-
-/*
- *      ------------------------------------------------------------------------
- *
- *      #FRONTEND EVENTS
- *
- *      ------------------------------------------------------------------------
- */
-
-static void cb_frontend_session_dropped(void *userdata,
-                                        const char *session_id) {
-
-    ov_vocs *vocs = ov_vocs_cast(userdata);
-    if (!vocs || !session_id)
-        goto error;
-
-    intptr_t socket = (intptr_t)ov_dict_get(vocs->sessions, session_id);
-    drop_connection(vocs, socket, false, true);
-
-error:
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static void cb_frontend_session_created(
-    void *userdata, const ov_response_state event, const char *session_id,
-    const char *type, const char *sdp, size_t array_size,
-    const ov_ice_proxy_vocs_stream_forward_data *array) {
-
-    int socket = 0;
-    ov_json_value *data = NULL;
-    ov_json_value *orig = NULL;
-    ov_json_value *out = NULL;
-    ov_json_value *val = NULL;
-
-    ov_id new_uuid = {0};
-
-    ov_vocs *vocs = ov_vocs_cast(userdata);
-    if (!vocs)
-        goto error;
-
-    OV_ASSERT(event.id);
-
-    ov_event_async_data adata = ov_event_async_unset(vocs->async, event.id);
-    orig = adata.value;
-    socket = adata.socket;
-
-    if (!orig) {
-
-        /* original request may be timed out,
-         * we release the session, if some session was created */
-
-        if (vocs->debug)
-            ov_log_debug("ignoring ice_session_create %s "
-                         "with error %" PRIu64 " msg %s",
-                         session_id, event.result.error_code,
-                         event.result.message);
-
-        if (OV_ERROR_NOERROR == event.result.error_code)
-            goto drop_ice_session;
-
-        /* ignore input */
-        goto error;
-    }
-
-    /* orig request available */
-
-    switch (event.result.error_code) {
-
-    case OV_ERROR_NOERROR:
-        break;
-
-    default:
-
-        send_error_response(vocs, orig, socket, event.result.error_code,
-                            event.result.message);
-
-        /* let client react to error */
-        goto error;
-        break;
-    }
-
-    OV_ASSERT(1 == array_size);
-    OV_ASSERT(array);
-
-    data = ov_socket_storage_get(vocs->connections, socket);
-
-    char *key = strdup(session_id);
-    if (!key)
-        goto error;
-
-    if (!ov_dict_set(vocs->sessions, key, (void *)(intptr_t)socket, NULL)) {
-        key = ov_data_pointer_free(key);
-        goto drop_ice_session;
-    }
-
-    if (!ov_json_object_set(data, OV_KEY_SESSION, ov_json_string(session_id)))
-        goto drop_ice_session;
-
-    /* (1) send aquire_mixer */
-
-    ov_mc_mixer_core_forward forward = (ov_mc_mixer_core_forward){
-        .socket = array[0].socket, .ssrc = array[0].ssrc, .payload_type = 100};
-
-    if (!ov_mc_backend_acquire_mixer(vocs->backend, event.id, session_id,
-                                     forward, vocs,
-                                     cb_backend_mixer_acquired)) {
-
-        ov_log_error("failed to request aquire_mixer %s", session_id);
-        goto drop_session;
-    }
-
-    /* (2) send media offer to client */
-
-    out = ov_json_object();
-
-    val = ov_json_string(type);
-    if (!ov_json_object_set(out, OV_KEY_TYPE, val))
-        goto drop_session;
-
-    val = ov_json_string(sdp);
-    if (!ov_json_object_set(out, OV_KEY_SDP, val))
-        goto drop_session;
-
-    if (!send_success_response(vocs, orig, socket, &out)) {
-
-        out = ov_json_value_free(out);
-        goto drop_session;
-    }
-
-    orig = ov_json_value_free(orig);
-    return;
-
-drop_session:
-
-    out = ov_json_value_free(out);
-    val = ov_json_value_free(val);
-
-    // fall into drop_ice_session
-
-drop_ice_session:
-
-    ov_id_fill_with_uuid(new_uuid);
-    ov_mc_frontend_drop_session(vocs->frontend, new_uuid, session_id);
-
-    // fall into error
-
-error:
-    orig = ov_json_value_free(orig);
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static void cb_frontend_session_completed(void *userdata,
-                                          const char *session_id,
-                                          bool success) {
-
-    ov_json_value *data = NULL;
-
-    ov_vocs *vocs = ov_vocs_cast(userdata);
-    if (!vocs)
-        goto error;
-
-    intptr_t socket = (intptr_t)ov_dict_get(vocs->sessions, session_id);
-    data = ov_socket_storage_get(vocs->connections, socket);
-
-    if (success && ov_json_is_true(ov_json_get(data, "/" OV_KEY_ICE))) {
+    if (!added) {
+        ov_log_error("failed to get what was changed within the DB");
         return;
     }
 
-    ov_json_object_set(data, OV_KEY_ICE, ov_json_true());
-
-    if (!success) {
-
-        ov_log_error("ICE session failed %s", session_id);
-        goto drop_connection;
-
-    } else if (ov_json_is_true(ov_json_get(data, "/" OV_KEY_MEDIA_READY))) {
-
-        ov_json_value *out =
-            ov_event_api_message_create(OV_KEY_MEDIA_READY, NULL, 0);
-        ov_event_api_set_type(out, OV_KEY_UNICAST);
-
-        if (!ov_event_api_set_parameter(out))
-            goto error;
-
-        env_send(vocs, socket, out);
-        out = ov_json_value_free(out);
+    if (0 == ov_value_array_count(added)) {
+        ov_value_free(added);
+        return;
     }
 
-    return;
+    // what was sent stays as it is until it is answered
+    const bool sent = (0 != self->changes.uuid[0]);
+    ov_value **list = sent ? &self->changes.next : &self->changes.list;
 
-drop_connection:
-    drop_connection(vocs, socket, false, true);
-error:
-    return;
+    if (!*list) *list = ov_value_array();
+
+    if (!ov_vocs_db_changes_add(*list, added))
+        ov_log_error("changes of the DB are not sent to the control");
 }
 
 /*----------------------------------------------------------------------------*/
 
-static void cb_frontend_session_update(void *userdata,
-                                       const ov_response_state event,
-                                       const char *session_id) {
+static bool is_secret_key(const char *key) {
 
-    ov_json_value *orig = NULL;
-    ov_json_value *out = NULL;
+    if (!key) return false;
 
-    ov_vocs *vocs = ov_vocs_cast(userdata);
-    if (!vocs)
-        goto error;
-
-    OV_ASSERT(session_id);
-
-    if (!session_id)
-        goto error;
-
-    ov_event_async_data data = ov_event_async_unset(vocs->async, event.id);
-    orig = data.value;
-
-    switch (event.result.error_code) {
-
-    case OV_ERROR_NOERROR:
-
-        if (orig) {
-
-            out = ov_event_api_create_success_response(orig);
-
-        } else {
-
-            out = ov_event_api_message_create(OV_KEY_MEDIA, NULL, 0);
-        }
-
-        break;
-
-    case OV_ERROR_CODE_NOT_A_RESPONSE:
-
-        out = ov_event_api_message_create(OV_KEY_MEDIA, NULL, 0);
-        break;
-
-    default:
-
-        if (orig) {
-
-            out = ov_event_api_create_error_response(
-                orig, event.result.error_code, event.result.message);
-
-        } else {
-
-            /* We should only receive some error reponse for requests,
-             * which may be timed out already - ignore */
-
-            goto error;
-        }
-
-        break;
-    }
-
-    OV_ASSERT(out);
-    ov_event_api_set_type(out, OV_KEY_UNICAST);
-    env_send(vocs, data.socket, out);
-
-error:
-    out = ov_json_value_free(out);
-    orig = ov_json_value_free(orig);
-    return;
+    return (0 == strcmp(key, OV_KEY_PASSWORD)) ||
+           (0 == strcmp(key, "pass")) ||
+           (0 == strcmp(key, "secret")) ||
+           (0 == strcmp(key, "hash")) ||
+           (0 == strcmp(key, "salt")) ||
+           (0 == strcmp(key, "token")) ||
+           (0 == strcmp(key, "credential"));
 }
 
-/*----------------------------------------------------------------------------*/
+static void cleanse_value_secrets(ov_value *val, bool wipe_all);
 
-static void cb_frontend_session_state(void *userdata,
-                                      const ov_response_state event,
-                                      const char *session_id,
-                                      const ov_json_value *state) {
+static bool cleanse_object_entry(const char *key, ov_value *val, void *data) {
 
-    ov_json_value *orig = NULL;
-    ov_json_value *out = NULL;
-    ov_json_value *val = NULL;
-
-    ov_vocs *vocs = ov_vocs_cast(userdata);
-    if (!vocs)
-        goto error;
-
-    OV_ASSERT(session_id);
-
-    if (!session_id || !state)
-        goto error;
-
-    ov_event_async_data data = ov_event_async_unset(vocs->async, event.id);
-    orig = data.value;
-
-    // withdraw timedout state messages
-    if (!orig)
-        goto error;
-
-    const char *uuid = ov_event_api_get_uuid(orig);
-    if (!uuid || !session_id)
-        goto error;
-
-    switch (event.result.error_code) {
-
-    case OV_ERROR_NOERROR:
-
-        break;
-
-    default:
-
-        out = ov_event_api_create_error_response(orig, event.result.error_code,
-                                                 event.result.message);
-
-        env_send(vocs, data.socket, out);
-        goto error;
-        break;
-    }
-
-    if (!ov_json_value_copy((void **)&val, state))
-        goto error;
-
-    out = ov_event_api_create_success_response(orig);
-
-    if (!ov_event_api_set_uuid(out, uuid))
-        goto error;
-
-    if (!ov_json_object_set(ov_event_api_get_response(out), OV_KEY_FRONTEND,
-                            val))
-        goto error;
-
-    if (!ov_event_async_set(
-            vocs->async, uuid,
-            (ov_event_async_data){.socket = data.socket,
-                                  .value = out,
-                                  .timedout.userdata = vocs,
-                                  .timedout.callback = async_timedout},
-            vocs->config.timeout.response_usec)) {
-
-        char *str = ov_json_value_to_string(out);
-        ov_log_error("failed to set async msg - closing %i | %s", socket, str);
-        str = ov_data_pointer_free(str);
-
-        goto error;
-    }
-
-    out = NULL;
-
-    if (!ov_mc_backend_get_session_state(vocs->backend, uuid, session_id, vocs,
-                                         cb_backend_mixer_state))
-        goto error;
-
-error:
-    out = ov_json_value_free(out);
-    orig = ov_json_value_free(orig);
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static void cb_frontend_candidate(void *userdata, const ov_response_state event,
-                                  const char *session_id,
-                                  const ov_ice_candidate_info *info) {
-
-    ov_json_value *orig = NULL;
-    ov_json_value *out = NULL;
-    ov_json_value *val = NULL;
-
-    ov_vocs *vocs = ov_vocs_cast(userdata);
-    if (!vocs)
-        goto error;
-
-    intptr_t socket = (intptr_t)ov_dict_get(vocs->sessions, session_id);
-
-    ov_event_async_data data = ov_event_async_unset(vocs->async, event.id);
-    orig = data.value;
-
-    val = ov_ice_candidate_info_to_json(*info);
-    if (!val){
-        ov_log_error("Failed to parse candidate");
-        goto error;
-    }
-
-    char *string = ov_json_value_to_string(val);
-    ov_log_debug("Candidate %s", string);
-    string = ov_data_pointer_free(string);
-
-    switch (event.result.error_code) {
-
-    case OV_ERROR_NOERROR:
-
-        if (orig) {
-
-            out = ov_event_api_create_success_response(orig);
-            if (!ov_json_object_set(out, OV_KEY_RESPONSE, val))
-                goto error;
-
-            val = NULL;
-
-        } else {
-
-            out = ov_event_api_message_create(OV_ICE_STRING_CANDIDATE, NULL, 0);
-            if (!ov_json_object_set(out, OV_KEY_PARAMETER, val))
-                goto error;
-
-            val = NULL;
-        }
-
-        break;
-
-    case OV_ERROR_CODE_NOT_A_RESPONSE:
-
-        out = ov_event_api_message_create(OV_ICE_STRING_CANDIDATE, NULL, 0);
-        if (!ov_json_object_set(out, OV_KEY_PARAMETER, val))
-            goto error;
-
-        val = NULL;
-        break;
-
-    default:
-
-        if (orig) {
-
-            out = ov_event_api_create_error_response(
-                orig, event.result.error_code, event.result.message);
-
-        } else {
-
-            /* We should only receive some error reponse for requests,
-             * which may be timed out already - ignore */
-
-            goto error;
-        }
-
-        break;
-    }
-
-    OV_ASSERT(out);
-    ov_event_api_set_type(out, OV_KEY_UNICAST);
-    env_send(vocs, socket, out);
-
-error:
-    out = ov_json_value_free(out);
-    val = ov_json_value_free(val);
-    orig = ov_json_value_free(orig);
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static void cb_frontend_end_of_candidates(void *userdata,
-                                          const ov_response_state event,
-                                          const char *session_id,
-                                          const ov_ice_candidate_info *info) {
-
-    ov_json_value *orig = NULL;
-    ov_json_value *out = NULL;
-    ov_json_value *val = NULL;
-
-    UNUSED(session_id);
-
-    ov_vocs *vocs = ov_vocs_cast(userdata);
-    if (!vocs)
-        goto error;
-
-    intptr_t socket = (intptr_t)ov_dict_get(vocs->sessions, session_id);
-
-    ov_event_async_data data = ov_event_async_unset(vocs->async, event.id);
-    orig = data.value;
-
-    switch (event.result.error_code) {
-
-    case OV_ERROR_NOERROR:
-
-        if (orig) {
-
-            out = ov_event_api_create_success_response(orig);
-
-        } else {
-
-            out = ov_event_api_message_create(OV_ICE_STRING_END_OF_CANDIDATES,
-                                              NULL, 0);
-
-            val = ov_ice_candidate_info_to_json(*info);
-            if (!val)
-                goto error;
-
-            if (!ov_json_object_set(out, OV_KEY_PARAMETER, val))
-                goto error;
-
-            val = NULL;
-        }
-
-        break;
-
-    case OV_ERROR_CODE_NOT_A_RESPONSE:
-
-        out = ov_event_api_message_create(OV_ICE_STRING_END_OF_CANDIDATES, NULL,
-                                          0);
-
-        val = ov_ice_candidate_info_to_json(*info);
-        if (!val)
-            goto error;
-
-        if (!ov_json_object_set(out, OV_KEY_PARAMETER, val))
-            goto error;
-
-        val = NULL;
-
-        break;
-
-    default:
-
-        if (orig) {
-
-            out = ov_event_api_create_error_response(
-                orig, event.result.error_code, event.result.message);
-
-        } else {
-
-            /* We should only receive some error reponse for requests,
-             * which may be timed out already - ignore */
-
-            goto error;
-        }
-
-        break;
-    }
-
-    OV_ASSERT(out);
-    ov_event_api_set_type(out, OV_KEY_UNICAST);
-    env_send(vocs, socket, out);
-
-error:
-    out = ov_json_value_free(out);
-    val = ov_json_value_free(val);
-    orig = ov_json_value_free(orig);
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static void cb_frontend_talk(void *userdata, const ov_response_state event,
-                             const char *session_id,
-                             const ov_mc_loop_data ldata, bool on) {
-
-    ov_json_value *data = NULL;
-    ov_json_value *orig = NULL;
-    ov_json_value *out = NULL;
-    ov_json_value *val = NULL;
-
-    UNUSED(session_id);
-
-    ov_vocs *vocs = ov_vocs_cast(userdata);
-    if (!vocs)
-        goto error;
-
-    ov_event_async_data adata = ov_event_async_unset(vocs->async, event.id);
-    orig = adata.value;
-
-    if (!orig)
-        goto drop;
-
-    const char *loop = ldata.name;
-    const char *state = ov_json_string_get(
-        ov_json_get(orig, "/" OV_KEY_PARAMETER "/" OV_KEY_STATE));
-
-    ov_vocs_permission current = OV_VOCS_SEND;
-    ov_vocs_permission requested = ov_vocs_permission_from_string(state);
-
-    switch (event.result.error_code) {
-
-    case OV_ERROR_NOERROR:
-
-        break;
-
-    default:
-
-        send_error_response(vocs, orig, adata.socket, event.result.error_code,
-                            event.result.message);
-
-        goto error;
-    }
-
-    if (on) {
-
-        current = OV_VOCS_SEND;
-
-    } else {
-
-        current = OV_VOCS_RECV;
-    }
-
-    data = ov_socket_storage_get(vocs->connections, adata.socket);
-    set_loop_state_in_data(data, loop, current);
-    const char *user = ov_json_string_get(ov_json_get(data, "/" OV_KEY_USER));
-    const char *role = ov_json_string_get(ov_json_get(data, "/" OV_KEY_ROLE));
-
-    if (!ov_vocs_db_set_state(vocs->config.db, user, role, loop, current))
-        goto drop;
-
-    switch (requested) {
-
-    case OV_VOCS_SEND:
-    case OV_VOCS_RECV:
-        break;
-
-    case OV_VOCS_NONE:
-        goto switch_off_loop;
-        break;
-    }
-
-    // we are at the final state for the switch command
-
-    ov_vocs_loop *l = ov_dict_get(vocs->loops, loop);
-    OV_ASSERT(l);
-
-    ov_json_value *participants = ov_vocs_loop_get_participants(l);
-
-    out = ov_json_object();
-    if (!ov_json_object_set(out, OV_KEY_PARTICIPANTS, participants))
-        goto drop;
-
-    val = ov_json_string(ov_vocs_permission_to_string(current));
-    if (!ov_json_object_set(out, OV_KEY_STATE, val))
-        goto drop;
-
-    val = ov_json_string(loop);
-    if (!ov_json_object_set(out, OV_KEY_LOOP, val))
-        goto drop;
-
-    val = NULL;
-
-    if (!send_switch_loop_user_broadcast(vocs, adata.socket, loop, current)) {
-
-        ov_log_error("failed to send switch loop user "
-                     "broadcast %s",
-                     loop);
-    }
-
-    if (!send_success_response(vocs, orig, adata.socket, &out)) {
-        out = ov_json_value_free(out);
-        goto drop;
-    }
-
-    orig = ov_json_value_free(orig);
-    ov_json_value_free(out);
-
-    return;
-
-switch_off_loop:
-
-    // reset async event
-
-    if (!ov_event_async_set(
-            vocs->async, event.id,
-            (ov_event_async_data){.socket = adata.socket,
-                                  .value = orig,
-                                  .timedout.userdata = vocs,
-                                  .timedout.callback = async_timedout},
-            vocs->config.timeout.response_usec)) {
-
-        char *str = ov_json_value_to_string(orig);
-        ov_log_error("failed to set async msg - closing %i | %s", socket, str);
-        str = ov_data_pointer_free(str);
-
-        goto drop;
-    }
-
-    orig = NULL;
-
-    if (!ov_mc_backend_leave_loop(vocs->backend, event.id, session_id, loop,
-                                  vocs, cb_backend_mixer_leave))
-        goto drop;
-
-    return;
-
-drop:
-    drop_connection(vocs, adata.socket, true, true);
-
-error:
-    orig = ov_json_value_free(orig);
-    ov_json_value_free(val);
-    ov_json_value_free(out);
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool module_load_frontend(ov_vocs *self) {
-
-    OV_ASSERT(self);
-
-    self->config.module.frontend.io = self->config.io;
-
-    self->config.module.frontend.loop = self->config.loop;
-    self->config.module.frontend.callback.userdata = self;
-    self->config.module.frontend.callback.session.dropped =
-        cb_frontend_session_dropped;
-    self->config.module.frontend.callback.session.created =
-        cb_frontend_session_created;
-    self->config.module.frontend.callback.session.completed =
-        cb_frontend_session_completed;
-    self->config.module.frontend.callback.session.update =
-        cb_frontend_session_update;
-    self->config.module.frontend.callback.session.state =
-        cb_frontend_session_state;
-    self->config.module.frontend.callback.candidate = cb_frontend_candidate;
-    self->config.module.frontend.callback.end_of_candidates =
-        cb_frontend_end_of_candidates;
-    self->config.module.frontend.callback.talk = cb_frontend_talk;
-
-    self->frontend = ov_mc_frontend_create(self->config.module.frontend);
-    if (!self->frontend)
-        return false;
-
+    bool wipe_all = *(const bool *)data;
+    cleanse_value_secrets(val, wipe_all || is_secret_key(key));
     return true;
 }
 
-/*
- *      ------------------------------------------------------------------------
- *
- *      #SIP FUNCTIONS
- *
- *      ------------------------------------------------------------------------
- */
+static bool change_path_is_secret(const ov_value *path) {
 
-static void cb_call_init(void *userdata, const char *uuid, const char *loopname,
-                         const char *call_id, const char *caller,
-                         const char *callee, uint8_t error_code,
-                         const char *error_desc) {
-
-    ov_event_async_data adata = {0};
-
-    ov_json_value *out = NULL;
-    ov_json_value *val = NULL;
-    ov_json_value *par = NULL;
-
-    ov_vocs *self = ov_vocs_cast(userdata);
-    if (!self || !uuid)
-        goto error;
-
-    adata = ov_event_async_unset(self->async, uuid);
-    if (!adata.value)
-        goto response_loop;
-
-    switch (error_code) {
-
-    case OV_ERROR_NOERROR:
-
-        out = ov_event_api_create_success_response(adata.value);
-        par = ov_event_api_get_response(out);
-        break;
-
-    default:
-
-        out = ov_event_api_create_error_response(adata.value, error_code,
-                                                 error_desc);
-
-        par = ov_event_api_get_response(out);
+    const size_t n = ov_value_array_count(path);
+    for (size_t i = 0; i < n; i++) {
+        if (is_secret_key(ov_value_get_string(ov_value_array_get(path, i))))
+            return true;
     }
-
-    if (loopname) {
-
-        val = ov_json_string(loopname);
-        if (!ov_json_object_set(par, OV_KEY_LOOP, val))
-            goto error;
-    }
-
-    val = NULL;
-
-    if (call_id) {
-
-        val = ov_json_string(call_id);
-        if (!ov_json_object_set(par, OV_KEY_CALL_ID, val))
-            goto error;
-    }
-
-    val = NULL;
-
-    if (caller) {
-
-        val = ov_json_string(caller);
-        if (!ov_json_object_set(par, OV_KEY_CALLER, val))
-            goto error;
-    }
-
-    val = NULL;
-
-    if (callee) {
-
-        val = ov_json_string(callee);
-        if (!ov_json_object_set(par, OV_KEY_CALLEE, val))
-            goto error;
-    }
-
-    val = NULL;
-
-    env_send(self, adata.socket, out);
-
-    adata.value = ov_json_value_free(adata.value);
-    ov_json_value_free(out);
-    return;
-
-response_loop:
-
-    out = ov_mc_sip_msg_create_call(loopname, callee, caller);
-    par = ov_event_api_get_parameter(out);
-
-    switch (error_code) {
-
-    case OV_ERROR_NOERROR:
-        break;
-
-    default:
-
-        ov_event_api_add_error(out, error_code, error_desc);
-    }
-
-    if (call_id) {
-
-        val = ov_json_string(call_id);
-        if (!ov_json_object_set(par, OV_KEY_CALL_ID, val))
-            goto error;
-    }
-
-    val = NULL;
-
-    if (!ov_event_api_set_type(out, OV_BROADCAST_KEY_LOOP_BROADCAST))
-        goto error;
-
-    ov_event_parameter parameter =
-        (ov_event_parameter){.send.instance = self, .send.send = send_socket};
-
-    if (!ov_broadcast_registry_send(self->broadcasts, loopname, &parameter, out,
-                                    OV_LOOP_BROADCAST)) {
-
-        goto error;
-    }
-
-    ov_json_value_free(out);
-    return;
-
-error:
-    ov_json_value_free(out);
-    ov_json_value_free(val);
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static void cb_sip_new(void *userdata, const char *loopname,
-                       const char *call_id, const char *peer) {
-
-    ov_json_value *out = NULL;
-    ov_json_value *val = NULL;
-    ov_json_value *par = NULL;
-
-    ov_vocs *self = ov_vocs_cast(userdata);
-    if (!self || !loopname || !call_id || !peer)
-        goto error;
-
-    out = ov_event_api_message_create("sip_call", NULL, 0);
-
-    if (!ov_event_api_set_type(out, OV_BROADCAST_KEY_LOOP_BROADCAST))
-        goto error;
-
-    par = ov_event_api_set_parameter(out);
-
-    val = ov_json_string(loopname);
-    if (!ov_json_object_set(par, OV_KEY_LOOP, val))
-        goto error;
-
-    val = ov_json_string(call_id);
-    if (!ov_json_object_set(par, OV_KEY_CALL_ID, val))
-        goto error;
-
-    val = ov_json_string(peer);
-    if (!ov_json_object_set(par, OV_KEY_PEER, val))
-        goto error;
-
-    val = NULL;
-
-    ov_event_parameter parameter =
-        (ov_event_parameter){.send.instance = self, .send.send = send_socket};
-
-    if (!ov_broadcast_registry_send(self->broadcasts, loopname, &parameter, out,
-                                    OV_LOOP_BROADCAST)) {
-
-        goto error;
-    }
-
-error:
-    val = ov_json_value_free(val);
-    out = ov_json_value_free(out);
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static void cb_sip_terminated(void *userdata, const char *call_id,
-                              const char *loopname) {
-
-    ov_json_value *out = NULL;
-    ov_json_value *val = NULL;
-    ov_json_value *par = NULL;
-
-    ov_vocs *self = ov_vocs_cast(userdata);
-    if (!self || !loopname || !call_id)
-        goto error;
-
-    out = ov_event_api_message_create("sip_hangup", NULL, 0);
-
-    if (!ov_event_api_set_type(out, OV_BROADCAST_KEY_LOOP_BROADCAST))
-        goto error;
-
-    par = ov_event_api_set_parameter(out);
-
-    val = ov_json_string(loopname);
-    if (!ov_json_object_set(par, OV_KEY_LOOP, val))
-        goto error;
-
-    val = ov_json_string(call_id);
-    if (!ov_json_object_set(par, OV_KEY_CALL_ID, val))
-        goto error;
-
-    val = NULL;
-
-    ov_event_parameter parameter =
-        (ov_event_parameter){.send.instance = self, .send.send = send_socket};
-
-    if (!ov_broadcast_registry_send(self->broadcasts, loopname, &parameter, out,
-                                    OV_LOOP_BROADCAST)) {
-
-        goto error;
-    }
-
-error:
-    val = ov_json_value_free(val);
-    out = ov_json_value_free(out);
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static void cb_sip_permit(void *userdata, const ov_sip_permission permission,
-                          uint64_t error_code, const char *error_desc) {
-
-    ov_json_value *out = NULL;
-    ov_json_value *val = NULL;
-
-    ov_vocs *self = ov_vocs_cast(userdata);
-    if (!self)
-        goto error;
-
-    if (NULL == permission.loop)
-        goto error;
-
-    out = ov_event_api_message_create("sip_permit_call", NULL, 0);
-
-    if (!ov_event_api_set_type(out, OV_BROADCAST_KEY_LOOP_BROADCAST))
-        goto error;
-
-    val = ov_sip_permission_to_json(permission);
-    if (!ov_json_object_set(out, OV_KEY_PARAMETER, val))
-        goto error;
-
-    val = NULL;
-
-    if (0 != error_code) {
-
-        val = ov_event_api_create_error_code(error_code, error_desc);
-        if (!ov_json_object_set(out, OV_KEY_ERROR, val))
-            goto error;
-
-        ov_vocs_db_remove_permission(self->config.db, permission);
-
-        val = NULL;
-
-    } else {
-
-        ov_vocs_db_add_permission(self->config.db, permission);
-    }
-
-    ov_event_parameter parameter =
-        (ov_event_parameter){.send.instance = self, .send.send = send_socket};
-
-    if (!ov_broadcast_registry_send(self->broadcasts, permission.loop,
-                                    &parameter, out, OV_LOOP_BROADCAST)) {
-
-        goto error;
-    }
-
-error:
-    val = ov_json_value_free(val);
-    out = ov_json_value_free(out);
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static void cb_sip_revoke(void *userdata, const ov_sip_permission permission,
-                          uint64_t error_code, const char *error_desc) {
-
-    ov_json_value *out = NULL;
-    ov_json_value *val = NULL;
-
-    ov_vocs *self = ov_vocs_cast(userdata);
-    if (!self)
-        goto error;
-
-    if (NULL == permission.loop)
-        goto error;
-
-    out = ov_event_api_message_create("sip_revoke_call", NULL, 0);
-
-    if (!ov_event_api_set_type(out, OV_BROADCAST_KEY_LOOP_BROADCAST))
-        goto error;
-
-    val = ov_sip_permission_to_json(permission);
-    if (!ov_json_object_set(out, OV_KEY_PARAMETER, val))
-        goto error;
-
-    val = NULL;
-
-    if (0 != error_code) {
-
-        val = ov_event_api_create_error_code(error_code, error_desc);
-        if (!ov_json_object_set(out, OV_KEY_ERROR, val))
-            goto error;
-
-        val = NULL;
-    } else {
-
-        ov_vocs_db_remove_permission(self->config.db, permission);
-    }
-
-    ov_event_parameter parameter =
-        (ov_event_parameter){.send.instance = self, .send.send = send_socket};
-
-    if (!ov_broadcast_registry_send(self->broadcasts, permission.loop,
-                                    &parameter, out, OV_LOOP_BROADCAST)) {
-
-        goto error;
-    }
-
-error:
-    val = ov_json_value_free(val);
-    out = ov_json_value_free(out);
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static void cb_sip_list_calls(void *userdata, const char *uuid,
-                              const ov_json_value *calls, uint64_t error_code,
-                              const char *error_desc) {
-
-    ov_json_value *out = NULL;
-    ov_json_value *val = NULL;
-    ov_json_value *par = NULL;
-
-    ov_event_async_data adata = {0};
-
-    ov_vocs *self = ov_vocs_cast(userdata);
-    if (!self)
-        goto error;
-
-    adata = ov_event_async_unset(self->async, uuid);
-    if (!adata.value)
-        goto error;
-
-    switch (error_code) {
-
-    case OV_ERROR_NOERROR:
-
-        out = ov_event_api_create_success_response(adata.value);
-        par = ov_event_api_get_response(out);
-        val = NULL;
-        ov_json_value_copy((void **)&val, calls);
-        if (!ov_json_object_set(par, OV_KEY_CALLS, val))
-            goto error;
-
-        val = NULL;
-
-        break;
-
-    default:
-
-        out = ov_event_api_create_error_response(adata.value, error_code,
-                                                 error_desc);
-    }
-
-    env_send(self, adata.socket, out);
-
-error:
-    out = ov_json_value_free(out);
-    val = ov_json_value_free(val);
-    adata.value = ov_json_value_free(adata.value);
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static void cb_sip_list_permissions(void *userdata, const char *uuid,
-                                    const ov_json_value *permissions,
-                                    uint64_t error_code,
-                                    const char *error_desc) {
-
-    ov_json_value *out = NULL;
-    ov_json_value *val = NULL;
-    ov_json_value *par = NULL;
-
-    ov_event_async_data adata = {0};
-
-    ov_vocs *self = ov_vocs_cast(userdata);
-    if (!self)
-        goto error;
-
-    adata = ov_event_async_unset(self->async, uuid);
-    if (!adata.value)
-        goto error;
-
-    switch (error_code) {
-
-    case OV_ERROR_NOERROR:
-
-        out = ov_event_api_create_success_response(adata.value);
-        par = ov_event_api_get_response(out);
-        val = NULL;
-        ov_json_value_copy((void **)&val, permissions);
-        if (!ov_json_object_set(par, OV_KEY_PERMISSIONS, val))
-            goto error;
-
-        val = NULL;
-
-        break;
-
-    default:
-
-        out = ov_event_api_create_error_response(adata.value, error_code,
-                                                 error_desc);
-    }
-
-    env_send(self, adata.socket, out);
-
-error:
-    out = ov_json_value_free(out);
-    val = ov_json_value_free(val);
-    adata.value = ov_json_value_free(adata.value);
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static void cb_sip_get_status(void *userdata, const char *uuid,
-                              const ov_json_value *status, uint64_t error_code,
-                              const char *error_desc) {
-
-    ov_json_value *out = NULL;
-    ov_json_value *val = NULL;
-    ov_json_value *par = NULL;
-
-    ov_event_async_data adata = {0};
-
-    ov_vocs *self = ov_vocs_cast(userdata);
-    if (!self)
-        goto error;
-
-    adata = ov_event_async_unset(self->async, uuid);
-    if (!adata.value)
-        goto error;
-
-    switch (error_code) {
-
-    case OV_ERROR_NOERROR:
-
-        out = ov_event_api_create_success_response(adata.value);
-        par = ov_event_api_get_response(out);
-        val = NULL;
-        ov_json_value_copy((void **)&val, status);
-        if (!ov_json_object_set(par, OV_KEY_STATUS, val))
-            goto error;
-
-        val = NULL;
-
-        break;
-
-    default:
-
-        out = ov_event_api_create_error_response(adata.value, error_code,
-                                                 error_desc);
-    }
-
-    env_send(self, adata.socket, out);
-
-error:
-    out = ov_json_value_free(out);
-    val = ov_json_value_free(val);
-    adata.value = ov_json_value_free(adata.value);
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static void cb_sip_connected(void *userdata, bool status) {
-
-    ov_json_value *out = NULL;
-    ov_json_value *par = NULL;
-    ov_json_value *val = NULL;
-
-    ov_vocs *self = ov_vocs_cast(userdata);
-    if (!self)
-        goto error;
-
-    out = ov_event_api_message_create(OV_KEY_SIP, NULL, 0);
-    par = ov_event_api_set_parameter(out);
-
-    if (status) {
-        val = ov_json_true();
-    } else {
-        val = ov_json_false();
-    }
-
-    ov_json_object_set(par, OV_KEY_CONNECTED, val);
-
-    ov_event_parameter parameter =
-        (ov_event_parameter){.send.instance = self, .send.send = send_socket};
-
-    if (!ov_broadcast_registry_send(self->broadcasts,
-                                    OV_BROADCAST_KEY_SYSTEM_BROADCAST,
-                                    &parameter, out, OV_SYSTEM_BROADCAST)) {
-
-        goto error;
-    }
-error:
-    ov_json_value_free(out);
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool module_load_sip(ov_vocs *self) {
-
-    OV_ASSERT(self);
-
-    self->config.module.sip.io = self->config.io;
-    self->config.module.sip.backend = self->backend;
-    self->config.module.sip.loop = self->config.loop;
-    self->config.module.sip.db = self->config.db;
-
-    self->config.module.sip.callback.userdata = self;
-    self->config.module.sip.callback.call.init = cb_call_init;
-    self->config.module.sip.callback.call.new = cb_sip_new;
-    self->config.module.sip.callback.call.terminated = cb_sip_terminated;
-    self->config.module.sip.callback.call.permit = cb_sip_permit;
-    self->config.module.sip.callback.call.revoke = cb_sip_revoke;
-    self->config.module.sip.callback.list_calls = cb_sip_list_calls;
-    self->config.module.sip.callback.list_permissions = cb_sip_list_permissions;
-    self->config.module.sip.callback.get_status = cb_sip_get_status;
-    self->config.module.sip.callback.connected = cb_sip_connected;
-
-    self->sip = ov_mc_backend_sip_create(self->config.module.sip);
-    if (!self->sip)
-        return false;
-
-    return true;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool module_load_sip_static(ov_vocs *self) {
-
-    OV_ASSERT(self);
-
-    self->config.module.sip_static.io = self->config.io;
-    self->config.module.sip_static.backend = self->backend;
-    self->config.module.sip_static.loop = self->config.loop;
-    self->config.module.sip_static.db = self->config.db;
-
-    self->sip_static =
-        ov_mc_backend_sip_static_create(self->config.module.sip_static);
-    if (!self->sip_static)
-        return false;
-
-    return true;
-}
-
-/*
- *      ------------------------------------------------------------------------
- *
- *      #RECORDER FUNCTIONS
- *
- *      ------------------------------------------------------------------------
- */
-
-/*----------------------------------------------------------------------------*/
-
-static bool module_load_recorder(ov_vocs *self) {
-
-    OV_ASSERT(self);
-
-    self->config.module.recorder.loop = self->config.loop;
-    self->config.module.recorder.vocs_db = self->config.db;
-    self->config.module.recorder.io = self->config.io,
-    self->config.module.recorder.timeout.response_usec =
-        self->config.timeout.response_usec;
-
-    self->recorder = ov_vocs_recorder_create(self->config.module.recorder);
-    if (!self->recorder)
-        return false;
-
-    return true;
-}
-
-/*
- *      ------------------------------------------------------------------------
- *
- *      #VAD FUNCTIONS
- *
- *      ------------------------------------------------------------------------
- */
-
-/*----------------------------------------------------------------------------*/
-
-static void io_vad(void *userdata, const char *loop, bool on) {
-
-    ov_json_value *out = NULL;
-    ov_json_value *val = NULL;
-    ov_json_value *par = NULL;
-
-    ov_vocs *self = ov_vocs_cast(userdata);
-
-    out = ov_event_api_message_create(OV_KEY_VAD, NULL, 0);
-
-    if (!ov_event_api_set_type(out, OV_BROADCAST_KEY_LOOP_BROADCAST))
-        goto error;
-
-    par = ov_event_api_set_parameter(out);
-
-    if (!ov_json_object_set(par, OV_KEY_LOOP, ov_json_string(loop)))
-        goto error;
-
-    if (on) {
-        val = ov_json_true();
-    } else {
-        val = ov_json_false();
-    }
-
-    if (!ov_json_object_set(par, OV_KEY_ON, val))
-        goto error;
-
-    val = NULL;
-
-    ov_event_parameter parameter =
-        (ov_event_parameter){.send.instance = self, .send.send = send_socket};
-
-    if (!ov_broadcast_registry_send(self->broadcasts, loop, &parameter, out,
-                                    OV_LOOP_BROADCAST))
-        goto error;
-
-    out = ov_json_value_free(out);
-    return;
-error:
-    ov_json_value_free(out);
-    ov_json_value_free(val);
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool module_load_vad(ov_vocs *self) {
-
-    OV_ASSERT(self);
-
-    self->config.module.vad.loop = self->config.loop;
-    self->config.module.vad.db = self->config.db;
-    self->config.module.vad.io = self->config.io;
-
-    self->config.module.vad.callbacks.userdata = self;
-    self->config.module.vad.callbacks.vad = io_vad;
-
-    self->vad = ov_mc_backend_vad_create(self->config.module.vad);
-    if (!self->vad)
-        return false;
-
-    return true;
-}
-
-/*
- *      ------------------------------------------------------------------------
- *
- *      #LDAP FUNCTIONS
- *
- *      ------------------------------------------------------------------------
- */
-
-static bool module_load_ldap(ov_vocs *self) {
-
-    OV_ASSERT(self);
-
-    if (self->config.ldap.enable == false) return true;
-    self->config.ldap.config.loop = self->config.loop;
-    self->ldap = ov_ldap_create(self->config.ldap.config);
-    if (!self->ldap)
-        goto error;
-
-    return true;
-error:
     return false;
+}
+
+static void cleanse_value_secrets(ov_value *val, bool wipe_all) {
+
+    if (!val) return;
+
+    if (ov_value_is_string(val)) {
+        if (wipe_all) {
+            const char *s = ov_value_get_string(val);
+            if (s) ov_arch_explicit_bzero((void *)s, strlen(s));
+        }
+        return;
+    }
+
+    if (ov_value_is_array(val)) {
+        const size_t n = ov_value_array_count(val);
+        for (size_t i = 0; i < n; i++)
+            cleanse_value_secrets(ov_value_array_get(val, i), wipe_all);
+        return;
+    }
+
+    if (ov_value_is_object(val)) {
+        bool wipe = wipe_all ||
+                    change_path_is_secret(ov_value_object_get(val, "path"));
+        ov_value_object_for_each(val, &wipe, cleanse_object_entry);
+    }
+}
+
+static ov_value *cleanse_and_free(ov_value *val) {
+
+    cleanse_value_secrets(val, false);
+    return ov_value_free(val);
+}
+
+/* list was answered: the next ones are to be sent */
+static void next_changes(ov_vocs *self) {
+
+    cleanse_and_free(self->changes.list);
+    self->changes.list = self->changes.next;
+    self->changes.next = NULL;
+    self->changes.uuid[0] = 0;
+    self->changes.sent_usec = 0;
+}
+
+/*
+ *      ------------------------------------------------------------------------
+ *
+ *      START AND STOP
+ *
+ *      ------------------------------------------------------------------------
+ */
+
+/* @returns false if something is still in use */
+static bool stop(ov_vocs *self) {
+
+    // started completely, so the DB is the one which was loaded
+    bool save = (NULL != self->api);
+
+    // uses all of the others
+    self->api = ov_vocs_api_free(self->api);
+    if (self->api) return false;
+
+    // told by a plugin at last: the DB is another one afterwards
+    if (self->db && atomic_exchange(&self->changes.told, false)) {
+        ov_value *now = eject(self);
+        take_changes(self, now);
+        ov_value_free(now);
+    }
+
+    self->io = ov_io_free(self->io);
+    if (self->io) return false;
+
+    // volumes and states are saved by snapshots only
+    if (save && !ov_vocs_db_persistance_save(self->persistance))
+        ov_log_error("failed to save the DB");
+
+    if (self->db) ov_vocs_db_set_persistance(self->db, NULL);
+
+    self->persistance = ov_vocs_db_persistance_free(self->persistance);
+    if (self->persistance) return false;
+
+    self->db = ov_vocs_db_free(self->db);
+    if (self->db) return false;
+
+    self->configuration = cleanse_and_free(self->configuration);
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool start_db(ov_vocs *self, const ov_value *input) {
+
+    ov_vocs_db_config db = ov_vocs_db_config_from_value(input);
+
+    /* The hashes are the ones of the control: one replaced here at a login
+     * was a change of the DB nobody told about, undone with the next DB of
+     * the control. */
+    db.password.no_upgrade = true;
+
+    self->db = ov_vocs_db_create(db);
+    if (!self->db) return false;
+
+    ov_vocs_db_persistance_config config =
+        ov_vocs_db_persistance_config_from_value(input);
+    config.loop = self->config.loop;
+    config.db = self->db;
+
+    self->persistance = ov_vocs_db_persistance_create(config);
+    if (!self->persistance) return false;
+
+    /* Not with an empty DB instead of one which cannot be loaded: nobody
+     * could log in. Nothing saved yet (the first start) is no error. */
+    switch (ov_vocs_db_persistance_load(self->persistance)) {
+
+        case OV_VOCS_DB_LOAD_FAILED:
+            ov_log_error("failed to load the DB at %s", config.path);
+            return false;
+
+        case OV_VOCS_DB_LOAD_NO_STATE:
+
+            /* Without it the volumes and settings of the users are missing,
+             * but with MFA everybody could register a new authenticator */
+            if (ov_value_is_true(ov_value_object_get(input, "mfa"))) {
+                ov_log_error("failed to load the state of the users at %s",
+                             config.path);
+                return false;
+            }
+
+            ov_log_error("started without the state of the users (volumes and "
+                         "settings), the one at %s is not usable: they are not "
+                         "saved until it is removed or repaired", config.path);
+            break;
+
+        case OV_VOCS_DB_LOAD_EMPTY:
+            ov_log_warning("no DB at %s: started without users", config.path);
+            break;
+
+        case OV_VOCS_DB_LOAD_OK:
+            break;
+    }
+
+    return ov_vocs_db_set_persistance(self->db, self->persistance);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Users, roles and loops of the DB were changed from old to now */
+static void use_changes(ov_vocs *self, const ov_value *old,
+                        const ov_value *now) {
+
+    ov_value *users = ov_vocs_db_changes_users(old, now);
+
+    for (size_t i = 0; i < ov_value_array_count(users); i++)
+        ov_vocs_api_drop_user(
+            self->api, ov_value_get_string(ov_value_array_get(users, i)));
+
+    ov_value_free(users);
+    ov_vocs_api_update_rights(self->api);
+
+    // created entities and layouts are not saved by the DB itself
+    if (!ov_vocs_db_persistance_save_later(self->persistance))
+        ov_log_error("failed to save users, roles and loops");
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A plugin changed the DB. By any thread, see cb_check */
+static void cb_db_changed(void *userdata) {
+
+    ov_vocs *self = ov_vocs_cast(userdata);
+    if (self) atomic_store(&self->changes.told, true);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Replace users, roles and loops of the DB, value is taken */
+static bool inject(ov_vocs *self, ov_value *value) {
+
+    if (value && ov_vocs_db_inject(self->db, OV_VOCS_DB_TYPE_AUTH, value))
+        return true;
+
+    ov_value_free(value);
+    return false;
+}
+
+/* The ones of the control, with what was changed here */
+static ov_value *merge(ov_vocs *self) {
+
+    ov_value *out = ov_value_clone(self->auth);
+
+    if (self->changes.list && !ov_vocs_db_changes_apply(out, self->changes.list))
+        return ov_value_free(out);
+
+    if (self->changes.next && !ov_vocs_db_changes_apply(out, self->changes.next))
+        return ov_value_free(out);
+
+    return out;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Replace users, roles and loops of the DB with the ones of the control
+ * @param now  false: wait for a while, if something else was changed which a
+ *             plugin may be about to tell */
+static void apply_auth(ov_vocs *self, bool now) {
+
+    if (!self->changes.waiting)
+        self->changes.waiting_usec = ov_time_get_current_time_usecs();
+
+    self->changes.waiting = false;
+
+    // see start
+    if (!self->auth || !self->api) return;
+
+    // nobody changes the DB between the copy and the new one
+    if (!ov_vocs_db_lock(self->db)) {
+        self->changes.waiting = true;
+        return;
+    }
+
+    ov_value *old = eject(self);
+
+    if (!atomic_load(&self->changes.told) &&
+        !ov_value_equals(old, self->changes.base)) {
+
+        if (!now) {
+            ov_vocs_db_unlock(self->db);
+            ov_value_free(old);
+            self->changes.waiting = true;
+            return;
+        }
+
+        ov_log_warning("users, roles or loops were changed here, but nobody "
+                       "told so (db_changed): replaced by the control");
+    }
+
+    // (whoever changes the DB has to wait, so nothing told is missing in old)
+    ov_value *base = NULL;
+    if (atomic_exchange(&self->changes.told, false)) {
+        take_changes(self, old);
+        base = self->changes.base;
+        self->changes.base = NULL;
+    }
+
+    ov_value *new = merge(self);
+    bool changed = !old || !ov_value_equals(old, new);
+
+    if (!changed) {
+
+        ov_value_free(new);
+
+    } else if (!inject(self, new)) {
+
+        changed = false;
+
+        if (self->changes.list) {
+
+            // e.g. an id which was created at the control as well
+            ov_log_error("changes of the DB do not fit to the ones of the "
+                         "control, undone");
+            next_changes(self);
+            next_changes(self);
+            changed = inject(self, ov_value_clone(self->auth));
+        }
+
+        if (!changed)
+            ov_log_error("users, roles and loops of the control not usable, "
+                         "the former ones are kept");
+    }
+
+    cleanse_and_free(self->changes.base);
+    self->changes.base = eject(self);
+
+    ov_vocs_db_unlock(self->db);
+
+    if (base) use_changes(self, base, old);
+    ov_value_free(base);
+
+    if (changed) {
+        use_changes(self, old, self->changes.base);
+        ov_log_info("users, roles and loops of the control in use");
+    }
+
+    ov_value_free(old);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool changes_fit(const ov_value *list) {
+
+    char *json = ov_value_json_encode(list);
+    bool ok = json && (strlen(json) < OV_CORE_CLIENT_CHANGES_MAX);
+
+    // password hashes
+    if (json) ov_arch_explicit_bzero(json, strlen(json));
+    free(json);
+    return ok;
+}
+
+static void undo_changes(ov_vocs *self) {
+
+    next_changes(self);
+
+    if (!self->auth)
+        ov_log_error("no users of the control: changes of the DB are kept "
+                     "until it sends them");
+
+    apply_auth(self, true);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Send the changes until the control confirmed them */
+static void send_changes(ov_vocs *self) {
+
+    if (!self->changes.list) return;
+
+    const uint64_t now = ov_time_get_current_time_usecs();
+
+    // (the clock may be set back meanwhile)
+    if ((0 != self->changes.sent_usec) && (now >= self->changes.sent_usec) &&
+        (now - self->changes.sent_usec < ANSWER_USEC))
+        return;
+
+    if (0 == self->changes.uuid[0]) {
+
+        if (!changes_fit(self->changes.list)) {
+            ov_log_error("too many changes of the DB at once, undone");
+            undo_changes(self);
+            return;
+        }
+
+        if (!ov_id_fill_with_uuid(self->changes.uuid)) return;
+    }
+
+    if (ov_core_client_send_changes(self->control, self->changes.list,
+                                       self->changes.uuid))
+        self->changes.sent_usec = now;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The answer of the control */
+static void cb_changes(void *userdata, const char *uuid, bool accepted) {
+
+    ov_vocs *self = ov_vocs_cast(userdata);
+    if (!self || !self->changes.list ||
+        (0 != strcmp(uuid, self->changes.uuid)))
+        return;
+
+    if (!accepted) {
+        ov_log_error("changes of the DB refused by the control, undone");
+        undo_changes(self);
+        return;
+    }
+
+    // until the control sends its DB, which follows
+    if (self->auth &&
+        !ov_vocs_db_changes_apply(self->auth, self->changes.list))
+        ov_log_error("changes of the DB are not within the users, roles and "
+                     "loops of the control until it sends them");
+
+    next_changes(self);
+    ov_log_info("changes of the DB accepted by the control");
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool cb_check(uint32_t id, void *userdata) {
+
+    UNUSED(id);
+
+    ov_vocs *self = ov_vocs_cast(userdata);
+    if (!self) return false;
+
+    if (self->changes.waiting) {
+
+        const uint64_t usec = ov_time_get_current_time_usecs();
+
+        // (the clock may be set back meanwhile)
+        apply_auth(self, (usec < self->changes.waiting_usec) ||
+                             (usec - self->changes.waiting_usec >= TELL_USEC));
+    }
+
+    // (told first: a change while the copy is made is told once more)
+    if (self->api && atomic_exchange(&self->changes.told, false)) {
+
+        ov_value *now = eject(self);
+        take_changes(self, now);
+        use_changes(self, self->changes.base, now);
+        cleanse_and_free(self->changes.base);
+        self->changes.base = now;
+    }
+
+    send_changes(self);
+
+    self->timer = self->config.loop->timer.set(self->config.loop, CHECK_USEC,
+                                               self, cb_check);
+
+    if (OV_TIMER_INVALID == self->timer)
+        ov_log_error("changes of the DB are not sent any more");
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool start_api(ov_vocs *self, const ov_value *input) {
+
+    ov_vocs_api_config config = ov_vocs_api_config_from_value(input);
+    config.loop = self->config.loop;
+    config.io = self->io;
+    config.db = self->db;
+    config.callback.userdata = self;
+    config.callback.db_changed = cb_db_changed;
+    memcpy(config.plugins.path, self->config.plugins.path,
+           sizeof(config.plugins.path));
+
+    if (ov_value_object_get(input, "license"))
+        ov_log_error("vocs: the license configuration is ignored, it is up to "
+                     "the config file of the service");
+
+    config.license.config = self->config.license.config;
+    config.license.configured = self->config.license.configured;
+
+    self->api = ov_vocs_api_create(config);
+
+    // the copy of the bind password is ours to wipe
+    ov_arch_explicit_bzero(config.ldap.config.pass,
+                           sizeof(config.ldap.config.pass));
+
+    return NULL != self->api;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Start with a configuration of the control. If this fails something may be
+ * started, see stop. */
+static bool start(ov_vocs *self, const ov_value *input) {
+
+    const char *domain =
+        ov_value_get_string(ov_value_object_get(input, OV_KEY_DOMAIN));
+
+    // the DB first: the sockets of the others are open at once
+    if (!start_db(self, input)) {
+        ov_log_error("failed to start the DB");
+        return false;
+    }
+
+    ov_io_config io_config = ov_io_config_from_value(input);
+    io_config.loop = self->config.loop;
+
+    self->io = ov_io_create(io_config);
+    if (!self->io) {
+        ov_log_error("failed to create the io with the domains at %s",
+                     io_config.domain.path);
+        return false;
+    }
+
+    // before the plugins, which may change it
+    atomic_store(&self->changes.told, false);
+    cleanse_and_free(self->changes.base);
+    self->changes.base = eject(self);
+
+    if (!start_api(self, input)) {
+        ov_log_error("failed to start the API");
+        return false;
+    }
+
+    // before anybody is able to log in
+    apply_auth(self, true);
+
+    if (!ov_vocs_api_enable_websocket_events(self->api, domain, API_URI)) {
+        ov_log_error("failed to enable the API at domain %s", domain);
+        return false;
+    }
+
+    // last of all: a client which connects can use it
+    ov_io_https_config https = ov_io_https_config_from_value(input);
+
+    if (-1 == ov_io_open_https(self->io, https)) {
+        ov_log_error("failed to start the web server at %s:%i",
+                     https.socket.host, https.socket.port);
+        return false;
+    }
+
+    ov_log_info("vocs started, web server at %s:%i", https.socket.host,
+                https.socket.port);
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Whatever start cannot do without */
+static bool is_complete(const ov_value *input) {
+
+    const char *objects[] = {OV_KEY_IO,       "webserver",     OV_KEY_DB,
+                             OV_KEY_FRONTEND, OV_KEY_BACKEND};
+
+    for (size_t i = 0; i < sizeof(objects) / sizeof(objects[0]); i++) {
+
+        if (ov_value_is_object(ov_value_object_get(input, objects[i])))
+            continue;
+
+        ov_log_error("configuration of the control without %s", objects[i]);
+        return false;
+    }
+
+    if (ov_value_get_string(ov_value_object_get(input, OV_KEY_DOMAIN)))
+        return true;
+
+    ov_log_error("configuration of the control without domain");
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The configuration assigned by the control
+ * @returns false if the vocs is not started */
+static bool cb_configuration(void *userdata, const ov_value *input) {
+
+    ov_vocs *self = ov_vocs_cast(userdata);
+    if (!self) return false;
+
+    if (0 == ov_value_object_count(input)) {
+        ov_log_info("no configuration assigned by the control");
+        return NULL != self->api;
+    }
+
+    if (!is_complete(input)) return NULL != self->api;
+
+    // the same as before: the sessions are kept
+    if (self->api && ov_value_equals(input, self->configuration)) return true;
+
+    if (self->api)
+        ov_log_warning("another configuration assigned: started again");
+
+    // the sockets may be the ones used before
+    if (!stop(self)) {
+        ov_log_error("failed to stop the vocs");
+        return false;
+    }
+
+    if (ov_value_copy((void **)&self->configuration, input) &&
+        start(self, input))
+        return true;
+
+    ov_log_error("failed to start with the configuration of the control");
+
+    // not saved: the DB may not be the one which was loaded
+    self->api = ov_vocs_api_free(self->api);
+    stop(self);
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Sent by the control after the register, and after each change */
+static void cb_update(void *userdata, const ov_value *parameter) {
+
+    ov_vocs *self = ov_vocs_cast(userdata);
+    if (!self) return;
+
+    const ov_value *auth = ov_value_object_get(parameter, "auth");
+
+    // nobody could log in any more
+    if (!ov_value_is_object(auth) || (0 == ov_value_object_count(auth))) {
+        ov_log_error("update of the control without users ignored");
+        return;
+    }
+
+    ov_value *copy = NULL;
+    if (!ov_value_copy((void **)&copy, auth)) {
+        ov_log_error("failed to take the users of the control");
+        return;
+    }
+
+    cleanse_and_free(self->auth);
+    self->auth = copy;
+
+    apply_auth(self, false);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* An event of the admins of the control (see ov_core_admin.h), by the
+ * connection to the control only. Users, roles and loops are not touched:
+ * the DB is the one of the control, as it was sent. */
+static uint64_t cb_admin(void *userdata, const char *event,
+                         const ov_value *parameter, ov_value **out) {
+
+    ov_vocs *self = ov_vocs_cast(userdata);
+    if (!self) return OV_ERROR_CODE_PROCESSING_ERROR;
+
+    if (!self->api) {
+        ov_log_warning("%s of the control: the vocs is not started", event);
+        return OV_ERROR_CODE_NOT_ENABLED_ERROR;
+    }
+
+    return ov_vocs_api_control_admin(self->api, event, parameter, out);
 }
 
 /*
@@ -2746,422 +793,127 @@ error:
  *      ------------------------------------------------------------------------
  */
 
-struct container_updata_sip {
-
-    const char *loop;
-    ov_vocs *vocs;
-};
-
-/*----------------------------------------------------------------------------*/
-
-static void process_trigger(void *userdata, ov_json_value *input) {
-
-    ov_vocs *vocs = ov_vocs_cast(userdata);
-    if (!vocs || !input)
-        goto error;
-
-    const char *event = ov_event_api_get_event(input);
-    if (!event)
-        goto error;
-
-    if (0 == ov_string_compare(event, "update_db")) {
-/*
-        ov_json_value *proc = (ov_json_value *)ov_json_get(
-            input, "/" OV_KEY_PARAMETER "/" OV_KEY_PROCESSING);
-        ov_json_object_for_each(proc, vocs, update_sip_backend);
-*/  
-    }
-
-    if (0 == ov_string_compare(event, OV_VOCS_DB_KEY_LDAP_UPDATE)) {
-    }
-
-    input = ov_json_value_free(input);
-error:
-    input = ov_json_value_free(input);
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool set_timed_ldap_callback(ov_vocs *self);
-
-/*----------------------------------------------------------------------------*/
-
-static void cb_ldap_update_trigger(void *userdata, const char *uuid){
-
-    ov_vocs *self = ov_vocs_cast(userdata);
-    UNUSED(uuid);
-
-    if (!ov_vocs_db_ldap_import(self->config.db, self->config.ldap.config)){
-        ov_log_error("LDAP update failed.");
-    } else {
-        ov_log_info("LDAP update success.");
-    }
-
-    set_timed_ldap_callback(self);
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool set_timed_ldap_callback(ov_vocs *self){
-
-    if (!self) goto error;
-
-    if (0 == self->config.ldap.config.time[0]) goto done;
-
-    char *ptr = self->config.ldap.config.time;
-    size_t len = strlen(ptr);
-
-    char *colon1 = memchr(ptr, ':', len);
-    char *colon2 = memchr(colon1 + 1, ':', len - ((colon1 + 1) - ptr));
-
-    if (!colon1 || !colon2) {
-        ov_log_debug("invalid update_time for LDAP - disabling update");
-        goto done;
-    }
-
-    char *end = NULL;
-
-    ov_time time = {0};
-    time.hour = strtol(ptr, &end, 10);
-    OV_ASSERT(end[0] == ':');
-    time.minute = strtol(colon1 + 1, &end, 10);
-    OV_ASSERT(end[0] == ':');
-    time.second = strtol(colon2 + 1, &end, 10);
-
-    ov_id id = {0};
-    ov_id_fill_with_uuid(id);
-
-    ov_timed_add(self->timed, time, id, self, cb_ldap_update_trigger);
-
-    ov_log_debug("set LDAP update for %s", ptr);
-
-done:
-    return true;
-error:
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
 ov_vocs *ov_vocs_create(ov_vocs_config config) {
 
-    ov_vocs *vocs = NULL;
+    ov_vocs *self = calloc(1, sizeof(ov_vocs));
+    if (!self) goto error;
 
-    if (!config.loop)
-        goto error;
+    self->magic_bytes = OV_VOCS_MAGIC_BYTES;
+    self->config = config;
+    self->timer = OV_TIMER_INVALID;
+    atomic_init(&self->changes.told, false);
 
-    if (!config.db)
-        goto error;
+    if (!config.loop) goto error;
 
-    if (0 == config.sessions.path[0]) {
-        strncpy(config.sessions.path, OV_VOCS_DEFAULT_SESSIONS_PATH, PATH_MAX);
-    }
-
-    if (0 == config.timeout.response_usec)
-        config.timeout.response_usec = IMPL_TIMEOUT_RESPONSE_USEC;
-
-    if (0 == config.timeout.reconnect_interval_usec)
-        config.timeout.reconnect_interval_usec = IMPL_TIMEOUT_RECONNECT_USEC;
-
-    vocs = calloc(1, sizeof(ov_vocs));
-    if (!vocs)
-        goto error;
-
-    vocs->magic_bytes = OV_VOCS_MAGIC_BYTES;
-    vocs->config = config;
-
-    vocs->connections = ov_socket_storage_create();
-    if (!vocs->connections)
-        goto error;
-
-    vocs->client_registry = ov_client_registry_create();
-
-    vocs->async = ov_event_async_store_create(
-        (ov_event_async_store_config){.loop = config.loop});
-
-    if (!vocs->async)
-        goto error;
-
-    vocs->broadcasts = ov_broadcast_registry_create((ov_event_broadcast_config){
-        .max_sockets = ov_socket_get_max_supported_runtime_sockets(0)});
-
-    if (!vocs->broadcasts)
-        goto error;
-
-    ov_event_session_config event_config =
-        (ov_event_session_config){.loop = config.loop};
-
-    strncpy(event_config.path, config.sessions.path, PATH_MAX);
-
-    vocs->user_sessions = ov_event_session_create(event_config);
-    if (!vocs->user_sessions)
-        goto error;
-
-    vocs->sessions = ov_dict_create(ov_dict_string_key_config(255));
-    if (!vocs->sessions)
-        goto error;
-
-    ov_dict_config d_config = ov_dict_string_key_config(255);
-    d_config.value.data_function.free = ov_vocs_loop_free_void;
-    vocs->loops = ov_dict_create(d_config);
-    if (!vocs->loops)
-        goto error;
-
-    if (!module_load_backend(vocs)) {
-        ov_log_error("Failed to enable Backend");
-        goto error;
-    }
-
-    if (config.ldap.enable && !module_load_ldap(vocs)) {
-        ov_log_error("Failed to enable LDAP");
-        goto error;
-    }
-
-    if (!module_load_frontend(vocs)) {
-        ov_log_error("Failed to enable Frontend");
-        goto error;
-    }
-
-    if (!module_load_sip(vocs)) {
-        ov_log_error("Failed to enable SIP");
-        goto error;
-    }
-
-    if (!module_load_sip_static(vocs)) {
-        ov_log_error("Failed to enable SIP static");
-        goto error;
-    }
-
-    if (!module_load_recorder(vocs)) {
-        ov_log_error("Failed to enable Recorder");
-        goto error;
-    }
-
-    if (!module_load_vad(vocs)) {
-        ov_log_error("Failed to enable VAD");
-        goto error;
-    }
-
-    if (config.trigger)
-        ov_event_trigger_register_listener(
-            config.trigger, "VOCS",
-            (ov_event_trigger_data){.userdata = vocs,
-                                    .process = process_trigger});
-
-    ov_event_broker_config broker_config = (ov_event_broker_config){
+    ov_core_client_config client = {
         .loop = config.loop,
         .io = config.io,
-        .registry = vocs->client_registry,
-        .connections = vocs->connections
-    };
+        .type = OV_VOCS_DAEMON_TYPE,
+        .connection = config.connection,
+        .plaintext = config.plaintext,
+        .limits.retry_usec = config.limits.retry_usec,
+        .limits.threads = config.limits.threads,
+        .callback.userdata = self,
+        .callback.configuration = cb_configuration,
+        .callback.update = cb_update,
+        .callback.changes = cb_changes,
+        .callback.admin = cb_admin};
 
-    if (0 != vocs->config.password.path[0])
-        strncpy(broker_config.password_path, vocs->config.password.path, PATH_MAX);
+    memcpy(client.name, config.name, sizeof(client.name));
+    memcpy(client.login.user, config.login.user, sizeof(client.login.user));
+    memcpy(client.login.path, config.login.path, sizeof(client.login.path));
 
-    vocs->broker = ov_event_broker_create(broker_config);
-    if (!vocs->broker){
-        ov_log_error("Failed to create event broker.");
-        goto error;
-    }
+    self->control = ov_core_client_create(client);
+    if (!self->control) goto error;
 
-    vocs->broker_socket = ov_event_broker_open_listener(vocs->broker, (ov_io_socket_config){
-        .socket = vocs->config.socket.events
-    });
+    self->timer =
+        config.loop->timer.set(config.loop, CHECK_USEC, self, cb_check);
+    if (OV_TIMER_INVALID == self->timer) goto error;
 
-    if (-1 == vocs->broker_socket) {
-
-        ov_log_error("Failed to create event broker socket.");
-
-    }
-
-    if (!enable_websocket_function(vocs)) {
-        ov_log_error("Failed to enable websocket.");
-        goto error;
-    }
-
-    ov_cluster_config cluster = (ov_cluster_config){
-        .loop = config.loop,
-        .multicast = config.socket.cluster,
-        .callback.userdata = vocs,
-        .callback.io = io_cluster
-    };
-
-    vocs->cluster = ov_cluster_create(cluster);
-    if (!vocs->cluster){
-        ov_log_error("Failed to load cluster.");
-    }
-
-    vocs->timed = ov_timed_create((ov_timed_config){
-        .loop = config.loop
-    });
-
-    if (!vocs->timed) goto error;
-
-    if (vocs->ldap)
-        set_timed_ldap_callback(vocs);
-
-    if (0 != config.mixer){
-
-        char host[1024] = {0};
-        snprintf(host, 1024, "%s", vocs->config.module.backend.socket.manager.host);
-    
-        char port[1024] = {0};
-        snprintf(port, 1024, "%i", vocs->config.module.backend.socket.manager.port);
-    
-        char const *args[] = {"-h", host, "-p", port, NULL}; 
-    
-        const char *working_dir = "/tmp";
-        const char *procname = "/usr/bin/ov_mc_mixer";
-    
-        for (size_t i = 0; i < config.mixer; i++){
-    
-            int r = ov_os_spawn(working_dir, procname, args, false);
-            if (r <= 0){
-                ov_log_error("failed to start a mixer process.");
-            }
-    
-        }
-    }
-
-    if (0 != config.recorder.amount){
-    
-        char const *args[] = {"-c", config.recorder.config, NULL}; 
-    
-        const char *working_dir = "/tmp";
-        const char *procname = "/usr/bin/ov_recorder";
-    
-        for (size_t i = 0; i < config.recorder.amount; i++){
-    
-            int r = ov_os_spawn(working_dir, procname, args, false);
-
-            if (r <= 0){
-                ov_log_error("failed to start a recorder process.");
-            }
-    
-        }
-    }
-
-    return vocs;
+    return self;
 error:
-    ov_vocs_free(vocs);
+    ov_vocs_free(self);
     return NULL;
 }
 
 /*----------------------------------------------------------------------------*/
 
-ov_vocs *ov_vocs_cast(const void *self) {
+ov_vocs *ov_vocs_free(ov_vocs *self) {
 
-    if (!self)
-        goto error;
+    if (!ov_vocs_cast(self)) return self;
 
-    if (*(uint16_t *)self == OV_VOCS_MAGIC_BYTES)
-        return (ov_vocs *)self;
-error:
+    // calls back with self: kept as long as it is there
+    self->control = ov_core_client_free(self->control);
+    if (self->control) return self;
+
+    if (OV_TIMER_INVALID != self->timer)
+        self->config.loop->timer.unset(self->config.loop, self->timer, NULL);
+    self->timer = OV_TIMER_INVALID;
+
+    if (!stop(self)) return self;
+
+    if (self->changes.list || atomic_load(&self->changes.told))
+        ov_log_error("changes of the DB were not confirmed by the control: "
+                     "they are lost with its next update");
+
+    self->auth = cleanse_and_free(self->auth);
+    self->changes.base = cleanse_and_free(self->changes.base);
+    self->changes.list = cleanse_and_free(self->changes.list);
+    self->changes.next = cleanse_and_free(self->changes.next);
+
+    self->magic_bytes = 0;
+    free(self);
     return NULL;
 }
 
 /*----------------------------------------------------------------------------*/
 
-void *ov_vocs_free(void *self) {
+ov_vocs *ov_vocs_cast(const void *data) {
 
-    ov_vocs *vocs = ov_vocs_cast(self);
-    if (!vocs)
-        return self;
+    if (!data || (OV_VOCS_MAGIC_BYTES != ov_magic_u16(data))) return NULL;
 
-    vocs->timed = ov_timed_free(vocs->timed);
-
-    vocs->client_registry = ov_client_registry_free(vocs->client_registry);
-    vocs->backend = ov_mc_backend_free(vocs->backend);
-    vocs->frontend = ov_mc_frontend_free(vocs->frontend);
-    vocs->sip = ov_mc_backend_sip_free(vocs->sip);
-    vocs->sip_static = ov_mc_backend_sip_static_free(vocs->sip_static);
-    vocs->ldap = ov_ldap_free(vocs->ldap);
-    vocs->recorder = ov_vocs_recorder_free(vocs->recorder);
-    vocs->vad = ov_mc_backend_vad_free(vocs->vad);
-
-    vocs->user_sessions = ov_event_session_free(vocs->user_sessions);
-
-    vocs->async = ov_event_async_store_free(vocs->async);
-    vocs->sessions = ov_dict_free(vocs->sessions);
-    vocs->loops = ov_dict_free(vocs->loops);
-    vocs->broker = ov_event_broker_free(vocs->broker);
-    vocs->broadcasts = ov_broadcast_registry_free(vocs->broadcasts);
-    vocs->connections = ov_socket_storage_free(vocs->connections);
-    vocs->cluster = ov_cluster_free(vocs->cluster);
-
-    self = ov_data_pointer_free(self);
-    return NULL;
+    return (ov_vocs *)data;
 }
 
 /*----------------------------------------------------------------------------*/
 
-ov_vocs_config ov_vocs_config_from_json(const ov_json_value *val) {
+ov_vocs_config ov_vocs_config_from_value(const ov_value *input) {
 
     ov_vocs_config out = {0};
 
-    if (!val)
-        goto error;
+    const ov_value *config = ov_value_object_get(input, "control");
+    if (!config) config = input;
 
-    const ov_json_value *config = ov_json_object_get(val, OV_KEY_VOCS);
-    if (!config)
-        config = val;
+    ov_core_client_config client =
+        ov_core_client_config_from_value(config);
 
-    out.module.backend = ov_mc_backend_config_from_json(config);
-    out.module.frontend = ov_mc_frontend_config_from_json(config);
-    out.module.sip = ov_mc_backend_sip_config_from_json(config);
-    out.module.sip_static = ov_mc_backend_sip_static_config_from_json(config);
-    out.module.recorder = ov_vocs_recorder_config_from_json(config);
-    out.module.vad = ov_mc_backend_vad_config_from_json(config);
+    memcpy(out.name, client.name, sizeof(out.name));
+    out.connection = client.connection;
+    // as for the other services of the host, they share this config
+    out.plaintext = client.plaintext;
+    out.limits.retry_usec = client.limits.retry_usec;
+    out.limits.threads = client.limits.threads;
 
-    out.timeout.response_usec = ov_json_number_get(
-        ov_json_get(config, "/" OV_KEY_TIMEOUT "/" OV_KEY_RESPONSE));
+    // of the vocs only, the config is the one of the other services as well
+    const ov_value *login = ov_value_object_get(config, "login_vocs");
 
-    out.timeout.reconnect_interval_usec = ov_json_number_get(
-        ov_json_get(config, "/" OV_KEY_TIMEOUT "/" OV_KEY_RECONNECT_TIMEOUT));
+    if (login) {
 
-    if (ov_json_is_true(ov_json_get(val, "/" OV_KEY_LDAP "/" OV_KEY_ENABLED)))
-        out.ldap.enable = true;
+        ov_value *own = ov_value_object();
+        ov_value *copy = ov_value_clone(login);
+        if (!ov_value_object_set(own, "login", copy)) ov_value_free(copy);
+        client = ov_core_client_config_from_value(own);
+        ov_value_free(own);
+    }
 
-    out.ldap.config = ov_ldap_config_from_json(val);
+    memcpy(out.login.user, client.login.user, sizeof(out.login.user));
+    memcpy(out.login.path, client.login.path, sizeof(out.login.path));
 
-    const char *session_path = ov_json_string_get(
-        ov_json_get(config, "/" OV_KEY_SESSION "/" OV_KEY_PATH));
+    ov_app_plugins_config plugins = ov_app_plugins_config_from_value(config);
+    memcpy(out.plugins.path, plugins.path, sizeof(out.plugins.path));
 
-    if (session_path)
-        strncpy(out.sessions.path, session_path, PATH_MAX);
-
-    const char *password_path = ov_json_string_get(
-        ov_json_get(config, "/password/path"));
-
-    if (password_path)
-        strncpy(out.password.path, password_path, PATH_MAX);
-
-    const ov_json_value *cluster = ov_json_object_get(config, "cluster");
-    out.socket.cluster = ov_socket_configuration_from_json(cluster, 
-        (ov_socket_configuration){0});
-
-    out.mixer = ov_json_number_get(ov_json_get(config, "/mixer"));
-    out.recorder.amount = ov_json_number_get(ov_json_get(config, "/recorder/amount"));
-    const char *str = ov_json_string_get(ov_json_get(config, "/recorder/config"));
-    if (str)
-        strncpy(out.recorder.config, str, PATH_MAX);
-        
-    const ov_json_value *events = ov_json_object_get(config, "events");
-    out.socket.events = ov_socket_configuration_from_json(events, 
-        (ov_socket_configuration){0});
+    out.license.config = ov_license_store_config_from_value(
+        config, &out.license.configured, NULL);
 
     return out;
-error:
-    return (ov_vocs_config){0};
-}
-
-/*----------------------------------------------------------------------------*/
-
-bool ov_vocs_enable_websocket_events(ov_vocs *vocs, 
-    const char *domain, const char *uri){
-
-    if (!vocs || !domain || !uri) return false;
-
-    return ov_event_broker_enable_websocket_events(vocs->broker, domain, uri);
 }

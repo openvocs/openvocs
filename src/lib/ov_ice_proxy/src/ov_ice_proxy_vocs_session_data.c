@@ -46,7 +46,7 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-ov_json_value *ov_ice_proxy_vocs_session_data_description_to_json(
+ov_value *ov_ice_proxy_vocs_session_data_description_to_value(
     const ov_ice_proxy_vocs_session_data *data) {
 
     if (!data)
@@ -54,7 +54,7 @@ ov_json_value *ov_ice_proxy_vocs_session_data_description_to_json(
     if (!data->desc)
         goto error;
 
-    return ov_sdp_session_to_json(data->desc);
+    return ov_sdp_session_to_value(data->desc);
 
 error:
     return NULL;
@@ -62,7 +62,7 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-static ov_json_value *
+static ov_value *
 stream_create_proxy_data(const ov_ice_proxy_vocs_session_data *in) {
 
     /*
@@ -86,7 +86,7 @@ stream_create_proxy_data(const ov_ice_proxy_vocs_session_data *in) {
 
     memcpy(data.socket.host, in->proxy.host, OV_HOST_NAME_MAX);
 
-    return ov_ice_proxy_vocs_stream_forward_data_to_json(data);
+    return ov_ice_proxy_vocs_stream_forward_data_to_value(data);
 
 error:
     return NULL;
@@ -94,24 +94,24 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-ov_json_value *ov_ice_proxy_vocs_session_data_to_json(
+ov_value *ov_ice_proxy_vocs_session_data_to_value(
     const ov_ice_proxy_vocs_session_data *data) {
 
-    ov_json_value *out = NULL;
-    ov_json_value *val = NULL;
+    ov_value *out = NULL;
+    ov_value *val = NULL;
 
     if (!data)
         goto error;
 
-    out = ov_json_array();
+    out = ov_value_array();
     val = stream_create_proxy_data(data);
 
-    if (!ov_json_array_push(out, val))
+    if (!ov_value_array_push(out, val))
         goto error;
 
     return out;
 error:
-    ov_json_value_free(out);
-    ov_json_value_free(val);
+    ov_value_free(out);
+    ov_value_free(val);
     return NULL;
 }

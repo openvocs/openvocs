@@ -31,7 +31,7 @@
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_format_ogg_install() {
+static int test_ov_format_ogg_install(void) {
 
     testrun(ov_format_ogg_install(0));
     ov_format_registry_clear(0);
@@ -86,12 +86,14 @@ static uint8_t const *skip_to_next_page(uint8_t const *current_page,
 
         current_page += bytes_to_skip;
 
+        /* The length is 27 + payload length, it must not wrap: else the
+         * end of the data is never found */
+
         if (current_page >= mem + *memlen_bytes) {
 
             // We reached the end of our mem block and hence input data
             return 0;
         } else {
-            *memlen_bytes = -payload_length + 27;
             return current_page;
         }
     }
@@ -135,7 +137,7 @@ static bool check_ogg_integrity(uint8_t const *mem, size_t memlen_bytes) {
 
 /*----------------------------------------------------------------------------*/
 
-int test_impl_write_chunk() {
+int test_impl_write_chunk(void) {
 
     ov_format_ogg_install(0);
 
@@ -731,7 +733,7 @@ static uint32_t crc32_ogg_manual(uint8_t const *data, size_t len) {
 
 /*----------------------------------------------------------------------------*/
 
-int test_crc_ogg() {
+int test_crc_ogg(void) {
 
     uint8_t const page0[] = {
         0x4f, 0x67, 0x67, 0x53, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -872,7 +874,7 @@ static bool next_chunk_is(ov_format *format, char const *ref) {
 
 /*----------------------------------------------------------------------------*/
 
-int test_impl_next_chunk() {
+int test_impl_next_chunk(void) {
 
     char const *chunk1 = "Abra cadabra";
     char const *chunk2 = "alpha beta gamma delta";
@@ -929,7 +931,7 @@ int test_impl_next_chunk() {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_format_ogg_new_stream() {
+static int test_ov_format_ogg_new_stream(void) {
 
     ov_format *ogg_data = ov_format_from_memory(0, 64, OV_WRITE);
     testrun(0 != ogg_data);
@@ -949,7 +951,7 @@ static int test_ov_format_ogg_new_stream() {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_format_ogg_select_stream() {
+static int test_ov_format_ogg_select_stream(void) {
 
     testrun(!ov_format_ogg_select_stream(0, 0));
     testrun(!ov_format_ogg_select_stream(0, 12));
@@ -1063,7 +1065,7 @@ static int test_ov_format_ogg_select_stream() {
 
 /*----------------------------------------------------------------------------*/
 
-static int tear_down() {
+static int tear_down(void) {
 
     ov_format_registry_clear(0);
     return testrun_log_success();
@@ -1071,7 +1073,1190 @@ static int tear_down() {
 
 /*----------------------------------------------------------------------------*/
 
-OV_TEST_RUN("ov_format_ogg", test_ov_format_ogg_install, test_impl_write_chunk,
+/* Chunks written as an OGG stream into memory. A new page is started
+ * behind each chunk for a `pages` which has 'p' at the index of the chunk,
+ * two of them for 'P'.
+ *
+ * @param first_page_octets receives the length of all before the second
+ * page
+ */
+static ov_buffer *ogg_stream(uint32_t serial, char const **chunks,
+                             char const *pages, size_t *first_page_octets) {
+
+    ov_format_ogg_options options = {
+        .chunk_length_ms = 20,
+        .samplerate_hz = 48000,
+        .stream_serial = serial,
+    };
+
+    ov_format *mem = ov_format_from_memory(0, 128, OV_WRITE);
+    ov_format *ogg = ov_format_as(mem, "ogg", &options, 0);
+
+    if (0 == ogg)
+        return 0;
+
+    size_t num_pages = strlen(pages);
+
+    for (size_t i = 0; 0 != chunks[i]; ++i) {
+
+        ov_buffer chunk = {
+            .start = (uint8_t *)chunks[i],
+            .length = strlen(chunks[i]),
+        };
+
+        if ((ssize_t)chunk.length != ov_format_payload_write_chunk(ogg, &chunk))
+            return 0;
+
+        if ((i < num_pages) && (' ' != pages[i])) {
+
+            if (!ov_format_ogg_new_page(ogg, 960 * (i + 1)))
+                return 0;
+
+            if ((0 != first_page_octets) && (0 == *first_page_octets))
+                *first_page_octets = ov_format_get_memory(mem).length;
+
+            if (('P' == pages[i]) &&
+                (!ov_format_ogg_new_page(ogg, 960 * (i + 1))))
+                return 0;
+        }
+    }
+
+    // the last page is written when the format is closed
+    ogg = ov_format_close_non_recursive(ogg);
+
+    ov_buffer written = ov_format_get_memory(mem);
+
+    ov_buffer *stream = ov_buffer_create(written.length);
+    memcpy(stream->start, written.start, written.length);
+    stream->length = written.length;
+
+    mem = ov_format_close(mem);
+
+    return stream;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool chunk_read_is(ov_format *ogg, char const *expected) {
+
+    ov_buffer *chunk = ov_format_payload_read_chunk(ogg, 0);
+
+    bool ok = false;
+
+    if (0 == expected) {
+
+        ok = (0 == chunk);
+
+    } else {
+
+        ok = (0 != chunk) && (strlen(expected) == chunk->length) &&
+             (0 == memcmp(expected, chunk->start, chunk->length));
+    }
+
+    chunk = ov_buffer_free(chunk);
+
+    return ok;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_chunk_boundaries_and_streams(void) {
+
+    testrun(ov_format_ogg_install(0));
+
+    /* A chunk of 255 octets: all 255 are returned, and a segment of 0
+     * octets behind it keeps it apart from the next one. */
+
+    // no serial number: the stream of the first page is read
+    ov_format_ogg_options first_stream = {0};
+
+    char full_segment[256] = {0};
+    memset(full_segment, 'a', 255);
+
+    char two_segments[511] = {0};
+    memset(two_segments, 'b', 510);
+
+    char const *chunks[] = {full_segment, "next", two_segments, "last", 0};
+
+    ov_buffer *stream = ogg_stream(1, chunks, "", 0);
+    testrun(0 != stream);
+
+    ov_format *ogg = ov_format_as(
+        ov_format_from_memory(stream->start, stream->length, OV_READ), "ogg",
+        &first_stream, 0);
+    testrun(0 != ogg);
+
+    testrun(chunk_read_is(ogg, full_segment));
+    testrun(chunk_read_is(ogg, "next"));
+    testrun(chunk_read_is(ogg, two_segments));
+
+    /* The content of the page which was read last, for an OGG format
+     * (nothing for any other). */
+
+    ov_buffer page = ov_format_ogg_read_page(ogg);
+    testrun(0 != page.start);
+    testrun(255 + 4 + 510 + 4 == page.length);
+    testrun('a' == page.start[0]);
+
+    testrun(chunk_read_is(ogg, "last"));
+    testrun(chunk_read_is(ogg, 0));
+
+    ogg = ov_format_close(ogg);
+    stream = ov_buffer_free(stream);
+
+    ov_format *mem =
+        ov_format_from_memory((uint8_t *)full_segment, 255, OV_READ);
+    page = ov_format_ogg_read_page(mem);
+    testrun(0 == page.start);
+    mem = ov_format_close(mem);
+
+    /* Pages of another stream between the pages of the stream which is
+     * read: their content is no content of that stream. */
+
+    char const *primary_chunks[] = {"first", "second", 0};
+    char const *other_chunks[] = {"other", 0};
+
+    size_t first_page_octets = 0;
+
+    ov_buffer *primary = ogg_stream(1, primary_chunks, "p", &first_page_octets);
+    ov_buffer *other = ogg_stream(7, other_chunks, "", 0);
+
+    testrun(0 != primary);
+    testrun(0 != other);
+    testrun(0 < first_page_octets);
+    testrun(first_page_octets < primary->length);
+
+    uint8_t mixed[1024] = {0};
+    size_t mixed_octets = 0;
+
+    testrun(primary->length + other->length <= sizeof(mixed));
+
+    memcpy(mixed, primary->start, first_page_octets);
+    mixed_octets += first_page_octets;
+    memcpy(mixed + mixed_octets, other->start, other->length);
+    mixed_octets += other->length;
+    memcpy(mixed + mixed_octets, primary->start + first_page_octets,
+           primary->length - first_page_octets);
+    mixed_octets += primary->length - first_page_octets;
+
+    primary = ov_buffer_free(primary);
+    other = ov_buffer_free(other);
+
+    ogg = ov_format_as(ov_format_from_memory(mixed, mixed_octets, OV_READ),
+                       "ogg", &first_stream, 0);
+    testrun(0 != ogg);
+
+    testrun(chunk_read_is(ogg, "first"));
+    testrun(chunk_read_is(ogg, "second"));
+    testrun(chunk_read_is(ogg, 0));
+
+    ogg = ov_format_close(ogg);
+
+    /* A page without content within a stream: its 0 octets are not read
+     * as "all there is". */
+
+    stream = ogg_stream(1, primary_chunks, "P", 0);
+    testrun(0 != stream);
+
+    ogg = ov_format_as(
+        ov_format_from_memory(stream->start, stream->length, OV_READ), "ogg",
+        &first_stream, 0);
+    testrun(0 != ogg);
+
+    testrun(chunk_read_is(ogg, "first"));
+    testrun(chunk_read_is(ogg, "second"));
+    testrun(chunk_read_is(ogg, 0));
+
+    ogg = ov_format_close(ogg);
+    stream = ov_buffer_free(stream);
+
+    /* A lower layer which cannot be written to any more: the 256th segment
+     * needs a new page, the full one is written then. The -1 of that was
+     * "true". */
+
+    uint8_t small[64] = {0};
+
+    // pages of 10 s: the page is full before it holds that much
+    ov_format_ogg_options options = {
+        .chunk_length_ms = 20,
+        .samplerate_hz = 48000,
+        .stream_serial = 3,
+        .page_duration_ms = 10000,
+    };
+
+    ogg = ov_format_as(ov_format_from_memory(small, sizeof(small), OV_WRITE),
+                       "ogg", &options, 0);
+    testrun(0 != ogg);
+
+    ov_buffer one = {.start = (uint8_t *)"x", .length = 1};
+
+    for (size_t i = 0; i < 255; ++i) {
+        testrun(1 == ov_format_payload_write_chunk(ogg, &one));
+    }
+
+    testrun(-1 == ov_format_payload_write_chunk(ogg, &one));
+
+    ogg = ov_format_close(ogg);
+
+    ov_format_registry_clear(0);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The octets of the page at `page` */
+static size_t page_octets(uint8_t const *page) {
+
+    size_t octets = 27 + page[26];
+
+    for (size_t i = 0; i < page[26]; ++i) {
+        octets += page[27 + i];
+    }
+
+    return octets;
+}
+
+/*----------------------------------------------------------------------------*/
+
+#define MAX_PAGES 64
+
+typedef struct {
+
+    size_t num;
+    uint8_t const *start[MAX_PAGES];
+    size_t octets[MAX_PAGES];
+
+} pages;
+
+static pages split_pages(ov_buffer const *stream) {
+
+    pages p = {0};
+
+    size_t pos = 0;
+
+    while ((pos + 27 <= stream->length) && (p.num < MAX_PAGES)) {
+
+        p.start[p.num] = stream->start + pos;
+        p.octets[p.num] = page_octets(stream->start + pos);
+        pos += p.octets[p.num];
+        ++p.num;
+    }
+
+    return p;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int64_t granule_of(uint8_t const *page) {
+
+    return (int64_t)decode_64(page + 6);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A stream of pages, put together from `p`: the pages listed in `which`
+ * (-1 ends the list) */
+static size_t pages_join(uint8_t *out, pages const *p, int const *which) {
+
+    size_t octets = 0;
+
+    for (; - 1 != *which; ++which) {
+
+        memcpy(out + octets, p->start[*which], p->octets[*which]);
+        octets += p->octets[*which];
+    }
+
+    return octets;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static ov_format *read_ogg(uint8_t *mem, size_t octets,
+                           ov_format_ogg_options *options) {
+
+    return ov_format_as(ov_format_from_memory(mem, octets, OV_READ), "ogg",
+                        options, 0);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_first_stream_without_options(void) {
+
+    testrun(ov_format_ogg_install(0));
+
+    /* Without options, any serial is read, not only the default serial
+     * 0x12000021 of writing, which no file of anybody else has (ov_ogg
+     * passes no options) */
+
+    char const *chunks[] = {"eins", "zwei", 0};
+
+    ov_buffer *stream = ogg_stream(0x4711, chunks, "", 0);
+    testrun(0 != stream);
+
+    ov_format *ogg = read_ogg(stream->start, stream->length, 0);
+    testrun(0 != ogg);
+
+    testrun(chunk_read_is(ogg, "eins"));
+    testrun(chunk_read_is(ogg, "zwei"));
+    testrun(chunk_read_is(ogg, 0));
+
+    ogg = ov_format_close(ogg);
+    stream = ov_buffer_free(stream);
+
+    /* Serial 0 is a serial: selected with select_stream */
+
+    char const *chunks_5[] = {"five", 0};
+    char const *chunks_0[] = {"zero", 0};
+
+    ov_buffer *five = ogg_stream(5, chunks_5, "", 0);
+    ov_buffer *zero = ogg_stream(0, chunks_0, "", 0);
+
+    uint8_t chained[1024] = {0};
+    testrun(five->length + zero->length <= sizeof(chained));
+
+    memcpy(chained, five->start, five->length);
+    memcpy(chained + five->length, zero->start, zero->length);
+    size_t chained_octets = five->length + zero->length;
+
+    five = ov_buffer_free(five);
+    zero = ov_buffer_free(zero);
+
+    ov_format_ogg_options select_0 = {.select_stream = true};
+
+    ogg = read_ogg(chained, chained_octets, &select_0);
+    testrun(0 != ogg);
+    testrun(chunk_read_is(ogg, "zero"));
+    testrun(chunk_read_is(ogg, 0));
+    ogg = ov_format_close(ogg);
+
+    // without the flag: the first stream
+    ov_format_ogg_options first = {0};
+
+    ogg = read_ogg(chained, chained_octets, &first);
+    testrun(0 != ogg);
+    testrun(chunk_read_is(ogg, "five"));
+    testrun(chunk_read_is(ogg, 0));
+    ogg = ov_format_close(ogg);
+
+    /* Written without options: a random serial. Two streams written so
+     * differ (a chance of 2^-32 that they do not). */
+
+    ov_format *mem1 = ov_format_from_memory(0, 128, OV_WRITE);
+    ov_format *mem2 = ov_format_from_memory(0, 128, OV_WRITE);
+    ov_format *ogg1 = ov_format_as(mem1, "ogg", 0, 0);
+    ov_format *ogg2 = ov_format_as(mem2, "ogg", 0, 0);
+
+    testrun(0 < write_chunk_to(ogg1, "x"));
+    testrun(0 < write_chunk_to(ogg2, "x"));
+
+    ogg1 = ov_format_close_non_recursive(ogg1);
+    ogg2 = ov_format_close_non_recursive(ogg2);
+
+    ov_buffer written1 = ov_format_get_memory(mem1);
+    ov_buffer written2 = ov_format_get_memory(mem2);
+
+    testrun(27 < written1.length);
+    testrun(27 < written2.length);
+    testrun(0 != memcmp(written1.start + 14, written2.start + 14, 4));
+
+    mem1 = ov_format_close(mem1);
+    mem2 = ov_format_close(mem2);
+
+    /* A format nothing was written to writes nothing: no empty page of
+     * BOS and EOS goes to a lower layer which is still of whoever could
+     * not use the format */
+
+    ov_format *mem = ov_format_from_memory(0, 128, OV_WRITE);
+    ogg = ov_format_as(mem, "ogg", 0, 0);
+    testrun(0 != ogg);
+    ogg = ov_format_close_non_recursive(ogg);
+
+    testrun(0 == ov_format_get_memory(mem).length);
+    mem = ov_format_close(mem);
+
+    ov_format_registry_clear(0);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_granule_positions(void) {
+
+    testrun(ov_format_ogg_install(0));
+
+    ov_format_ogg_options options = {
+        .chunk_length_ms = 20,
+        .samplerate_hz = 48000,
+        .stream_serial = 1,
+    };
+
+    ov_format *mem = ov_format_from_memory(0, 128, OV_WRITE);
+    ov_format *ogg = ov_format_as(mem, "ogg", &options, 0);
+    testrun(0 != ogg);
+
+    ov_buffer packet = {.start = (uint8_t *)"packet", .length = 6};
+
+    // page 0: 960 samples, the position is set to 960 explicitly
+    testrun(6 == ov_format_payload_write_chunk(ogg, &packet));
+    testrun(ov_format_ogg_new_page(ogg, 960));
+
+    /* page 1: -1 keeps the position, the page is written. */
+    testrun(6 == ov_format_payload_write_chunk(ogg, &packet));
+    testrun(ov_format_ogg_new_page(ogg, -1));
+
+    // page 2: a packet of 100 samples
+    testrun(6 == ov_format_ogg_write_packet(ogg, &packet, 100));
+    testrun(ov_format_ogg_new_page(ogg, -1));
+
+    // backwards is refused
+    testrun(6 == ov_format_payload_write_chunk(ogg, &packet));
+    testrun(!ov_format_ogg_new_page(ogg, 1000));
+
+    // page 3: forwards is fine, it is counted on from there
+    testrun(ov_format_ogg_new_page(ogg, 5000));
+
+    // a packet across 3 pages: no packet ends on the first two of them
+    size_t big_octets = 2 * 255 * 255 + 10;
+    uint8_t *big = calloc(1, big_octets);
+    ov_buffer big_packet = {.start = big, .length = big_octets};
+
+    testrun((ssize_t)big_octets ==
+            ov_format_ogg_write_packet(ogg, &big_packet, 480));
+
+    free(big);
+
+    ogg = ov_format_close_non_recursive(ogg);
+
+    ov_buffer written = ov_format_get_memory(mem);
+    pages p = split_pages(&written);
+
+    testrun(7 == p.num);
+
+    testrun(960 == granule_of(p.start[0]));
+
+    /* ov_format_ogg_new_page() does not set the count to 0 for each page:
+     * not 960 again here */
+    testrun(1920 == granule_of(p.start[1]));
+    testrun(2020 == granule_of(p.start[2]));
+    testrun(5000 == granule_of(p.start[3]));
+
+    // no packet ends: -1, not the position of the page before
+    testrun(-1 == granule_of(p.start[4]));
+    testrun(-1 == granule_of(p.start[5]));
+
+    // the last page, which the big packet ends on
+    testrun(5480 == granule_of(p.start[6]));
+    testrun(0x04 == (0x04 & p.start[6][5]));
+
+    mem = ov_format_close(mem);
+
+    ov_format_registry_clear(0);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_page_duration(void) {
+
+    testrun(ov_format_ogg_install(0));
+
+    /* A page is finished with 1 s of audio, not only with its 255 segments
+     * full (5 s of 20 ms packets). */
+
+    ov_format_ogg_options options = {
+        .chunk_length_ms = 20,
+        .samplerate_hz = 48000,
+        .stream_serial = 1,
+    };
+
+    ov_format *mem = ov_format_from_memory(0, 128, OV_WRITE);
+    ov_format *ogg = ov_format_as(mem, "ogg", &options, 0);
+    testrun(0 != ogg);
+
+    ov_buffer packet = {.start = (uint8_t *)"20ms", .length = 4};
+
+    for (size_t i = 0; i < 49; ++i) {
+        testrun(4 == ov_format_payload_write_chunk(ogg, &packet));
+    }
+
+    // not written yet
+    testrun(0 == ov_format_get_memory(mem).length);
+
+    // 1 s of audio: written
+    testrun(4 == ov_format_payload_write_chunk(ogg, &packet));
+
+    ov_buffer written = ov_format_get_memory(mem);
+    testrun(27 + 50 + 50 * 4 == written.length);
+    testrun(48000 == granule_of(written.start));
+
+    for (size_t i = 0; i < 150; ++i) {
+        testrun(4 == ov_format_payload_write_chunk(ogg, &packet));
+    }
+
+    ogg = ov_format_close_non_recursive(ogg);
+
+    written = ov_format_get_memory(mem);
+    pages p = split_pages(&written);
+
+    // 4 pages of 1 s and the last one, without content
+    testrun(5 == p.num);
+    testrun(4 * 48000 == granule_of(p.start[3]));
+    testrun(0 == p.start[4][26]);
+    testrun(-1 == granule_of(p.start[4]));
+
+    mem = ov_format_close(mem);
+
+    // A duration of its own: pages of 100 ms
+    options.page_duration_ms = 100;
+
+    mem = ov_format_from_memory(0, 128, OV_WRITE);
+    ogg = ov_format_as(mem, "ogg", &options, 0);
+
+    for (size_t i = 0; i < 5; ++i) {
+        testrun(4 == ov_format_payload_write_chunk(ogg, &packet));
+    }
+
+    written = ov_format_get_memory(mem);
+    testrun(27 + 5 + 5 * 4 == written.length);
+
+    ogg = ov_format_close_non_recursive(ogg);
+    mem = ov_format_close(mem);
+
+    ov_format_registry_clear(0);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Parts: 0 pages lost, 1 the rest of a packet first, 2 pages refused */
+static int check_damaged_stream(int part) {
+
+    testrun(ov_format_ogg_install(0));
+
+    /* Pages: 0 "first" + start of big, 1 continues big, 2 continues and
+     * ends big, 3 "after" */
+
+    size_t big_octets = 2 * 255 * 255;
+    char *big = calloc(1, big_octets + 1);
+    memset(big, 'b', big_octets);
+
+    char const *chunks[] = {"first", big, "after", 0};
+
+    ov_buffer *stream = ogg_stream(9, chunks, " p", 0);
+    testrun(0 != stream);
+
+    pages p = split_pages(stream);
+    testrun(4 == p.num);
+
+    // the stream of the first page
+    ov_format_ogg_options first = {0};
+
+    uint8_t *damaged = calloc(1, stream->length + 100);
+    size_t octets = 0;
+    ov_format *ogg = 0;
+
+    // all of it
+    octets = pages_join(damaged, &p, (int[]){0, 1, 2, 3, -1});
+
+    ogg = read_ogg(damaged, octets, &first);
+    testrun(chunk_read_is(ogg, "first"));
+    testrun(chunk_read_is(ogg, big));
+    testrun(chunk_read_is(ogg, "after"));
+    testrun(chunk_read_is(ogg, 0));
+    ogg = ov_format_close(ogg);
+
+    /* Page 1 lost: page 2 continues a packet, but not the one of page 0.
+     * They are not joined into one packet. */
+
+    octets = pages_join(damaged, &p, (int[]){0, 2, 3, -1});
+
+    if (0 != part)
+        goto leading_rest;
+
+
+    ogg = read_ogg(damaged, octets, &first);
+    testrun(chunk_read_is(ogg, "first"));
+    testrun(chunk_read_is(ogg, "after"));
+    testrun(chunk_read_is(ogg, 0));
+    ogg = ov_format_close(ogg);
+
+    /* Pages 1 and 2 lost: page 3 does not continue the packet open on
+     * page 0. They are not joined into one packet. */
+
+    octets = pages_join(damaged, &p, (int[]){0, 3, -1});
+
+    ogg = read_ogg(damaged, octets, &first);
+    testrun(chunk_read_is(ogg, "first"));
+    testrun(chunk_read_is(ogg, "after"));
+    testrun(chunk_read_is(ogg, 0));
+    ogg = ov_format_close(ogg);
+
+leading_rest:
+
+    /* The first page read continues a packet: its rest is dropped, not
+     * taken for a packet */
+
+    if (2 == part)
+        goto refused;
+
+    octets = pages_join(damaged, &p, (int[]){2, 3, -1});
+
+    ogg = read_ogg(damaged, octets, &first);
+    testrun(chunk_read_is(ogg, "after"));
+    testrun(chunk_read_is(ogg, 0));
+    ogg = ov_format_close(ogg);
+
+    if (1 == part)
+        goto finish;
+
+refused:
+
+    /* A page whose checksum does not fit does not end the stream for
+     * good: the next page is found. */
+
+    octets = pages_join(damaged, &p, (int[]){0, 1, 2, 3, -1});
+    damaged[p.octets[0] - 1] ^= 0xff;
+
+    ogg = read_ogg(damaged, octets, &first);
+    testrun(0 != ogg);
+    // page 0 skipped, the rest of big on 1 and 2 dropped
+    testrun(chunk_read_is(ogg, "after"));
+    testrun(chunk_read_is(ogg, 0));
+    ogg = ov_format_close(ogg);
+
+    /* Garbage between pages, with a capture pattern in it */
+
+    octets = pages_join(damaged, &p, (int[]){0, 1, 2, -1});
+
+    char const *garbage = "garbage OggS garbage";
+    memcpy(damaged + octets, garbage, strlen(garbage));
+    octets += strlen(garbage);
+    memcpy(damaged + octets, p.start[3], p.octets[3]);
+    octets += p.octets[3];
+
+    ogg = read_ogg(damaged, octets, &first);
+    testrun(chunk_read_is(ogg, "first"));
+    testrun(chunk_read_is(ogg, big));
+    testrun(chunk_read_is(ogg, "after"));
+    testrun(chunk_read_is(ogg, 0));
+    ogg = ov_format_close(ogg);
+
+    /* A page cut off, the next page within what was read for it */
+
+    octets = pages_join(damaged, &p, (int[]){0, 1, -1});
+    // page 2 without its last half
+    memcpy(damaged + octets, p.start[2], p.octets[2] / 2);
+    octets += p.octets[2] / 2;
+    memcpy(damaged + octets, p.start[3], p.octets[3]);
+    octets += p.octets[3];
+
+    ogg = read_ogg(damaged, octets, &first);
+    testrun(chunk_read_is(ogg, "first"));
+    testrun(chunk_read_is(ogg, "after"));
+    testrun(chunk_read_is(ogg, 0));
+    ogg = ov_format_close(ogg);
+
+    // garbage only
+    memset(damaged, 'g', 1000);
+    ogg = read_ogg(damaged, 1000, &first);
+    testrun(0 != ogg);
+    testrun(chunk_read_is(ogg, 0));
+    ogg = ov_format_close(ogg);
+
+finish:
+
+    free(damaged);
+    free(big);
+    stream = ov_buffer_free(stream);
+
+    ov_format_registry_clear(0);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_lost_pages(void) { return check_damaged_stream(0); }
+static int check_leading_rest(void) { return check_damaged_stream(1); }
+static int check_refused_pages(void) { return check_damaged_stream(2); }
+
+/*----------------------------------------------------------------------------*/
+
+static int check_select_stream_behind_bos(void) {
+
+    testrun(ov_format_ogg_install(0));
+
+    /* Streams grouped: the BOS pages first, the other pages behind them.
+     * A stream selected behind its BOS page is read, not searched for its
+     * BOS page up to the end of the file. */
+
+    char const *chunks_a[] = {"a0", "a1", "a2", 0};
+    char const *chunks_b[] = {"b0", "b1", "b2", 0};
+
+    ov_buffer *a = ogg_stream(0xa, chunks_a, "pp", 0);
+    ov_buffer *b = ogg_stream(0xb, chunks_b, "pp", 0);
+
+    pages pa = split_pages(a);
+    pages pb = split_pages(b);
+
+    testrun(3 == pa.num);
+    testrun(3 == pb.num);
+
+    // the stream of the first page
+    ov_format_ogg_options first = {0};
+
+    uint8_t grouped[1024] = {0};
+    size_t octets = 0;
+
+    for (size_t i = 0; i < 3; ++i) {
+
+        memcpy(grouped + octets, pa.start[i], pa.octets[i]);
+        octets += pa.octets[i];
+        memcpy(grouped + octets, pb.start[i], pb.octets[i]);
+        octets += pb.octets[i];
+    }
+
+    ov_format *ogg = read_ogg(grouped, octets, &first);
+    testrun(0 != ogg);
+
+    testrun(chunk_read_is(ogg, "a0"));
+    testrun(chunk_read_is(ogg, "a1"));
+
+    // the BOS page of b is behind
+    testrun(ov_format_ogg_select_stream(ogg, 0xb));
+
+    testrun(chunk_read_is(ogg, "b1"));
+    testrun(chunk_read_is(ogg, "b2"));
+    testrun(chunk_read_is(ogg, 0));
+
+    ogg = ov_format_close(ogg);
+
+    // selected by the options, without its BOS page in the file
+    octets = 0;
+
+    for (size_t i = 1; i < 3; ++i) {
+
+        memcpy(grouped + octets, pa.start[i], pa.octets[i]);
+        octets += pa.octets[i];
+        memcpy(grouped + octets, pb.start[i], pb.octets[i]);
+        octets += pb.octets[i];
+    }
+
+    ov_format_ogg_options select_b = {.stream_serial = 0xb};
+
+    ogg = read_ogg(grouped, octets, &select_b);
+    testrun(0 != ogg);
+    testrun(chunk_read_is(ogg, "b1"));
+    testrun(chunk_read_is(ogg, "b2"));
+    testrun(chunk_read_is(ogg, 0));
+    ogg = ov_format_close(ogg);
+
+    a = ov_buffer_free(a);
+    b = ov_buffer_free(b);
+
+    ov_format_registry_clear(0);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_has_more_data_last_page(void) {
+
+    testrun(ov_format_ogg_install(0));
+
+    /* Three packets on one page: the lower layer is at its end as soon as
+     * the page was read, the packets are still there. */
+
+    char const *chunks[] = {"one", "two", "three", 0};
+
+    ov_buffer *stream = ogg_stream(7, chunks, "", 0);
+    testrun(0 != stream);
+
+    ov_format *ogg = read_ogg(stream->start, stream->length, 0);
+    testrun(0 != ogg);
+
+    size_t read = 0;
+    char const *expected[] = {"one", "two", "three"};
+
+    while (ov_format_has_more_data(ogg)) {
+
+        // the pages without content at the end: nothing, and the end
+        if (3 <= read) {
+            testrun(chunk_read_is(ogg, 0));
+            continue;
+        }
+
+        testrun(chunk_read_is(ogg, expected[read]));
+        ++read;
+    }
+
+    testrun(3 == read);
+    testrun(!ov_format_has_more_data(ogg));
+    testrun(chunk_read_is(ogg, 0));
+    testrun(!ov_format_has_more_data(ogg));
+
+    ogg = ov_format_close(ogg);
+
+    stream = ov_buffer_free(stream);
+
+    ov_format_registry_clear(0);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_get_memory_is_complete(void) {
+
+    testrun(ov_format_ogg_install(0));
+
+    /* The memory of an OGG format which is still open: all packets
+     * written, and the end of the stream. The last page was written with
+     * the close only. */
+
+    ov_format_ogg_options options = {
+        .chunk_length_ms = 20,
+        .samplerate_hz = 48000,
+        .stream_serial = 3,
+    };
+
+    ov_format *mem = ov_format_from_memory(0, 128, OV_WRITE);
+    ov_format *ogg = ov_format_as(mem, "ogg", &options, 0);
+    testrun(0 != ogg);
+
+    // nothing written: nothing in the memory
+    testrun(0 == ov_format_get_memory(ogg).length);
+
+    testrun(0 < write_chunk_to(ogg, "first"));
+    testrun(0 < write_chunk_to(ogg, "second"));
+
+    ov_buffer written = ov_format_get_memory(ogg);
+    testrun(27 < written.length);
+
+    ov_buffer *copy = ov_buffer_create(written.length);
+    testrun(0 != copy);
+    memcpy(copy->start, written.start, written.length);
+    copy->length = written.length;
+
+    pages p = split_pages(copy);
+    testrun(1 <= p.num);
+    // the last page ends the stream
+    testrun(0 != (0x04 & p.start[p.num - 1][5]));
+
+    ov_format *in = read_ogg(copy->start, copy->length, 0);
+    testrun(0 != in);
+    testrun(chunk_read_is(in, "first"));
+    testrun(chunk_read_is(in, "second"));
+    testrun(chunk_read_is(in, 0));
+    in = ov_format_close(in);
+
+    // asked again, and closed: the stream is ended once
+    testrun(copy->length == ov_format_get_memory(ogg).length);
+
+    ogg = ov_format_close_non_recursive(ogg);
+    testrun(copy->length == ov_format_get_memory(mem).length);
+
+    mem = ov_format_close(mem);
+    copy = ov_buffer_free(copy);
+
+    /* A last page which cannot be written: no memory, instead of a
+     * stream without end. The memory is fixed here, and too small. */
+
+    uint8_t small[40] = {0};
+
+    mem = ov_format_from_memory(small, sizeof(small), OV_WRITE);
+    ogg = ov_format_as(mem, "ogg", &options, 0);
+    testrun(0 != ogg);
+    testrun(0 < write_chunk_to(ogg, "a packet which does not fit in there"));
+    testrun(0 == ov_format_get_memory(ogg).length);
+    ogg = ov_format_close(ogg);
+
+    ov_format_registry_clear(0);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_get_memory_ends_stream(void) {
+
+    testrun(ov_format_ogg_install(0));
+
+    /* ov_format_get_memory() of an OGG format ends its stream. What is
+     * written afterwards is refused, it must not start a second stream
+     * with the same serial behind the end of the first one. */
+
+    ov_format_ogg_options options = {
+        .chunk_length_ms = 20,
+        .samplerate_hz = 48000,
+        .stream_serial = 3,
+    };
+
+    ov_format *mem = ov_format_from_memory(0, 128, OV_WRITE);
+    ov_format *ogg = ov_format_as(mem, "ogg", &options, 0);
+    testrun(0 != ogg);
+
+    // nothing written, nothing ended: writing is possible
+    testrun(0 == ov_format_get_memory(ogg).length);
+    testrun(0 < write_chunk_to(ogg, "first"));
+
+    size_t ended = ov_format_get_memory(ogg).length;
+    testrun(27 < ended);
+
+    testrun(-1 == write_chunk_to(ogg, "second"));
+    testrun(-1 == ov_format_ogg_write_packet(
+                      ogg, &(ov_buffer){.start = (uint8_t *)"abc", .length = 3},
+                      960));
+    testrun(!ov_format_ogg_new_page(ogg, -1));
+
+    // nothing was added, and there is one stream only
+    ov_buffer written = ov_format_get_memory(ogg);
+    testrun(ended == written.length);
+
+    pages p = split_pages(&written);
+    testrun(1 == p.num);
+    testrun(0x06 == (0x06 & p.start[0][5]));
+
+    // a new stream is asked for: written to again
+    testrun(ov_format_ogg_new_stream(ogg, 4));
+    testrun(0 < write_chunk_to(ogg, "third"));
+
+    written = ov_format_get_memory(ogg);
+    testrun(ended < written.length);
+
+    p = split_pages(&written);
+    testrun(2 == p.num);
+    testrun(3 == decode_32(p.start[0] + 14));
+    testrun(4 == decode_32(p.start[1] + 14));
+    testrun(0x06 == (0x06 & p.start[1][5]));
+
+    ogg = ov_format_close(ogg);
+
+    /* A last page which could not be written: the failure stays, a second
+     * call does not return what is there of the stream as a success. */
+
+    uint8_t small[40] = {0};
+
+    mem = ov_format_from_memory(small, sizeof(small), OV_WRITE);
+    ogg = ov_format_as(mem, "ogg", &options, 0);
+    testrun(0 != ogg);
+    testrun(0 < write_chunk_to(ogg, "a packet which does not fit in there"));
+    testrun(0 == ov_format_get_memory(ogg).start);
+    testrun(0 == ov_format_get_memory(ogg).start);
+    testrun(-1 == write_chunk_to(ogg, "x"));
+    testrun(0 == ov_format_get_memory(ogg).start);
+    ogg = ov_format_close(ogg);
+
+    ov_format_registry_clear(0);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_close_checked(void) {
+
+    testrun(ov_format_ogg_install(0));
+
+    ov_format_ogg_options options = {
+        .chunk_length_ms = 20,
+        .samplerate_hz = 48000,
+        .stream_serial = 3,
+    };
+
+    /* The last page is 27 octets header, 1 octet segment table and the 5
+     * octets of the packet. Memory of 1 octet less, of exactly that and of
+     * 1 octet more: ov_format_close() tells if it does not fit. */
+
+    uint8_t small[34] = {0};
+
+    for (size_t size = 32; size <= 34; ++size) {
+
+        ov_format *mem = ov_format_from_memory(small, size, OV_WRITE);
+        ov_format *ogg = ov_format_as(mem, "ogg", &options, 0);
+        testrun(0 != ogg);
+        testrun(0 < write_chunk_to(ogg, "12345"));
+
+        bool ok = (32 == size);
+        testrun(0 == ov_format_close_checked(ogg, &ok));
+        testrun(ok == (32 < size));
+    }
+
+    /* Failed when the memory was asked for already: the close reports it
+     * as well, the stream has no end. */
+
+    ov_format *mem = ov_format_from_memory(small, 32, OV_WRITE);
+    ov_format *ogg = ov_format_as(mem, "ogg", &options, 0);
+    testrun(0 != ogg);
+    testrun(0 < write_chunk_to(ogg, "12345"));
+    testrun(0 == ov_format_get_memory(ogg).start);
+
+    bool ok = true;
+    testrun(0 == ov_format_close_checked(ogg, &ok));
+    testrun(!ok);
+
+    // nothing written: nothing to end
+    mem = ov_format_from_memory(small, 32, OV_WRITE);
+    ogg = ov_format_as(mem, "ogg", &options, 0);
+    testrun(0 != ogg);
+
+    ok = false;
+    testrun(0 == ov_format_close_checked(ogg, &ok));
+    testrun(ok);
+
+    ov_format_registry_clear(0);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_new_stream_failure_stays(void) {
+
+    testrun(ov_format_ogg_install(0));
+
+    /* The end of a stream cannot be written when the next one is asked
+     * for: ov_format_ogg_new_stream() failed, but the next write started a
+     * stream behind what was written of the page. */
+
+    ov_format_ogg_options options = {
+        .chunk_length_ms = 20,
+        .samplerate_hz = 48000,
+        .stream_serial = 3,
+    };
+
+    uint8_t small[32] = {0};
+
+    ov_format *mem = ov_format_from_memory(small, sizeof(small), OV_WRITE);
+    ov_format *ogg = ov_format_as(mem, "ogg", &options, 0);
+    testrun(0 != ogg);
+    testrun(0 < write_chunk_to(ogg, "12345"));
+
+    testrun(!ov_format_ogg_new_stream(ogg, 4));
+
+    testrun(-1 == write_chunk_to(ogg, "x"));
+    testrun(!ov_format_ogg_new_page(ogg, -1));
+    testrun(!ov_format_ogg_new_stream(ogg, 5));
+    testrun(0 == ov_format_get_memory(ogg).start);
+
+    bool ok = true;
+    testrun(0 == ov_format_close_checked(ogg, &ok));
+    testrun(!ok);
+
+    ov_format_registry_clear(0);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A lower format whose n-th write fails once; all others go to the memory
+ * below. */
+
+static int flaky_writes = 0;
+static int flaky_fail_at = 0;
+
+static ssize_t flaky_write_chunk(ov_format *f, ov_buffer const *chunk,
+                                 void *data) {
+
+    UNUSED(data);
+
+    if (++flaky_writes == flaky_fail_at) {
+        return -1;
+    }
+
+    return ov_format_payload_write_chunk(f, chunk);
+}
+
+static int check_page_failure_stays(void) {
+
+    testrun(ov_format_ogg_install(0));
+
+    /* Each packet of 20 ms fills a page of 20 ms: a page is two writes
+     * into the lower format (header, content). A page in the middle of the
+     * stream cannot be written: the next packets must not go behind (half
+     * of) it, and the close must not say the stream is complete. */
+
+    ov_format_ogg_options options = {
+        .chunk_length_ms = 20,
+        .samplerate_hz = 48000,
+        .stream_serial = 3,
+        .page_duration_ms = 20,
+    };
+
+    ov_format_handler flaky = {.write_chunk = flaky_write_chunk};
+
+    // fails in the header (3) and in the content (4) of the second page
+    for (int fail_at = 3; fail_at <= 4; ++fail_at) {
+
+        flaky_writes = 0;
+        flaky_fail_at = fail_at;
+
+        ov_format *mem = ov_format_from_memory(0, 64, OV_WRITE);
+        testrun(0 != mem);
+        ov_format *lower = ov_format_wrap(mem, "flaky", &flaky, 0);
+        testrun(0 != lower);
+        ov_format *ogg = ov_format_as(lower, "ogg", &options, 0);
+        testrun(0 != ogg);
+
+        testrun(0 < write_chunk_to(ogg, "12345"));
+        testrun(2 == flaky_writes);
+        testrun(-1 == write_chunk_to(ogg, "12345"));
+
+        int writes = flaky_writes;
+
+        testrun(-1 == write_chunk_to(ogg, "12345"));
+        testrun(!ov_format_ogg_new_page(ogg, -1));
+        testrun(!ov_format_ogg_new_stream(ogg, 4));
+        testrun(0 == ov_format_get_memory(ogg).start);
+
+        bool ok = true;
+        testrun(0 == ov_format_close_checked(ogg, &ok));
+        testrun(!ok);
+
+        // nothing goes behind the page which failed
+        testrun(writes == flaky_writes);
+    }
+
+    // ov_format_ogg_new_page() which cannot write its page
+    flaky_writes = 0;
+    flaky_fail_at = 1;
+
+    ov_format *mem = ov_format_from_memory(0, 64, OV_WRITE);
+    ov_format *lower = ov_format_wrap(mem, "flaky", &flaky, 0);
+    options.page_duration_ms = 0;
+    ov_format *ogg = ov_format_as(lower, "ogg", &options, 0);
+    testrun(0 != ogg);
+
+    testrun(0 < write_chunk_to(ogg, "12345"));
+    testrun(!ov_format_ogg_new_page(ogg, -1));
+    testrun(-1 == write_chunk_to(ogg, "12345"));
+
+    bool ok = true;
+    testrun(0 == ov_format_close_checked(ogg, &ok));
+    testrun(!ok);
+
+    ov_format_registry_clear(0);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+OV_TEST_RUN("ov_format_ogg", test_ov_format_ogg_install, check_close_checked, check_new_stream_failure_stays,
+            check_page_failure_stays,
+            check_has_more_data_last_page, check_get_memory_is_complete,
+            check_get_memory_ends_stream,
+            check_chunk_boundaries_and_streams,
+            check_first_stream_without_options, check_granule_positions,
+            check_page_duration, check_lost_pages, check_leading_rest,
+            check_refused_pages,
+            check_select_stream_behind_bos, test_impl_write_chunk,
             test_crc_ogg, test_impl_next_chunk, test_ov_format_ogg_new_stream,
             test_ov_format_ogg_select_stream, tear_down);
 

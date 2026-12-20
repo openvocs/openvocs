@@ -89,12 +89,15 @@ export async function login(username, password, websocket) {
         return await ws_login(username, password, websocket);
 
     let result = await ws_login(username, password, ov_Websockets.current_lead_websocket);
-    if (result.authenticated)
-        for (let ws of ov_Websockets.list) {
-            if (ws !== ov_Websockets.current_lead_websocket) {
-                ws_login(username, password, ws);
-            }
-        }
+    if (result.authenticated) {
+        const others = ov_Websockets.list.filter(
+            ws => ws !== ov_Websockets.current_lead_websocket);
+        // one after the other: with MFA each asks for the authenticator
+        (async () => {
+            for (let ws of others)
+                await ws_login(username, password, ws);
+        })();
+    }
     // failed login attempt is handled in disconnect,
     // but only if connect attempt before was successful
     return result;
@@ -108,10 +111,17 @@ async function ws_login(username, password, websocket) {
         try {
             console.log(log_prefix(websocket) + "logging in...");
             await websocket.login(username, password);
+            if (websocket.mfa_pending) {
+                // MFA of the server: the authenticator is the second factor
+                console.log(log_prefix(websocket) + "second factor...");
+                await websocket.mfa_complete();
+            }
             console.log(log_prefix(websocket) + "authenticated as " + websocket.user.id);
         } catch (error) {
-            console.warn(log_prefix(websocket) + "failed to login.", error.error);
-            return { authenticated: false, error: error.error };
+            // of the server, or of the browser (WebAuthn: e.g. cancelled)
+            const reason = error.error || { description: error.message || String(error) };
+            console.warn(log_prefix(websocket) + "failed to login.", reason);
+            return { authenticated: false, error: reason };
         }
     }
 
