@@ -79,7 +79,7 @@ jobs:
 
       - name: API documentation
         if: matrix.step == 'doc' && always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: doc-html
           path: |
@@ -89,7 +89,7 @@ jobs:
 
       - name: Logs of a failed step
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: logs-${{ matrix.step }}
           path: |
@@ -146,7 +146,7 @@ jobs:
 
       - name: Logs of a failed step
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: logs-distro-${{ matrix.name }}
           path: |
@@ -204,7 +204,7 @@ jobs:
 
       - name: Findings
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-findings-${{ matrix.shard }}
           path: |

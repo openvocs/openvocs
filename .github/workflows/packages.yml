@@ -80,7 +80,7 @@ jobs:
         run: scripts/ci_package.sh
 
       - name: Packages and SBOM
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: packages-${{ matrix.name }}
           path: |
