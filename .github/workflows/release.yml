@@ -1,0 +1,58 @@
+# A release for each tag v* or release*: all tests (ci.yml), the packages of
+# each distribution (packages.yml), then a GitHub release with one archive per
+# distribution, the SBOMs and SHA256SUMS. A tag on a commit whose tests fail
+# gets no release.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*", "release*"]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    uses: ./.github/workflows/ci.yml
+
+  packages:
+    needs: tests
+    uses: ./.github/workflows/packages.yml
+    with:
+      retention-days: 30
+
+  release:
+    needs: packages
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Packages of all distributions
+        uses: actions/download-artifact@v4
+        with:
+          pattern: packages-*
+          path: artifacts
+
+      - name: One archive per distribution, checksums
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir dist
+          for dir in artifacts/packages-*; do
+            distro="${dir#artifacts/packages-}"
+            tar -C "$dir" -czf "dist/openvocs-${TAG}-${distro}.tar.gz" .
+          done
+          (cd dist && sha256sum ./*.tar.gz > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "openvocs $TAG" \
+            --generate-notes \
+            --verify-tag

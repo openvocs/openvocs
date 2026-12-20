@@ -1,0 +1,91 @@
+# The packages of each distribution: built, installed without the development
+# packages and checked (scripts/ci_package.sh), with their SBOM. On pushes to
+# main and development, on pull requests, and for the release workflow, which
+# attaches them to the release.
+
+name: Packages
+
+on:
+  push:
+    branches: [main, development]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      retention-days:
+        description: Days the packages are kept as artifacts
+        type: number
+        default: 14
+
+concurrency:
+  group: packages-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CI_JOBS: "4"
+  DEBIAN_FRONTEND: noninteractive
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  package:
+    name: package (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ubuntu-24.04
+            image: ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
+          - name: debian-12
+            image: debian:12@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6
+          - name: debian-13
+            image: debian:13@sha256:a6a49c76a9f57125e5351d1fabd20e68b6ee5a0d4a2346dc95e793f240f081c9
+          - name: leap-15.6
+            image: opensuse/leap:15.6@sha256:79be7751205ea84559990fb76b1bec71e38d6fad41c70a4f6c921b803b58f421
+          - name: leap-16.0
+            image: opensuse/leap:16.0@sha256:4aabe81160354b70500ec91944ae99f8cbc6686a1846b58691e10995baeda9f8
+    steps:
+      - name: Git and bash for the checkout
+        shell: sh
+        run: |
+          . /etc/os-release
+          case "$ID" in
+            debian|ubuntu)
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends git ca-certificates ;;
+            *)
+              zypper --non-interactive install --no-recommends git bash tar gzip ;;
+          esac
+
+      - uses: actions/checkout@v4
+
+      - name: Trust the checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Tools and libraries
+        run: bash scripts/ci_packages.sh build
+
+      - name: Build, install and check the packages
+        env:
+          # the build number of the packages
+          CI_PIPELINE_IID: ${{ github.run_number }}
+        run: scripts/ci_package.sh
+
+      - name: Packages and SBOM
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.name }}
+          path: |
+            build/*.deb
+            build/*.rpm
+            build/*.cdx.json
+          retention-days: ${{ inputs.retention-days || 14 }}
+          if-no-files-found: error

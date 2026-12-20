@@ -1,0 +1,9 @@
+# Keeps the actions of the workflows up to date: one pull request a week.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "ci"
