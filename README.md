@@ -6,6 +6,12 @@ SPDX-License-Identifier: Apache-2.0
 # **O P E N V O C S ®** 
 ##### Last Update 2026-12-20 - OPENVOCS® 4.5.7
 
+[![CI](https://github.com/openvocs/openvocs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/openvocs/openvocs/actions/workflows/ci.yml)
+[![Packages](https://github.com/openvocs/openvocs/actions/workflows/packages.yml/badge.svg?branch=main)](https://github.com/openvocs/openvocs/actions/workflows/packages.yml)
+[![Nightly](https://github.com/openvocs/openvocs/actions/workflows/nightly.yml/badge.svg)](https://github.com/openvocs/openvocs/actions/workflows/nightly.yml)
+[![Release](https://img.shields.io/github/v/release/openvocs/openvocs?sort=semver)](https://github.com/openvocs/openvocs/releases)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 
 ---
 ## Table of Content {#table-of-content}
