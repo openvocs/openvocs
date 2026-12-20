@@ -118,7 +118,7 @@ jobs:
       # a cache entry cannot be overwritten: each night saves a new one, and
       # the next night takes the newest of this suite
       - name: Corpus of the fuzzer
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: build/fuzz/${{ matrix.suite }}/corpus/
           key: fuzz-corpus-${{ matrix.suite }}-${{ github.run_id }}
