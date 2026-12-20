@@ -1,0 +1,139 @@
+# What takes hours: fault injection into each test, and an hour of fuzzing for
+# each parser. Every night, and by hand. The corpus of each fuzzer is kept in
+# the cache, so that the next night starts from what it found.
+
+name: Nightly
+
+on:
+  schedule:
+    - cron: "17 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CI_JOBS: "4"
+  FUZZ_CC: clang
+  DEBIAN_FRONTEND: noninteractive
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  fault:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    container:
+      image: ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
+    steps:
+      - name: Git for the checkout
+        shell: sh
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends git ca-certificates
+
+      - uses: actions/checkout@v4
+
+      - name: Trust the checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Tools and libraries
+        run: scripts/ci_packages.sh all
+
+      - name: scripts/ci.sh fault
+        run: scripts/ci.sh fault
+
+      - name: Crashes
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fault
+          path: build/ci/fault/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  fuzz-long:
+    name: fuzz-long (${{ matrix.suite }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    container:
+      image: ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        suite:
+          - ov_amr_wb
+          - ov_app
+          - ov_auth
+          - ov_base
+          - ov_codec
+          - ov_core
+          - ov_encryption
+          - ov_format
+          - ov_http
+          - ov_ice
+          - ov_ice_proxy
+          - ov_interconnect
+          - ov_io
+          - ov_ldap
+          - ov_license
+          - ov_log
+          - ov_loop
+          - ov_media
+          - ov_mfa
+          - ov_mixer
+          - ov_mp3
+          - ov_net
+          - ov_pcm16s
+          - ov_pcm_gen
+          - ov_rtp
+          - ov_sdp
+          - ov_sip
+          - ov_source_file
+          - ov_vad
+          - ov_value
+          - ov_vocs
+          - ov_vocs_db
+          - ov_webauthn
+          - ov_worm
+          - ov_xml
+    steps:
+      - name: Git for the checkout
+        shell: sh
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends git ca-certificates
+
+      - uses: actions/checkout@v4
+
+      - name: Trust the checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Tools and libraries
+        run: scripts/ci_packages.sh all
+
+      # a cache entry cannot be overwritten: each night saves a new one, and
+      # the next night takes the newest of this suite
+      - name: Corpus of the fuzzer
+        uses: actions/cache@v4
+        with:
+          path: build/fuzz/${{ matrix.suite }}/corpus/
+          key: fuzz-corpus-${{ matrix.suite }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.suite }}-
+
+      - name: scripts/ci.sh fuzz 3600 ${{ matrix.suite }}
+        run: scripts/ci.sh fuzz 3600 "${{ matrix.suite }}"
+
+      - name: Findings
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-findings-${{ matrix.suite }}
+          path: |
+            build/ci_fuzz_${{ matrix.suite }}*.log
+            build/fuzz/${{ matrix.suite }}/libfuzzer/findings/
+          retention-days: 30
+          if-no-files-found: ignore

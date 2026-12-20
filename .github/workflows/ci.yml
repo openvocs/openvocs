@@ -1,0 +1,214 @@
+# Tests of openvocs on GitHub: the same steps as .gitlab-ci.yml, run by
+# scripts/ci.sh. Each push to main or development, each pull request, and by
+# hand. The release workflow calls it before it builds the packages.
+#
+# The images are pinned by their digest, the same as in .gitlab-ci.yml:
+# update them together.
+
+name: CI
+
+on:
+  push:
+    branches: [main, development]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CI_JOBS: "4"
+  FUZZ_CC: clang
+  DEBIAN_FRONTEND: noninteractive
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+
+  # Ubuntu 24.04 with all tools (clang, cppcheck, doxygen, codecs). tsan needs
+  # setarch -R, which docker only allows without its seccomp profile.
+  test:
+    name: ${{ matrix.step }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    container:
+      image: ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
+      options: ${{ matrix.options }}
+    strategy:
+      fail-fast: false
+      matrix:
+        step: [plain, asan, lint, doc, conformance, smoke, e2e, nullargs, coverage]
+        options: [""]
+        include:
+          - step: tsan
+            options: --security-opt seccomp=unconfined
+    steps:
+      - name: Git for the checkout
+        shell: sh
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends git ca-certificates
+
+      - uses: actions/checkout@v4
+
+      - name: Trust the checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Tools and libraries
+        run: scripts/ci_packages.sh all
+
+      - name: scripts/ci.sh ${{ matrix.step }}
+        env:
+          CONFORM_REQUIRE_CODECS: ${{ matrix.step == 'conformance' && '1' || '' }}
+        run: |
+          set -o pipefail
+          scripts/ci.sh ${{ matrix.step }} 2>&1 | tee "build-${{ matrix.step }}.log"
+
+      - name: Coverage in the summary
+        if: matrix.step == 'coverage' && always()
+        run: |
+          grep -oE 'coverage: lines [0-9.]+%.*' build-coverage.log \
+            >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: API documentation
+        if: matrix.step == 'doc' && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: doc-html
+          path: |
+            build/doc/html
+            build/doc/warnings.log
+          retention-days: 14
+
+      - name: Logs of a failed step
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ matrix.step }}
+          path: |
+            build-${{ matrix.step }}.log
+            build/ci_build.log
+            build/ci/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  # The other distributions, with their compilers and libraries
+  distro:
+    name: distro (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: debian-12
+            image: debian:12@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6
+          - name: debian-13
+            image: debian:13@sha256:a6a49c76a9f57125e5351d1fabd20e68b6ee5a0d4a2346dc95e793f240f081c9
+          - name: leap-15.6
+            image: opensuse/leap:15.6@sha256:79be7751205ea84559990fb76b1bec71e38d6fad41c70a4f6c921b803b58f421
+          - name: leap-16.0
+            image: opensuse/leap:16.0@sha256:4aabe81160354b70500ec91944ae99f8cbc6686a1846b58691e10995baeda9f8
+    steps:
+      - name: Git and bash for the checkout
+        shell: sh
+        run: |
+          . /etc/os-release
+          case "$ID" in
+            debian|ubuntu)
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends git ca-certificates ;;
+            *)
+              zypper --non-interactive install --no-recommends git bash tar gzip ;;
+          esac
+
+      - uses: actions/checkout@v4
+
+      - name: Trust the checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Tools and libraries
+        run: bash scripts/ci_packages.sh build
+
+      - name: scripts/ci.sh plain
+        run: scripts/ci.sh plain
+
+      - name: scripts/ci.sh smoke
+        run: scripts/ci.sh smoke
+
+      - name: Logs of a failed step
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-distro-${{ matrix.name }}
+          path: |
+            build/ci_build.log
+            build/ci/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  # Each parser fuzzed for a minute, in 7 shards
+  fuzz:
+    name: fuzz (${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    container:
+      image: ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: core
+            suites: ov_log ov_base ov_value ov_xml ov_auth ov_loop
+          - shard: net-crypto
+            suites: ov_net ov_io ov_http ov_encryption ov_webauthn
+          - shard: ice
+            suites: ov_ice ov_ice_proxy ov_interconnect ov_sdp
+          - shard: media
+            suites: ov_pcm16s ov_pcm_gen ov_codec ov_format ov_mixer ov_rtp
+          - shard: media-ext
+            suites: ov_amr_wb ov_mp3 ov_media ov_source_file
+          - shard: auth-db
+            suites: ov_app ov_mfa ov_ldap ov_license ov_worm
+          - shard: vocs-vad
+            suites: ov_core ov_vocs ov_vocs_db ov_vad ov_sip
+    steps:
+      - name: Git for the checkout
+        shell: sh
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends git ca-certificates
+
+      - uses: actions/checkout@v4
+
+      - name: Trust the checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Tools and libraries
+        run: scripts/ci_packages.sh all
+
+      - name: scripts/ci.sh fuzz 60
+        env:
+          SUITES: ${{ matrix.suites }}
+        run: |
+          read -ra suites <<< "$SUITES"
+          scripts/ci.sh fuzz 60 "${suites[@]}"
+
+      - name: Findings
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-findings-${{ matrix.shard }}
+          path: |
+            build/ci_fuzz_*.log
+            build/fuzz/*/libfuzzer/findings/
+          retention-days: 14
+          if-no-files-found: ignore
