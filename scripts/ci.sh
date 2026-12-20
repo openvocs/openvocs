@@ -157,7 +157,10 @@ function build() {
 
     if ! env ${cc[@]+"${cc[@]}"} OV_SANITIZE="$sanitize" OV_COVERAGE="$coverage" \
         make -j "$CI_JOBS" > build/ci_build.log 2>&1; then
-        grep -B2 -A12 -m5 "error" build/ci_build.log
+        # not "error": file names as ov_stun_error_code.c match it
+        grep -E -B2 -A12 -m5 \
+            "error:|undefined reference|Undefined symbols|No rule to make" \
+            build/ci_build.log
         echo "[CI     ] BUILD FAILED, see build/ci_build.log"
         exit 1
     fi

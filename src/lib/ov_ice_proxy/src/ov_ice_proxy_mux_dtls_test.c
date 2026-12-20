@@ -5588,6 +5588,8 @@ int test_ssrc_probe_flood(void) {
 
 /*----------------------------------------------------------------------------*/
 
+#ifdef DTLS1_3_VERSION
+
 /* A fresh DTLS 1.3 peer, its first flight, @returns whether the peer got as
  * far as to return our cookie (rounds of flights) */
 static bool dtls13_attempt(Setup *t, Pair *pair, int rounds) {
@@ -5605,6 +5607,8 @@ static bool dtls13_attempt(Setup *t, Pair *pair, int rounds) {
     // (not drained: SSL_read of the peer answered the HelloRetryRequest)
     return false;
 }
+
+#endif /* DTLS1_3_VERSION */
 
 int test_dtls13_passive_attempt_limit(void) {
 
