@@ -27,32 +27,42 @@
 
         ------------------------------------------------------------------------
 */
-#include <ov_base/ov_config.h>
-#include <ov_core/ov_domain.h>
+#include <ov_net/ov_config.h>
+#include <ov_io/ov_domain.h>
 
 int main(int argc, char **argv) {
 
-    ov_json_value *config = NULL;
+    ov_value *config = NULL;
 
     const char *path = ov_config_path_from_command_line(argc, argv);
+
+    // -v: the version was all that was asked for (exited with 1)
+    if (path == VERSION_REQUEST_ONLY)
+        return EXIT_SUCCESS;
+
+    // printed as path, e.g. "Failed to load JSON from <invalid command line>"
+    if (path == OV_CONFIG_ARGS_INVALID)
+        goto error;
+
     if (!path) {
 
-        fprintf(stdout, "NO path given with -c %s\n", path);
+        // printed NULL with %s
+        fprintf(stdout, "NO path given with -c\n");
         goto error;
     }
 
-    config = ov_config_load(path);
+    config = ov_value_json_read_file(path, ov_value_config_default(), NULL);
     if (!config) {
 
         fprintf(stdout, "Failed to load JSON from %s\n", path);
         goto error;
     }
 
-    char *str = ov_json_value_to_string(config);
+    char *str = ov_value_json_encode(config);
     fprintf(stdout, "Checking config %s\n", str);
     str = ov_data_pointer_free(str);
 
-    ov_domain_config domain_config = ov_domain_config_from_json(config);
+    ov_domain_config domain_config = ov_domain_config_from_value(config);
 
     if (!ov_domain_config_verify(&domain_config)) {
 
@@ -64,9 +74,9 @@ int main(int argc, char **argv) {
         fprintf(stdout, "OK domain config valid at %s\n", path);
     }
 
-    config = ov_json_value_free(config);
+    config = ov_value_free(config);
     return EXIT_SUCCESS;
 error:
-    config = ov_json_value_free(config);
+    config = ov_value_free(config);
     return EXIT_FAILURE;
 }

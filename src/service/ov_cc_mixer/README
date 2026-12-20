@@ -1,0 +1,96 @@
+# Implementation of the ov_cc_mixer service
+
+A mixer receives the loops of one user (multicast), mixes them, and sends the
+mix to this user. One process is one mixer: as many are needed as there are
+users at the same time.
+
+# How to start ov_cc_mixer
+
+    ./build/bin/ov_cc_mixer [-c] CONFIG
+    ./build/bin/ov_cc_mixer [-c CONFIG] -h HOST -p PORT [-l PASSWORD_FILE]
+    ./build/bin/ov_cc_mixer -v
+
+## As daemon of ov_cc
+
+With a CONFIG which contains "control", and without arguments
+(src/service/config/default_config.yaml of the repository, built for the
+packages /etc/openvocs/config.yaml), it connects to
+ov_cc, registers with type "mixer", and starts to work with the configuration
+it gets from there. See src/service/config/README.
+
+All mixers of a host may use the same config file: they have the same name, and
+get the same configuration.
+
+## As daemon of ov_cc, started by its manager
+
+ov_cc_interconnect starts its mixers with its own CONFIG, and tells them its
+socket (-h, -p) and the file of its password (-l). These are used instead of
+"manager" and "login" of the configuration at ov_cc, everything else is taken
+from there: the one of type "mixer" with "control/name" of CONFIG, or the
+hostname. If ov_cc has none, or does not answer within 3 seconds, the mixer
+starts with the default settings.
+
+## Without ov_cc
+
+With -h, -p and -l, but without CONFIG, the mixer connects to this manager: its
+host and port, and the file of the password to log in there. A CONFIG which
+contains "mixer" (see below) does the same.
+
+Unknown options, other arguments, a port not within 1 to 65535, and -h, -p or
+-l without both host and port are refused.
+
+A shutdown event of the manager stops the mixer, the process exits with 0.
+
+# How to configure ov_cc_mixer
+
+The configuration at ov_cc, set with the event set_configuration:
+
+    { "event" : "set_configuration",
+      "parameter" : {
+        "type" : "mixer",
+        "name" : "<name>",
+        "configuration" : {
+          "mixer" : {
+            "manager" : { "host" : "127.0.0.1", "port" : 11602, "type" : "TCP" },
+            "login" : { "path" : "<file with the password of the manager>" },
+            "agc" : { "enabled" : true, "target_level_dbfs" : -18 },
+            "vad" : { "enabled" : true,
+                      "zero_crossings_rate_hertz" : 10000,
+                      "powerlevel_density_dbfs" : -50 } } } } }
+
+- manager: who assigns users and loops to the mixer (REQUIRED), the socket of
+  the backend of ov_cc_vocs.
+- agc: the level of each speaker is brought to target_level_dbfs (-60 up to
+  below 0, default -18). The volume of a loop is applied afterwards: with volume
+  100 a speaker has this level, with 50 half of its amplitude. Optional limits:
+  min_gain_db (-12), max_gain_db (24), noise_gate_dbfs (-55, quieter frames do
+  not change the gain), attack_ms (10), release_ms (250).
+- vad: with vad enabled, frames without voice do not change the gain of the agc,
+  so that noise in pauses is not raised. With "drop" : true they are not mixed.
+- rtp_keepalive, noise, max_num_frames, frame_buffer, normalize_mixed_by_root
+- streams_per_sender: the streams (SSRCs) one sender address holds at most,
+  default all 256. The ICE proxy sends the streams of all its clients from one
+  address: a share below the speakers it carries silences some of them.
+- normalize_input and agc/soft_limiter are accepted but ignored: the level of
+  the speakers is set by agc, and the mix is always limited softly.
+
+The manager may replace all of these but manager and login (event configure).
+
+## Copyright
+
+    Copyright (c) 2019 German Aerospace Center DLR e.V. (GSOC)
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+            http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+
+    This file is part of the openvocs project. https://openvocs.org
+

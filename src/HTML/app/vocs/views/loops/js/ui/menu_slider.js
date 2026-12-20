@@ -151,7 +151,7 @@ function draw_server() {
 
         server_element.id = "server-" + ws.client_id;
 
-        server_element.querySelector("." + DOM.CLASS.server_name).innerHTML = ws.server_name;
+        server_element.querySelector("." + DOM.CLASS.server_name).textContent = ws.server_name;
         if (ov_Websockets.prime_websocket === ws.client_id)
             server_element.classList.add(DOM.CLASS.prime_server);
         if (ov_Websockets.current_lead_websocket === ws.client_id)

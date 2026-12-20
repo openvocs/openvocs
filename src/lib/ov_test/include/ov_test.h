@@ -39,6 +39,12 @@
 
 /*----------------------------------------------------------------------------*/
 
+/**
+ * Path of `rel_resource_path` relative to the directory of the test binary
+ * (or that directory itself if `rel_resource_path` is 0).
+ * @return allocated string, 0 if the directory is unknown (the test was not
+ * run by OV_TEST_RUN / OV_TEST_EXECUTE_TESTS) or the path is too long.
+ */
 char *ov_test_get_resource_path(char const *rel_resource_path);
 
 /*----------------------------------------------------------------------------*/
@@ -46,7 +52,7 @@ char *ov_test_get_resource_path(char const *rel_resource_path);
 /**
  * Set an exit hook to be called at the very end of the test process
  */
-void ov_test_set_exit_hook(void (*hook)());
+void ov_test_set_exit_hook(void (*hook)(void));
 
 /*----------------------------------------------------------------------------*/
 
@@ -55,19 +61,24 @@ void ov_test_set_exit_hook(void (*hook)());
 /*----------------------------------------------------------------------------*/
 
 /**
- * Set method to handle signals in tests
- */
-
-#define SET_SIGNAL_HANDLING_METHOD ov_test_exit_on_signal
-// #define SET_SIGNAL_HANDLING_METHOD ov_test_ignore_signals
-
-/*----------------------------------------------------------------------------*/
-
-/**
  * Declare a test as (temporarily) disabled.
+ *
+ * A disabled test breaks a build with -Werror, as the build of openvocs:
+ * that is on purpose, a disabled test is not to be committed. The body
+ * written after the macro becomes the static function test_func##_disabled,
+ * which nothing calls: -Wunused-function (in -Wall) reports it with gcc and
+ * clang, whether the test is still listed in OV_TEST_RUN or not.
+ *
+ * test_func itself only logs and succeeds. It carries
+ * OV_ARCH_COMPILE_ATTRIBUTE_WARNING in addition: clang (diagnose_if,
+ * -Wuser-defined-warnings) reports each use of it, also its address in
+ * OV_TEST_RUN (checked with Apple clang 21); gcc (warning attribute)
+ * reports calls only, not the address. test_func is not static and has no
+ * prototype: -Wmissing-prototypes reports it as well, where it is on.
+ *
  * Use like
  *
- * testrun_disabled(test_my_fancy_func) {
+ * ov_test_disabled(test_my_fancy_func) {
  *
  *     ...
  *
@@ -78,51 +89,34 @@ void ov_test_set_exit_hook(void (*hook)());
 
 #define ov_test_disabled(test_func)                                            \
     OV_ARCH_COMPILE_ATTRIBUTE_WARNING("Test " #test_func " disabled")          \
-    int test_func() {                                                          \
+    int test_func(void) {                                                      \
         testrun_log_function_info("Test " #test_func " Disabled");             \
         return testrun_log_success();                                          \
     }                                                                          \
-    static int test_func##_disabled()
+    static int test_func##_disabled(void)
 
 /*----------------------------------------------------------------------------*/
 
+/**
+ * The seed OV_TEST_RUN gives to srandom(3): the time, or the number in the
+ * environment variable OV_TEST_SEED if there is one. It is printed to
+ * stderr, a test which fails with some random numbers only can be run with
+ * the same ones again.
+ */
+unsigned ov_test_random_seed(void);
+
+/**
+ * Runs all the tests given in turn and exits: successfully if all of them
+ * returned a positive value, with failure if one or more returned 0 or less.
+ * A failed test does not stop the run, the number of failed tests is
+ * printed to stderr. The exit hook is called in either case.
+ */
 #define OV_TEST_RUN(test_name, ...)                                            \
     int main(int argc, char *argv[]) {                                         \
-        srandom(time(0));                                                      \
-        SET_SIGNAL_HANDLING_METHOD();                                          \
-        size_t tests_run = 0; /** counter for successful tests **/             \
-        size_t tests_failed = 0;                                               \
-        int result = EXIT_SUCCESS;                                             \
-        ov_test_set_test_directory(argv[0]);                                   \
-        argc = argc;                                                           \
-        argc = 1;                                                              \
-        clock_t start_t, end_t;                                                \
-        start_t = clock();                                                     \
-        testrun_log("............................................");           \
-        testrun_log("RUNNING\t%s", argv[0]);                                   \
-        int (**tests)() = (int (*[])()){__VA_ARGS__, 0};                       \
-        for (; 0 != *tests; ++tests) {                                         \
-            int test_result = (*tests)();                                      \
-            tests_run++;                                                       \
-            if (0 >= test_result) {                                            \
-                result = EXIT_FAILURE;                                         \
-                ++tests_failed;                                                \
-                break;                                                         \
-            };                                                                 \
-        }                                                                      \
-        end_t = clock();                                                       \
-        fprintf(stderr, "ALL TESTS RUN - %zu/%zu succeeded\n",                 \
-                tests_run - tests_failed, tests_run);                          \
-        testrun_log_clock(start_t, end_t);                                     \
-        void (*exit_hook)(void) = ov_test_get_exit_hook();                     \
-        if (0 != exit_hook) {                                                  \
-            exit_hook();                                                       \
-        }                                                                      \
-        if (tests_failed != 0)                                                 \
-            exit(EXIT_FAILURE);                                                \
-        ov_test_clear_test_directory();                                        \
-        result = result >= 0 ? EXIT_SUCCESS : EXIT_FAILURE;                    \
-        exit(result);                                                          \
+        (void)argc;                                                            \
+        srandom(ov_test_random_seed());                                        \
+        exit(ov_test_run_tests(test_name, argv[0],                             \
+                               (int (*[])(void)){__VA_ARGS__, 0}));            \
     }
 
 /**
@@ -144,71 +138,53 @@ void ov_test_set_exit_hook(void (*hook)());
  *                           test_impl_rtp_frame_copy);
  * }
  *
+ * Requires `argc` and `argv` in scope. Exits as OV_TEST_RUN.
  */
 #define OV_TEST_EXECUTE_TESTS(test_name, ...)                                  \
     do {                                                                       \
-        SET_SIGNAL_HANDLING_METHOD();                                          \
-        size_t tests_run = 0; /** counter for successful tests **/             \
-        size_t tests_failed = 0;                                               \
-        int result = EXIT_SUCCESS;                                             \
-        bool testing = true;                                                   \
-        ov_test_set_test_directory(argv[0]);                                   \
-        argc = argc;                                                           \
-        argc = 1;                                                              \
-        clock_t start_t, end_t;                                                \
-        start_t = clock();                                                     \
-        testrun_log("............................................");           \
-        testrun_log("RUNNING\t%s", argv[0]);                                   \
-        if (!testing) {                                                        \
-            fprintf(stdout, "TESTING SWITCHED OFF for " test_name);            \
-            exit(EXIT_SUCCESS);                                                \
-        }                                                                      \
-        int (**tests)() = (int (*[])()){__VA_ARGS__, 0};                       \
-        for (; 0 != *tests; ++tests) {                                         \
-            tests_run++;                                                       \
-            if (0 >= (*tests)()) {                                             \
-                result = EXIT_FAILURE;                                         \
-                ++tests_failed;                                                \
-                break;                                                         \
-            };                                                                 \
-        }                                                                      \
-        end_t = clock();                                                       \
-        fprintf(stderr, "ALL TESTS RUN - %zu/%zu succeeded\n",                 \
-                tests_run - tests_failed, tests_run);                          \
-        testrun_log_clock(start_t, end_t);                                     \
-        if (tests_failed != 0)                                                 \
-            exit(EXIT_FAILURE);                                                \
-        ov_test_clear_test_directory();                                        \
-        void (*exit_hook)(void) = ov_test_get_exit_hook();                     \
-        if (0 != exit_hook) {                                                  \
-            exit_hook();                                                       \
-        }                                                                      \
-        result = result >= 0 ? EXIT_SUCCESS : EXIT_FAILURE;                    \
-        exit(result);                                                          \
+        (void)argc;                                                            \
+        exit(ov_test_run_tests(test_name, argv[0],                             \
+                               (int (*[])(void)){__VA_ARGS__, 0}));            \
     } while (0)
 
 /*****************************************************************************
                             FOR INTERNAL USAGE ONLY
  ****************************************************************************/
 
-void ov_test_set_test_directory(char const *binary_path);
-void ov_test_clear_test_directory();
-void (*ov_test_get_exit_hook())(void);
+/**
+ * Runs all of the 0 terminated list of `tests`.
+ * @return EXIT_SUCCESS if all passed, else EXIT_FAILURE
+ */
+int ov_test_run_tests(char const *test_name, char const *binary_path,
+                      int (**tests)(void));
 
-void ov_test_exit_on_signal();
-void ov_test_ignore_signals();
+void ov_test_set_test_directory(char const *binary_path);
+void ov_test_clear_test_directory(void);
+void (*ov_test_get_exit_hook(void))(void);
+
+/**
+ * Signals which terminate a process (SIGINT, SIGTERM, SIGHUP, SIGQUIT,
+ * SIGALRM, SIGUSR1/2, SIGABRT) make the test exit with failure and a
+ * message. SIGPIPE is ignored: Writes to closed sockets fail with EPIPE.
+ * Job control, window changes and faults (left to the sanitizers) keep
+ * their default handling.
+ */
+void ov_test_exit_on_signal(void);
+
+/**
+ * Ignores the signals ov_test_exit_on_signal handles.
+ */
+void ov_test_ignore_signals(void);
 
 /*----------------------------------------------------------------------------*/
 
 #undef assert
 #define assert(x) _Static_assert(0, "Trying to use 'assert'")
 
-#ifdef DEBUG
-
 #define TEST_ASSERT_TO_STR_HELPER_INTERNAL(x) #x
 #define TEST_ASSERT_TO_STR_INTERNAL(x) TEST_ASSERT_TO_STR_HELPER_INTERNAL(x)
 
-// Only reproduce the behaviour of `assert`
+// Always active in tests, even in release (-O2) builds without -DDEBUG
 #define TEST_ASSERT_INTERNAL(x)                                                \
     do {                                                                       \
         bool cond = (x);                                                       \
@@ -218,11 +194,5 @@ void ov_test_ignore_signals();
             abort();                                                           \
         }                                                                      \
     } while (0)
-
-#else
-
-#define TEST_ASSERT_INTERNAL(x)
-
-#endif
 
 #endif

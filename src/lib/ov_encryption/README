@@ -1,3 +1,17 @@
-This module SHALL become the interface to all encryption related functions within openvocs. It will contain and manage external depencies for all encryption related functions.
+ov_encryption is the interface to the encryption related functions of
+openvocs. It wraps the external dependencies (openssl, libsrtp2):
 
-TBD / TODO some ov_base functions may be moved to here, based on their type e.g. UTF8.
+ov_hash         hash functions (MD5, SHA-1, SHA-224, SHA-256, SHA-384, SHA-512)
+ov_hmac         HMAC with these hash functions
+ov_crypto_util  random bytes, cleanse, constant time compare, hash and HMAC
+                of a buffer or file, default CA file and directory - without
+                any openssl header for the caller
+ov_dtls         DTLS server context: certificate, fingerprint (RFC 8122),
+                SRTP profiles and DTLS cookies bound to the address of the peer
+ov_dtls_cookie  the store of the cookie secrets (HMAC-SHA256, rotated, thread
+                safe), shared by ov_dtls, ov_ice and ov_ice_proxy
+ov_pqc          key exchange groups and ciphersuites of a TLS or DTLS context:
+                hybrid post-quantum groups (ML-KEM) first, by policy with or
+                without classical fallback
+ov_sdes_srtp    SRTP (RFC 3711) with keys exchanged within SDP (SDES, RFC
+                4568): a=crypto lines, protect and unprotect of RTP and RTCP

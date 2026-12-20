@@ -28,6 +28,7 @@
 #include "../include/ov_teardown.h"
 #include "../include/ov_string.h"
 #include "../include/ov_utils.h"
+#include <pthread.h>
 
 /*----------------------------------------------------------------------------*/
 
@@ -41,25 +42,24 @@ typedef struct destructor_entry {
 
 static DestructorEntry *g_destructors = 0;
 
+/* The list is shared by all threads which register, and the teardown. */
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+
 /*----------------------------------------------------------------------------*/
 
-DestructorEntry *destructor_entry(void (*destructor)(void), char const *name,
-                                  DestructorEntry *next) {
+static DestructorEntry *destructor_entry(void (*destructor)(void),
+                                         char const *name,
+                                         DestructorEntry *next) {
 
     DestructorEntry *entry = calloc(1, sizeof(DestructorEntry));
+
+    if (0 == entry)
+        return 0;
+
     entry->destructor = destructor;
     entry->name = ov_string_dup(OV_OR_DEFAULT(name, "UNKNOWN"));
     entry->next = next;
     return entry;
-}
-
-/*----------------------------------------------------------------------------*/
-
-DestructorEntry *get_destructors() {
-
-    g_destructors =
-        OV_OR_DEFAULT(g_destructors, destructor_entry(0, "teardown system", 0));
-    return g_destructors;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -78,54 +78,79 @@ static DestructorEntry const *find(DestructorEntry const *entry,
 
 /*----------------------------------------------------------------------------*/
 
+static bool register_destructor(void (*destructor)(void), char const *name,
+                                bool once) {
+
+    if (0 == destructor)
+        return false;
+
+    bool registered = true;
+
+    pthread_mutex_lock(&g_lock);
+
+    if ((!once) || (0 == find(g_destructors, destructor))) {
+
+        DestructorEntry *entry =
+            destructor_entry(destructor, name, g_destructors);
+
+        if (0 == entry) {
+            registered = false;
+        } else {
+            g_destructors = entry;
+        }
+    }
+
+    pthread_mutex_unlock(&g_lock);
+
+    return registered;
+}
+
+/*----------------------------------------------------------------------------*/
+
 bool ov_teardown_register(void (*destructor)(void), char const *name) {
 
-    return ((0 != destructor) && (0 != find(get_destructors(), destructor))) ||
-           ov_teardown_register_multiple(destructor, name);
+    return register_destructor(destructor, name, true);
 }
 
 /*----------------------------------------------------------------------------*/
 
 bool ov_teardown_register_multiple(void (*destructor)(void), char const *name) {
 
-    if (0 == destructor) {
-        return false;
-    } else {
-        g_destructors = destructor_entry(destructor, name, get_destructors());
-        return true;
-    }
+    return register_destructor(destructor, name, false);
 }
 
 /*----------------------------------------------------------------------------*/
 
-/*
- * @return 'next' entry or 0 in case of error
- */
-static DestructorEntry *destruct(DestructorEntry *destructor) {
+bool ov_teardown(void) {
 
-    if (0 != destructor) {
-        if (0 != destructor->destructor) {
-            ov_log_info("Destructing %s", ov_string_sanitize(destructor->name));
-            destructor->destructor();
+    /* Each entry is taken off the list before its destructor is called,
+     * and the head is read again for each entry. So a destructor which
+     * registers another one gets it called next, and its entry freed. */
+
+    while (true) {
+
+        pthread_mutex_lock(&g_lock);
+
+        DestructorEntry *entry = g_destructors;
+
+        if (0 != entry)
+            g_destructors = entry->next;
+
+        pthread_mutex_unlock(&g_lock);
+
+        if (0 == entry)
+            break;
+
+        if (0 != entry->destructor) {
+            ov_log_info("Destructing %s", ov_string_sanitize(entry->name));
+            entry->destructor();
         }
-        DestructorEntry *entry = destructor->next;
-        ov_free(destructor->name);
-        ov_free(destructor);
-        return entry;
-    } else {
-        return destructor;
-    }
-}
 
-/*----------------------------------------------------------------------------*/
-
-bool ov_teardown() {
-
-    while (g_destructors) {
-        g_destructors = destruct(g_destructors);
+        ov_free(entry->name);
+        ov_free(entry);
     }
 
-    return 0 == g_destructors;
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/

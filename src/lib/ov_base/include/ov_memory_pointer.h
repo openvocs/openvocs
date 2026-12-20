@@ -33,10 +33,11 @@
 #include <inttypes.h>
 #include <stdlib.h>
 
+/** Non-owning pointer and length view into a byte buffer. */
 typedef struct {
 
-    const uint8_t *start;
-    size_t length;
+    const uint8_t *start; /**< Pointer to the start of the memory region. */
+    size_t length;        /**< Length of the memory region in bytes. */
 
 } ov_memory_pointer;
 

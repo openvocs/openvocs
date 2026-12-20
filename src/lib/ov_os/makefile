@@ -37,16 +37,29 @@ include $(OPENVOCS_ROOT)/makefiles/makefile_const.mk
 
 OV_FLAGS       =
 
+# sd-bus, used by ov_host
+ifeq ($(OV_UNAME), Linux)
+OV_FLAGS       += $(shell pkg-config --cflags libsystemd)
+endif
+
 #-----------------------------------------------------------------------------
 
 OV_LIBS        = -L$(OV_LIBDIR)
-OV_LIBS       += -l ov_arch$(OV_EDITION)
 OV_LIBS       += -l ov_log$(OV_EDITION)
+OV_LIBS       += -l ov_net$(OV_EDITION)
+OV_LIBS       += -l ov_value$(OV_EDITION)
 OV_LIBS       += -l ov_base$(OV_EDITION)
+OV_TEST_LIBS  += -l ov_test$(OV_EDITION)
+OV_LIBS       += -pthread
 
 
 ifeq ($(OV_UNAME), Linux)
-	OV_LIBS       += -l ov_os_linux2
+	OV_LIBS       += -l ov_os_linux$(OV_EDITION)
+	OV_LIBS       += $(shell pkg-config --libs libsystemd)
+endif
+
+ifeq ($(OV_UNAME), Darwin)
+	OV_LIBS       += -l ov_os_macOS$(OV_EDITION)
 endif
 
 #-----------------------------------------------------------------------------

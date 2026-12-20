@@ -29,136 +29,35 @@
 */
 #include "../include/ov_ice_proxy_generic_dtls_config.h"
 
-#include <ov_base/ov_config_keys.h>
-#include <ov_base/ov_file.h>
+#include <ov_encryption/ov_dtls.h>
+#include <string.h>
+
+_Static_assert(OV_ICE_PROXY_SRTP_PROFILE_MAX == OV_DTLS_PROFILE_MAX,
+               "SRTP profile buffer sizes must match");
 
 ov_ice_proxy_generic_dtls_config
-ov_ice_proxy_generic_dtls_config_from_json(const ov_json_value *input) {
+ov_ice_proxy_generic_dtls_config_from_value(const ov_value *input) {
 
     ov_ice_proxy_generic_dtls_config out = {0};
 
-    const ov_json_value *conf = ov_json_object_get(input, OV_ICE_PROXY_SSL_KEY);
+    const ov_value *conf = ov_value_object_get(input, OV_ICE_PROXY_SSL_KEY);
     if (!conf)
         conf = input;
 
-    /*
-     *      We perform a read access on the cert and key,
-     *      to ensure the config is valid.
-     */
+    ov_dtls_config parsed = {0};
+    if (!ov_dtls_config_parse_object(conf, OV_ICE_PROXY_SSL_KEY_DTLS,
+                                     ov_ice_proxy_generic_dtls_SRTP_PROFILES,
+                                     false, &parsed))
+        return out;
 
-    const char *cert = ov_json_string_get(
-        ov_json_object_get(conf, OV_ICE_PROXY_SSL_KEY_CERTIFICATE_FILE));
+    memcpy(out.cert, parsed.cert, sizeof(out.cert));
+    memcpy(out.key, parsed.key, sizeof(out.key));
+    memcpy(out.ca.file, parsed.ca.file, sizeof(out.ca.file));
+    memcpy(out.ca.path, parsed.ca.path, sizeof(out.ca.path));
+    memcpy(out.srtp.profile, parsed.srtp.profile, sizeof(out.srtp.profile));
+    out.dtls.keys.quantity = parsed.dtls.keys.quantity;
+    out.dtls.keys.length = parsed.dtls.keys.length;
+    out.dtls.keys.lifetime_usec = parsed.dtls.keys.lifetime_usec;
 
-    const char *key = ov_json_string_get(
-        ov_json_object_get(conf, OV_ICE_PROXY_SSL_KEY_CERTIFICATE_KEY));
-
-    if (!cert || !key) {
-        ov_log_error("SSL JSON config without cert or key");
-        goto error;
-    }
-
-    size_t bytes = 0;
-
-    const char *error = ov_file_read_check(cert);
-
-    if (error) {
-        ov_log_error("SSL config cannot read certificate "
-                     "at %s error %s",
-                     cert, error);
-        goto error;
-    }
-
-    error = ov_file_read_check(key);
-
-    if (error) {
-        ov_log_error("SSL config cannot read key "
-                     "at %s error %s",
-                     key, error);
-        goto error;
-    }
-
-    bytes = snprintf(out.cert, PATH_MAX, "%s", cert);
-    if (bytes != strlen(cert))
-        goto error;
-
-    bytes = snprintf(out.key, PATH_MAX, "%s", key);
-    if (bytes != strlen(key))
-        goto error;
-
-    const char *string = ov_json_string_get(
-        ov_json_object_get(conf, OV_ICE_PROXY_SSL_KEY_CA_FILE));
-
-    if (string) {
-
-        error = ov_file_read_check(string);
-
-        if (error) {
-            ov_log_error("SSL config cannot read CA FILE "
-                         "at %s error %s",
-                         string, error);
-            goto error;
-        }
-
-        bytes = snprintf(out.ca.file, PATH_MAX, "%s", string);
-        if (bytes != strlen(string))
-            goto error;
-    }
-
-    string = ov_json_string_get(
-        ov_json_object_get(conf, OV_ICE_PROXY_SSL_KEY_CA_PATH));
-
-    if (string) {
-
-        error = ov_file_read_check(string);
-
-        if (!error) {
-
-            ov_log_error("SSL config wrong path for CA PATH "
-                         "at %s error %s",
-                         string, error);
-            goto error;
-
-        } else if (0 != strcmp(error, OV_FILE_IS_DIR)) {
-
-            ov_log_error("SSL config wrong path for CA PATH "
-                         "at %s error %s",
-                         string, error);
-            goto error;
-        }
-
-        bytes = snprintf(out.ca.path, PATH_MAX, "%s", string);
-        if (bytes != strlen(string))
-            goto error;
-    }
-
-    string = ov_json_string_get(
-        ov_json_object_get(conf, OV_ICE_PROXY_SSL_KEY_DTLS_STRP));
-    if (!string)
-        string = ov_ice_proxy_generic_dtls_SRTP_PROFILES;
-
-    if (string) {
-        bytes = snprintf(out.srtp.profile, OV_ICE_PROXY_SRTP_PROFILE_MAX, "%s",
-                         string);
-        if (bytes != strlen(string))
-            goto error;
-    }
-
-    ov_json_value *dtls = ov_json_object_get(conf, OV_ICE_PROXY_SSL_KEY_DTLS);
-    if (!dtls)
-        goto done;
-
-    out.dtls.keys.quantity = ov_json_number_get(
-        ov_json_object_get(dtls, OV_ICE_PROXY_SSL_KEY_DTLS_KEY_QUANTITY));
-
-    out.dtls.keys.length = ov_json_number_get(
-        ov_json_object_get(dtls, OV_ICE_PROXY_SSL_KEY_DTLS_KEY_LENGTH));
-
-    out.dtls.keys.lifetime_usec = ov_json_number_get(
-        ov_json_object_get(dtls, OV_ICE_PROXY_SSL_KEY_DTLS_KEY_LIFETIME_USEC));
-
-done:
     return out;
-
-error:
-    return (ov_ice_proxy_generic_dtls_config){0};
 }

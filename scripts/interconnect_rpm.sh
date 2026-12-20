@@ -35,16 +35,16 @@ RPM_BASE_NAME=$BASE_NAME.x86_64
 LIC=$RPM_BUILD_DIR/$BASE_NAME
 
 mkdir -p $LIC/etc/openvocs/
-mkdir -p $LIC/etc/systemd/system
+mkdir -p $LIC/usr/lib/systemd/system
 mkdir -p  $RPM_BUILD_DIR/{BUILD,RPMS,SRPMS,SPECS,SOURCES}
-cp -r localdist/etc/openvocs/ov_mc_interconnect $LIC/etc/openvocs
-cp -r localdist/etc/systemd/system/ov_mc_interconnect.service $LIC/etc/systemd/system
+cp -r localdist/etc/openvocs/ov_cc_interconnect $LIC/etc/openvocs
+cp -r localdist/usr/lib/systemd/system/ov_cc_interconnect.service $LIC/usr/lib/systemd/system
 
 mkdir -p $LIC/usr/bin
-cp -r localdist/usr/bin/ov_mc_interconnect $LIC/usr/bin
+cp -r localdist/usr/bin/ov_cc_interconnect $LIC/usr/bin
 
 mkdir -p $LIC/usr/lib
-cp -r localdist/usr/lib/libov_mc_interconnect2.* $LIC/usr/lib
+cp -r localdist/usr/lib/libov_interconnect2.* $LIC/usr/lib
 
 cd $RPM_BUILD_DIR
 
@@ -73,16 +73,16 @@ cp -r . \$RPM_BUILD_ROOT
 
 %post
 /sbin/ldconfig
-%/usr/bin/systemctl daemon-reload
+/usr/bin/systemctl daemon-reload
 
 %clean
 rm -rf \$RPM_BUILD_ROOT
 
 %files
 %dir /etc/openvocs
-%config /etc/openvocs/ov_mc_interconnect
-/usr/bin/ov_mc_interconnect
-/etc/systemd/system/ov_mc_interconnect.service
+%config /etc/openvocs/ov_cc_interconnect
+/usr/bin/ov_cc_interconnect
+/usr/lib/systemd/system/ov_cc_interconnect.service
 /usr/lib/libov_*
 
 %changelog

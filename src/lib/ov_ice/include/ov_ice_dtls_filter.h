@@ -19,7 +19,7 @@
 
         ------------------------------------------------------------------------
 *//**
-        @file           ov_ice_core_dtls_filter.h
+        @file           ov_ice_dtls_filter.h
         @author         Markus Töpfer
 
         @date           2024-09-11
@@ -43,8 +43,10 @@
  *      ------------------------------------------------------------------------
  */
 
-bool ov_ice_dtls_filter_init();
-void ov_ice_dtls_filter_deinit();
+/** Initialize global ICE DTLS filter BIO method. */
+bool ov_ice_dtls_filter_init(void);
+/** Release global ICE DTLS filter BIO method. */
+void ov_ice_dtls_filter_deinit(void);
 
 /**
         Create a write bio for ov_ice_dtls_connection.

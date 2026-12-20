@@ -19,6 +19,7 @@
 
         ------------------------------------------------------------------------
 *//**
+        @file           ov_registered_cache.h
         @author         Michael Beer
 
 
@@ -47,17 +48,21 @@
                 .capacity = capacity,
             };
 
-            ov_registered_cache_extend(g_cache, cfg);
+            ov_registered_cache *cache =
+                ov_registered_cache_extend("my_struct", cfg);
+
+            // NULL: not extended, the one which is there is still good
+            if (0 != cache) g_cache = cache;
 
         }
 
         ov_data_structure *ov_data_structure_create() {
 
-            ov_data_structure *ds = ov_cache_get(g_cache);
+            ov_data_structure *ds = ov_registered_cache_get(g_cache);
 
             if(0 == ds) {
 
-                ds == calloc(1, sizeof(ov_data_structure));
+                ds = calloc(1, sizeof(ov_data_structure));
 
             }
 
@@ -69,7 +74,7 @@
 
             if(0 == self) goto finish;
 
-            self = ov_registry_cache_put(g_cache, self);
+            self = ov_registered_cache_put(g_cache, self);
 
             if(0 != self) {
 
@@ -101,7 +106,11 @@
                 .capacity = capacity,
             };
 
-            ov_registered_cache_extend(g_cache, cfg);
+            ov_registered_cache *cache =
+                ov_registered_cache_extend("my_struct", cfg);
+
+            // NULL: not extended, the one which is there is still good
+            if (0 != cache) g_cache = cache;
 
             // Adapt linked list cache accordingly:
             // Each ov_data_structure requires one linked list,
@@ -158,18 +167,18 @@
 #include "ov_utils.h"
 
 #include "ov_hashtable.h"
-#include "ov_json.h"
-#include "ov_json_value.h"
 
 /*----------------------------------------------------------------------------*/
 
+/** Opaque handle for a centrally registered object cache. */
 typedef struct ov_registered_cache_struct ov_registered_cache;
 
+/** Configuration parameters for a registered cache. */
 typedef struct {
 
-    uint64_t timeout_usec;
-    void *(*item_free)(void *);
-    size_t capacity;
+    uint64_t timeout_usec;      /**< Lock timeout of free in microseconds (0 = 1 second). */
+    void *(*item_free)(void *); /**< Destructor callback for cached items on teardown. */
+    size_t capacity;            /**< Maximum number of cached items. */
 
 } ov_registered_cache_config;
 
@@ -177,19 +186,34 @@ typedef struct {
 
 /**
  * Create / extend a registered cache.
- * Registered caches can be reported on via `ov_cache_report` and are freed
- * by `ov_cache_free_all`
+ * Registered caches are freed by `ov_registered_cache_free_all`
  *
- * BEWARE:
- * Call this function *ONLY ONCE* and *ONLY AFTER YOU ARE SURE NOBODY USES
- * ANY OF THE REGISTERED CACHES ANY LONGER!*
+ * @return the cache: the one of cache_name if there is one already, with its
+ * capacity extended. NULL if it was not created or not extended (no name, no
+ * memory, another item_free, or the cache is in use for too long): a cache
+ * which was returned before is still valid then, do not replace it by NULL.
  */
 ov_registered_cache *ov_registered_cache_extend(char const *cache_name,
                                                 ov_registered_cache_config cfg);
 
 /*----------------------------------------------------------------------------*/
 
-void ov_registered_cache_free_all();
+/**
+ * Free all centrally registered caches and their cached items.
+ *
+ * The caches themselves stay registered and valid, emptied and with
+ * capacity 0 (their modules keep pointers to them).
+ *
+ * A cache which is in use (get / put of another thread) is waited for, at
+ * most its timeout_usec (0: 1 second). A cache still in use after that is
+ * not emptied: its items stay in it, an error is logged, and they are
+ * leaked unless a later call finds the cache free. With N busy caches this
+ * call may take N times the timeout (N seconds by default); the lock of the
+ * registry is not held while it waits, ov_registered_cache_extend of other
+ * threads goes on meanwhile. Call it when no other thread uses the caches
+ * any more (teardown).
+ */
+void ov_registered_cache_free_all(void);
 
 /*----------------------------------------------------------------------------*/
 
@@ -220,40 +244,44 @@ void ov_registered_cache_set_element_checker(ov_registered_cache *cache,
 
 /*----------------------------------------------------------------------------*/
 
+/** Visitor callback invoked for each registered cache by ov_registered_cache_for_each(). */
+typedef bool (*ov_registered_cache_visitor)(char const *cache_name,
+                                            size_t capacity, size_t in_use,
+                                            void *userdata);
+
 /**
- * Creates a report of all registered caches.
- * The report is a json object containig at least capacity & number of
- * cache entries in use for each cache.
+ * Visit all registered caches under the registry lock.
+ *
+ * The visitor is called with that lock held: it MUST NOT call
+ * ov_registered_cache_extend, ov_registered_cache_free_all or this function.
+ * A cache which stays in use by another thread for more than a second is
+ * left out.
+ *
+ * @returns false if the visitor returned false (which ends the visit), if a
+ * cache was left out or the registry could not be locked.
  */
-ov_json_value *ov_registered_cache_report(ov_json_value *target);
+bool ov_registered_cache_for_each(ov_registered_cache_visitor visitor,
+                                  void *userdata);
 
 /*****************************************************************************
                                  CONFIGURATION
  ****************************************************************************/
 
+/** Opaque container mapping registered cache names to configured sizes. */
 typedef struct ov_registered_cache_sizes ov_registered_cache_sizes;
 
 /*----------------------------------------------------------------------------*/
 
+/** Create an ov_registered_cache_sizes object; caching is enabled if enabled is true. */
+ov_registered_cache_sizes *ov_registered_cache_sizes_create(bool enabled);
+
+/** Set the configured capacity for cache_name in self. */
+bool ov_registered_cache_sizes_set(ov_registered_cache_sizes *self,
+                                   char const *cache_name, size_t size);
+
+/** Free an ov_registered_cache_sizes object and return NULL. */
 ov_registered_cache_sizes *
 ov_registered_cache_sizes_free(ov_registered_cache_sizes *self);
-
-/*----------------------------------------------------------------------------*/
-
-/**
- * Parse in cache config from json.
- *
- * JSON looks like
- *
- * {
- * "enable_caching" : true,
- * "cache_sizes" : {
- *    "buffers" : 10
- *    }
- * }
- */
-ov_registered_cache_sizes *
-ov_registered_cache_sizes_from_json(ov_json_value const *jval);
 
 /*----------------------------------------------------------------------------*/
 
@@ -266,6 +294,13 @@ size_t ov_registered_cache_size_for(ov_registered_cache_sizes *sizes,
 
 /*----------------------------------------------------------------------------*/
 
+/**
+ * Register a cache enable callback for `ov_registered_cache_sizes_configure`.
+ */
+bool ov_registered_cache_register_configurer(char const *cache_name,
+                                             void (*enable_caching)(size_t));
+
+/** Apply configured cache sizes to all registered cache configurers. */
 bool ov_registered_cache_sizes_configure(ov_registered_cache_sizes *sizes);
 
 /*----------------------------------------------------------------------------*/

@@ -1,3 +1,11 @@
 ov_format
 
 Data formats
+
+Files (ov_format_open):
+
+* Reading reads the whole file into memory: files larger than 512 MiB are
+  refused.
+* Writing creates files with mode 0640 (minus the umask). An existing file
+  is truncated, and mode bits beyond 0640 are taken from it.
+* Symbolic links and files which are not regular are refused.

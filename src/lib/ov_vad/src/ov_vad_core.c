@@ -28,24 +28,76 @@
         ------------------------------------------------------------------------
 */
 #include "../include/ov_vad_core.h"
-#include "../include/ov_vad_thread_msg.h"
+
+#include <errno.h>
+#include <math.h>
+#include <netinet/in.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
 
 #include <ov_base/ov_config_keys.h>
 #include <ov_base/ov_dict.h>
 #include <ov_base/ov_linked_list.h>
-#include <ov_base/ov_mc_socket.h>
-#include <ov_base/ov_rtp_frame.h>
+#include <ov_net/ov_mc_socket.h>
+#include <ov_rtp/ov_rtp_frame.h>
 #include <ov_base/ov_string.h>
-#include <ov_base/ov_thread_lock.h>
-#include <ov_base/ov_thread_loop.h>
 #include <ov_base/ov_time.h>
+#include <ov_base/ov_utils.h>
 #include <ov_codec/ov_codec.h>
 #include <ov_codec/ov_codec_opus.h>
 #include <ov_pcm16s/ov_pcm16_mod.h>
 
 #define OV_VAD_CORE_MAGIC_BYTES 0xfe21
-#define OV_VAD_CODEC_GC_USECS 5000000
-#define OV_VAD_CODEC_OUTDATED_SECS 5
+#define OV_VAD_LOOP_MAGIC_BYTES 0xfe22
+
+/* A talker we did not get frames from for that long is silent */
+#define TALKER_SILENT_USECS 200000
+
+/* A talker we did not get frames from for that long is forgotten */
+#define TALKER_OUTDATED_USECS 5000000
+
+#define GC_INTERVAL_USECS 5000000
+#define IDLE_CHECK_INTERVAL_USECS 500000
+
+/* At most one message within, for each loop, about frames which are dropped */
+#define DROP_LOG_INTERVAL_USECS 60000000
+
+/* A loop which lost its socket tries to open it again that often */
+#define REOPEN_INTERVAL_USECS 5000000
+
+/* Whoever sends with a new SSRC becomes a talker. To limit what a flood of
+ * SSRCs costs us, the silent talker we did not hear for the longest time is
+ * replaced if there are more. If all of them are on, the sender holding most
+ * talkers gives up its talker heard least recently, if it holds more than
+ * the new sender would - else the new SSRC is not listened to. */
+#define MAX_TALKERS_PER_LOOP OV_VAD_CORE_MAX_TALKERS_PER_LOOP
+
+/* One sender address holds at most limits.talkers_per_sender talkers of a
+ * loop (all of them by default: the ice proxy sends for all its clients from
+ * one address). With a share, a sender with a new SSRC in each frame, all of
+ * them with voice, does not lock out the others. A sender at its share
+ * replaces its own silent talkers only. */
+
+/* Each new SSRC costs a decoder, and the SSRC is the choice of the sender:
+ * a loop takes at most MAX_TALKERS_PER_LOOP new talkers within this time.
+ * Whoever is not taken is so with one of its next frames. */
+#define NEW_TALKERS_WINDOW_USECS 1000000
+
+/* The limit above is one for the whole loop: a single sender with a new SSRC
+ * in each of its frames took all the new talkers of each window, and
+ * somebody else who started to talk was not listened to for as long as that
+ * went on. One sender address gets no more than this share of a window. */
+#define MAX_NEW_TALKERS_PER_SENDER (MAX_TALKERS_PER_LOOP / 2)
+
+/* The longest frame opus knows: 120 ms */
+#define MAX_FRAME_SAMPLES ((OV_DEFAULT_SAMPLERATE / 1000) * 120)
+
+#define DEFAULT_FRAMES_ACTIVATE 3
+#define DEFAULT_FRAMES_DEACTIVATE 25
+
+#define OV_VAD_CORE_MAX_LOOPS 1024
 
 /*---------------------------------------------------------------------------*/
 
@@ -54,378 +106,922 @@ struct ov_vad_core {
     uint16_t magic_bytes;
     ov_vad_core_config config;
 
+    /* Loops by their name */
     ov_dict *loops;
+
+    ov_codec_factory *factory;
+
     uint32_t idle_check;
+    uint32_t gc_timer;
 
-    struct {
+    /* Counts the callbacks.vad running: the loops must not change then */
+    unsigned in_callback;
 
-        ov_codec_factory *factory;
-        ov_dict *codecs;
-
-        uint32_t gc_timer;
-
-    } codec;
+    /* Per-instance scratch buffers (thread-safe across multiple cores) */
+    int16_t pcm16[MAX_FRAME_SAMPLES];
+    uint8_t rx_buf[OV_UDP_PAYLOAD_OCTETS];
 };
 
 /*---------------------------------------------------------------------------*/
 
-typedef struct Counter {
+/* The address a frame came from, without the port: the port is as much the
+ * choice of the sender as the SSRC is */
+typedef struct {
+    uint8_t family;
+    uint8_t address[16];
+} sender_id;
 
+/*---------------------------------------------------------------------------*/
+
+/* Someone who sends into a loop. Decoders keep state - hence each talker of
+ * each loop has a decoder of its own. */
+typedef struct talker {
+
+    struct talker *next;
+
+    uint32_t ssrc;
+    ov_codec *codec;
+
+    /* The address its first frame came from */
+    sender_id sender;
+
+    /* Number of consecutive frames with / without voice */
     uint32_t on;
     uint32_t off;
-    uint64_t last_active;
+
+    uint64_t last_frame_usecs;
     bool active;
 
-} Counter;
+} talker;
 
 /*---------------------------------------------------------------------------*/
 
-typedef struct Loops {
+typedef struct vad_loop {
+
+    uint16_t magic_bytes;
 
     ov_vad_core *core;
+
     int socket;
     ov_socket_configuration config;
+
     char *name;
+
+    /* What we told our user last */
     bool on;
 
+    /* For the log: some frame was decoded, and when one was dropped last */
+    bool heard;
+    uint64_t dropped_usecs;
+
+    /* Not contained in the update of the loops which is going on */
+    bool stale;
+
+    talker *talkers;
+    size_t num_talkers;
+
+    /* Without socket: When to try to open it again */
+    uint64_t reopen_usecs;
+
+    /* When the socket was opened */
+    uint64_t opened_usecs;
+
+    /* New talkers since the start of the current window */
+    uint64_t new_talkers_since_usecs;
+    size_t new_talkers;
+
+    /* ... and how many of them each sender got. There are no more senders
+     * with a new talker in a window than new talkers. */
     struct {
+        sender_id id;
+        size_t new_talkers;
+    } new_talkers_of[MAX_TALKERS_PER_LOOP];
+    size_t num_senders;
 
-        uint32_t on;
-        uint32_t off;
-
-    } count;
-
-    ov_dict *ssrcs;
-
-} Loops;
+} vad_loop;
 
 /*---------------------------------------------------------------------------*/
 
-static void *loop_data_free(void *self) {
+static uint64_t now_usecs(void) {
 
-    Loops *loop = (Loops *)self;
-    loop->name = ov_data_pointer_free(loop->name);
+    struct timespec now = {0};
 
-    if (loop->socket > 0) {
-
-        ov_event_loop_unset(loop->core->config.loop, loop->socket, NULL);
-
-        close(loop->socket);
-    }
-
-    loop->ssrcs = ov_dict_free(loop->ssrcs);
-
-    loop = ov_data_pointer_free(loop);
-
-    return NULL;
-}
-
-/*----------------------------------------------------------------------------*/
-
-typedef struct {
-
-    ov_codec *codec;
-    time_t last_used_epoch_secs; // For garbage collection
-
-} codec_entry;
-
-/*----------------------------------------------------------------------------*/
-
-static ov_codec *codec_from_codec_entry(codec_entry *entry,
-                                        uint64_t now_epoch_secs) {
-
-    if (0 != entry) {
-
-        entry->last_used_epoch_secs = now_epoch_secs;
-        return entry->codec;
-
-    } else {
-
+    /* Not the wall clock - that one might be set while we are running */
+    if (0 != clock_gettime(OV_CLOCK_ID, &now)) {
         return 0;
     }
+
+    return (uint64_t)now.tv_sec * 1000000 + (uint64_t)now.tv_nsec / 1000;
 }
 
-/*----------------------------------------------------------------------------*/
+/*
+ *      ------------------------------------------------------------------------
+ *
+ *      TALKERS
+ *
+ *      ------------------------------------------------------------------------
+ */
 
-static codec_entry *codec_entry_free(codec_entry *entry) {
+static talker *talker_free(talker *self) {
 
-    if (0 != entry) {
-        entry->codec = ov_codec_free(entry->codec);
-        return ov_free(entry);
+    if (0 != self) {
+        self->codec = ov_codec_free(self->codec);
+        free(self);
     }
 
-    return entry;
+    return 0;
 }
 
 /*---------------------------------------------------------------------------*/
 
-static void *codec_entry_free_void(void *codec) {
+static void talker_reset(talker *self) {
 
-    return (void *)codec_entry_free(codec);
+    self->on = 0;
+    self->off = 0;
+    self->active = false;
 }
 
-/*----------------------------------------------------------------------------*/
+/*---------------------------------------------------------------------------*/
 
-static ov_codec *get_codec_ssrc(ov_vad_core *self, uint32_t ssrc) {
+static void talkers_free(vad_loop *loop) {
 
-    intptr_t key = ssrc;
-    codec_entry *codec = 0;
+    talker *t = loop->talkers;
 
-    if (ov_ptr_valid(self, "Cannot get Codec - invalid vad pointer")) {
+    while (0 != t) {
 
-        codec = ov_dict_get(self->codec.codecs, (void *)key);
+        talker *next = t->next;
+        talker_free(t);
+        t = next;
+    }
 
-        if (!codec) {
+    loop->talkers = 0;
+    loop->num_talkers = 0;
+}
 
-            codec = calloc(1, sizeof(codec_entry));
+/*---------------------------------------------------------------------------*/
 
-            codec->codec = ov_codec_factory_get_codec(
-                self->codec.factory, ov_codec_opus_id(), key, 0);
+/**
+ * Removes the talkers `drop` wants to get rid of
+ */
+static void talkers_drop_outdated(vad_loop *loop, uint64_t now) {
 
-            if (codec &&
-                (!ov_dict_set(self->codec.codecs, (void *)key, codec, 0))) {
-                codec = codec_entry_free(codec);
-            }
+    talker **link = &loop->talkers;
+
+    while (0 != *link) {
+
+        talker *t = *link;
+
+        if ((now >= t->last_frame_usecs) &&
+            (now - t->last_frame_usecs > TALKER_OUTDATED_USECS)) {
+
+            *link = t->next;
+            talker_free(t);
+            --loop->num_talkers;
+
+        } else {
+
+            link = &t->next;
+        }
+    }
+}
+
+/*---------------------------------------------------------------------------*/
+
+static talker *talker_find(vad_loop *loop, uint32_t ssrc) {
+
+    for (talker *t = loop->talkers; 0 != t; t = t->next) {
+
+        if (ssrc == t->ssrc) {
+            return t;
         }
     }
 
-    return codec_from_codec_entry(codec, time(0));
+    return 0;
 }
 
 /*---------------------------------------------------------------------------*/
 
-static bool init_config(ov_vad_core_config *config) {
+static bool sender_id_equal(sender_id const *a, sender_id const *b) {
 
-    if (!config)
-        goto error;
+    return (a->family == b->family) &&
+           (0 == memcmp(a->address, b->address, sizeof(a->address)));
+}
 
-    if (0 == config->limits.frames_activate) {
+/*---------------------------------------------------------------------------*/
 
-        config->limits.frames_activate = 3;
+/**
+ * @param of the sender, 0 for talkers of any sender
+ * @param silent_only true to skip talkers which are on
+ * @return the talker we did not hear for the longest time, 0 if none
+ */
+static talker *talker_oldest(vad_loop *loop, sender_id const *of,
+                             bool silent_only) {
+
+    talker *oldest = 0;
+
+    for (talker *t = loop->talkers; 0 != t; t = t->next) {
+
+        if (silent_only && t->active) {
+            continue;
+        }
+
+        if ((0 != of) && !sender_id_equal(of, &t->sender)) {
+            continue;
+        }
+
+        if ((0 == oldest) || (t->last_frame_usecs < oldest->last_frame_usecs)) {
+            oldest = t;
+        }
     }
 
-    if (0 == config->limits.frames_deactivate) {
+    return oldest;
+}
 
-        config->limits.frames_deactivate = 25;
+/*---------------------------------------------------------------------------*/
+
+static size_t talkers_of(vad_loop *loop, sender_id const *id) {
+
+    size_t count = 0;
+
+    for (talker *t = loop->talkers; 0 != t; t = t->next) {
+
+        if (sender_id_equal(id, &t->sender)) {
+            ++count;
+        }
     }
 
-    return true;
-error:
+    return count;
+}
+
+/*---------------------------------------------------------------------------*/
+
+/**
+ * For a loop with MAX_TALKERS_PER_LOOP talkers.
+ *
+ * @param own the number of talkers of the new sender
+ * @return the silent talker we did not hear for the longest time. If all of
+ * them are on, the talker heard least recently of the sender holding most
+ * talkers, if that one holds more than own + 1. 0 else.
+ */
+static talker *talker_to_replace(vad_loop *loop, size_t own) {
+
+    talker *oldest = talker_oldest(loop, 0, true);
+
+    if (0 != oldest) {
+        return oldest;
+    }
+
+    talker *top = 0;
+    size_t top_count = 0;
+
+    for (talker *t = loop->talkers; 0 != t; t = t->next) {
+
+        size_t count = talkers_of(loop, &t->sender);
+
+        if (count > top_count) {
+            top = t;
+            top_count = count;
+        }
+    }
+
+    if ((0 == top) || (top_count <= own + 1)) {
+        return 0;
+    }
+
+    return talker_oldest(loop, &top->sender, false);
+}
+
+/*---------------------------------------------------------------------------*/
+
+/**
+ * @return false if `from` is no IPv4 or IPv6 address
+ */
+static bool sender_id_from_sockaddr(sender_id *id,
+                                    struct sockaddr_storage const *from) {
+
+    memset(id, 0, sizeof(*id));
+
+    if (0 == from) {
+        return false;
+    }
+
+    if (AF_INET == from->ss_family) {
+
+        struct sockaddr_in const *in = (struct sockaddr_in const *)from;
+        id->family = 4;
+        memcpy(id->address, &in->sin_addr, sizeof(in->sin_addr));
+        return true;
+    }
+
+    if (AF_INET6 == from->ss_family) {
+
+        struct sockaddr_in6 const *in6 = (struct sockaddr_in6 const *)from;
+        id->family = 6;
+        memcpy(id->address, &in6->sin6_addr, sizeof(id->address));
+        return true;
+    }
+
     return false;
 }
 
 /*---------------------------------------------------------------------------*/
 
-struct container2 {
+/**
+ * @param from the sender of the frame. 0 (or an address which is neither
+ * IPv4 nor IPv6) if not known: all of those are one sender.
+ * @return true if the loop may get one more new talker of that sender at
+ * `now`, which is counted then
+ */
+static bool new_talker_allowed(vad_loop *loop,
+                               struct sockaddr_storage const *from,
+                               uint64_t now) {
 
-    bool all_off;
-    uint64_t now;
-};
+    /* (a clock which was set back starts a window as well) */
+    if ((now < loop->new_talkers_since_usecs) ||
+        (now - loop->new_talkers_since_usecs >= NEW_TALKERS_WINDOW_USECS)) {
 
-/*---------------------------------------------------------------------------*/
+        loop->new_talkers_since_usecs = now;
+        loop->new_talkers = 0;
+        loop->num_senders = 0;
+    }
 
-static bool check_all_inactive(const void *key, void *val, void *data) {
+    if (loop->new_talkers >= MAX_TALKERS_PER_LOOP) {
+        return false;
+    }
 
-    if (!key)
-        return true;
+    sender_id id;
+    sender_id_from_sockaddr(&id, from);
 
-    Counter *counter = (Counter *)val;
-    struct container2 *container = (struct container2 *)data;
+    size_t i = 0;
 
-    if (container->now - counter->last_active > 200000)
-        counter->active = false;
+    for (; i < loop->num_senders; ++i) {
 
-    if (counter->active)
-        container->all_off = false;
+        if (sender_id_equal(&id, &loop->new_talkers_of[i].id)) {
+            break;
+        }
+    }
+
+    if (i == loop->num_senders) {
+
+        /* There is room: each sender in there got a new talker, and there
+         * are less than MAX_TALKERS_PER_LOOP of those */
+        loop->new_talkers_of[i].id = id;
+        loop->new_talkers_of[i].new_talkers = 0;
+        ++loop->num_senders;
+    }
+
+    if (loop->new_talkers_of[i].new_talkers >= MAX_NEW_TALKERS_PER_SENDER) {
+        return false;
+    }
+
+    ++loop->new_talkers_of[i].new_talkers;
+    ++loop->new_talkers;
 
     return true;
 }
 
 /*---------------------------------------------------------------------------*/
 
-static bool handle_loop_io(ov_vad_core *self, Loops *loop, uint8_t *buf,
-                           size_t size) {
+/**
+ * @param from the sender of the frame. 0 (or an address which is neither
+ * IPv4 nor IPv6) if not known: all of those are one sender.
+ */
+static talker *talker_get(vad_loop *loop, uint32_t ssrc,
+                          struct sockaddr_storage const *from, uint64_t now) {
 
-    int16_t pcm16[2048] = {0};
+    talker *t = talker_find(loop, ssrc);
+
+    if (0 != t) {
+        return t;
+    }
+
+    sender_id id;
+    sender_id_from_sockaddr(&id, from);
+
+    talker *replace = 0;
+    size_t own = talkers_of(loop, &id);
+
+    if (own >= loop->core->config.limits.talkers_per_sender) {
+
+        replace = talker_oldest(loop, &id, true);
+
+        if (0 == replace) {
+            return 0;
+        }
+
+    } else if (loop->num_talkers >= MAX_TALKERS_PER_LOOP) {
+
+        replace = talker_to_replace(loop, own);
+
+        if (0 == replace) {
+            return 0;
+        }
+    }
+
+    if (!new_talker_allowed(loop, from, now)) {
+        return 0;
+    }
+
+    /* All streams are opus at the internal sample rate - the payload type
+     * of our RTP does not tell the codec */
+    ov_codec *codec = ov_codec_factory_get_codec(loop->core->factory,
+                                                 ov_codec_opus_id(), ssrc, 0);
+
+    if (0 == codec) {
+        return 0;
+    }
+
+    if (0 != replace) {
+
+        t = replace;
+
+        t->codec = ov_codec_free(t->codec);
+        t->codec = codec;
+        t->ssrc = ssrc;
+        t->sender = id;
+        t->last_frame_usecs = 0;
+        talker_reset(t);
+
+        return t;
+    }
+
+    t = calloc(1, sizeof(talker));
+
+    if (0 == t) {
+        codec = ov_codec_free(codec);
+        return 0;
+    }
+
+    t->ssrc = ssrc;
+    t->codec = codec;
+    t->sender = id;
+    t->next = loop->talkers;
+
+    loop->talkers = t;
+    ++loop->num_talkers;
+
+    return t;
+}
+
+/*---------------------------------------------------------------------------*/
+
+/**
+ * One more frame of the talker - with or without voice
+ */
+static void talker_update(talker *t, bool voice, ov_vad_core_config const *cfg,
+                          char const *loop_name) {
+
+    if (voice) {
+
+        t->off = 0;
+
+        if (t->active) {
+            return;
+        }
+
+        ++t->on;
+
+        if (t->on >= cfg->limits.frames_activate) {
+
+            ov_log_debug("VAD on %s SSRC %" PRIu32, loop_name, t->ssrc);
+
+            t->active = true;
+            t->on = 0;
+        }
+
+        return;
+    }
+
+    /* The frames which activate a talker are consecutive ones */
+    t->on = 0;
+
+    if (!t->active) {
+        return;
+    }
+
+    ++t->off;
+
+    if (t->off >= cfg->limits.frames_deactivate) {
+
+        ov_log_debug("VAD off %s SSRC %" PRIu32, loop_name, t->ssrc);
+
+        talker_reset(t);
+    }
+}
+
+/*
+ *      ------------------------------------------------------------------------
+ *
+ *      LOOPS
+ *
+ *      ------------------------------------------------------------------------
+ */
+
+static vad_loop *loop_cast(void *data) {
+
+    if ((0 == data) || (OV_VAD_LOOP_MAGIC_BYTES != ov_magic_u16(data))) {
+        return 0;
+    }
+
+    return (vad_loop *)data;
+}
+
+/*---------------------------------------------------------------------------*/
+
+static bool callback_io_loop(int socket, uint8_t events, void *userdata);
+static void timers_ensure(ov_vad_core *self);
+
+/*---------------------------------------------------------------------------*/
+
+static void loop_close_socket(vad_loop *loop) {
+
+    if (0 > loop->socket) {
+        return;
+    }
+
+    if (0 != loop->core) {
+        ov_event_loop_unset(loop->core->config.loop, loop->socket, NULL);
+    }
+
+    ov_mc_socket_drop_membership(loop->socket);
+    close(loop->socket);
+    loop->socket = -1;
+}
+
+/*---------------------------------------------------------------------------*/
+
+static bool loop_open_socket(ov_vad_core *self, vad_loop *loop,
+                             uint64_t now) {
+
+    int socket = ov_mc_socket(loop->config);
+
+    if (-1 == socket) {
+        return false;
+    }
+
+    if (!ov_socket_ensure_nonblocking(socket) ||
+        !ov_event_loop_set(self->config.loop, socket,
+                           OV_EVENT_IO_IN | OV_EVENT_IO_ERR | OV_EVENT_IO_CLOSE,
+                           loop, callback_io_loop)) {
+
+        ov_mc_socket_drop_membership(socket);
+        close(socket);
+        return false;
+    }
+
+    loop->socket = socket;
+    loop->opened_usecs = now;
+    return true;
+}
+
+/*---------------------------------------------------------------------------*/
+
+/* A socket which is lost is opened again at once - unless it was opened
+ * less than REOPEN_INTERVAL_USECS ago: a socket which can be opened but
+ * fails right away was closed, opened and logged as fast as the event loop
+ * turns. That one is left to the timer, as a socket which cannot be opened.
+ * (A clock which was set back: left to the timer as well) */
+static bool reopen_at_once(uint64_t opened_usecs, uint64_t now) {
+
+    return (now >= opened_usecs) &&
+           (now - opened_usecs >= REOPEN_INTERVAL_USECS);
+}
+
+/*---------------------------------------------------------------------------*/
+
+static void loop_release(vad_loop *loop);
+
+/* Called by the dict - for slots which are empty, too */
+static void *loop_free(void *self) {
+
+    vad_loop *loop = loop_cast(self);
+
+    if (0 != loop) {
+        loop_release(loop);
+    }
+
+    return 0;
+}
+
+/*---------------------------------------------------------------------------*/
+
+static void loop_release(vad_loop *loop) {
+
+    loop_close_socket(loop);
+    talkers_free(loop);
+
+    loop->name = ov_data_pointer_free(loop->name);
+    loop->magic_bytes = 0;
+
+    free(loop);
+}
+
+/*---------------------------------------------------------------------------*/
+
+static void loop_tell_state(ov_vad_core *self, vad_loop *loop, bool on) {
+
+    loop->on = on;
+
+    if (0 != self->config.callbacks.vad) {
+        ++self->in_callback;
+        self->config.callbacks.vad(self->config.callbacks.userdata, loop->name,
+                                   on);
+        --self->in_callback;
+    }
+}
+
+/*---------------------------------------------------------------------------*/
+
+/* The callback is called while the loops are walked through, or while one
+ * of them is at work: a loop removed or replaced by it was used after it
+ * had been freed. Changes of the loops are refused within the callback. */
+static bool loops_may_change(ov_vad_core const *self) {
+
+    if (0 != self->in_callback) {
+        ov_log_error("VAD loops cannot be changed from within the VAD "
+                     "callback");
+        return false;
+    }
+
+    return true;
+}
+
+/*---------------------------------------------------------------------------*/
+
+/**
+ * A loop is on as long as one of its talkers is active. Talkers whose
+ * frames stopped coming are silent.
+ */
+static void loop_update_state(ov_vad_core *self, vad_loop *loop, uint64_t now) {
+
+    bool on = false;
+
+    for (talker *t = loop->talkers; 0 != t; t = t->next) {
+
+        if ((now >= t->last_frame_usecs) &&
+            (now - t->last_frame_usecs > TALKER_SILENT_USECS)) {
+            talker_reset(t);
+        }
+
+        on = on || t->active;
+    }
+
+    if (on != loop->on) {
+        loop_tell_state(self, loop, on);
+    }
+}
+
+/*---------------------------------------------------------------------------*/
+
+static bool loop_remove(ov_vad_core *self, vad_loop *loop) {
+
+    if (loop->on) {
+        loop_tell_state(self, loop, false);
+    }
+
+    ov_log_debug("VAD removed loop %s", loop->name);
+
+    return ov_dict_del(self->loops, loop->name);
+}
+
+/*---------------------------------------------------------------------------*/
+
+/* Why nothing is detected in a loop: without, a loop which is not heard looked
+ * as one which is silent */
+static void log_dropped(vad_loop *loop, char const *why, uint32_t ssrc,
+                        uint64_t now) {
+
+    if ((0 != loop->dropped_usecs) && (now >= loop->dropped_usecs) &&
+        (now - loop->dropped_usecs < DROP_LOG_INTERVAL_USECS)) {
+        return;
+    }
+
+    loop->dropped_usecs = now;
+
+    ov_log_warning("VAD loop %s: frame of SSRC %" PRIu32 " dropped, %s",
+                   loop->name, ssrc, why);
+}
+
+/*---------------------------------------------------------------------------*/
+
+/* from: the sender of the frame, 0 if not known */
+static bool handle_loop_io(ov_vad_core *self, vad_loop *loop,
+                           uint8_t const *buf, size_t size,
+                           struct sockaddr_storage const *from, uint64_t now) {
+
+    int16_t *pcm16 = self->pcm16;
+    const size_t pcm16_bytes = sizeof(self->pcm16);
+
+    /* RTCP (RFC 5761 multiplexed packet types 192 to 223) is no voice, the
+     * mixer ignores it too: a report was read as frame of another talker */
+    if ((2 <= size) && (192 <= buf[1]) && (223 >= buf[1])) {
+        return false;
+    }
 
     ov_rtp_frame *frame = ov_rtp_frame_decode(buf, size);
-    if (!frame)
-        goto error;
 
-    ov_codec *stream_codec = get_codec_ssrc(self, frame->expanded.ssrc);
+    if (0 == frame) {
+        return false;
+    }
 
-    int32_t length_bytes = 0;
-
-    if (stream_codec)
-        length_bytes = ov_codec_decode(
-            stream_codec, frame->expanded.sequence_number,
-            frame->expanded.payload.data, frame->expanded.payload.length,
-            (uint8_t *)pcm16, 2048);
-
-    if (0 > length_bytes)
+    /* A codec which gets no payload makes up a frame to conceal a lost one.
+     * We want to know what has been sent, not what could have been sent */
+    if ((0 == frame->expanded.payload.data) ||
+        (0 == frame->expanded.payload.length)) {
         goto done;
+    }
+
+    /* A talker is the one of the address its first frame came from: else
+     * anybody would talk (and keep it on) for a talker counted for another
+     * sender. The talkers of an ICE proxy all come from its address. */
+    talker *known = talker_find(loop, frame->expanded.ssrc);
+    sender_id id;
+    sender_id_from_sockaddr(&id, from);
+
+    if ((0 != known) && !sender_id_equal(&known->sender, &id)) {
+        log_dropped(loop, "SSRC of another sender", frame->expanded.ssrc, now);
+        goto done;
+    }
+
+    talker *t = talker_get(loop, frame->expanded.ssrc, from, now);
+
+    if (0 == t) {
+        log_dropped(loop, "too many (new) talkers", frame->expanded.ssrc, now);
+        goto done;
+    }
+
+    int32_t length_bytes = ov_codec_decode(
+        t->codec, frame->expanded.sequence_number, frame->expanded.payload.data,
+        frame->expanded.payload.length, (uint8_t *)pcm16, pcm16_bytes);
+
+    if ((int32_t)sizeof(int16_t) > length_bytes) {
+        /* No audio - as if we did not receive anything */
+        log_dropped(loop, "not decoded", frame->expanded.ssrc, now);
+        goto done;
+    }
+
+    if (!loop->heard) {
+        loop->heard = true;
+        ov_log_info("VAD loop %s: first frame received", loop->name);
+    }
 
     ov_vad_parameters vad_params = {0};
-    ov_pcm_16_get_vad_parameters(length_bytes / 2, pcm16, &vad_params);
 
-    Counter *counter =
-        ov_dict_get(loop->ssrcs, (void *)(intptr_t)frame->expanded.ssrc);
+    bool voice =
+        ov_pcm_16_get_vad_parameters((size_t)length_bytes / sizeof(int16_t),
+                                     pcm16, &vad_params) &&
+        ov_pcm_vad_detected(OV_DEFAULT_SAMPLERATE, vad_params,
+                            self->config.vad);
 
-    if (!counter) {
+    t->last_frame_usecs = now;
 
-        counter = calloc(1, sizeof(Counter));
-        if (!counter)
-            goto error;
-
-        ov_dict_set(loop->ssrcs, (void *)(intptr_t)frame->expanded.ssrc,
-                    counter, NULL);
-    }
-
-    counter->last_active = ov_time_get_current_time_usecs();
-
-    OV_ASSERT(counter);
-
-    bool switch_on = false;
-
-    if (ov_pcm_vad_detected(48000, vad_params, self->config.vad)) {
-
-        counter->off = 0;
-
-        if (!counter->active) {
-
-            counter->on++;
-
-            if (counter->on >= self->config.limits.frames_activate) {
-
-                // voice switch on
-                ov_log_debug("VAD on %s SSRC %i", loop->name,
-                             frame->expanded.ssrc);
-
-                counter->active = true;
-                counter->on = 0;
-
-                switch_on = true;
-            }
-        }
-
-    } else {
-
-        if (counter->active) {
-
-            counter->off++;
-
-            if (counter->off >= self->config.limits.frames_deactivate) {
-                // voice switch off
-
-                ov_log_debug("VAD off %s SSRC %i", loop->name,
-                             frame->expanded.ssrc);
-
-                counter->off = 0;
-                counter->active = false;
-            }
-        }
-    }
-
-    if (switch_on) {
-
-        if (!loop->on) {
-
-            loop->on = true;
-            self->config.callbacks.vad(self->config.callbacks.userdata,
-                                       loop->name, loop->on);
-        }
-    }
-
-    struct container2 container = (struct container2){
-        .all_off = true, .now = ov_time_get_current_time_usecs()};
-
-    ov_dict_for_each(loop->ssrcs, &container, check_all_inactive);
-
-    if (container.all_off) {
-
-        if (loop->on) {
-
-            loop->on = false;
-            self->config.callbacks.vad(self->config.callbacks.userdata,
-                                       loop->name, loop->on);
-        }
-    }
+    talker_update(t, voice, &self->config, loop->name);
 
 done:
+
+    loop_update_state(self, loop, now);
+
     frame = ov_rtp_frame_free(frame);
+
     return true;
-error:
-    return false;
 }
 
 /*---------------------------------------------------------------------------*/
 
-struct container1 {
+/* The loop is still there - only our socket is gone: Whoever talked is not
+ * heard any more, the socket is opened anew */
+static void loop_socket_lost(ov_vad_core *self, vad_loop *loop, uint64_t now) {
 
-    time_t now;
-    ov_list *outdated;
-};
+    ov_log_error("Lost VAD socket for loop %s", loop->name);
+
+    bool at_once = reopen_at_once(loop->opened_usecs, now);
+
+    loop_close_socket(loop);
+    talkers_free(loop);
+    loop_update_state(self, loop, now);
+
+    if (at_once && loop_open_socket(self, loop, now)) {
+        return;
+    }
+
+    if (at_once) {
+        ov_log_error("VAD cannot open socket for loop %s - trying again",
+                     loop->name);
+    }
+
+    loop->reopen_usecs = now + REOPEN_INTERVAL_USECS;
+}
 
 /*---------------------------------------------------------------------------*/
 
-static bool check_outdated(const void *key, void *val, void *data) {
+static bool callback_io_loop(int socket, uint8_t events, void *userdata) {
 
-    if (!key)
+    vad_loop *loop = loop_cast(userdata);
+
+    if ((0 == loop) || (0 == ov_vad_core_cast(loop->core)) ||
+        (socket != loop->socket)) {
+        return false;
+    }
+
+    ov_vad_core *self = loop->core;
+
+    if ((events & OV_EVENT_IO_ERR) || (events & OV_EVENT_IO_CLOSE)) {
+
+        loop_socket_lost(self, loop, now_usecs());
         return true;
+    }
 
-    struct container1 *container = (struct container1 *)data;
-    codec_entry *entry = (codec_entry *)val;
+    timers_ensure(self);
 
-    if ((container->now - entry->last_used_epoch_secs) >
-        OV_VAD_CODEC_OUTDATED_SECS)
-        ov_list_push(container->outdated, (void *)key);
+    struct sockaddr_storage from = {0};
+    socklen_t from_len = sizeof(from);
+
+    ssize_t bytes = recvfrom(socket, self->rx_buf, sizeof(self->rx_buf), 0,
+                             (struct sockaddr *)&from, &from_len);
+
+    if (0 < bytes) {
+        handle_loop_io(self, loop, self->rx_buf, (size_t)bytes, &from,
+                       now_usecs());
+    } else if ((0 > bytes) && (EINTR != errno) && (EAGAIN != errno) &&
+               (EWOULDBLOCK != errno)) {
+        ov_log_error("VAD recv failed on loop %s (fd %d): errno %d",
+                     loop->name ? loop->name : "(null)", socket, errno);
+    }
 
     return true;
 }
 
+/*
+ *      ------------------------------------------------------------------------
+ *
+ *      TIMERS
+ *
+ *      ------------------------------------------------------------------------
+ */
+
+static bool run_gc(uint32_t timer, void *userdata);
+static bool check_idle_loops(uint32_t timer, void *userdata);
+
 /*---------------------------------------------------------------------------*/
 
-static bool drop_outdated(void *item, void *data) {
+/* Each timer sets itself anew when it fires. If that fails once, the timer
+ * was gone for good: no idle detection any more, the loops stayed on. Hence
+ * whoever comes by - the other timer, or a frame received - sets a timer
+ * which is missing. */
+static void timers_ensure(ov_vad_core *self) {
 
-    ov_vad_core *self = ov_vad_core_cast(data);
-    return ov_dict_del(self->codec.codecs, item);
+    if (OV_TIMER_INVALID == self->gc_timer) {
+        self->gc_timer = ov_event_loop_timer_set(
+            self->config.loop, GC_INTERVAL_USECS, self, run_gc);
+    }
+
+    if (OV_TIMER_INVALID == self->idle_check) {
+        self->idle_check = ov_event_loop_timer_set(
+            self->config.loop, IDLE_CHECK_INTERVAL_USECS, self,
+            check_idle_loops);
+    }
 }
 
 /*---------------------------------------------------------------------------*/
 
-static bool drop_ssrcs(const void *key, void *val, void *data) {
+static bool gc_loop(const void *key, void *val, void *data) {
 
-    if (!key)
+    vad_loop *loop = loop_cast(val);
+
+    if ((0 == key) || (0 == loop) || (0 == data)) {
         return true;
-    UNUSED(data);
+    }
 
-    Loops *loop = (Loops *)val;
-    ov_dict_clear(loop->ssrcs);
+    talkers_drop_outdated(loop, *(uint64_t *)data);
+
     return true;
 }
 
 /*---------------------------------------------------------------------------*/
 
-static bool run_codec_gc(uint32_t timer, void *userdata) {
+static bool run_gc(uint32_t timer, void *userdata) {
 
-    UNUSED(timer);
     ov_vad_core *self = ov_vad_core_cast(userdata);
 
-    ov_list *outdated = ov_linked_list_create((ov_list_config){0});
+    if (0 == self) {
+        return false;
+    }
 
-    struct container1 container =
-        (struct container1){.now = time(0), .outdated = outdated};
+    uint64_t now = now_usecs();
 
-    ov_dict_for_each(self->codec.codecs, &container, check_outdated);
+    ov_dict_for_each(self->loops, &now, gc_loop);
 
-    ov_list_for_each(outdated, self, drop_outdated);
+    /* Only the timer which fired is gone: a run otherwise keeps the pending
+     * timer, which the core still knows and unsets when freed */
+    if (timer == self->gc_timer) {
+        self->gc_timer = OV_TIMER_INVALID;
+    }
 
-    outdated = ov_list_free(outdated);
+    timers_ensure(self);
 
-    ov_dict_for_each(self->loops, NULL, drop_ssrcs);
-
-    self->codec.gc_timer = ov_event_loop_timer_set(
-        self->config.loop, OV_VAD_CODEC_GC_USECS, self, run_codec_gc);
+    if (OV_TIMER_INVALID == self->gc_timer) {
+        ov_log_error("VAD could not set its garbage collection timer");
+    }
 
     return true;
 }
@@ -434,24 +1030,22 @@ static bool run_codec_gc(uint32_t timer, void *userdata) {
 
 static bool check_idle(const void *key, void *val, void *data) {
 
-    if (!key)
+    vad_loop *loop = loop_cast(val);
+
+    if ((0 == key) || (0 == loop) || (0 == data)) {
         return true;
-    ov_vad_core *self = ov_vad_core_cast(data);
+    }
 
-    Loops *loop = (Loops *)val;
+    uint64_t now = *(uint64_t *)data;
 
-    struct container2 container = (struct container2){
-        .all_off = true, .now = ov_time_get_current_time_usecs()};
+    loop_update_state(loop->core, loop, now);
 
-    ov_dict_for_each(loop->ssrcs, &container, check_all_inactive);
+    if ((0 > loop->socket) && (now >= loop->reopen_usecs)) {
 
-    if (container.all_off) {
-
-        if (loop->on) {
-
-            loop->on = false;
-            self->config.callbacks.vad(self->config.callbacks.userdata,
-                                       loop->name, loop->on);
+        if (loop_open_socket(loop->core, loop, now)) {
+            ov_log_info("VAD opened socket for loop %s again", loop->name);
+        } else {
+            loop->reopen_usecs = now + REOPEN_INTERVAL_USECS;
         }
     }
 
@@ -460,27 +1054,96 @@ static bool check_idle(const void *key, void *val, void *data) {
 
 /*---------------------------------------------------------------------------*/
 
-static bool check_ilde_loops(uint32_t timer, void *userdata) {
+static bool check_idle_loops(uint32_t timer, void *userdata) {
 
-    UNUSED(timer);
     ov_vad_core *self = ov_vad_core_cast(userdata);
 
-    self->idle_check = ov_event_loop_timer_set(self->config.loop, 500000, self,
-                                               check_ilde_loops);
+    if (0 == self) {
+        return false;
+    }
 
-    ov_dict_for_each(self->loops, self, check_idle);
+    uint64_t now = now_usecs();
+
+    ov_dict_for_each(self->loops, &now, check_idle);
+
+    /* Only the timer which fired is gone: a check run otherwise keeps the
+     * pending timer, which the core still knows and unsets when freed */
+    if (timer == self->idle_check) {
+        self->idle_check = OV_TIMER_INVALID;
+    }
+
+    timers_ensure(self);
+
+    if (OV_TIMER_INVALID == self->idle_check) {
+        ov_log_error("VAD could not set its idle check timer");
+    }
 
     return true;
 }
 
+/*
+ *      ------------------------------------------------------------------------
+ *
+ *      GENERIC FUNCTIONS
+ *
+ *      ------------------------------------------------------------------------
+ */
+
+static ov_vad_config vad_config_with_defaults(ov_vad_config vad) {
+
+    /* 0 means 'not set' - as in ov_vad_config_to_value */
+
+    if (0 == vad.zero_crossings_rate_threshold_hertz) {
+        vad.zero_crossings_rate_threshold_hertz =
+            OV_DEFAULT_ZERO_CROSSINGS_RATE_THRESHOLD_HZ;
+    }
+
+    if (0 == vad.powerlevel_density_threshold_db) {
+        vad.powerlevel_density_threshold_db =
+            OV_DEFAULT_POWERLEVEL_DENSITY_THRESHOLD_DB;
+    }
+
+    return vad;
+}
+
 /*---------------------------------------------------------------------------*/
+
+static void core_release(ov_vad_core *self);
 
 ov_vad_core *ov_vad_core_create(ov_vad_core_config config) {
 
     ov_vad_core *vad = NULL;
 
-    if (!init_config(&config))
+    if (0 == config.loop) {
+        ov_log_error("VAD requires an event loop");
         goto error;
+    }
+
+    if (0 == config.callbacks.vad) {
+        ov_log_error("VAD requires a callback to report to");
+        goto error;
+    }
+
+    if (0 == config.limits.frames_activate) {
+        config.limits.frames_activate = DEFAULT_FRAMES_ACTIVATE;
+    }
+
+    if (0 == config.limits.frames_deactivate) {
+        config.limits.frames_deactivate = DEFAULT_FRAMES_DEACTIVATE;
+    }
+
+    if ((0 == config.limits.talkers_per_sender) ||
+        (config.limits.talkers_per_sender > MAX_TALKERS_PER_LOOP)) {
+        config.limits.talkers_per_sender = MAX_TALKERS_PER_LOOP;
+    }
+
+    if ((!isfinite(config.vad.zero_crossings_rate_threshold_hertz)) ||
+        (!isfinite(config.vad.powerlevel_density_threshold_db))) {
+        ov_log_error("VAD thresholds must be finite numbers");
+        goto error;
+    }
+
+    config.vad = vad_config_with_defaults(config.vad);
 
     vad = calloc(1, sizeof(ov_vad_core));
     if (!vad)
@@ -489,28 +1152,35 @@ ov_vad_core *ov_vad_core_create(ov_vad_core_config config) {
     vad->magic_bytes = OV_VAD_CORE_MAGIC_BYTES;
     vad->config = config;
 
-    ov_dict_config d_config = ov_dict_intptr_key_config(255);
-    d_config.value.data_function.free = loop_data_free;
+    ov_dict_config d_config = ov_dict_string_key_config(255);
+    d_config.value.data_function.free = loop_free;
 
     vad->loops = ov_dict_create(d_config);
-
-    vad->codec.factory = ov_codec_factory_create_standard();
-
-    d_config = ov_dict_intptr_key_config(255);
-    d_config.value.data_function.free = codec_entry_free_void;
-    vad->codec.codecs = ov_dict_create(d_config);
-    if (!vad->codec.codecs)
+    if (!vad->loops)
         goto error;
 
-    vad->codec.gc_timer = ov_event_loop_timer_set(
-        vad->config.loop, OV_VAD_CODEC_GC_USECS, vad, run_codec_gc);
+    vad->factory = ov_codec_factory_create_standard();
+    if (!vad->factory)
+        goto error;
 
-    vad->idle_check = ov_event_loop_timer_set(vad->config.loop, 500000, vad,
-                                              check_ilde_loops);
+    vad->gc_timer = ov_event_loop_timer_set(vad->config.loop, GC_INTERVAL_USECS,
+                                            vad, run_gc);
+
+    vad->idle_check = ov_event_loop_timer_set(
+        vad->config.loop, IDLE_CHECK_INTERVAL_USECS, vad, check_idle_loops);
+
+    if ((OV_TIMER_INVALID == vad->gc_timer) ||
+        (OV_TIMER_INVALID == vad->idle_check)) {
+        ov_log_error("VAD could not set its timers");
+        goto error;
+    }
 
     return vad;
 error:
-    ov_vad_core_free(vad);
+    /* Not within callbacks.vad: it was never called */
+    if (0 != vad) {
+        core_release(vad);
+    }
     return NULL;
 }
 
@@ -521,12 +1191,42 @@ ov_vad_core *ov_vad_core_free(ov_vad_core *self) {
     if (!ov_vad_core_cast(self))
         return self;
 
-    self->loops = ov_dict_free(self->loops);
+    /* Freed from within callbacks.vad, the core went on with the loop and
+     * the dict of the loops it was at work on - after both were gone. */
+    if (0 != self->in_callback) {
+        ov_log_error("VAD core cannot be freed from within the VAD "
+                     "callback");
+        return self;
+    }
 
-    self->codec.factory = ov_codec_factory_free(self->codec.factory);
-
-    self = ov_data_pointer_free(self);
+    core_release(self);
     return NULL;
+}
+
+/*---------------------------------------------------------------------------*/
+
+static void core_release(ov_vad_core *self) {
+
+    /* The timers refer to us */
+
+    if (OV_TIMER_INVALID != self->gc_timer) {
+        ov_event_loop_timer_unset(self->config.loop, self->gc_timer, NULL);
+        self->gc_timer = OV_TIMER_INVALID;
+    }
+
+    if (OV_TIMER_INVALID != self->idle_check) {
+        ov_event_loop_timer_unset(self->config.loop, self->idle_check, NULL);
+        self->idle_check = OV_TIMER_INVALID;
+    }
+
+    /* The loops own the codecs, the codecs must be gone before their
+     * factory */
+    self->loops = ov_dict_free(self->loops);
+    self->factory = ov_codec_factory_free(self->factory);
+
+    self->magic_bytes = 0;
+
+    free(self);
 }
 
 /*---------------------------------------------------------------------------*/
@@ -536,7 +1236,7 @@ ov_vad_core *ov_vad_core_cast(const void *data) {
     if (!data)
         return NULL;
 
-    if (*(uint16_t *)data != OV_VAD_CORE_MAGIC_BYTES)
+    if (ov_magic_u16(data) != OV_VAD_CORE_MAGIC_BYTES)
         return NULL;
 
     return (ov_vad_core *)data;
@@ -544,52 +1244,64 @@ ov_vad_core *ov_vad_core_cast(const void *data) {
 
 /*---------------------------------------------------------------------------*/
 
-ov_vad_core_config ov_vad_core_config_from_json(const ov_json_value *in) {
+static uint32_t frames_from_value(ov_value const *value) {
+
+    if (!ov_value_is_number(value)) {
+        return 0;
+    }
+
+    double number = ov_value_get_number(value);
+
+    /* Whatever is no sane number of frames means 'use the default' */
+    if (!(number >= 1)) {
+        return 0;
+    }
+
+    if (number >= (double)UINT32_MAX) {
+        return UINT32_MAX;
+    }
+
+    return (uint32_t)number;
+}
+
+/*---------------------------------------------------------------------------*/
+
+ov_vad_core_config ov_vad_core_config_from_value(const ov_value *in) {
 
     ov_vad_core_config config = {0};
 
-    ov_json_value *limits = ov_json_object_get(in, OV_KEY_LIMITS);
+    config.limits.frames_activate = frames_from_value(
+        ov_value_pointer_get(in, "/" OV_KEY_LIMITS "/" OV_KEY_ACTIVATE));
 
-    config.limits.frames_activate =
-        ov_json_number_get(ov_json_get(limits, "/" OV_KEY_ACTIVATE));
+    config.limits.frames_deactivate = frames_from_value(
+        ov_value_pointer_get(in, "/" OV_KEY_LIMITS "/" OV_KEY_DEACTIVATE));
 
-    config.limits.frames_deactivate =
-        ov_json_number_get(ov_json_get(limits, "/" OV_KEY_DEACTIVATE));
+    config.limits.talkers_per_sender = frames_from_value(ov_value_pointer_get(
+        in, "/" OV_KEY_LIMITS "/" OV_KEY_TALKERS_PER_SENDER));
+
+    if (0 != ov_value_pointer_get(in, "/" OV_KEY_VAD)) {
+        config.vad = ov_vad_config_from_value(in);
+    }
 
     return config;
 }
 
 /*---------------------------------------------------------------------------*/
 
-static bool callback_io_loop(int socket, uint8_t events, void *userdata) {
+static bool same_socket(ov_socket_configuration a, ov_socket_configuration b) {
 
-    uint8_t buf[OV_UDP_PAYLOAD_OCTETS] = {0};
+    return (a.type == b.type) && (a.port == b.port) &&
+           (0 == strncmp(a.host, b.host, sizeof(a.host)));
+}
 
-    ov_vad_core *self = ov_vad_core_cast(userdata);
+/*---------------------------------------------------------------------------*/
 
-    Loops *loop = ov_dict_get(self->loops, (void *)(intptr_t)socket);
-    if (!loop)
-        goto error;
+bool ov_vad_core_has_loop(const ov_vad_core *self, const char *loop) {
 
-    if ((events & OV_EVENT_IO_ERR) || (events & OV_EVENT_IO_CLOSE)) {
+    if (!ov_vad_core_cast(self) || !loop)
+        return false;
 
-        ov_log_debug("Lost VAD socket for loop %s", loop->name);
-        ov_dict_del(self->loops, (void *)(intptr_t)socket);
-
-        goto error;
-    }
-
-    ssize_t bytes = recv(socket, buf, OV_UDP_PAYLOAD_OCTETS, 0);
-    if (-1 == bytes) {
-        goto done;
-    }
-
-    handle_loop_io(self, loop, buf, bytes);
-
-done:
-    return true;
-error:
-    return false;
+    return (0 != ov_dict_get(self->loops, loop));
 }
 
 /*---------------------------------------------------------------------------*/
@@ -597,56 +1309,241 @@ error:
 bool ov_vad_core_add_loop(ov_vad_core *self, const char *name,
                           ov_socket_configuration config) {
 
-    if (!self || !name)
+    char *key = 0;
+    vad_loop *loop = 0;
+
+    if (!ov_vad_core_cast(self) || !name || !loops_may_change(self))
         goto error;
 
-    int socket = ov_mc_socket(config);
-    if (-1 == socket)
-        goto error;
+    vad_loop *known = loop_cast(ov_dict_get(self->loops, name));
 
-    if (!ov_socket_ensure_nonblocking(socket))
-        goto error;
+    if ((0 != known) && same_socket(known->config, config)) {
 
-    if (!ov_event_loop_set(self->config.loop, socket,
-                           OV_EVENT_IO_IN | OV_EVENT_IO_ERR | OV_EVENT_IO_CLOSE,
-                           self, callback_io_loop)) {
+        /* We listen to that one already */
+        known->stale = false;
+        return true;
+    }
+
+    if ((0 == known) && (ov_dict_count(self->loops) >= OV_VAD_CORE_MAX_LOOPS)) {
+        ov_log_error("VAD reached maximum loop limit (%u)",
+                     OV_VAD_CORE_MAX_LOOPS);
         goto error;
     }
 
-    Loops *loop = calloc(1, sizeof(Loops));
-    if (!loop)
+    loop = calloc(1, sizeof(vad_loop));
+    if (0 == loop)
         goto error;
 
-    loop->socket = socket;
-    loop->config = config;
-    loop->name = ov_string_dup(name);
+    loop->magic_bytes = OV_VAD_LOOP_MAGIC_BYTES;
     loop->core = self;
-    loop->on = false;
-    loop->count.on = 0;
-    loop->count.off = 0;
+    loop->socket = -1;
+    loop->config = config;
 
-    ov_dict_config d_config = ov_dict_intptr_key_config(255);
-    d_config.value.data_function.free = ov_data_pointer_free;
-    loop->ssrcs = ov_dict_create(d_config);
-
-    if (!ov_dict_set(self->loops, (void *)(intptr_t)socket, loop, NULL)) {
-        loop_data_free(loop);
+    key = ov_string_dup(name);
+    if (0 == key)
         goto error;
+
+    loop->name = ov_string_dup(name);
+
+    if (0 == loop->name)
+        goto error;
+
+    /* Nothing to listen to at all will not become better */
+    if (0 == config.host[0])
+        goto error;
+
+    /* A socket which is not to be had right now (e.g. the network is not
+     * up yet) is tried again like one which was lost later on - the loop
+     * was dropped for good otherwise. */
+    if (!loop_open_socket(self, loop, now_usecs())) {
+
+        ov_log_error("VAD cannot open socket for loop %s - trying again",
+                     ov_string_sanitize(name));
+
+        loop->reopen_usecs = now_usecs() + REOPEN_INTERVAL_USECS;
     }
 
-    ov_log_debug("VAD added loop %s", loop->name);
+    /* Replace the entry atomically so an OOM on ov_dict_set never tears down
+     * the existing active loop before the replacement is stored. */
+    void *replaced = 0;
+    if (!ov_dict_set(self->loops, key, loop, &replaced))
+        goto error;
+
+    const char *added_name = loop->name;
+    key = 0;
+    loop = 0;
+
+    if (0 != replaced) {
+        vad_loop *old = loop_cast(replaced);
+        if ((0 != old) && old->on) {
+            loop_tell_state(self, old, false);
+        }
+        loop_free(replaced);
+    }
+
+    ov_log_debug("VAD added loop %s", added_name);
 
     return true;
 error:
+
+    if (0 != loop) {
+        loop_release(loop);
+    }
+    free(key);
+
     return false;
+}
+
+/*---------------------------------------------------------------------------*/
+
+bool ov_vad_core_remove_loop(ov_vad_core *self, const char *name) {
+
+    if (!ov_vad_core_cast(self) || !name || !loops_may_change(self))
+        return false;
+
+    vad_loop *loop = loop_cast(ov_dict_get(self->loops, name));
+
+    if (0 == loop)
+        return false;
+
+    return loop_remove(self, loop);
+}
+
+/*---------------------------------------------------------------------------*/
+
+static bool mark_stale(const void *key, void *val, void *data) {
+
+    UNUSED(data);
+
+    vad_loop *loop = loop_cast(val);
+
+    if ((0 != key) && (0 != loop)) {
+        loop->stale = true;
+    }
+
+    return true;
+}
+
+/*---------------------------------------------------------------------------*/
+
+bool ov_vad_core_update_loops_begin(ov_vad_core *self) {
+
+    if (!ov_vad_core_cast(self) || !loops_may_change(self))
+        return false;
+
+    return ov_dict_for_each(self->loops, NULL, mark_stale);
+}
+
+/*---------------------------------------------------------------------------*/
+
+static bool collect_stale(const void *key, void *val, void *data) {
+
+    vad_loop *loop = loop_cast(val);
+
+    if ((0 != key) && (0 != loop) && loop->stale) {
+        ov_list_push(data, loop);
+    }
+
+    return true;
+}
+
+/*---------------------------------------------------------------------------*/
+
+static bool remove_collected(void *item, void *data) {
+
+    vad_loop *loop = loop_cast(item);
+    ov_vad_core *self = ov_vad_core_cast(data);
+
+    if ((0 != loop) && (0 != self)) {
+        loop_remove(self, loop);
+    }
+
+    return true;
+}
+
+/*---------------------------------------------------------------------------*/
+
+bool ov_vad_core_update_loops_end(ov_vad_core *self) {
+
+    if (!ov_vad_core_cast(self) || !loops_may_change(self))
+        return false;
+
+    /* A dict must not change while we walk through it */
+    ov_list *stale = ov_linked_list_create((ov_list_config){0});
+
+    if (0 == stale)
+        return false;
+
+    ov_dict_for_each(self->loops, stale, collect_stale);
+    ov_list_for_each(stale, self, remove_collected);
+
+    stale = ov_list_free(stale);
+
+    return true;
+}
+
+/*---------------------------------------------------------------------------*/
+
+static bool tell_if_on(const void *key, void *val, void *data) {
+
+    UNUSED(data);
+
+    vad_loop *loop = loop_cast(val);
+
+    if ((0 != key) && (0 != loop) && loop->on) {
+        loop_tell_state(loop->core, loop, true);
+    }
+
+    return true;
+}
+
+/*---------------------------------------------------------------------------*/
+
+bool ov_vad_core_report_active_loops(ov_vad_core *self) {
+
+    if (!ov_vad_core_cast(self))
+        return false;
+
+    return ov_dict_for_each(self->loops, NULL, tell_if_on);
+}
+
+/*---------------------------------------------------------------------------*/
+
+size_t ov_vad_core_count_loops(const ov_vad_core *self) {
+
+    if (!ov_vad_core_cast(self))
+        return 0;
+
+    int64_t count = ov_dict_count(self->loops);
+
+    return (0 < count) ? (size_t)count : 0;
+}
+
+/*---------------------------------------------------------------------------*/
+
+ov_vad_config ov_vad_core_get_vad(const ov_vad_core *self) {
+
+    if (!ov_vad_core_cast(self))
+        return (ov_vad_config){0};
+
+    return self->config.vad;
 }
 
 /*---------------------------------------------------------------------------*/
 
 bool ov_vad_core_set_vad(ov_vad_core *self, ov_vad_config config) {
 
-    if (!self)
+    if (!ov_vad_core_cast(self))
         return false;
+
+    /* Anything which is no finite number would switch the VAD off
+     * silently */
+    if (!isfinite(config.zero_crossings_rate_threshold_hertz) ||
+        !isfinite(config.powerlevel_density_threshold_db)) {
+        return false;
+    }
+
+    config = vad_config_with_defaults(config);
 
     ov_log_debug("Set vad config %f %f ",
                  config.zero_crossings_rate_threshold_hertz,

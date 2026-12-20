@@ -19,7 +19,7 @@
 
         ------------------------------------------------------------------------
 *//**
-
+        @file           ov_counter.h
         @author Michael J. Beer, DLR/GSOC
         @copyright (c) 2023 German Aerospace Center DLR e.V. (GSOC)
 
@@ -39,32 +39,35 @@
 #ifndef OV_COUNTER_H
 #define OV_COUNTER_H
 /*----------------------------------------------------------------------------*/
-#include "ov_json_value.h"
 #include "ov_time.h"
 #include <inttypes.h>
+#include <stdbool.h>
 
 /*----------------------------------------------------------------------------*/
 
+/** Overflow-safe counter tracking event counts over a time window. */
 typedef struct {
 
-    uint32_t counter;
-    uint64_t since_usecs;
+    uint32_t counter;     /**< Accumulated count since last reset. */
+    uint64_t since_usecs; /**< Start timestamp in microseconds. */
 
 } ov_counter;
 
+/** Reset counter to 0 and record the current timestamp. */
 bool ov_counter_reset(ov_counter *self);
 
+/** Increase counter c by increment, resetting on 32-bit overflow. */
 #define ov_counter_increase(c, increment)                                      \
     __ov_counter_increase_internal(c, increment)
 
+/** Compute the average count per second since the last reset. */
 double ov_counter_average_per_sec(ov_counter counter);
-
-ov_json_value *ov_counter_to_json(ov_counter self);
 
 /*****************************************************************************
                                    INTERNALS
  ****************************************************************************/
 
+/** Internal implementation macro for ov_counter_increase(). */
 #define __ov_counter_increase_internal(c, increment)                           \
     do {                                                                       \
         uint32_t inc32 = (uint32_t)increment;                                  \

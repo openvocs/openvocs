@@ -31,26 +31,30 @@
 #include <lber.h>
 #include <ldap.h>
 #include <ov_base/ov_config_keys.h>
-#include <ov_base/ov_json_value.h>
+#include <ov_value/ov_value.h>
 #include <ov_base/ov_utils.h>
-#include <sasl/sasl.h>
+#include <ov_ldap/ov_ldap_import.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
-static bool authenticate_user(const char *host) {
+static bool authenticate_user(const char *host, const char *dn, char *pw) {
 
     int version = LDAP_VERSION3;
-    LDAPMessage *res;
-    LDAP *ld;
+    LDAPMessage *res = NULL;
+    LDAP *ld = NULL;
     int msgid = 0;
     struct timeval zerotime;
     int err = 0;
+    int result = 0;
 
-    char server[OV_HOST_NAME_MAX] = {0};
-    snprintf(server, OV_HOST_NAME_MAX, "ldap://%s", host);
+    char server[OV_HOST_NAME_MAX + 16] = {0};
+    int len = snprintf(server, sizeof(server), "ldap://%s", host);
 
-    char *dn = "uid=johndoe,ou=people,dc=openvocs,dc=org";
-    char *pw = "2simple!";
+    if ((len < 0) || ((size_t)len >= sizeof(server))) {
+        fprintf(stderr, "host too long: %s\n", host);
+        goto error;
+    }
 
     struct berval cred = (struct berval){.bv_len = strlen(pw), .bv_val = pw};
 
@@ -80,7 +84,7 @@ static bool authenticate_user(const char *host) {
     err = ldap_set_option(ld, LDAP_OPT_NETWORK_TIMEOUT, &timeout);
     if (err != LDAP_SUCCESS) {
 
-        fprintf(stderr, "ldap_set_option(SIZELIMIT): %s\n",
+        fprintf(stderr, "ldap_set_option(NETWORK_TIMEOUT): %s\n",
                 ldap_err2string(err));
         goto error;
     };
@@ -88,10 +92,13 @@ static bool authenticate_user(const char *host) {
     /* Print out an informational message. */
     printf("Binding to server %s:%d as %s\n", host, LDAP_PORT, dn);
 
-    if (ldap_sasl_bind(ld, dn, LDAP_SASL_SIMPLE, &cred, NULL, NULL, &msgid) !=
-        LDAP_SUCCESS) {
+    err = ldap_sasl_bind(ld, dn, LDAP_SASL_SIMPLE, &cred, NULL, NULL, &msgid);
 
-        perror("ldap_sasl_bind");
+    if (err != LDAP_SUCCESS) {
+
+        // there is no request to wait for
+        fprintf(stderr, "ldap_sasl_bind(): %s\n", ldap_err2string(err));
+        goto error;
     }
 
     err = ldap_result(ld, msgid, 0, &timeout, &res);
@@ -113,10 +120,19 @@ static bool authenticate_user(const char *host) {
         break;
     };
 
-    ldap_parse_result(ld, res, &err, &dn, NULL, NULL, NULL, 0);
+    // frees res
+    err = ldap_parse_result(ld, res, &result, NULL, NULL, NULL, NULL, 1);
+    res = NULL;
+
     if (err != LDAP_SUCCESS) {
 
-        fprintf(stderr, "ldap_result(): %s\n", ldap_err2string(err));
+        fprintf(stderr, "ldap_parse_result(): %s\n", ldap_err2string(err));
+        goto error;
+    };
+
+    if (result != LDAP_SUCCESS) {
+
+        fprintf(stderr, "ldap bind: %s\n", ldap_err2string(result));
         goto error;
     };
 
@@ -127,6 +143,9 @@ static bool authenticate_user(const char *host) {
 
 error:
 
+    if (res)
+        ldap_msgfree(res);
+
     if (ld)
         ldap_unbind_ext_s(ld, NULL, NULL);
 
@@ -135,19 +154,22 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-static LDAP *ldap_bind(const char *host) {
-
-    char *dn = "cn=admin,dc=openvocs,dc=org";
-    char *pw = "2simple!";
+static LDAP *bind_to_ldap(const char *host, const char *dn, char *pw) {
 
     int version = LDAP_VERSION3;
     LDAP *ld = NULL;
     LDAPMessage *res = NULL;
     int msgid = 0;
     int err = 0;
+    int result = 0;
 
-    char server[OV_HOST_NAME_MAX] = {0};
-    snprintf(server, OV_HOST_NAME_MAX, "ldap://%s", host);
+    char server[OV_HOST_NAME_MAX + 16] = {0};
+    int len = snprintf(server, sizeof(server), "ldap://%s", host);
+
+    if ((len < 0) || ((size_t)len >= sizeof(server))) {
+        fprintf(stderr, "host too long: %s\n", host);
+        goto error;
+    }
 
     struct berval cred = (struct berval){.bv_len = strlen(pw), .bv_val = pw};
 
@@ -175,17 +197,20 @@ static LDAP *ldap_bind(const char *host) {
     err = ldap_set_option(ld, LDAP_OPT_NETWORK_TIMEOUT, &timeout);
     if (err != LDAP_SUCCESS) {
 
-        fprintf(stderr, "ldap_set_option(SIZELIMIT): %s\n",
+        fprintf(stderr, "ldap_set_option(NETWORK_TIMEOUT): %s\n",
                 ldap_err2string(err));
         goto error;
     };
 
     printf("binding to server %s:%d as %s\n", host, LDAP_PORT, dn);
 
-    if (ldap_sasl_bind(ld, dn, LDAP_SASL_SIMPLE, &cred, NULL, NULL, &msgid) !=
-        LDAP_SUCCESS) {
+    err = ldap_sasl_bind(ld, dn, LDAP_SASL_SIMPLE, &cred, NULL, NULL, &msgid);
 
-        perror("ldap_sasl_bind");
+    if (err != LDAP_SUCCESS) {
+
+        // there is no request to wait for
+        fprintf(stderr, "ldap_sasl_bind(): %s\n", ldap_err2string(err));
+        goto error;
     }
 
     err = ldap_result(ld, msgid, 0, &timeout, &res);
@@ -207,10 +232,19 @@ static LDAP *ldap_bind(const char *host) {
         break;
     };
 
-    ldap_parse_result(ld, res, &err, &dn, NULL, NULL, NULL, 0);
+    // frees res
+    err = ldap_parse_result(ld, res, &result, NULL, NULL, NULL, NULL, 1);
+    res = NULL;
+
     if (err != LDAP_SUCCESS) {
 
-        fprintf(stderr, "ldap_result(): %s\n", ldap_err2string(err));
+        fprintf(stderr, "ldap_parse_result(): %s\n", ldap_err2string(err));
+        goto error;
+    };
+
+    if (result != LDAP_SUCCESS) {
+
+        fprintf(stderr, "ldap bind: %s\n", ldap_err2string(result));
         goto error;
     };
 
@@ -218,6 +252,8 @@ static LDAP *ldap_bind(const char *host) {
 
     return ld;
 error:
+    if (res)
+        ldap_msgfree(res);
     if (ld)
         ldap_unbind_ext_s(ld, NULL, NULL);
     return NULL;
@@ -231,7 +267,7 @@ static bool get_user_parameter(const char *host){
 /*
     Commandline search:
 
-    ldapsearch -x -H "ldap://192.168.1.47"
+    ldapsearch -x -H "ldap://<host>"
     -D cn=admin,dc=openvocs,dc=org
     -W -b "dc=openvocs,dc=org"
     '(&(objectClass=posixAccount))' cn sn uid
@@ -250,7 +286,7 @@ static bool get_user_parameter(const char *host){
 
 
     LDAPMessage *res = NULL;
-    LDAP *ld = ldap_bind(host);
+    LDAP *ld = bind_to_ldap(host);
     if (!ld)
         goto error;
 
@@ -329,19 +365,37 @@ error:
 */
 /*----------------------------------------------------------------------------*/
 
-static bool get_all_users(const char *host) {
+static char *entry_value(LDAP *ld, LDAPMessage *entry, const char *attr) {
+
+    /* The first value of attr, NULL without one. An entry without some
+     * attribute crashed the program. */
+
+    char *str = NULL;
+    struct berval **vals = ldap_get_values_len(ld, entry, attr);
+
+    if (vals && vals[0] && vals[0]->bv_val &&
+        !memchr(vals[0]->bv_val, 0, vals[0]->bv_len))
+        str = strndup(vals[0]->bv_val, vals[0]->bv_len);
+
+    ldap_value_free_len(vals);
+    return str;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool get_all_users(const char *host, const char *dn, char *pw,
+                          const char *base) {
 
     /*
         Commandline search:
 
-        ldapsearch -x -H "ldap://192.168.1.47"
+        ldapsearch -x -H "ldap://<host>"
         -D cn=admin,dc=openvocs,dc=org
         -W -b "dc=openvocs,dc=org"
         '(&(objectClass=posixAccount))' cn sn uid
 
     */
 
-    char *base = "dc=openvocs,dc=org";
     char *filter = "(&(objectClass=posixAccount))";
 
     char *attrs[4] = {0};
@@ -352,7 +406,8 @@ static bool get_all_users(const char *host) {
     attrs[3] = NULL;
 
     LDAPMessage *res = NULL;
-    LDAP *ld = ldap_bind(host);
+    ov_value *users = NULL;
+    LDAP *ld = bind_to_ldap(host, dn, pw);
     if (!ld)
         goto error;
 
@@ -378,82 +433,72 @@ static bool get_all_users(const char *host) {
         goto error;
     };
 
-    if (!(ldap_count_entries(ld, res))) {
+    if (0 >= ldap_count_entries(ld, res)) {
         printf("0 entries found.\n");
         goto error;
     };
     printf("# %i entries found.\n", ldap_count_entries(ld, res));
 
-    ov_json_value *users = ov_json_object();
+    users = ov_value_object();
 
     char name[255] = {0};
 
-    // loops through entries, attributes, and values
+    // loops through entries
     LDAPMessage *entry = ldap_first_entry(ld, res);
     while ((entry)) {
         char *dn = ldap_get_dn(ld, entry);
-        fprintf(stderr, "dn: %s\n", dn);
+        fprintf(stderr, "dn: %s\n", dn ? dn : "-");
         ldap_memfree(dn);
 
-        BerElement *ber = NULL;
+        char *surname = entry_value(ld, entry, "sn");
+        char *forename = entry_value(ld, entry, "cn");
+        char *uid = entry_value(ld, entry, "uid");
 
-        char *surname = NULL;
-        char *forename = NULL;
-        char *uid = NULL;
+        if (uid) {
 
-        char *attribute = ldap_first_attribute(ld, entry, &ber);
-        while ((attribute)) {
+            snprintf(name, sizeof(name), "%s %s", forename ? forename : "",
+                     surname ? surname : "");
 
-            struct berval **vals = ldap_get_values_len(ld, entry, attribute);
-            for (int pos = 0; pos < ldap_count_values_len(vals); pos++) {
-                // printf("%i %s: %s\n", pos, attribute, vals[pos]->bv_val);
-            }
+            ov_value *out = ov_value_object();
+            ov_value *val = ov_value_string(uid);
 
-            if (0 == strcmp(attribute, "sn"))
-                surname = strdup(vals[0]->bv_val);
+            if (!ov_value_object_set(out, OV_KEY_ID, val))
+                val = ov_value_free(val);
 
-            if (0 == strcmp(attribute, "cn"))
-                forename = strdup(vals[0]->bv_val);
+            val = ov_value_string(name);
 
-            if (0 == strcmp(attribute, "uid"))
-                uid = strdup(vals[0]->bv_val);
+            if (!ov_value_object_set(out, OV_KEY_NAME, val))
+                val = ov_value_free(val);
 
-            attribute = ldap_next_attribute(ld, entry, ber);
+            if (!ov_value_object_set(users, uid, out))
+                out = ov_value_free(out);
 
-            ldap_value_free_len(vals);
-        };
+        } else {
 
-        /*fprintf(stdout, "Forename %s, Surname %s, uid %s\n",
-                forename, surname, uid);
-        */
-        snprintf(name, 255, "%s %s", forename, surname);
-        ov_json_value *username = ov_json_string(name);
-        ov_json_value *userid = ov_json_string(uid);
-        ov_json_value *out = ov_json_object();
-        ov_json_object_set(out, OV_KEY_ID, userid);
-        ov_json_object_set(out, OV_KEY_NAME, username);
-        ov_json_object_set(users, uid, out);
+            fprintf(stderr, "entry without uid skipped\n");
+        }
 
         free(surname);
         free(forename);
         free(uid);
 
-        ber_free(ber, 0);
-
         printf("\n");
 
-        LDAPMessage *new_entry = ldap_next_entry(ld, entry);
-        ldap_memfree(entry);
-        entry = new_entry;
+        /* The entries are part of res and freed with it: freeing one
+         * with ldap_memfree corrupted the heap. */
+        entry = ldap_next_entry(ld, entry);
     };
 
-    char *str = ov_json_value_to_string(users);
-    fprintf(stdout, "%s\n", str);
+    char *str = ov_value_json_encode(users);
+    fprintf(stdout, "%s\n", str ? str : "");
     str = ov_data_pointer_free(str);
 
+    users = ov_value_free(users);
+    ldap_msgfree(res);
     ldap_unbind_ext_s(ld, NULL, NULL);
     return true;
 error:
+    ov_value_free(users);
     if (res)
         ldap_msgfree(res);
     if (ld)
@@ -463,25 +508,66 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+static void print_usage(FILE *out, const char *name) {
+
+    fprintf(out,
+            "usage: %s HOST USER_DN ADMIN_DN BASE\n\n"
+            "Test of a bind as USER_DN, and of a bind as ADMIN_DN with a "
+            "search for the\nposix accounts below BASE, at the LDAP server "
+            "at HOST, e.g.\n\n"
+            "    %s ldap.example.org uid=jdoe,ou=people,dc=example,dc=org \\\n"
+            "        cn=admin,dc=example,dc=org dc=example,dc=org\n\n"
+            "The passwords are read from stdin, not echoed on a terminal: "
+            "the first line is\nthe one of USER_DN, the second line the one "
+            "of ADMIN_DN.\n",
+            name, name);
+}
+
+/*----------------------------------------------------------------------------*/
+
 int main(int argc, char **argv) {
 
-    UNUSED(argc);
-    UNUSED(argv);
+    char *user_pw = NULL;
+    char *admin_pw = NULL;
+    int retval = EXIT_FAILURE;
 
-    // const char *host = "192.168.1.47";
-    const char *host = "localhost";
+    if ((argc > 1) &&
+        ((0 == strcmp(argv[1], "-h")) || (0 == strcmp(argv[1], "--help")))) {
 
-    if (!authenticate_user(host))
+        print_usage(stdout, argv[0]);
+        return EXIT_SUCCESS;
+    }
+
+    if ((argc != 5) || ('-' == argv[1][0])) {
+        print_usage(stderr, argv[0]);
+        return EXIT_FAILURE;
+    }
+
+    const char *host = argv[1];
+    const char *user_dn = argv[2];
+    const char *admin_dn = argv[3];
+    const char *base = argv[4];
+
+    fprintf(stderr, "password of %s\n", user_dn);
+    user_pw = ov_ldap_import_read_secret(stdin);
+
+    fprintf(stderr, "password of %s\n", admin_dn);
+    admin_pw = ov_ldap_import_read_secret(stdin);
+
+    if (!user_pw || !admin_pw) {
+        fprintf(stderr, "two passwords are required, read from stdin\n");
         goto error;
-    /*
-        if (!get_user_parameter(host))
-            goto error;
-    */
+    }
 
-    if (!get_all_users(host))
+    if (!authenticate_user(host, user_dn, user_pw))
         goto error;
 
-    return EXIT_SUCCESS;
+    if (!get_all_users(host, admin_dn, admin_pw, base))
+        goto error;
+
+    retval = EXIT_SUCCESS;
 error:
-    return EXIT_FAILURE;
+    ov_ldap_import_free_secret(user_pw);
+    ov_ldap_import_free_secret(admin_pw);
+    return retval;
 }

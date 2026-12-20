@@ -126,10 +126,14 @@ Each function assumes that the above conditions hold ond function entry!
 
 /*----------------------------------------------------------------------------*/
 
-const uint16_t LINKED_LIST_TYPE = 0x4c4c;
+static const uint16_t LINKED_LIST_TYPE = 0x4c4c;
 
+/* (0 != (x)) first: gcc cannot see that ov_list_cast refuses a null
+ * pointer, and reports a null pointer dereference for the type if it
+ * instruments for the thread sanitizer */
 #define AS_LINKED_LIST(x)                                                      \
-    (((ov_list_cast(x) != 0) && (LINKED_LIST_TYPE == ((ov_list *)x)->type))    \
+    (((0 != (x)) && (ov_list_cast(x) != 0) &&                                  \
+      (LINKED_LIST_TYPE == ((ov_list *)x)->type))                              \
          ? (LinkedList *)(x)                                                   \
          : 0)
 
@@ -164,7 +168,7 @@ static void release_list_entity(ListEntity *entity) {
 
 /*----------------------------------------------------------------------------*/
 
-static ListEntity *acquire_list_entity() {
+static ListEntity *acquire_list_entity(void) {
 
     ListEntity *entity = ov_registered_cache_get(g_list_entity_cache);
 
@@ -177,21 +181,6 @@ static ListEntity *acquire_list_entity() {
 }
 
 /*----------------------------------------------------------------------------*/
-
-void release_list(LinkedList *list) {
-
-    if (0 == list) return;
-
-    memset(list, 0, sizeof(LinkedList));
-    list = ov_registered_cache_put(g_list_cache, list);
-
-    if (0 != list) {
-
-        list = ov_list_free(&list->public);
-    }
-
-    OV_ASSERT(0 == list);
-}
 
 /******************************************************************************
  *                             INTERNAL FUNCTIONS
@@ -239,6 +228,8 @@ ov_list *ov_linked_list_create(ov_list_config config) {
     if (0 == list) {
         list = calloc(1, sizeof(LinkedList));
     }
+
+    if (0 == list) return 0;
 
     *list = (LinkedList){
         .public =
@@ -493,7 +484,12 @@ static bool impl_linked_list_set(ov_list *self,
     ListEntity *entity = expand_list_to_position(self, pos);
     if (!entity) goto error;
 
-    if (!entity->next) return self->push(self, item);
+    if (!entity->next) {
+
+        // nothing replaced, *old kept whatever the caller had in it
+        if (old) *old = NULL;
+        return self->push(self, item);
+    }
 
     if (old) *old = entity->next->content;
 
@@ -526,6 +522,8 @@ static bool impl_linked_list_insert(ov_list *self, size_t pos, void *item) {
     if (!entity) goto error;
 
     new = acquire_list_entity();
+    if (!new) goto error;
+
     new->last = entity;
     new->next = entity->next;
     new->content = item;
@@ -614,6 +612,7 @@ static bool impl_linked_list_push(ov_list *self, void *item) {
     ASSERT_LIST_INVARIANTS(ll);
 
     ListEntity *new = acquire_list_entity();
+    if (0 == new) goto error;
 
     new->content = item;
 
@@ -720,12 +719,16 @@ static bool impl_linked_list_for_each(
 
     if (0 == function) goto error;
 
-    ListEntity *next = ll->head.next;
+    ListEntity *current = ll->head.next;
 
-    while (next) {
+    while (current) {
 
-        if (!function(next->content, data)) goto error;
-        next = next->next;
+        /* The callback MAY remove the item it is called for, which frees
+         * the entity: its successor is read before. */
+        ListEntity *next = current->next;
+
+        if (!function(current->content, data)) goto error;
+        current = next;
     }
 
     ASSERT_LIST_INVARIANTS(ll);
@@ -826,9 +829,19 @@ void ov_linked_list_enable_caching(size_t capacity) {
 
     };
 
-    g_list_cache = ov_registered_cache_extend("linked_list", cfg);
+    // (NULL: the one which is there stays)
+    ov_registered_cache *cache = ov_registered_cache_extend("linked_list", cfg);
+    if (cache)
+        g_list_cache = cache;
+
+    /* The cache of the entities is registered here too: else each push
+     * allocates its entity and each pop frees it. */
 
     cfg.item_free = free_list_entity;
+
+    cache = ov_registered_cache_extend("linked_list_entity", cfg);
+    if (cache)
+        g_list_entity_cache = cache;
 }
 
 /*----------------------------------------------------------------------------*/

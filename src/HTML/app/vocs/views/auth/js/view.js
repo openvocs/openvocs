@@ -128,8 +128,10 @@ export async function init(view_id, authenticated) {
     });
 
     const urlParams = new URLSearchParams(window.location.search);
+    // a name of a key set, no text of whoever made the link
     const keyset = urlParams.get('keysetname');
-    document.getElementById("keyset").innerText = keyset;
+    document.getElementById("keyset").innerText =
+        (keyset && /^[\w .-]{0,40}$/.test(keyset)) ? keyset : "";
     document.getElementById("version").innerText = VERSION_NUMBER;
 
     DOM.login_form.focus_user_input();
@@ -146,7 +148,7 @@ export function display_disconnect_notice(error) {
 }
 
 export function set_message(message) {
-    DOM.message.innerHTML = message;
+    DOM.message.textContent = message;
 }
 
 export function set_server_id(server_url, server_name) {
@@ -157,7 +159,7 @@ export function set_server_id(server_url, server_name) {
     let message = server_url;
     if (server_name)
         message += " (" + server_name + ")";
-    DOM.server_url.innerHTML = message;
+    DOM.server_url.textContent = message;
 }
 
 function populate_role_list() {

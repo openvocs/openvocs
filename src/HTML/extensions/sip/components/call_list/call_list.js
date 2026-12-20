@@ -52,7 +52,7 @@ export default class ov_SIP_Calls extends HTMLElement {
             this.#loop = new_value;
             let title = this.shadowRoot.querySelector('#loop');
             if (title)
-                title.innerHTML = this.#loop;
+                title.textContent = this.#loop;
         } else if (name === "new_calls") {
             this.#allow_new_calls = new_value === "true";
             this.#disable_new_calls(!this.#allow_new_calls);
@@ -79,7 +79,7 @@ export default class ov_SIP_Calls extends HTMLElement {
         await this.#render();
 
         if (this.#loop)
-            this.shadowRoot.querySelector('#loop').innerHTML = this.#loop;
+            this.shadowRoot.querySelector('#loop').textContent = this.#loop;
 
         this.shadowRoot.querySelector("#new_call").onclick = () => {
             this.dispatchEvent(new CustomEvent("new_call"));
@@ -118,7 +118,7 @@ export default class ov_SIP_Calls extends HTMLElement {
         if (this.#calls.get(call_id)) {
             let call_status = this.#calls.get(call_id).querySelector(".call_status");
             if (call_status)
-                call_status.innerHTML = status;
+                call_status.textContent = status;
         }
     }
 

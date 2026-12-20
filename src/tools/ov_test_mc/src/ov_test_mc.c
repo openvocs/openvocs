@@ -25,9 +25,12 @@
         ------------------------------------------------------------------------
 */
 
-#include "ov_base/ov_socket.h"
+#include <errno.h>
+#include <ov_net/ov_socket.h>
+#include <fcntl.h>
 #include <netinet/in.h>
-#include <ov_base/ov_mc_socket.h>
+#include <ov_net/ov_mc_socket.h>
+#include <unistd.h>
 
 /*----------------------------------------------------------------------------*/
 
@@ -41,20 +44,49 @@ static int recv_socket(char const *mc_group, int port) {
     scfg.host[max_hostlen - 1] = 0;
 
     int fd = ov_mc_socket(scfg);
-    ov_socket_set_reuseaddress(fd);
+
+    if (0 > fd)
+        return fd;
+
+    /* ov_mc_socket is nonblocking: the receive loop spun with EAGAIN at
+     * full CPU load. */
+    int flags = fcntl(fd, F_GETFL);
+
+    if ((-1 == flags) || (-1 == fcntl(fd, F_SETFL, flags & ~O_NONBLOCK))) {
+        close(fd);
+        return -1;
+    }
+
     return fd;
 }
 
 /*----------------------------------------------------------------------------*/
 
-static int send_socket() {
+static int parse_port(char const *str) {
 
-    ov_socket_configuration scfg = {.port = 0, .type = UDP};
+    /* atoi took e.g. "abc" as 0 and 70000 as 4464 */
 
-    size_t max_hostlen = sizeof(scfg.host);
+    char *end = NULL;
+    errno = 0;
 
-    strcpy(scfg.host, "0.0.0.0");
-    scfg.host[max_hostlen - 1] = 0;
+    unsigned long port = strtoul(str, &end, 10);
+
+    if ((0 != errno) || (end == str) || (0 != *end) || ('-' == str[0]) ||
+        (0 == port) || (port > UINT16_MAX)) {
+
+        fprintf(stderr, "Invalid port: %s\n", str);
+        return -1;
+    }
+
+    return (int)port;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int send_socket(void) {
+
+    ov_socket_configuration scfg = {
+        .host = "0.0.0.0", .port = 0, .type = UDP};
 
     return ov_socket_create(scfg, false, 0);
 }
@@ -73,11 +105,15 @@ static void receive_from(int fd) {
 
             buf[(size_t)read_octets] = 0;
             fprintf(stdout, "    GOT: %s\n", buf);
+            // to a pipe, the lines came late or were lost at the end
+            fflush(stdout);
 
-        } else if (EAGAIN != errno) {
+        } else if ((EAGAIN != errno) && (EINTR != errno)) {
 
+            // the error was printed again and again
             fprintf(stderr, "Could not read from socket: %s\n",
                     strerror(errno));
+            return;
         }
     }
 }
@@ -118,6 +154,7 @@ static void loopback(int read_fd, int fd, const struct sockaddr *dest,
 
             buf[(size_t)read_octets] = 0;
             fprintf(stdout, "     GOT: %s\n", buf);
+            fflush(stdout);
 
             if (read_octets ==
                 sendto(fd, buf, (size_t)read_octets, 0, dest, destlen)) {
@@ -129,10 +166,12 @@ static void loopback(int read_fd, int fd, const struct sockaddr *dest,
                 fprintf(stderr, "Could not send: %s\n", strerror(errno));
             }
 
-        } else if (errno != EAGAIN) {
+        } else if ((errno != EAGAIN) && (EINTR != errno)) {
 
+            // the error was printed again and again
             fprintf(stderr, "Could not read from socket: %s\n",
                     strerror(errno));
+            return;
         }
     }
 }
@@ -141,9 +180,16 @@ static void loopback(int read_fd, int fd, const struct sockaddr *dest,
 
 int main(int argc, char const **argv) {
 
-    if (4 > argc) {
+    bool help = (argc > 1) && ((0 == strcmp(argv[1], "-h")) ||
+                               (0 == strcmp(argv[1], "--help")));
 
-        fprintf(stderr,
+    // e.g. --lopback was ignored, and with it the mode asked for
+    bool invalid = (4 > argc) || (5 < argc) ||
+                   ((5 == argc) && (0 != strcmp("--loopback", argv[4])));
+
+    if (help || invalid) {
+
+        fprintf(help ? stdout : stderr,
                 " Multicast test server/client\n\n"
                 " Joins multicast group and prints any payload received by "
                 "this group to stdout.\n"
@@ -158,29 +204,55 @@ int main(int argc, char const **argv) {
                 "sender unaltered\n",
                 argv[0]);
 
-        return EXIT_FAILURE;
+        return help ? EXIT_SUCCESS : EXIT_FAILURE;
 
     } else {
 
-        int recv_fd = recv_socket(argv[1], atoi(argv[3]));
-        int send_fd = send_socket();
+        int port = parse_port(argv[3]);
+        if (0 > port)
+            return EXIT_FAILURE;
 
         struct sockaddr_storage dest = {0};
-        ov_socket_fill_sockaddr_storage(&dest, AF_INET, argv[2], atoi(argv[3]));
+
+        // an invalid IP was sent to without any notice
+        if (!ov_socket_fill_sockaddr_storage(&dest, AF_INET, argv[2],
+                                             (uint16_t)port)) {
+
+            fprintf(stderr, "Invalid IPv4 address: %s\n", argv[2]);
+            return EXIT_FAILURE;
+        }
+
         socklen_t destlen = sizeof(struct sockaddr_in);
+
+        int recv_fd = recv_socket(argv[1], port);
+        int send_fd = send_socket();
+
+        pid_t pid = 0;
 
         if ((0 > recv_fd) || (0 > send_fd)) {
 
             fprintf(stderr, "Could not open socket: %s\n", strerror(errno));
+            if (0 <= recv_fd)
+                close(recv_fd);
+            if (0 <= send_fd)
+                close(send_fd);
             return EXIT_FAILURE;
 
-        } else if ((4 < argc) && (0 == strcmp("--loopback", argv[4]))) {
+        } else if (5 == argc) {
 
             loopback(recv_fd, send_fd, (struct sockaddr *)&dest, destlen);
             close(send_fd);
             close(recv_fd);
 
-        } else if (0 == fork()) {
+        } else if (0 > (pid = fork())) {
+
+            // went on as parent, which sends only
+            fprintf(stderr, "Could not fork: %s\n", strerror(errno));
+            close(send_fd);
+            close(recv_fd);
+            return EXIT_FAILURE;
+
+        } else if (0 == pid) {
             close(send_fd);
             receive_from(recv_fd);
             close(recv_fd);
@@ -190,6 +262,7 @@ int main(int argc, char const **argv) {
             close(send_fd);
         }
 
-        return EXIT_SUCCESS;
+        // the loops end on errors only
+        return EXIT_FAILURE;
     }
 }

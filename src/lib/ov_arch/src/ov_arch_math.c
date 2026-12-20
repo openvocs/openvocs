@@ -29,7 +29,7 @@
 
 #include "../include/ov_arch_math.h"
 
-#if OV_COMPILER != OV_GCC
+#if (OV_COMPILER != OV_GCC) && (OV_COMPILER != OV_CLANG)
 
 /*----------------------------------------------------------------------------*/
 

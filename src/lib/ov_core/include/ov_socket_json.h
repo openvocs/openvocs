@@ -30,23 +30,25 @@
 #ifndef ov_socket_json_h
 #define ov_socket_json_h
 
-#include <ov_base/ov_event_loop.h>
+#include <ov_net/ov_event_loop.h>
 
 /*----------------------------------------------------------------------------*/
 
+/** Opaque thread-safe per-socket JSON storage handle. */
 typedef struct ov_socket_json ov_socket_json;
 
 /*----------------------------------------------------------------------------*/
 
+/** Configuration for creating an ov_socket_json instance. */
 typedef struct ov_socket_json_config {
 
-    ov_event_loop *loop;
+    ov_event_loop *loop; /**< Event loop associated with the storage instance. */
 
     struct {
 
-        uint64_t threadlock_timeout_usec;
+        uint64_t threadlock_timeout_usec; /**< Thread lock acquisition timeout in microseconds. */
 
-    } limits;
+    } limits; /**< Concurrency limits for the storage instance. */
 
 } ov_socket_json_config;
 
@@ -58,8 +60,11 @@ typedef struct ov_socket_json_config {
  *      ------------------------------------------------------------------------
  */
 
+/** Create a new per-socket JSON storage instance. */
 ov_socket_json *ov_socket_json_create(ov_socket_json_config config);
+/** Cast a generic pointer to ov_socket_json if valid, otherwise NULL. */
 ov_socket_json *ov_socket_json_cast(const void *data);
+/** Free a per-socket JSON storage instance and return NULL. */
 ov_socket_json *ov_socket_json_free(ov_socket_json *self);
 
 /**
@@ -67,7 +72,7 @@ ov_socket_json *ov_socket_json_free(ov_socket_json *self);
  *  NOTE outgoing value is unconnected with socket data, to store or restore
  *  any changed data use ov_socket_json_set.
  */
-ov_json_value *ov_socket_json_get(ov_socket_json *self, int socket);
+ov_value *ov_socket_json_get(ov_socket_json *self, int socket);
 
 /*----------------------------------------------------------------------------*/
 
@@ -76,7 +81,7 @@ ov_json_value *ov_socket_json_get(ov_socket_json *self, int socket);
  *  socket. Do not use value anymore after set.
  */
 bool ov_socket_json_set(ov_socket_json *self, int socket,
-                        ov_json_value **value);
+                        ov_value **value);
 
 /*----------------------------------------------------------------------------*/
 
@@ -87,10 +92,12 @@ bool ov_socket_json_drop(ov_socket_json *self, int socket);
 
 /*----------------------------------------------------------------------------*/
 
-bool ov_socket_json_for_each_set_data(ov_socket_json *self, ov_json_value *out);
+/** Copy all stored per-socket JSON objects into out, keyed by socket number. */
+bool ov_socket_json_for_each_set_data(ov_socket_json *self, ov_value *out);
 
 /*----------------------------------------------------------------------------*/
 
+/** Iterate over all stored socket entries and invoke function for each. */
 bool ov_socket_json_for_each(ov_socket_json *self, void *data,
                              bool (*function)(const void *key, void *val,
                                               void *data));

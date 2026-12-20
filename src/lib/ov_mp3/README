@@ -1,0 +1,47 @@
+OV_MP3 encodes and decodes MP3 (MPEG 1, 2 and 2.5, layer III). It is written for
+openvocs and needs no other library.
+
+What it does
+
+  Decoder  all 9 sample rates (8000 to 48000 Hz), mono, stereo, joint stereo
+           (MS and intensity stereo), dual channel, long, short and mixed
+           blocks, bit reservoir, constant and variable bit rate. A frame which
+           is damaged, or which needs data of a frame that was not seen, is
+           silent. A lost frame can be concealed.
+
+  Encoder  the same sample rates (below 16000 Hz up to 64 kbit/s), mono and
+           stereo (MS where it pays), long and short blocks, constant bit rate.
+           No bit reservoir: each frame can be decoded without the others.
+           It cuts off above 3500 Hz + 140 Hz for each kbit/s of a channel.
+
+What it does not do
+
+  - layer I and II
+  - the free format (no bit rate in the header): such frames are refused
+  - the CRC of a frame is skipped, not checked. The encoder writes none.
+  - tags (ID3, the Info frame of lame): the caller passes frames. An Info
+    frame is decoded as the silent frame it is.
+  - the encoder: no variable bit rate, no intensity stereo, no mixed blocks
+
+How it is tested
+
+  The tests next to the sources (src/*_test.c) run the encoder against the own
+  decoder, and the parts by themselves.
+
+  test/conformance (scripts/ci.sh conformance, see README_codecs.md there for
+  the limits and all numbers) runs it against lame and mpg123:
+
+  - What lame encodes is decoded like mpg123 decodes it: the difference is
+    0.25 to 0.28 steps of 16 bit (RMS) and 0.5 steps at most, which is the
+    rounding to 16 bit, for 111 streams of all sample rates and kinds lame
+    writes. lame writes neither intensity stereo nor mixed blocks, and the own
+    encoder does not either: for these there are the unit tests of the decoder
+    only, no stream of another encoder was decoded.
+  - What the encoder writes mpg123 decodes without complaint, as the own
+    decoder does, with the delay of 1057 samples, for 120 streams.
+  - The encoder is as close to the input as lame from 48 kbit/s for each
+    channel on. Below it is not: at 8 kbit/s for each channel its SNR for
+    speech is 5.6 to 7.9 dB below the one of lame. For stationary tones lame
+    reaches 45 to 50 dB, this encoder 24 to 41 dB.
+
+  Measured with lame 4.1 and mpg123 1.34.1 on arm64 macOS.

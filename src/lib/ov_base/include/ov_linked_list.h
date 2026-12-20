@@ -44,6 +44,7 @@
  *      ------------------------------------------------------------------------
  */
 
+/** Create a new doubly-linked list implementation of ov_list. */
 ov_list *ov_linked_list_create(ov_list_config config);
 
 /**

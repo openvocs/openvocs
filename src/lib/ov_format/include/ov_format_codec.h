@@ -19,6 +19,7 @@
 
         ------------------------------------------------------------------------
 *//**
+        @file           ov_format_codec.h
 
         @author Michael J. Beer, DLR/GSOC
         @copyright (c) 2021 German Aerospace Center DLR e.V. (GSOC)
@@ -32,12 +33,32 @@
         ov_format_codec_install(0);
 
         ov_format *lower_layer = ...;
+        ov_codec *my_codec = ov_codec_factory_get_codec(...);
 
-        ov_format *coding_fmt = ov_format_as(lower_layer, "codec", &my_codec);
+        ov_format *coding_fmt =
+            ov_format_as(lower_layer, "codec", my_codec, 0);
+
+        if (0 == coding_fmt) {
+            // both are still ours
+            my_codec = ov_codec_free(my_codec);
+            lower_layer = ov_format_close(lower_layer);
+        }
 
         ov_format_payload_write_chunk(coding_fmt, chunk);
 
         ...
+
+        coding_fmt = ov_format_close(coding_fmt); // frees my_codec as well
+
+        OWNERSHIP: The format takes the codec passed as options: it frees it
+        when it is closed. Only if the format is created: if ov_format_as
+        fails, the codec still is the caller's.
+
+        READ: Each read decodes one chunk of the lower layer. The decoded
+        chunk is valid until the next read only.
+
+        WRITE: Returns the octets of the input written (all of the chunk), or
+        -1 if the encoded chunk could not be written entirely.
 
         ------------------------------------------------------------------------
 */
@@ -47,9 +68,19 @@
 
 #include "ov_format_registry.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** Format type identifier string for the codec format. */
 #define OV_FORMAT_CODEC_TYPE_STRING "codec"
 
+/** Register the codec format handler in the given registry (or global if NULL). */
 bool ov_format_codec_install(ov_format_registry *registry);
 
 /*----------------------------------------------------------------------------*/
+#ifdef __cplusplus
+}
+#endif
+
 #endif

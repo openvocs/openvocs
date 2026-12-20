@@ -43,7 +43,7 @@
  *      ------------------------------------------------------------------------
  */
 
-int test_ov_match_strict() {
+int test_ov_match_strict(void) {
 
     char buffer1[10] = {0};
     char buffer2[10] = {0};
@@ -82,7 +82,7 @@ int test_ov_match_strict() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_match_c_string_strict() {
+int test_ov_match_c_string_strict(void) {
 
     char buffer1[10] = {0};
     char buffer2[10] = {0};
@@ -121,7 +121,7 @@ int test_ov_match_c_string_strict() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_match_c_string_case_ignore_strict() {
+int test_ov_match_c_string_case_ignore_strict(void) {
 
     char buffer1[10] = {0};
     char buffer2[10] = {0};
@@ -160,7 +160,7 @@ int test_ov_match_c_string_case_ignore_strict() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_match_intptr() {
+int test_ov_match_intptr(void) {
 
     intptr_t ptr1 = 123;
     intptr_t ptr2 = 123;
@@ -181,7 +181,7 @@ int test_ov_match_intptr() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_match_uint64() {
+int test_ov_match_uint64(void) {
 
     uint64_t ptr1 = 123;
     uint64_t ptr2 = 123;
@@ -216,7 +216,7 @@ int test_ov_match_uint64() {
  *      ------------------------------------------------------------------------
  */
 
-int all_tests() {
+int all_tests(void) {
 
     testrun_init();
 

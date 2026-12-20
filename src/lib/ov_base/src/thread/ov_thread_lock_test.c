@@ -32,6 +32,7 @@ Copyright   2018       German Aerospace Center DLR e.V.,
 #include "../../include/ov_utils.h"
 #include "ov_thread_lock.c"
 #include <ov_test/ov_test.h>
+#include <stdatomic.h>
 
 /*---------------------------------------------------------------------------*/
 
@@ -126,6 +127,7 @@ bool check_with_thread(ov_thread_lock *lock, lock_result_t expected,
 struct wait_and_set_params {
 
     bool set_flag;
+    bool unlocked;
     ov_thread_lock *lock;
     uint64_t usecs_passed;
 };
@@ -149,7 +151,10 @@ void *wait_and_set(void *arg) {
         p->set_flag = true;
     }
 
-    OV_ASSERT(ov_thread_lock_unlock(p->lock));
+    /* The lock is held after the wait, notified or timed out: it is
+     * unlocked by its owner in both cases. */
+
+    p->unlocked = ov_thread_lock_unlock(p->lock);
 
     usecs = USECS_SINCE(usecs);
 
@@ -162,7 +167,7 @@ void *wait_and_set(void *arg) {
  *                                   TESTS
  ******************************************************************************/
 
-int test_ov_thread_lock_init() {
+int test_ov_thread_lock_init(void) {
 
     testrun(!ov_thread_lock_init(0, 0));
 
@@ -178,13 +183,39 @@ int test_ov_thread_lock_init() {
     testrun(ov_thread_lock_init(&lock, 21 * 1000 * 1000 + 17));
     testrun(17 * 1000 == lock.timeout.tv_nsec);
     testrun(21 == lock.timeout.tv_sec);
+    ov_thread_lock_clear(&lock);
+
+    /* Large timeout_usecs clamps safely without time_t truncation/overflow */
+    testrun(ov_thread_lock_init(&lock, UINT64_MAX));
+    testrun(0 <= lock.timeout.tv_sec);
+    testrun((uint64_t)lock.timeout.tv_sec <= OV_THREAD_LOCK_TIME_T_MAX);
+    testrun((0 <= lock.timeout.tv_nsec) && (lock.timeout.tv_nsec < 1000000000L));
+    ov_thread_lock_clear(&lock);
+
+    /* to_usec() guards negative timespec and uint64_t mul/add overflow */
+    testrun(0 == to_usec((struct timespec){.tv_sec = -1, .tv_nsec = 500000}));
+    testrun(5000000ULL ==
+            to_usec((struct timespec){.tv_sec = 5, .tv_nsec = -1000}));
+    if (OV_THREAD_LOCK_TIME_T_MAX > UINT64_MAX / 1000000ULL) {
+        testrun(UINT64_MAX ==
+                to_usec((struct timespec){
+                    .tv_sec = (time_t)OV_THREAD_LOCK_TIME_T_MAX, .tv_nsec = 0}));
+        testrun(UINT64_MAX ==
+                to_usec((struct timespec){
+                    .tv_sec = (time_t)(UINT64_MAX / 1000000ULL),
+                    .tv_nsec = 999999000L}));
+        testrun(UINT64_MAX ==
+                to_usec((struct timespec){
+                    .tv_sec = (time_t)(UINT64_MAX / 1000000ULL),
+                    .tv_nsec = (long)((UINT64_MAX % 1000000ULL) * 1000ULL)}));
+    }
 
     return testrun_log_success();
 }
 
 /*---------------------------------------------------------------------------*/
 
-int test_ov_thread_lock_clear() {
+int test_ov_thread_lock_clear(void) {
 
     testrun(!ov_thread_lock_clear(0));
 
@@ -197,7 +228,7 @@ int test_ov_thread_lock_clear() {
 
 /*---------------------------------------------------------------------------*/
 
-int test_ov_thread_lock_try_lock() {
+int test_ov_thread_lock_try_lock(void) {
 
     const uint64_t timeout_ms = 1000;
     const uint64_t max_deviation_ms = 400;
@@ -215,8 +246,17 @@ int test_ov_thread_lock_try_lock() {
     usecs = USECS_SINCE(usecs);
     testrun(usecs < timeout_ms * 1000);
 
+    /* The thread which holds the lock is refused at once: it would wait
+     * for itself until the timeout. */
     usecs = USECS_SINCE(0);
     testrun(!ov_thread_lock_try_lock(&lock));
+    usecs = USECS_SINCE(usecs);
+    testrun(usecs < (timeout_ms - max_deviation_ms) * 1000);
+
+    /* Another thread waits for the timeout */
+    usecs = USECS_SINCE(0);
+    testrun(check_with_thread(&lock, SHOULD_NOT_HAVE_BEEN_LOCKED, 0,
+                              10 * timeout_ms * 1000));
     usecs = USECS_SINCE(usecs);
 
     /*
@@ -243,7 +283,93 @@ int test_ov_thread_lock_try_lock() {
 
 /*---------------------------------------------------------------------------*/
 
-int test_ov_thread_lock_unlock() {
+struct hold_params {
+    ov_thread_lock *lock;
+    uint64_t hold_usecs;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool locked;
+    bool done; // the thread tried to lock, locked says how it went
+};
+
+static void *hold_lock(void *arg) {
+
+    struct hold_params *p = arg;
+    bool ok = ov_thread_lock_lock(p->lock);
+    pthread_mutex_lock(&p->mu);
+    p->locked = ok;
+    p->done = true;
+    pthread_cond_signal(&p->cv);
+    pthread_mutex_unlock(&p->mu);
+    if (!ok) return NULL;
+    usleep((useconds_t)p->hold_usecs);
+    ov_thread_lock_unlock(p->lock);
+    return NULL;
+}
+
+/*---------------------------------------------------------------------------*/
+
+int test_ov_thread_lock_lock(void) {
+
+    const uint64_t timeout_usecs = 100 * 1000;
+
+    testrun(!ov_thread_lock_lock(0));
+
+    ov_thread_lock lock = {0};
+    testrun(ov_thread_lock_init(&lock, timeout_usecs));
+
+    testrun(ov_thread_lock_lock(&lock));
+
+    /* the thread which holds it is refused at once, not left waiting for
+     * itself */
+    uint64_t usecs = USECS_SINCE(0);
+    testrun(!ov_thread_lock_lock(&lock));
+    testrun((uint64_t)USECS_SINCE(usecs) < timeout_usecs);
+    testrun(ov_thread_lock_unlock(&lock));
+
+    /* Held by another thread three timeouts long: try_lock gives up, lock
+     * waits and gets it */
+
+    struct hold_params p = {
+        .lock = &lock,
+        .hold_usecs = 3 * timeout_usecs,
+        .mu = PTHREAD_MUTEX_INITIALIZER,
+        .cv = PTHREAD_COND_INITIALIZER,
+        .locked = false,
+    };
+    pthread_t id;
+    testrun(0 == pthread_create(&id, 0, hold_lock, &p));
+
+    pthread_mutex_lock(&p.mu);
+    while (!p.done)
+        pthread_cond_wait(&p.cv, &p.mu);
+    pthread_mutex_unlock(&p.mu);
+
+    /* the thread could not lock: it signals done anyway, so this does
+     * not wait for locked without end */
+    if (!p.locked)
+        pthread_join(id, NULL);
+    testrun(p.locked);
+
+    testrun(!ov_thread_lock_try_lock(&lock));
+
+    usecs = USECS_SINCE(0);
+    testrun(ov_thread_lock_lock(&lock));
+    usecs = USECS_SINCE(usecs);
+    testrun(usecs >= timeout_usecs);
+    testrun(ov_thread_lock_unlock(&lock));
+
+    testrun(0 == pthread_join(id, NULL));
+    pthread_cond_destroy(&p.cv);
+    pthread_mutex_destroy(&p.mu);
+    testrun(ov_thread_lock_clear(&lock));
+
+    return testrun_log_success();
+}
+
+/*---------------------------------------------------------------------------*/
+
+int test_ov_thread_lock_unlock(void) {
 
     testrun(!ov_thread_lock_unlock(0));
 
@@ -292,20 +418,20 @@ int test_ov_thread_lock_unlock() {
 
     free(lr);
 
-    testrun(ov_thread_lock_unlock(&lock));
+    // lock_locker unlocked what it locked: the lock is not locked here
 
     return testrun_log_success();
 }
 
 /*---------------------------------------------------------------------------*/
 
-int test_ov_thread_lock_wait() {
+int test_ov_thread_lock_wait(void) {
 
     testrun(!ov_thread_lock_wait(0));
 
     struct wait_and_set_params params = {0};
 
-    ov_thread_lock lock;
+    ov_thread_lock lock = {0};
     /* We dont want the timeout to trigger */
     testrun(ov_thread_lock_init(&lock, 1 * 1000 * 1000));
 
@@ -332,6 +458,7 @@ int test_ov_thread_lock_wait() {
     /* Should last less than 500msecs until we return ... */
 
     testrun(params.set_flag);
+    testrun(params.unlocked);
     testrun(1.2 * 500 * 1000 > params.usecs_passed);
 
     /* Check again for timeout on wait() */
@@ -339,6 +466,13 @@ int test_ov_thread_lock_wait() {
 
     testrun(0 == pthread_join(id, retval));
     testrun(!params.set_flag);
+
+    /* after the timeout the lock is held by the waiting thread, which
+     * unlocks it: it is free for us then */
+
+    testrun(params.unlocked);
+    testrun(ov_thread_lock_try_lock(&lock));
+    testrun(ov_thread_lock_unlock(&lock));
 
     testrun(0.8 * 1000 * 1000 < params.usecs_passed);
     testrun(1.2 * 1000 * 1000 > params.usecs_passed);
@@ -350,7 +484,7 @@ int test_ov_thread_lock_wait() {
 
 /*---------------------------------------------------------------------------*/
 
-int test_ov_thread_lock_notify() {
+int test_ov_thread_lock_notify(void) {
 
     /* Fucked up solution - but in order to test wait() properly, we have to
      * rely upon notify(), and the other way round -
@@ -362,7 +496,68 @@ int test_ov_thread_lock_notify() {
 
 /*---------------------------------------------------------------------------*/
 
+#if !defined(__SANITIZE_THREAD__)
+
+static void *unlock_in_thread(void *arg) {
+
+    return ov_thread_lock_unlock(arg) ? arg : 0;
+}
+
+#endif
+
+/*---------------------------------------------------------------------------*/
+
+int check_unlock_errors(void) {
+
+#if defined(__SANITIZE_THREAD__)
+
+    /* ThreadSanitizer reports each of these misuses itself */
+
+#else
+
+    /* Unlock of a lock which is not locked, or locked by another thread,
+     * returned true (undefined behaviour of the default mutex). */
+
+    ov_thread_lock lock = {0};
+    testrun(ov_thread_lock_init(&lock, 100 * 1000));
+
+    // not locked
+    testrun(!ov_thread_lock_unlock(&lock));
+
+    testrun(ov_thread_lock_try_lock(&lock));
+    testrun(ov_thread_lock_unlock(&lock));
+
+    // unlocked twice
+    testrun(!ov_thread_lock_unlock(&lock));
+
+    // locked by this thread, unlocked by another
+    testrun(ov_thread_lock_try_lock(&lock));
+
+    pthread_t id;
+    void *unlocked = &lock;
+    testrun(0 == pthread_create(&id, 0, unlock_in_thread, &lock));
+    testrun(0 == pthread_join(id, &unlocked));
+    testrun(0 == unlocked);
+
+    // ... it is still locked
+    testrun(check_with_thread(&lock, SHOULD_NOT_HAVE_BEEN_LOCKED, 0,
+                              10 * 100 * 1000));
+
+    testrun(ov_thread_lock_unlock(&lock));
+    testrun(
+        check_with_thread(&lock, SHOULD_HAVE_BEEN_LOCKED, 0, 10 * 100 * 1000));
+
+    testrun(ov_thread_lock_clear(&lock));
+
+#endif
+
+    return testrun_log_success();
+}
+
+/*---------------------------------------------------------------------------*/
+
 OV_TEST_RUN("ov_thread_lock", test_ov_thread_lock_init,
             test_ov_thread_lock_clear, test_ov_thread_lock_try_lock,
+            test_ov_thread_lock_lock,
             test_ov_thread_lock_unlock, test_ov_thread_lock_wait,
-            test_ov_thread_lock_notify);
+            test_ov_thread_lock_notify, check_unlock_errors);

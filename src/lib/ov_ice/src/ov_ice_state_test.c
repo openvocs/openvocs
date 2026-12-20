@@ -30,16 +30,43 @@
 #include "ov_ice_state.c"
 #include <ov_test/testrun.h>
 
-/*
- *      ------------------------------------------------------------------------
- *
- *      TEST CASES                                                      #CASES
- *
- *      ------------------------------------------------------------------------
- */
+int test_ov_ice_state_to_string(void) {
 
-int test_case() {
-    testrun(1 == 1);
+    testrun(0 == strcmp(OV_KEY_ERROR, ov_ice_state_to_string(OV_ICE_ERROR)));
+    testrun(0 == strcmp(OV_KEY_INIT, ov_ice_state_to_string(OV_ICE_INIT)));
+    testrun(0 ==
+            strcmp(OV_KEY_RUNNING, ov_ice_state_to_string(OV_ICE_RUNNING)));
+    testrun(0 ==
+            strcmp(OV_KEY_COMPLETED, ov_ice_state_to_string(OV_ICE_COMPLETED)));
+    testrun(0 == strcmp(OV_KEY_FAILED, ov_ice_state_to_string(OV_ICE_FAILED)));
+
+    // no state
+    testrun(NULL == ov_ice_state_to_string((ov_ice_state)17));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_ov_ice_state_from_string(void) {
+
+    ov_ice_state states[] = {OV_ICE_INIT, OV_ICE_RUNNING, OV_ICE_COMPLETED,
+                             OV_ICE_FAILED, OV_ICE_ERROR};
+
+    for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); i++) {
+
+        testrun(states[i] ==
+                ov_ice_state_from_string(ov_ice_state_to_string(states[i])));
+    }
+
+    testrun(OV_ICE_ERROR == ov_ice_state_from_string(NULL));
+    testrun(OV_ICE_ERROR == ov_ice_state_from_string(""));
+    testrun(OV_ICE_ERROR == ov_ice_state_from_string("something"));
+
+    // all of the name
+    char buffer[100] = {0};
+    snprintf(buffer, sizeof(buffer), "%sx", OV_KEY_COMPLETED);
+    testrun(OV_ICE_ERROR == ov_ice_state_from_string(buffer));
 
     return testrun_log_success();
 }
@@ -54,10 +81,11 @@ int test_case() {
  *      ------------------------------------------------------------------------
  */
 
-int all_tests() {
+int all_tests(void) {
 
     testrun_init();
-    testrun_test(test_case);
+    testrun_test(test_ov_ice_state_to_string);
+    testrun_test(test_ov_ice_state_from_string);
 
     return testrun_counter;
 }

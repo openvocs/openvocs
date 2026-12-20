@@ -30,14 +30,17 @@
         ------------------------------------------------------------------------
 */
 
-#include <ov_base/ov_utils.h>
 
+#include "../include/ov_arch_memory.h"
+#include "../include/ov_arch_socket.h"
 #include "../include/testrun.h"
 #include "ov_byteorder.c"
+#include <fcntl.h>
+#include <string.h>
 
 /*----------------------------------------------------------------------------*/
 
-int test_OV_SWAP_16() {
+int test_OV_SWAP_16(void) {
 
     uint16_t in = 0x1122;
 
@@ -49,7 +52,7 @@ int test_OV_SWAP_16() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_OV_SWAP_32() {
+int test_OV_SWAP_32(void) {
 
     uint32_t in = 0x11223344;
 
@@ -61,7 +64,7 @@ int test_OV_SWAP_32() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_OV_SWAP_64() {
+int test_OV_SWAP_64(void) {
 
     uint64_t in = 0x1122334455667788;
 
@@ -73,115 +76,109 @@ int test_OV_SWAP_64() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_OV_BE16TOH() {
+int test_OV_BE16TOH(void) {
 
     uint8_t in[] = {0x11, 0x22};
     uint8_t in_2[] = {0x34, 0x12};
+    uint16_t val = 0;
 
-    uint16_t *in16_p = (uint16_t *)in;
+    memcpy(&val, in, sizeof(val));
+    testrun(0x1122 == OV_BE16TOH(val));
 
-    testrun(0x1122 == OV_BE16TOH(*in16_p));
-
-    in16_p = (uint16_t *)in_2;
-
-    testrun(0x3412 == OV_BE16TOH(*in16_p));
+    memcpy(&val, in_2, sizeof(val));
+    testrun(0x3412 == OV_BE16TOH(val));
 
     return testrun_log_success();
 }
 
 /*----------------------------------------------------------------------------*/
 
-int test_OV_BE32TOH() {
+int test_OV_BE32TOH(void) {
 
     uint8_t in[] = {0x11, 0x22, 0x33, 0x44};
     uint8_t in_2[] = {0x78, 0x56, 0x34, 0x12};
+    uint32_t val = 0;
 
-    uint32_t *in32_p = (uint32_t *)in;
+    memcpy(&val, in, sizeof(val));
+    testrun(0x11223344 == OV_BE32TOH(val));
 
-    testrun(0x11223344 == OV_BE32TOH(*in32_p));
-
-    in32_p = (uint32_t *)in_2;
-
-    testrun(0x78563412 == OV_BE32TOH(*in32_p));
+    memcpy(&val, in_2, sizeof(val));
+    testrun(0x78563412 == OV_BE32TOH(val));
 
     return testrun_log_success();
 }
 
 /*----------------------------------------------------------------------------*/
 
-int test_OV_BE64TOH() {
+int test_OV_BE64TOH(void) {
 
     uint8_t in[] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
     uint8_t in_2[] = {0x21, 0x43, 0x65, 0x87, 0x78, 0x56, 0x34, 0x12};
+    uint64_t val = 0;
 
-    uint64_t *in64_p = (uint64_t *)in;
+    memcpy(&val, in, sizeof(val));
+    testrun(0x1122334455667788 == OV_BE64TOH(val));
 
-    testrun(0x1122334455667788 == OV_BE64TOH(*in64_p));
-
-    in64_p = (uint64_t *)in_2;
-
-    testrun(0x2143658778563412 == OV_BE64TOH(*in64_p));
+    memcpy(&val, in_2, sizeof(val));
+    testrun(0x2143658778563412 == OV_BE64TOH(val));
 
     return testrun_log_success();
 }
 
 /*----------------------------------------------------------------------------*/
 
-int test_OV_LE16TOH() {
+int test_OV_LE16TOH(void) {
 
     uint8_t in[] = {0x11, 0x22};
     uint8_t in_2[] = {0x34, 0x12};
+    uint16_t val = 0;
 
-    uint16_t *in16_p = (uint16_t *)in;
+    memcpy(&val, in, sizeof(val));
+    testrun(0x2211 == OV_LE16TOH(val));
 
-    testrun(0x2211 == OV_LE16TOH(*in16_p));
-
-    in16_p = (uint16_t *)in_2;
-
-    testrun(0x1234 == OV_LE16TOH(*in16_p));
+    memcpy(&val, in_2, sizeof(val));
+    testrun(0x1234 == OV_LE16TOH(val));
 
     return testrun_log_success();
 }
 
 /*----------------------------------------------------------------------------*/
 
-int test_OV_LE32TOH() {
+int test_OV_LE32TOH(void) {
 
     uint8_t in[] = {0x11, 0x22, 0x33, 0x44};
     uint8_t in_2[] = {0x78, 0x56, 0x34, 0x12};
+    uint32_t val = 0;
 
-    uint32_t *in32_p = (uint32_t *)in;
+    memcpy(&val, in, sizeof(val));
+    testrun(0x44332211 == OV_LE32TOH(val));
 
-    testrun(0x44332211 == OV_LE32TOH(*in32_p));
-
-    in32_p = (uint32_t *)in_2;
-
-    testrun(0x12345678 == OV_LE32TOH(*in32_p));
+    memcpy(&val, in_2, sizeof(val));
+    testrun(0x12345678 == OV_LE32TOH(val));
 
     return testrun_log_success();
 }
 
 /*----------------------------------------------------------------------------*/
 
-int test_OV_LE64TOH() {
+int test_OV_LE64TOH(void) {
 
     uint8_t in[] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
     uint8_t in_2[] = {0x21, 0x43, 0x65, 0x87, 0x78, 0x56, 0x34, 0x12};
+    uint64_t val = 0;
 
-    uint64_t *in64_p = (uint64_t *)in;
+    memcpy(&val, in, sizeof(val));
+    testrun(0x8877665544332211 == OV_LE64TOH(val));
 
-    testrun(0x8877665544332211 == OV_LE64TOH(*in64_p));
-
-    in64_p = (uint64_t *)in_2;
-
-    testrun(0x1234567887654321 == OV_LE64TOH(*in64_p));
+    memcpy(&val, in_2, sizeof(val));
+    testrun(0x1234567887654321 == OV_LE64TOH(val));
 
     return testrun_log_success();
 }
 
 /*----------------------------------------------------------------------------*/
 
-int test_OV_H16TOBE() {
+int test_OV_H16TOBE(void) {
 
     testrun(0x1122 == OV_BE16TOH(OV_H16TOBE(0x1122)));
     testrun(0x3412 == OV_BE16TOH(OV_H16TOBE(0x3412)));
@@ -191,7 +188,7 @@ int test_OV_H16TOBE() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_OV_H32TOBE() {
+int test_OV_H32TOBE(void) {
 
     testrun(0x11223344 == OV_BE32TOH(OV_H32TOBE(0x11223344)));
     testrun(0x78563412 == OV_BE32TOH(OV_H32TOBE(0x78563412)));
@@ -201,7 +198,7 @@ int test_OV_H32TOBE() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_OV_H64TOBE() {
+int test_OV_H64TOBE(void) {
 
     testrun(0x1122334455667788 == OV_BE64TOH(OV_H64TOBE(0x1122334455667788)));
     testrun(0x8765432178563412 == OV_BE64TOH(OV_H64TOBE(0x8765432178563412)));
@@ -211,7 +208,7 @@ int test_OV_H64TOBE() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_OV_H16TOLE() {
+int test_OV_H16TOLE(void) {
 
     testrun(0x1122 == OV_LE16TOH(OV_H16TOLE(0x1122)));
     testrun(0x3412 == OV_LE16TOH(OV_H16TOLE(0x3412)));
@@ -221,7 +218,7 @@ int test_OV_H16TOLE() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_OV_H32TOLE() {
+int test_OV_H32TOLE(void) {
 
     testrun(0x11223344 == OV_LE32TOH(OV_H32TOLE(0x11223344)));
     testrun(0x78563412 == OV_LE32TOH(OV_H32TOLE(0x78563412)));
@@ -231,7 +228,7 @@ int test_OV_H32TOLE() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_OV_H64TOLE() {
+int test_OV_H64TOLE(void) {
 
     testrun(0x1122334455667788 == OV_LE64TOH(OV_H64TOLE(0x1122334455667788)));
     testrun(0x8765432178563412 == OV_LE64TOH(OV_H64TOLE(0x8765432178563412)));
@@ -246,9 +243,9 @@ int test_ov_byteorder_swap_bytes_16_bit(void) {
     int16_t test_data[] = {0xff00, 0x00ff, 0x8008, 0x71A1};
     int16_t expect[] = {0x00ff, 0xff00, 0x0880, 0xA171};
 
-    testrun(ov_byteorder_swap_bytes_16_bit(test_data, 4))
+    testrun(ov_byteorder_swap_bytes_16_bit(test_data, 4));
 
-        for (size_t i = 0; i < 4; i++) {
+    for (size_t i = 0; i < 4; i++) {
 
         testrun(test_data[i] == expect[i]);
     }
@@ -372,6 +369,38 @@ int test_ov_byteorder_from_big_endian_16_bit(void) {
     return testrun_log_success();
 }
 
+int test_ov_byteorder_null_and_arch_helpers(void) {
+
+    testrun(!ov_byteorder_swap_bytes_16_bit(NULL, 0));
+    testrun(!ov_byteorder_swap_bytes_16_bit(NULL, 4));
+    testrun(!ov_byteorder_from_little_endian_16_bit(NULL, 4));
+    testrun(!ov_byteorder_from_big_endian_16_bit(NULL, 4));
+    testrun(!ov_byteorder_to_little_endian_16_bit(NULL, 4));
+    testrun(!ov_byteorder_to_big_endian_16_bit(NULL, 4));
+
+    uint8_t secret[32];
+    memset(secret, 0xA5, sizeof(secret));
+    ov_arch_explicit_bzero(secret, sizeof(secret));
+    for (size_t i = 0; i < sizeof(secret); ++i) {
+        testrun(0 == secret[i]);
+    }
+    ov_arch_explicit_bzero(NULL, 0);
+
+    int sv[2] = {-1, -1};
+    testrun(0 == ov_arch_socketpair_cloexec(AF_UNIX, SOCK_STREAM, 0, sv));
+    testrun((fcntl(sv[0], F_GETFD) & FD_CLOEXEC) != 0);
+    testrun((fcntl(sv[1], F_GETFD) & FD_CLOEXEC) != 0);
+    close(sv[0]);
+    close(sv[1]);
+
+    int s = ov_arch_socket_cloexec(AF_UNIX, SOCK_STREAM, 0);
+    testrun(s >= 0);
+    testrun((fcntl(s, F_GETFD) & FD_CLOEXEC) != 0);
+    close(s);
+
+    return testrun_log_success();
+}
+
 RUN_TESTS("ov_byteorder", test_OV_SWAP_16, test_OV_SWAP_32, test_OV_SWAP_64,
 
           test_OV_BE16TOH, test_OV_BE32TOH, test_OV_BE64TOH,
@@ -386,4 +415,5 @@ RUN_TESTS("ov_byteorder", test_OV_SWAP_16, test_OV_SWAP_32, test_OV_SWAP_64,
           test_ov_byteorder_to_little_endian_16_bit,
           test_ov_byteorder_to_big_endian_16_bit,
           test_ov_byteorder_from_little_endian_16_bit,
-          test_ov_byteorder_from_big_endian_16_bit);
+          test_ov_byteorder_from_big_endian_16_bit,
+          test_ov_byteorder_null_and_arch_helpers);

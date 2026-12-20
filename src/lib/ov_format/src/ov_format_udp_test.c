@@ -81,7 +81,7 @@ static void print_header(FILE *out, ov_format_udp_header hdr) {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_format_udp_install() {
+static int test_ov_format_udp_install(void) {
 
     ov_format *fmt = ov_format_from_memory(ref_udp_frame_min,
                                            sizeof(ref_udp_frame_min), OV_READ);
@@ -106,7 +106,7 @@ static int test_ov_format_udp_install() {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_impl_next_chunk() {
+static int test_impl_next_chunk(void) {
 
     ov_format *mem_fmt = ov_format_from_memory(
         ref_udp_frame_min, sizeof(ref_udp_frame_min), OV_READ);
@@ -249,7 +249,7 @@ static int test_impl_next_chunk() {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_format_udp_get_header() {
+static int test_ov_format_udp_get_header(void) {
 
     /* Tested in test_impl_next_chunk */
 
@@ -258,5 +258,312 @@ static int test_ov_format_udp_get_header() {
 
 /*----------------------------------------------------------------------------*/
 
-OV_TEST_RUN("ov_format_udp", test_ov_format_udp_install, test_impl_next_chunk,
-            test_ov_format_udp_get_header);
+/* IPv4 10.0.0.1 > 10.0.0.2, UDP 1 > 2 "hi!" with its checksum 0x6269 */
+static uint8_t ipv4_udp[20 + 8 + 3] = {
+    0x45, 0, 0, 31, 0, 0, 0, 0, 64, 17, 0,    0,    10,  0,   0,  1,
+    10,   0, 0, 2,  0, 1, 0, 2, 0,  11, 0x62, 0x69, 'h', 'i', '!'};
+
+/* IPv6 ::1 > ::2, UDP 1 > 2 "hi!" with its checksum 0x7669 */
+static uint8_t ipv6_udp[40 + 8 + 3] = {
+    0x60, 0, 0, 0, 0, 11, 17, 64, 0, 0, 0, 0,  0,    0,    0,   0,   0,
+    0,    0, 0, 0, 0, 0,  1,  0,  0, 0, 0, 0,  0,    0,    0,   0,   0,
+    0,    0, 0, 0, 0, 2,  0,  1,  0, 2, 0, 11, 0x76, 0x69, 'h', 'i', '!'};
+
+/*----------------------------------------------------------------------------*/
+
+static ov_format *udp_over(char const *ip_type, uint8_t *packet,
+                           size_t length) {
+
+    ov_format *ip = ov_format_as(ov_format_from_memory(packet, length, OV_READ),
+                                 ip_type, 0, 0);
+
+    if (0 == ip)
+        return 0;
+
+    ov_format *udp = ov_format_as(ip, "udp", 0, 0);
+
+    if (0 == udp)
+        ov_format_close(ip);
+
+    return udp;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_udp_over_other_protocols(void) {
+
+    testrun(ov_format_registry_register_default(0));
+
+    /* TCP (protocol 6) with octets 4-5 equal to its length: taken for UDP */
+
+    uint8_t tcp[sizeof(ipv4_udp)] = {0};
+    memcpy(tcp, ipv4_udp, sizeof(tcp));
+    tcp[9] = 6;
+
+    ov_format *udp = udp_over("ipv4", tcp, sizeof(tcp));
+    testrun(0 != udp);
+
+    ov_buffer payload = ov_format_payload_read_chunk_nocopy(udp, 0);
+    testrun(0 == payload.start);
+
+    ov_format_udp_header hdr = {0};
+    testrun(!ov_format_udp_get_header(udp, &hdr));
+
+    udp = ov_format_close(udp);
+
+    udp = udp_over("ipv4", ipv4_udp, sizeof(ipv4_udp));
+    testrun(0 != udp);
+
+    payload = ov_format_payload_read_chunk_nocopy(udp, 0);
+    testrun(3 == payload.length);
+    testrun(ov_format_udp_get_header(udp, &hdr));
+    testrun(2 == hdr.destination_port);
+
+    udp = ov_format_close(udp);
+
+    /* A capture of TSO: IPv4 total length 0, the frame is padded. The
+     * padding is not taken for UDP, the datagram is read. */
+
+    uint8_t tso[sizeof(ipv4_udp) + 6] = {0};
+    memcpy(tso, ipv4_udp, sizeof(ipv4_udp));
+    tso[2] = 0;
+    tso[3] = 0;
+
+    for (size_t padding = 0; padding <= 6; padding += 6) {
+
+        udp = udp_over("ipv4", tso, sizeof(ipv4_udp) + padding);
+        testrun(0 != udp);
+        payload = ov_format_payload_read_chunk_nocopy(udp, 0);
+        testrun(3 == payload.length);
+        testrun(0 == memcmp("hi!", payload.start, 3));
+        testrun(ov_format_udp_get_header(udp, &hdr));
+        testrun(11 == hdr.length_octets);
+        udp = ov_format_close(udp);
+    }
+
+    // UDP length: one more than there is, less than its header
+    uint8_t const lengths[] = {12, 7};
+    for (size_t i = 0; i < sizeof(lengths); ++i) {
+        tso[25] = lengths[i];
+        udp = udp_over("ipv4", tso, sizeof(ipv4_udp));
+        testrun(0 != udp);
+        testrun(0 == ov_format_payload_read_chunk_nocopy(udp, 0).start);
+        udp = ov_format_close(udp);
+    }
+    tso[25] = 11;
+
+    /* IPv6: next header 6 */
+
+    uint8_t tcp6[sizeof(ipv6_udp)] = {0};
+    memcpy(tcp6, ipv6_udp, sizeof(tcp6));
+    tcp6[6] = 6;
+
+    udp = udp_over("ipv6", tcp6, sizeof(tcp6));
+    testrun(0 != udp);
+
+    payload = ov_format_payload_read_chunk_nocopy(udp, 0);
+    testrun(0 == payload.start);
+
+    udp = ov_format_close(udp);
+
+    udp = udp_over("ipv6", ipv6_udp, sizeof(ipv6_udp));
+    testrun(0 != udp);
+
+    payload = ov_format_payload_read_chunk_nocopy(udp, 0);
+    testrun(3 == payload.length);
+
+    udp = ov_format_close(udp);
+
+    /* Over the ethernet dispatcher */
+
+    uint8_t frame[14 + sizeof(ipv4_udp)] = {1, 2, 3,  4,  5,  6,    7,
+                                            8, 9, 10, 11, 12, 0x08, 0x00};
+
+    memcpy(frame + 14, tcp, sizeof(tcp));
+
+    ov_format_option_ethernet no_crc = {.crc_present = false};
+
+    ov_format *dispatcher =
+        ov_format_as(ov_format_from_memory(frame, sizeof(frame), OV_READ),
+                     OV_FORMAT_ETHERNET_DISPATCHER_TYPE_STRING, &no_crc, 0);
+    testrun(0 != dispatcher);
+
+    udp = ov_format_as(dispatcher, "udp", 0, 0);
+    testrun(0 != udp);
+
+    payload = ov_format_payload_read_chunk_nocopy(udp, 0);
+    testrun(0 == payload.start);
+
+    udp = ov_format_close(udp);
+
+    memcpy(frame + 14, ipv4_udp, sizeof(ipv4_udp));
+
+    dispatcher =
+        ov_format_as(ov_format_from_memory(frame, sizeof(frame), OV_READ),
+                     OV_FORMAT_ETHERNET_DISPATCHER_TYPE_STRING, &no_crc, 0);
+    udp = ov_format_as(dispatcher, "udp", 0, 0);
+    testrun(0 != udp);
+
+    payload = ov_format_payload_read_chunk_nocopy(udp, 0);
+    testrun(3 == payload.length);
+    testrun(ov_format_udp_checksum_valid(udp));
+
+    udp = ov_format_close(udp);
+
+    ov_format_registry_clear(0);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_checksum(void) {
+
+    testrun(ov_format_registry_register_default(0));
+
+    testrun(!ov_format_udp_checksum_valid(0));
+
+    uint8_t packet[sizeof(ipv6_udp)] = {0};
+
+    /* IPv4 */
+
+    memcpy(packet, ipv4_udp, sizeof(ipv4_udp));
+
+    ov_format *udp = udp_over("ipv4", packet, sizeof(ipv4_udp));
+    testrun(0 != udp);
+
+    // nothing read yet
+    testrun(!ov_format_udp_checksum_valid(udp));
+
+    ov_buffer payload = ov_format_payload_read_chunk_nocopy(udp, 0);
+    testrun(3 == payload.length);
+    testrun(ov_format_udp_checksum_valid(udp));
+
+    udp = ov_format_close(udp);
+
+    // a wrong one is read anyway (offload)
+    packet[20 + 7] ^= 1;
+
+    udp = udp_over("ipv4", packet, sizeof(ipv4_udp));
+    payload = ov_format_payload_read_chunk_nocopy(udp, 0);
+    testrun(3 == payload.length);
+    testrun(!ov_format_udp_checksum_valid(udp));
+
+    udp = ov_format_close(udp);
+
+    // another address is another pseudo header
+    packet[20 + 7] ^= 1;
+    packet[15] = 3;
+
+    udp = udp_over("ipv4", packet, sizeof(ipv4_udp));
+    payload = ov_format_payload_read_chunk_nocopy(udp, 0);
+    testrun(3 == payload.length);
+    testrun(!ov_format_udp_checksum_valid(udp));
+
+    udp = ov_format_close(udp);
+
+    // 0 is "none" over IPv4
+    packet[20 + 6] = 0;
+    packet[20 + 7] = 0;
+
+    udp = udp_over("ipv4", packet, sizeof(ipv4_udp));
+    payload = ov_format_payload_read_chunk_nocopy(udp, 0);
+    testrun(3 == payload.length);
+    testrun(ov_format_udp_checksum_valid(udp));
+
+    udp = ov_format_close(udp);
+
+    /* IPv6 */
+
+    memcpy(packet, ipv6_udp, sizeof(ipv6_udp));
+
+    udp = udp_over("ipv6", packet, sizeof(ipv6_udp));
+    payload = ov_format_payload_read_chunk_nocopy(udp, 0);
+    testrun(3 == payload.length);
+    testrun(ov_format_udp_checksum_valid(udp));
+
+    udp = ov_format_close(udp);
+
+    packet[40 + 3 + 8 - 1] = '?';
+
+    udp = udp_over("ipv6", packet, sizeof(ipv6_udp));
+    payload = ov_format_payload_read_chunk_nocopy(udp, 0);
+    testrun(3 == payload.length);
+    testrun(!ov_format_udp_checksum_valid(udp));
+
+    udp = ov_format_close(udp);
+
+    // 0 is no checksum over IPv6
+    packet[40 + 6] = 0;
+    packet[40 + 7] = 0;
+
+    udp = udp_over("ipv6", packet, sizeof(ipv6_udp));
+    payload = ov_format_payload_read_chunk_nocopy(udp, 0);
+    testrun(3 == payload.length);
+    testrun(!ov_format_udp_checksum_valid(udp));
+
+    udp = ov_format_close(udp);
+
+    /* No IP below: nothing to check against */
+
+    udp = ov_format_as(ov_format_from_memory(ipv4_udp + 20, 11, OV_READ), "udp",
+                       0, 0);
+    payload = ov_format_payload_read_chunk_nocopy(udp, 0);
+    testrun(3 == payload.length);
+    testrun(!ov_format_udp_checksum_valid(udp));
+
+    udp = ov_format_close(udp);
+
+    ov_format_registry_clear(0);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_state_after_failed_read(void) {
+
+    testrun(ov_format_udp_install(0));
+
+    uint8_t wrong_length[8] = {0, 1, 0, 2, 0, 9, 0, 0};
+
+    ov_format *buffered = ov_format_buffered(ref_udp_frame_payload,
+                                             sizeof(ref_udp_frame_payload));
+    ov_format *udp = ov_format_as(buffered, "udp", 0, 0);
+    testrun(0 != udp);
+
+    ov_format_udp_header hdr = {0};
+
+    // nothing read yet
+    testrun(!ov_format_udp_get_header(udp, &hdr));
+
+    ov_buffer payload = ov_format_payload_read_chunk_nocopy(udp, 0);
+    testrun(ref_payload_length == payload.length);
+    testrun(ov_format_udp_get_header(udp, &hdr));
+    testrun(0x0807 == hdr.destination_port);
+
+    /* The header of the datagram before is not handed out after a
+     * datagram which could not be read */
+
+    testrun(ov_format_buffered_update(buffered, wrong_length,
+                                      sizeof(wrong_length)));
+
+    payload = ov_format_payload_read_chunk_nocopy(udp, 0);
+    testrun(0 == payload.start);
+
+    hdr = (ov_format_udp_header){0};
+    testrun(!ov_format_udp_get_header(udp, &hdr));
+    testrun(0 == hdr.destination_port);
+
+    udp = ov_format_close(udp);
+
+    ov_format_registry_clear(0);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+OV_TEST_RUN("ov_format_udp", check_udp_over_other_protocols, check_checksum,
+            check_state_after_failed_read, test_ov_format_udp_install,
+            test_impl_next_chunk, test_ov_format_udp_get_header);

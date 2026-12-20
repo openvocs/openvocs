@@ -52,18 +52,20 @@
 #include <stdbool.h>
 #include <stdlib.h>
 
+/** Magic byte identifying an ov_data header. */
 #define OV_DATA_MAGIC_BYTE 0xDDDD
 
 typedef struct ov_data ov_data;
 
 /*----------------------------------------------------------------------------*/
 
+/** Generic data container base struct with magic byte, type, and destructor. */
 struct ov_data {
 
-    const uint16_t magic_byte; /* generic magic byte */
-    uint16_t type;             /* custom data type */
+    const uint16_t magic_byte; /**< Generic magic byte (OV_DATA_MAGIC_BYTE). */
+    uint16_t type;             /**< Custom data type identifier. */
 
-    ov_data *(*free)(ov_data *self); /* custom free method */
+    ov_data *(*free)(ov_data *self); /**< Custom free method. */
 };
 
 /*----------------------------------------------------------------------------*/

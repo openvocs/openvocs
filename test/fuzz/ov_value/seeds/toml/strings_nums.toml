@@ -1,0 +1,14 @@
+basic = "hello\nworld\u0041"
+ml_basic = """
+multi
+line"""
+lit = 'C:\Users\test'
+ml_lit = '''
+raw \n text'''
+hex = 0xdead_beef
+oct = 0o755
+bin = 0b1101_0110
+flt = 3.141_59e+2
+pos_inf = inf
+neg_inf = -inf
+not_a_num = nan

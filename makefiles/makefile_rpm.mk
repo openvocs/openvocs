@@ -23,13 +23,15 @@
 #
 #       ------------------------------------------------------------------------
 #
-#       Create RPM archives for SUSE distributions
+#       Create RPM archives for SUSE distributions: openvocs-common, one
+#       package per service (openvocs-cc ...) and the meta package openvocs,
+#       see resources/suse/openvocs.spec
 #
 #       ------------------------------------------------------------------------
 
 -include makefiles/makefile_const.mk
 
-OV_RPM_ARCH=x86_64
+OV_RPM_ARCH ?= $(shell uname -m)
 
 #-------------------------------------------------------------------------------
 
@@ -44,7 +46,7 @@ RPM_PACKAGE_DIR=$(RPM_BUILD_DIR)/$(RPM_PACKAGE_BASE_NAME)
 #-------------------------------------------------------------------------------
 
 .PHONY: rpm
-rpm: $(OV_BUILDDIR)/$(RPM_PACKAGE_BASE_NAME).rpm $(RPM_PLUGINS) $(RPM_SIP)
+rpm: $(OV_BUILDDIR)/$(RPM_PACKAGE_BASE_NAME).rpm
 
 $(RPM_BUILD_DIR)/SOURCES/$(PACKAGE_BASE_NAME).tar.gz: localdist
 	echo "Creating $@"
@@ -63,13 +65,13 @@ $(RPM_BUILD_DIR)/SPECS/openvocs.spec: $(OPENVOCS_ROOT)/resources/suse/openvocs.s
 	$(OV_QUIET)cat $< | bash $(OPENVOCS_ROOT)/scripts/fill_placeholders.sh $(OV_VERSION) $(OV_RPM_ARCH) $(OV_VERSION_BUILD_ID) > $@
 
 $(RPM_BUILD_DIR)/BUILD:
-	$(OV_MKDIR) $(dir $@)
+	$(OV_MKDIR) $@
 
 $(RPM_BUILD_DIR)/RPMS:
-	$(OV_MKDIR) $(dir $@)
+	$(OV_MKDIR) $@
 
 $(RPM_BUILD_DIR)/SRPMS:
-	$(OV_MKDIR) $(dir $@)
+	$(OV_MKDIR) $@
 
 .PHONY: rpm_dist_tree
 rpm_dist_tree: localdist \
@@ -82,7 +84,10 @@ rpm_dist_tree: localdist \
 
 $(RPM_BUILD_DIR)/RPMS/$(OV_RPM_ARCH)/$(RPM_PACKAGE_BASE_NAME).rpm: rpm_dist_tree
 	$(OV_QUIET)echo "Building $@"
-	rpmbuild --define "_topdir $(RPM_BUILD_DIR)" -bb $(RPM_BUILD_DIR)/SPECS/openvocs.spec
+	rpmbuild --define "_topdir $(RPM_BUILD_DIR)" \
+	    --define "ov_config_inc $(OPENVOCS_ROOT)/resources/suse/config.inc" \
+	    -bb $(RPM_BUILD_DIR)/SPECS/openvocs.spec
 
 $(OV_BUILDDIR)/$(RPM_PACKAGE_BASE_NAME).rpm: $(RPM_BUILD_DIR)/RPMS/$(OV_RPM_ARCH)/$(RPM_PACKAGE_BASE_NAME).rpm
+	$(OV_QUIET)mv $(RPM_BUILD_DIR)/RPMS/$(OV_RPM_ARCH)/openvocs-*-$(OV_VERSION)-*.rpm $(OV_BUILDDIR)/
 	$(OV_QUIET)mv $< $@

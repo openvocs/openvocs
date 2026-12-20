@@ -30,6 +30,7 @@
 #ifndef ov_ice_candidate_h
 #define ov_ice_candidate_h
 
+/** Forward declaration of an ICE transport candidate. */
 typedef struct ov_ice_candidate ov_ice_candidate;
 
 #include "ov_ice_base.h"
@@ -41,87 +42,114 @@ typedef struct ov_ice_candidate ov_ice_candidate;
 
 /*----------------------------------------------------------------------------*/
 
+/** Type of an ICE candidate (RFC 8445). */
 typedef enum {
 
-    OV_ICE_INVALID = 0,
-    OV_ICE_HOST = 1,
-    OV_ICE_SERVER_REFLEXIVE = 2,
-    OV_ICE_PEER_REFLEXIVE = 3,
-    OV_ICE_RELAYED = 4
+    OV_ICE_INVALID = 0,          /**< Invalid or unset candidate type. */
+    OV_ICE_HOST = 1,             /**< Host candidate on a local interface. */
+    OV_ICE_SERVER_REFLEXIVE = 2, /**< Server-reflexive candidate obtained via STUN. */
+    OV_ICE_PEER_REFLEXIVE = 3,   /**< Peer-reflexive candidate discovered during checks. */
+    OV_ICE_RELAYED = 4           /**< Relayed candidate allocated on a TURN server. */
 
 } ov_ice_candidate_type;
 
 /*----------------------------------------------------------------------------*/
 
+/** Gathering status of a local ICE candidate. */
 typedef enum {
 
-    OV_ICE_GATHERING_FAILED = 0,
-    OV_ICE_GATHERING = 1,
-    OV_ICE_GATHERING_SUCCESS = 2
+    OV_ICE_GATHERING_FAILED = 0,  /**< Candidate gathering failed. */
+    OV_ICE_GATHERING = 1,         /**< Candidate gathering is in progress. */
+    OV_ICE_GATHERING_SUCCESS = 2  /**< Candidate gathering succeeded. */
 
 } ov_ice_candidate_gathering;
 
 /*----------------------------------------------------------------------------*/
 
+/** Key-value SDP candidate extension attribute (RFC 5245 / RFC 8839). */
 typedef struct {
 
-    ov_node node;
-    ov_buffer *key;
-    ov_buffer *val;
+    ov_node node;   /**< Intrusive list node for linking extensions. */
+    ov_buffer *key; /**< Extension attribute name. */
+    ov_buffer *val; /**< Extension attribute value. */
 
 } ov_ice_candidate_extension;
 
 /*----------------------------------------------------------------------------*/
 
+/** ICE transport candidate and its gathering/TURN allocation state. */
 struct ov_ice_candidate {
 
-    ov_node node;
+    ov_node node; /**< Intrusive list node for linking candidates in a stream. */
 
-    ov_ice_base *base;
-    ov_ice_stream *stream;
+    ov_ice_base *base;     /**< Local base socket used to gather or send via this candidate. */
+    ov_ice_stream *stream; /**< Owning ICE stream. */
 
-    uint8_t transaction_id[13];
-    bool trickled;
+    uint8_t transaction_id[13]; /**< Pending STUN/TURN gathering transaction ID (NUL-terminated). */
+    bool trickled;              /**< Whether this candidate has already been trickled to the peer. */
 
-    ov_ice_candidate_gathering gathering;
+    ov_ice_candidate_gathering gathering; /**< Current gathering status of this candidate. */
 
-    ov_ice_candidate_type type;
-    ov_socket_transport transport;
+    ov_ice_candidate_type type;    /**< Candidate type (host, srflx, prflx, relay). */
+    ov_socket_transport transport; /**< Transport protocol (e.g. UDP). */
 
-    uint8_t foundation[33];
-    uint16_t component_id;
+    uint8_t foundation[33]; /**< Candidate foundation string (1-32 chars, NUL-terminated). */
+    uint16_t component_id;  /**< ICE component ID (1 for RTP). */
 
-    uint32_t priority;
-    uint32_t priority_prflx;
+    uint32_t priority;       /**< Candidate priority value. */
+    uint32_t priority_prflx; /**< Priority used if discovered as peer-reflexive. */
 
-    char addr[OV_HOST_NAME_MAX];
-    uint16_t port;
+    char addr[OV_HOST_NAME_MAX]; /**< Candidate connection address. */
+    uint16_t port;               /**< Candidate port number. */
 
-    char raddr[OV_HOST_NAME_MAX];
-    uint16_t rport;
+    char raddr[OV_HOST_NAME_MAX]; /**< Related address for non-host candidates. */
+    uint16_t rport;               /**< Related port for non-host candidates. */
 
-    ov_ice_candidate_extension *ext;
+    ov_ice_candidate_extension *ext; /**< Linked list of SDP candidate extensions. */
 
-    char *string;
+    char *string; /**< Cached serialized SDP candidate string. */
 
-    ov_ice_server server;
+    ov_ice_server server; /**< Associated STUN/TURN server configuration. */
 
     struct {
 
-        char *realm;
-        char *nonce;
+        uint32_t timer;         /**< Event loop timer ID of the next retransmission. */
+        uint64_t started_usecs; /**< Start of the gathering of this candidate. */
+        uint64_t rto_usecs;     /**< Time until the next retransmission (RFC 8489 6.2.1). */
+        uint8_t requests;       /**< Requests sent of the current transaction, 0 while the server name is resolved. */
 
-    } turn;
+    } gather; /**< Retransmission state while gathering is in progress. */
+
+    struct {
+
+        char *realm; /**< TURN authentication realm from server challenge. */
+        char *nonce; /**< TURN authentication nonce from server challenge. */
+
+        /** Long-term credential key: MD5(user:realm:pass), RFC 5389 15.4. */
+        uint8_t key[16];
+        bool key_valid; /**< Whether key holds a valid derived credential. */
+
+        /** Number of Allocate requests answered with a challenge. */
+        uint8_t attempts;
+        uint8_t refresh_attempts; /**< Consecutive 438 retries for TURN Refresh. */
+        uint32_t refresh_unanswered; /**< TURN Refresh sent since the last answer. */
+
+        /** Allocation lifetime in seconds, as reported by the TURN server. */
+        uint32_t lifetime;
+        uint32_t timer_refresh; /**< Event loop timer ID for TURN allocation refresh. */
+
+    } turn; /**< TURN allocation and authentication state. */
 };
 
 /*----------------------------------------------------------------------------*/
 
+/** SDP trickle-ICE candidate metadata (candidate line, m-line index, mid, ufrag). */
 typedef struct {
 
-    const char *candidate;
-    uint64_t SDPMlineIndex;
-    uint64_t SDPMid;
-    const char *ufrag;
+    const char *candidate;  /**< SDP candidate attribute string. */
+    uint64_t SDPMlineIndex; /**< Zero-based SDP media description index. */
+    uint64_t SDPMid;        /**< Numeric SDP media identification tag. */
+    const char *ufrag;      /**< ICE username fragment associated with the candidate. */
 
 } ov_ice_candidate_info;
 
@@ -133,12 +161,25 @@ typedef struct {
  *      ------------------------------------------------------------------------
  */
 
+/** Allocate and initialize a new ov_ice_candidate belonging to stream. */
 ov_ice_candidate *ov_ice_candidate_create(ov_ice_stream *stream);
+/** Cast a generic pointer to ov_ice_candidate after verifying magic bytes. */
 ov_ice_candidate *ov_ice_candidate_cast(const void *data);
+/** Free an ov_ice_candidate and its extensions and buffers. */
 void *ov_ice_candidate_free(void *self);
 
+/**
+        A copy of what describes the candidate, including its extensions.
+        The copy is of `stream` (which MAY be NULL), is in no list and has
+        no base: the source MAY be freed.
+*/
+ov_ice_candidate *ov_ice_candidate_copy(const ov_ice_candidate *source,
+                                        ov_ice_stream *stream);
+
+/** Parse an ov_ice_candidate_type from a candidate type token string. */
 ov_ice_candidate_type ov_ice_candidate_type_from_string(const char *string,
                                                         size_t length);
+/** Convert an ov_ice_candidate_type to its SDP type string (e.g. "host"). */
 const char *ov_ice_candidate_type_to_string(ov_ice_candidate_type type);
 
 /*----------------------------------------------------------------------------*/
@@ -150,12 +191,12 @@ const char *ov_ice_candidate_type_to_string(ov_ice_candidate_type type);
 
             "x 1 udp 2122260223 1.2.3.4 37842 typ host"
 
-        @NOTE "candidate:x 1 udp 2122260223 1.2.3.4 37842 typ host" will fail
+        @note "candidate:x 1 udp 2122260223 1.2.3.4 37842 typ host" will fail
 
-        @param string   of type: |foundation SP id SP transport SP ...|
+        @param start    of type: |foundation SP id SP transport SP ...|
         @param length   length of the string
 
-        @NOTE           will parse all extensions
+        @note           will parse all extensions
 */
 ov_ice_candidate *ov_ice_candidate_from_string(const char *start,
                                                size_t length);
@@ -168,7 +209,7 @@ ov_ice_candidate *ov_ice_candidate_from_string(const char *start,
         e.g. "x 1 udp 2122260223 1.2.3.4 37842 typ host"
 
         @returns        allocated string, MUST be freed
-        @NOTE           will encode all extensions
+        @note           will encode all extensions
 */
 char *ov_ice_candidate_to_string(const ov_ice_candidate *candidate);
 
@@ -181,7 +222,7 @@ char *ov_ice_candidate_to_string(const ov_ice_candidate *candidate);
 
             "x 1 udp 2122260223 1.2.3.4 37842 typ host"
 
-        @NOTE "candidate:x 1 udp 2122260223 1.2.3.4 37842 typ host" will fail
+        @note "candidate:x 1 udp 2122260223 1.2.3.4 37842 typ host" will fail
 
         @param candidate        candidate to fill
         @param string   of type: |foundation SP id SP transport SP ...|
@@ -202,13 +243,15 @@ bool ov_ice_candidate_parse(ov_ice_candidate *candidate, const char *string,
         @param string   of type: |foundation SP id SP transport SP ...|
         @param length   length of the string
 
-        @NOTE           will parse all extensions
+        @note           will parse all extensions
 */
 ov_ice_candidate *ov_ice_candidate_from_string_candidate(const char *string,
                                                          size_t length);
 
-ov_json_value *ov_ice_candidate_to_json(const ov_ice_candidate *candidate);
-ov_ice_candidate ov_ice_candidate_from_json(const ov_json_value *candidate);
+/** Serialize an ov_ice_candidate to an ov_value object. */
+ov_value *ov_ice_candidate_to_value(const ov_ice_candidate *candidate);
+/** Deserialize an ov_ice_candidate from an ov_value object. */
+ov_ice_candidate ov_ice_candidate_from_value(const ov_value *candidate);
 
 /*----------------------------------------------------------------------------*/
 
@@ -219,13 +262,13 @@ ov_ice_candidate ov_ice_candidate_from_json(const ov_json_value *candidate);
         "candidate" : "candidate:x 1 udp 2122260223 1.2.3.4 37842 typ host"
     }
 
-    OR the ov_json_string data only
+    OR the ov_value_string data only
 
         "candidate:x 1 udp 2122260223 1.2.3.4 37842 typ host"
 
-    @params val     object with key candidate or ov_json_string candidate
+    @param input   object with key candidate or ov_value_string candidate
 */
-ov_ice_candidate *ov_ice_candidate_from_json_string(const ov_json_value *input);
+ov_ice_candidate *ov_ice_candidate_from_value_string(const ov_value *input);
 
 /*----------------------------------------------------------------------------*/
 
@@ -235,21 +278,35 @@ ov_ice_candidate *ov_ice_candidate_from_json_string(const ov_json_value *input);
     within the JSON value. (pointer based parsing)
 */
 ov_ice_candidate_info
-ov_ice_candidate_info_from_json(const ov_json_value *input);
+ov_ice_candidate_info_from_value(const ov_value *input);
 
 /*----------------------------------------------------------------------------*/
 
-ov_json_value *ov_ice_candidate_info_to_json(ov_ice_candidate_info info);
+/** Serialize an ov_ice_candidate_info structure to an ov_value object. */
+ov_value *ov_ice_candidate_info_to_value(ov_ice_candidate_info info);
 
 /*----------------------------------------------------------------------------*/
 
-ov_json_value *ov_ice_candidate_json_info(ov_ice_candidate *candidate,
-                                          const char *session_uuid,
-                                          const char *ufrag,
-                                          const int stream_id);
+/**
+        AF_INET or AF_INET6 if the connection address of the candidate is an
+        IP address, AF_UNSPEC if it is something else (e.g. a name).
+        Nothing is resolved.
+*/
+int ov_ice_candidate_address_family(const ov_ice_candidate *candidate);
 
-/*----------------------------------------------------------------------------*/
+/**
+        Return true if addr is a syntactically valid unicast IPv4 or IPv6
+        address acceptable as an ICE remote candidate target.
+        Unspecified (0.0.0.0/8, ::/128), multicast (224.0.0.0/4, ff00::/8) and
+        reserved/broadcast (240.0.0.0/4) addresses are always rejected.
+        When deny_private is true, loopback, RFC 1918, link-local / cloud
+        metadata (169.254.0.0/16, fe80::/10), CGNAT (100.64.0.0/10), ULA
+        (fc00::/7), site-local, documentation/benchmark and IPv4-mapped IPv6
+        equivalents are rejected as well.
+*/
+bool ov_ice_candidate_ip_is_allowed(const char *addr, bool deny_private);
 
+/** Calculate and store the ICE priority and peer-reflexive priority for cand. */
 bool ov_ice_candidate_calculate_priority(ov_ice_candidate *cand,
                                          uint32_t interfaces);
 

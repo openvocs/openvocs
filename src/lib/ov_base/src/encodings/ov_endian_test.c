@@ -44,7 +44,7 @@
  *      ------------------------------------------------------------------------
  */
 
-int test_ov_endian_write_uint16_be() {
+int test_ov_endian_write_uint16_be(void) {
 
     size_t size = 100;
     uint8_t buffer[size];
@@ -94,7 +94,7 @@ int test_ov_endian_write_uint16_be() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_endian_write_uint32_be() {
+int test_ov_endian_write_uint32_be(void) {
 
     size_t size = 100;
     uint8_t buffer[size];
@@ -166,7 +166,7 @@ int test_ov_endian_write_uint32_be() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_endian_write_uint64_be() {
+int test_ov_endian_write_uint64_be(void) {
 
     size_t size = 100;
     uint8_t buffer[size];
@@ -312,7 +312,7 @@ int test_ov_endian_write_uint64_be() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_endian_read_uint64_be() {
+int test_ov_endian_read_uint64_be(void) {
 
     size_t size = 100;
     uint8_t buffer[size];
@@ -513,7 +513,7 @@ int test_ov_endian_read_uint64_be() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_endian_read_uint16_be() {
+int test_ov_endian_read_uint16_be(void) {
 
     size_t size = 100;
     uint8_t buffer[size];
@@ -566,7 +566,7 @@ int test_ov_endian_read_uint16_be() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_endian_read_uint32_be() {
+int test_ov_endian_read_uint32_be(void) {
 
     size_t size = 100;
     uint8_t buffer[size];
@@ -646,7 +646,7 @@ int test_ov_endian_read_uint32_be() {
  *      ------------------------------------------------------------------------
  */
 
-int all_tests() {
+int all_tests(void) {
 
     testrun_init();
 

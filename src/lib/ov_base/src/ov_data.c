@@ -28,6 +28,7 @@
         ------------------------------------------------------------------------
 */
 #include "../include/ov_data.h"
+#include "../include/ov_utils.h"
 
 #include <string.h>
 
@@ -40,7 +41,7 @@ ov_data *ov_data_cast(const void *data) {
     if (!data)
         return NULL;
 
-    if (*(uint16_t *)data == OV_DATA_MAGIC_BYTE)
+    if (ov_magic_u16(data) == OV_DATA_MAGIC_BYTE)
         return (ov_data *)data;
 
     return NULL;

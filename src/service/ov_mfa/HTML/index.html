@@ -1,0 +1,29 @@
+<!doctype html>
+
+<html class="no-js" lang="en">
+
+<title>ov_mfa</title>
+
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+
+<!-- generic JS should be changed to www.openvocs.org/js/* for final version-->
+<script src="ov_websocket.js"></script>
+<script src="ov_mfa.js"></script>
+
+<body>
+
+	<div>
+		<img src="logo.png" alt="openvocs logo" width="200">
+	</div>
+
+	<div>
+		<input type="text" id="username" placeholder="user" autocomplete="username">
+		<input type="password" id="password" placeholder="password" autocomplete="current-password">
+		<button id="register" onclick="ov_mfa.register()">Register another authenticator</button>
+		<button id="login" onclick="let pw=document.getElementById('password');ov_mfa.login(document.getElementById('username').value,pw.value);pw.value='';">Login</button>
+	</div>
+
+	<div id="status" role="status"></div>
+
+</body>

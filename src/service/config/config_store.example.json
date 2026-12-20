@@ -1,0 +1,157 @@
+{
+  "vocs": {
+    "<hostname>": {
+      "domain": "localhost",
+      "io": {
+        "domain": {
+          "path": "./src/service/ov_cc_vocs/config/domains"
+        }
+      },
+      "webserver": {
+        "socket": {
+          "host": "127.0.0.1",
+          "port": 1443,
+          "type": "TLS"
+        }
+      },
+      "db": {
+        "path": "/tmp/ov_cc_vocs/db",
+        "timeout": {
+          "ldap_request_usec": 5000000,
+          "threadlock timeout (usec)": 1000000,
+          "state snapshot (sec)": 60,
+          "auth snapshot (sec)": 300
+        },
+        "password": {
+          "length": 32
+        }
+      },
+      "session": {
+        "path": "/tmp/ov_cc_vocs/sessions"
+      },
+      "frontend": {
+        "socket": {
+          "host": "127.0.0.1",
+          "port": 11601,
+          "type": "TCP"
+        },
+        "password": {
+          "path": "/etc/openvocs/services/password_media"
+        }
+      },
+      "backend": {
+        "socket": {
+          "host": "127.0.0.1",
+          "port": 11602,
+          "type": "TCP"
+        },
+        "password": {
+          "path": "/etc/openvocs/services/password_media"
+        }
+      },
+      "vad": {
+        "socket": {
+          "host": "127.0.0.1",
+          "port": 11603,
+          "type": "TCP"
+        },
+        "password": {
+          "path": "/etc/openvocs/services/password_media"
+        }
+      }
+    }
+  },
+  "ice_proxy": {
+    "<hostname>": {
+      "proxy": {
+        "multiplexing": false,
+        "ssl": {
+          "certificate": "resources/certificate/openvocs.test.crt",
+          "key": "resources/certificate/openvocs.test.key",
+          "CA file": "resources/certificate/openvocs.test.crt"
+        },
+        "dynamic": {
+          "port": {
+            "min": 1025,
+            "max": 65535
+          }
+        },
+        "manager": {
+          "host": "127.0.0.1",
+          "port": 11601,
+          "type": "TCP"
+        },
+        "login": {
+          "path": "/etc/openvocs/services/password_media"
+        },
+        "external": {
+          "host": "127.0.0.1",
+          "port": 50000,
+          "type": "UDP"
+        },
+        "internal": {
+          "host": "127.0.0.1",
+          "port": 0,
+          "type": "UDP"
+        }
+      }
+    }
+  },
+  "mixer": {
+    "<hostname>": {
+      "mixer": {
+        "manager": {
+          "host": "127.0.0.1",
+          "port": 11602,
+          "type": "TCP"
+        },
+        "login": {
+          "path": "/etc/openvocs/services/password_media"
+        },
+        "agc": {
+          "enabled": true,
+          "target_level_dbfs": -18,
+          "min_gain_db": -12,
+          "max_gain_db": 24,
+          "noise_gate_dbfs": -55,
+          "attack_ms": 10,
+          "release_ms": 250
+        },
+        "vad": {
+          "enabled": true,
+          "drop": false,
+          "zero_crossings_rate_hertz": 10000,
+          "powerlevel_density_dbfs": -50
+        },
+        "sample_rate_hz": 48000,
+        "noise": -70,
+        "max_num_frames": 100,
+        "frame_buffer": 10,
+        "rtp_keepalive": true,
+        "normalize_mixed_by_root": false
+      }
+    }
+  },
+  "vad": {
+    "<hostname>": {
+      "vad": {
+        "socket": {
+          "host": "127.0.0.1",
+          "port": 11603,
+          "type": "TCP"
+        },
+        "login": {
+          "path": "/etc/openvocs/services/password_media"
+        },
+        "vad": {
+          "zero_crossings_rate_hertz": 10000,
+          "powerlevel_density_dbfs": -50
+        },
+        "limits": {
+          "activate": 3,
+          "deactivate": 25
+        }
+      }
+    }
+  }
+}

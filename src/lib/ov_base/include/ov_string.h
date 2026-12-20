@@ -48,10 +48,12 @@
 #include "ov_convert.h"
 #include "ov_data_function.h"
 #include "ov_list.h"
+#include "ov_memory_pointer.h"
 
-#define OV_STRING_DEFAULT_SIZE 255
-#define OV_DEFAULT_LINEBREAK "\n"
+#define OV_STRING_DEFAULT_SIZE 255 /**< Default buffer size for strings. */
+#define OV_DEFAULT_LINEBREAK "\n"  /**< Default line break sequence. */
 
+/** Search for the first occurrence of delim (length dm_len) within source (length sc_len). */
 const char *ov_string_find(const char *source, size_t sc_len, const char *delim,
                            size_t dm_len);
 
@@ -134,6 +136,7 @@ ov_list *ov_string_split(const char *source, size_t sc_len, const char *delim,
 /**
         Convert a c string into an uint16_t.
 
+        @param string   NUL-terminated string to parse
         @param ok       Set to false in case of conversion failure
         @return         the converted value or 0 in case of error.
  */
@@ -142,8 +145,9 @@ uint16_t ov_string_to_uint16(const char *string, bool *ok);
 /*----------------------------------------------------------------------------*/
 
 /**
-        Convert a c string into an uint16_t.
+        Convert a c string into an uint32_t.
 
+        @param string   NUL-terminated string to parse
         @param ok       Set to false in case of conversion failure
         @return         the converted value or 0 in case of error.
  */
@@ -195,9 +199,8 @@ bool ov_string_to_double(const char *string, uint64_t size, double *number);
 
         NOTE on return of 0 and if next == start no valid content was found
 
-        NOTE parses up to 16 digits from start (charater limit int64_t) if the
-        string contains more than 16 valid HEX digits some additional handling
-        for the correct number needs to be done!
+        NOTE a number which does not fit into an int64_t (INT64_MAX, i.e.
+        "7FFFFFFFFFFFFFFF") is refused: an error as below
 
         @returns 0 on error with next == start if next != start the string is
         actually 0
@@ -241,19 +244,18 @@ char *ov_string_copy(char *restrict target, char const *restrict source,
 /*----------------------------------------------------------------------------*/
 
 /**
- * Duplicate a string safely.
- * Checks if `to_copy` is a null pointer, if it is zero terminated within
- * the first OV_STRING_DEFAULT_SIZE chars...
- * Ensures that the returned duplicate is zero terminated.
- * @return a duplicate of `to_dup`.
+ * Duplicate a zero terminated string of any length.
+ * `to_copy` must be zero terminated, there is no length limit.
+ * @return a duplicate of `to_copy`, to be freed by the caller,
+ *         0 if `to_copy` is a null pointer or the allocation failed.
  */
 char *ov_string_dup(char const *to_copy);
 
 /*----------------------------------------------------------------------------*/
 
 /**
- * Compares 2 strings in a safe way.
- * Max length of either of the strings is ov_string_DEFAULT_SIZE
+ * Compares 2 zero terminated strings of any length.
+ * Both strings must be zero terminated, there is no length limit.
  * If called with zero pointers, the 2 strings are assumed equal if both
  * are 0 pointers.
  * @return see strcmp(3)
@@ -276,6 +278,7 @@ bool ov_string_equal_nocase(char const *str1, char const *str2);
 
 /*----------------------------------------------------------------------------*/
 
+/** Return true if str starts with prefix. */
 bool ov_string_startswith(char const *str, char const *prefix);
 
 /*----------------------------------------------------------------------------*/
@@ -316,7 +319,11 @@ char *ov_string_rtrim(char *str, char const *chars_to_skip);
  *        See above.
  * ("a=true;b=23", "b", ':', ";") -> 0
  * ("a:true;b:23", "b", ':', ";") -> "23"
+ * ("a=\"x;y\";b=23", "a", '=', ";") -> "x;y"
+ *        Quotes around a value are removed, a separator within is a part of it
  *
+ * @param s Input string containing key-value assignments.
+ * @param key Key to search for.
  * @param assigner Char used to denote assignment of value to key: '=' in "a=b"
  * @param separator to split list into key-value pairs. Must not be zero.
  */
@@ -330,7 +337,7 @@ ov_buffer *ov_string_value_for_key(char const *s, char const *key,
 /**
         Create string data functions.
 */
-ov_data_function ov_string_data_functions();
+ov_data_function ov_string_data_functions(void);
 
 /*----------------------------------------------------------------------------*/
 
@@ -415,7 +422,7 @@ bool ov_string_append(char **dest, size_t *const size, const char *source,
                 r = "wh_at_ever_wh_at_ever"
 
         @param  result  (mandatory) pointer to write to (allocated OR null) -
-   will be OVERWRITTEN!
+                        will be OVERWRITTEN!
         @param  size    (mandatory) pointer to size of result (may be 0)
         @param  source  (mandatory) source to write to result
         @param  sc_len  (mandatory) length of source (at most)
@@ -423,7 +430,9 @@ bool ov_string_append(char **dest, size_t *const size, const char *source,
         @param  old_len  (mandatory) length of item to be replaced
         @param  new_item (optional) new_item to be written at position of old
         @param  new_len  (optional) length of new_item
-        @param  set_last (mandatory) if false a possible last item will be unset
+        @param  set_last (mandatory) if true, new_item is added at the end, if
+                        source does not end with old_item. If false, nothing is
+                        added (an old_item at the end is replaced anyway)
 
         @return         true on success, false on error
  */
@@ -433,5 +442,12 @@ bool ov_string_replace_all(char **result, size_t *const size,
                            const char *new_item, size_t new_len, bool set_last);
 
 /*----------------------------------------------------------------------------*/
+
+/** Allocate a NUL-terminated copy of the byte slice referenced by ptr.
+ * @returns NULL if it has OV_STRING_DEFAULT_SIZE bytes or more */
+char *ov_string_from_memory_pointer(const ov_memory_pointer *ptr);
+
+/*----------------------------------------------------------------------------*/
+
 
 #endif /* ov_string_h */

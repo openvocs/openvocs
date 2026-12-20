@@ -27,79 +27,52 @@
 
         ------------------------------------------------------------------------
 */
-#include "../include/ov_ice.h"
-
-#include <arpa/inet.h>
-#include <ifaddrs.h>
-#include <netdb.h>
+#include "ov_ice_internal.h"
+#include <math.h>
+#include <ov_arch/ov_arch_memory.h>
 #include <ov_base/ov_utils.h>
-#include <sys/socket.h>
-#include <sys/types.h>
-
-#include <openssl/conf.h>
-#include <openssl/err.h>
-#include <openssl/rand.h>
-#include <openssl/ssl.h>
-
-#include <ov_base/ov_convert.h>
-#include <ov_base/ov_dict.h>
-#include <ov_base/ov_time.h>
-
-#include <ov_stun/ov_stun_frame.h>
-
-#include <ov_encryption/ov_hash.h>
-
-/*----------------------------------------------------------------------------*/
-
-struct ov_ice {
-
-    uint16_t magic_bytes;
-
-    ov_ice_config config;
-
-    bool autodiscovery;
-
-    struct {
-
-        uint32_t min;
-        uint32_t max;
-
-    } ports;
-
-    struct {
-
-        bool stun;
-        bool ice;
-        bool dtls;
-
-    } debug;
-
-    struct {
-
-        uint32_t dtls_key_renew;
-
-    } timer;
-
-    struct {
-
-        ov_ice_dtls_cookie_store *cookies;
-        SSL_CTX *ctx;
-        char fingerprint[OV_ICE_DTLS_FINGERPRINT_MAX];
-
-    } dtls;
-
-    ov_ice_server *server;
-
-    ov_dict *interfaces;
-    ov_dict *transactions;
-    ov_dict *sessions;
-};
+#include <ov_encryption/ov_sdes_srtp.h>
+#include <pthread.h>
 
 SSL_CTX *ov_ice_get_dtls_ctx(const ov_ice *self) {
 
     if (!self)
         return NULL;
     return self->dtls.ctx;
+}
+
+/*----------------------------------------------------------------------------*/
+
+SSL_CTX *ov_ice_get_dtls_client_ctx(const ov_ice *self) {
+
+    if (!self)
+        return NULL;
+    return self->dtls.client_ctx;
+}
+
+/*----------------------------------------------------------------------------*/
+
+ov_ice_dtls_cookie_store *ov_ice_get_dtls_cookies(const ov_ice *self) {
+
+    if (!self)
+        return NULL;
+    return self->dtls.cookies;
+}
+
+/*----------------------------------------------------------------------------*/
+
+void ov_ice_callback_enter(ov_ice *self) {
+
+    if (self)
+        self->callbacks_running++;
+}
+
+/*----------------------------------------------------------------------------*/
+
+void ov_ice_callback_leave(ov_ice *self) {
+
+    if (self && (0 < self->callbacks_running))
+        self->callbacks_running--;
 }
 
 /*
@@ -124,12 +97,35 @@ static void *interface_free(void *self) {
  *      ------------------------------------------------------------------------
  */
 
+#define OV_ICE_TRANSACTIONS_MAX 65536
+
 typedef struct Transaction {
 
+    ov_node node;
+
+    char id[13];
     uint64_t created;
     void *data;
 
+    // the role a Binding request was sent with, see ov_ice_internal.h
+    bool controlling;
+
 } Transaction;
+
+/*----------------------------------------------------------------------------*/
+
+static void transaction_drop(ov_ice *self, Transaction *t) {
+
+    if (!self || !t)
+        return;
+
+    ov_node_remove_if_included((void **)&self->transaction_list, t);
+
+    // the dict holds the pointer only
+    ov_dict_remove(self->transactions, t->id);
+
+    t = ov_data_pointer_free(t);
+}
 
 /*----------------------------------------------------------------------------*/
 
@@ -142,7 +138,12 @@ bool ov_ice_transaction_unset(ov_ice *self, const uint8_t *transaction_id) {
 
     strncpy(key, (char *)transaction_id, 12);
 
-    return ov_dict_del(self->transactions, key);
+    Transaction *t = ov_dict_get(self->transactions, key);
+    if (!t)
+        goto error;
+
+    transaction_drop(self, t);
+    return true;
 error:
     return false;
 }
@@ -152,10 +153,13 @@ error:
 bool ov_ice_transaction_create(ov_ice *self, uint8_t *buffer, size_t size,
                                void *userdata) {
 
-    char key[13] = {0};
-
     Transaction *transaction = NULL;
+    char *key = NULL;
+
     if (!self || !buffer || size < 12)
+        goto error;
+
+    if (ov_dict_count(self->transactions) >= OV_ICE_TRANSACTIONS_MAX)
         goto error;
 
     transaction = calloc(1, sizeof(Transaction));
@@ -165,17 +169,103 @@ bool ov_ice_transaction_create(ov_ice *self, uint8_t *buffer, size_t size,
     transaction->created = ov_time_get_current_time_usecs();
     transaction->data = userdata;
 
-    ov_stun_frame_generate_transaction_id((uint8_t *)key);
-
-    if (!ov_dict_set(self->transactions, ov_string_dup(key), transaction, NULL))
+    // no byte of an id is 0: it is used as string
+    if (!ov_stun_frame_generate_transaction_id((uint8_t *)transaction->id))
         goto error;
 
-    memcpy(buffer, key, 12);
+    if (ov_dict_get(self->transactions, transaction->id))
+        goto error;
 
+    key = ov_string_dup(transaction->id);
+    if (!key)
+        goto error;
+
+    if (!ov_dict_set(self->transactions, key, transaction, NULL))
+        goto error;
+
+    key = NULL;
+
+    if (!ov_node_push((void **)&self->transaction_list, transaction)) {
+        ov_dict_remove(self->transactions, transaction->id);
+        goto error;
+    }
+
+    memcpy(buffer, transaction->id, 12);
     return true;
 error:
+    key = ov_data_pointer_free(key);
     transaction = ov_data_pointer_free(transaction);
     return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+void *ov_ice_transaction_peek(ov_ice *self, const uint8_t *transaction_id) {
+
+    char key[13] = {0};
+
+    if (!self || !transaction_id)
+        return NULL;
+
+    strncpy(key, (char *)transaction_id, 12);
+
+    Transaction *t = ov_dict_get(self->transactions, key);
+    return t ? t->data : NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_ice_transaction_set_controlling(ov_ice *self,
+                                        const uint8_t *transaction_id,
+                                        bool controlling) {
+
+    char key[13] = {0};
+
+    if (!self || !transaction_id)
+        return false;
+
+    strncpy(key, (char *)transaction_id, 12);
+
+    Transaction *t = ov_dict_get(self->transactions, key);
+    if (!t)
+        return false;
+
+    t->controlling = controlling;
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+int ov_ice_transaction_controlling(ov_ice *self,
+                                   const uint8_t *transaction_id) {
+
+    char key[13] = {0};
+
+    if (!self || !transaction_id)
+        return -1;
+
+    strncpy(key, (char *)transaction_id, 12);
+
+    Transaction *t = ov_dict_get(self->transactions, key);
+    if (!t)
+        return -1;
+
+    return t->controlling ? 1 : 0;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_ice_i_consent(const ov_ice *self, uint64_t *interval_min_usecs,
+                      uint64_t *interval_max_usecs, uint64_t *timeout_usecs) {
+
+    if (!self || !interval_min_usecs || !interval_max_usecs || !timeout_usecs)
+        return false;
+
+    *interval_min_usecs = self->consent.interval_min_usecs;
+    *interval_max_usecs = self->consent.interval_max_usecs;
+    *timeout_usecs = self->consent.timeout_usecs;
+
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -189,12 +279,12 @@ void *ov_ice_transaction_get(ov_ice *self, const uint8_t *transaction_id) {
 
     strncpy(key, (char *)transaction_id, 12);
 
-    Transaction *t = ov_dict_remove(self->transactions, key);
+    Transaction *t = ov_dict_get(self->transactions, key);
     if (!t)
         goto error;
 
     void *p = t->data;
-    t = ov_data_pointer_free(t);
+    transaction_drop(self, t);
     return p;
 error:
     return NULL;
@@ -202,10 +292,69 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-static void *transaction_free(void *self) {
+bool ov_ice_transaction_drop(ov_ice *self, const void *userdata) {
 
-    self = ov_data_pointer_free(self);
-    return self;
+    if (!self || !userdata)
+        return false;
+
+    Transaction *next = self->transaction_list;
+    Transaction *t = NULL;
+
+    while (next) {
+
+        t = next;
+        next = ov_node_next(next);
+
+        if (t->data == userdata)
+            transaction_drop(self, t);
+    }
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool expire_transactions(uint32_t timer_id, void *data) {
+
+    UNUSED(timer_id);
+
+    ov_ice *self = ov_ice_cast(data);
+    if (!self)
+        return false;
+
+    self->timer.transactions = OV_TIMER_INVALID;
+
+    uint64_t now = ov_time_get_current_time_usecs();
+    uint64_t lifetime = self->config.limits.transaction_lifetime_usecs;
+
+    /* The list is in order of creation */
+
+    while (self->transaction_list) {
+
+        Transaction *t = self->transaction_list;
+
+        if (now < t->created + lifetime)
+            break;
+
+        transaction_drop(self, t);
+    }
+
+    uint64_t interval = lifetime;
+    if (interval > 1000 * 1000)
+        interval = 1000 * 1000;
+
+    self->timer.transactions = self->config.loop->timer.set(
+        self->config.loop, interval, self, expire_transactions);
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static void transactions_clear(ov_ice *self) {
+
+    while (self->transaction_list)
+        transaction_drop(self, self->transaction_list);
 }
 
 /*
@@ -266,40 +415,10 @@ static bool load_certificates(SSL_CTX *ctx, const ov_ice_config *config,
                               const char *type) {
 
     if (!ctx || !config || !type)
-        goto error;
+        return false;
 
-    if (SSL_CTX_use_certificate_chain_file(ctx, config->dtls.cert) != 1) {
-
-        ov_log_error("ICE core %s config failure load certificate "
-                     "from %s | error %d | %s",
-                     type, config->dtls.cert, errno, strerror(errno));
-        goto error;
-    }
-
-    if (SSL_CTX_use_PrivateKey_file(ctx, config->dtls.key, SSL_FILETYPE_PEM) !=
-        1) {
-
-        ov_log_error("ICE core %s config failure load key "
-                     "from %s | error %d | %s",
-                     type, config->dtls.key, errno, strerror(errno));
-        goto error;
-    }
-
-    if (SSL_CTX_check_private_key(ctx) != 1) {
-
-        ov_log_error("ICE core %s config failure private key for\n"
-                     "CERT | %s\n"
-                     " KEY | %s",
-                     type, config->dtls.cert, config->dtls.key);
-        goto error;
-    }
-
-    ov_log_info("ICE core loaded %s certificate \n file %s\n key %s\n", type,
-                config->dtls.cert, config->dtls.key);
-
-    return true;
-error:
-    return false;
+    return ov_dtls_ctx_load_certificates(ctx, config->dtls.cert,
+                                         config->dtls.key, type);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -307,12 +426,22 @@ error:
 static bool renew_dtls_keys(uint32_t timer_id, void *data) {
 
     UNUSED(timer_id);
+
     ov_ice *self = ov_ice_cast(data);
+    if (!self)
+        goto error;
+
+    self->timer.dtls_key_renew = OV_TIMER_INVALID;
 
     if (!ov_ice_dtls_cookie_store_initialize(
             self->dtls.cookies, self->config.dtls.dtls.keys.quantity,
-            self->config.dtls.dtls.keys.length))
-        goto error;
+            self->config.dtls.dtls.keys.length)) {
+
+        /* The keys in use stay valid, the next rotation is tried after the
+         * lifetime of a key */
+
+        ov_log_error("Failed to rotate DTLS cookie keys - will retry");
+    }
 
     self->timer.dtls_key_renew = self->config.loop->timer.set(
         self->config.loop, self->config.dtls.dtls.keys.lifetime_usec, self,
@@ -334,121 +463,112 @@ error:
  *      ------------------------------------------------------------------------
  */
 
-static char *fingerprint_format_RFC8122(const char *source, size_t length) {
+/*----------------------------------------------------------------------------*/
+/* RFC 8122 fingerprinting is consolidated in ov_encryption/ov_dtls.h         */
+/*----------------------------------------------------------------------------*/
 
-    /*
-    hash-func              =  "sha-1" / "sha-224" / "sha-256" /
-                         "sha-384" / "sha-512" /
-                         "md5" / "md2" / token
-                         ; Additional hash functions can only come
-                         ; from updates to RFC 3279
+/*----------------------------------------------------------------------------*/
 
-    fingerprint            =  2UHEX *(":" 2UHEX)
-                         ; Each byte in upper-case hex, separated
-                         ; by colons.
+static int verify_peer_certificate(int preverify_ok, X509_STORE_CTX *ctx) {
 
-    UHEX                   =  DIGIT / %x41-46 ; A-F uppercase
-    */
+    /* The certificates of the peers are self signed, as usual with WebRTC:
+     * there is no chain to verify. What identifies the peer is the
+     * fingerprint of its certificate within the SDP (RFC 8842, 5.1).
+     *
+     * If the fingerprint is known the certificate is compared right here,
+     * which ends the handshake with an alert for the peer. It is compared
+     * again once the handshake is done, which covers a fingerprint which
+     * was not known here: nothing is used without. */
 
-    char *fingerprint = NULL;
+    UNUSED(preverify_ok);
 
-    if (!source)
-        return NULL;
+    if (!ctx)
+        return 0;
 
-    size_t hex_len = 2 * length + 1;
-    char hex[hex_len + 1];
-    memset(hex, 0, hex_len);
-    uint8_t *ptr = (uint8_t *)hex;
+    // the certificate of the peer itself
+    if (0 != X509_STORE_CTX_get_error_depth(ctx))
+        return 1;
 
-    if (!ov_convert_binary_to_hex((uint8_t *)source, length, &ptr, &hex_len))
-        goto error;
+    SSL *ssl =
+        X509_STORE_CTX_get_ex_data(ctx, SSL_get_ex_data_X509_STORE_CTX_idx());
 
-    size_t size = hex_len + length;
-    fingerprint = calloc(size + 1, sizeof(char));
+    if (!ssl)
+        return 0;
 
-    for (size_t i = 0; i < length; i++) {
+    BIO *bio = SSL_get_wbio(ssl);
+    ov_ice_pair *pair = bio ? ov_ice_pair_cast(BIO_get_data(bio)) : NULL;
 
-        fingerprint[(i * 3) + 0] = toupper(hex[(i * 2) + 0]);
-        fingerprint[(i * 3) + 1] = toupper(hex[(i * 2) + 1]);
-        if (i < length - 1)
-            fingerprint[(i * 3) + 2] = ':';
+    if (!pair || !pair->stream)
+        return 0;
+
+    if (0 == pair->stream->remote.fingerprint[0])
+        return 1;
+
+    X509 *cert = X509_STORE_CTX_get_current_cert(ctx);
+
+    if (!ov_ice_pair_certificate_matches(pair, cert)) {
+        X509_STORE_CTX_set_error(ctx, X509_V_ERR_CERT_REJECTED);
+        return 0;
     }
 
-    return fingerprint;
-
-error:
-    if (fingerprint)
-        free(fingerprint);
-    return NULL;
+    return 1;
 }
 
 /*----------------------------------------------------------------------------*/
 
-static char *X509_fingerprint_create(const X509 *cert, ov_hash_function type) {
+static int ice_dtls_stateless_cookie_generate(SSL *ssl, unsigned char *cookie,
+                                              size_t *cookie_len) {
 
-    unsigned char mdigest[EVP_MAX_MD_SIZE] = {0};
-    unsigned int mdigest_size = 0;
+    if (!cookie_len)
+        return 0;
 
-    char *fingerprint = NULL;
-
-    const EVP_MD *func = ov_hash_function_to_EVP(type);
-    if (!func || !cert)
-        return NULL;
-
-    if (0 < X509_digest(cert, func, mdigest, &mdigest_size)) {
-        fingerprint = fingerprint_format_RFC8122((char *)mdigest, mdigest_size);
-    }
-
-    return fingerprint;
+    unsigned int len = 0;
+    int r = ov_ice_dtls_cookie_generate(ssl, cookie, &len);
+    if (1 == r)
+        *cookie_len = len;
+    return r;
 }
 
 /*----------------------------------------------------------------------------*/
 
-static bool create_fingerprint_cert(const char *path, ov_hash_function hash,
-                                    char *out) {
+static int ice_dtls_stateless_cookie_verify(SSL *ssl,
+                                            const unsigned char *cookie,
+                                            size_t cookie_len) {
 
-    char *x509_fingerprint = NULL;
+    if (cookie_len > DTLS1_COOKIE_LENGTH)
+        return 0;
 
-    if (!path || !out)
+    return ov_ice_dtls_cookie_verify(ssl, cookie, (unsigned int)cookie_len);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool init_dtls_ctx(ov_ice *self, SSL_CTX *ctx, const char *type) {
+
+    if (!self || !ctx)
         goto error;
 
-    const char *hash_string = ov_hash_function_to_RFC8122_string(hash);
-    if (!hash_string)
+    if (!load_certificates(ctx, &self->config, type))
         goto error;
 
-    X509 *x = NULL;
+    if (!ov_pqc_configure_dtls_ctx(ctx))
+        goto error;
 
-    FILE *fp = fopen(path, "r");
+    /* Both sides MUST present a certificate: without one there is no
+     * fingerprint to compare */
 
-    if (!PEM_read_X509(fp, &x, NULL, NULL)) {
-        fclose(fp);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+                       verify_peer_certificate);
+
+    if (0 != SSL_CTX_set_tlsext_use_srtp(ctx, self->config.dtls.srtp.profile)) {
+
+        ov_log_error("SSL failed to enabled SRTP profiles %s",
+                     self->config.dtls.srtp.profile);
         goto error;
     }
 
-    x509_fingerprint = X509_fingerprint_create(x, hash);
-    fclose(fp);
-    X509_free(x);
-
-    if (!x509_fingerprint)
-        goto error;
-
-    size_t size = strlen(x509_fingerprint) + strlen(hash_string) + 2;
-
-    OV_ASSERT(size < OV_ICE_DTLS_FINGERPRINT_MAX);
-    if (size >= OV_ICE_DTLS_FINGERPRINT_MAX)
-        goto error;
-
-    memset(out, 0, OV_ICE_DTLS_FINGERPRINT_MAX);
-
-    if (!snprintf(out, OV_ICE_DTLS_FINGERPRINT_MAX, "%s %s", hash_string,
-                  x509_fingerprint))
-        goto error;
-
-    out[OV_ICE_DTLS_FINGERPRINT_MAX - 1] = 0;
-    x509_fingerprint = ov_data_pointer_free(x509_fingerprint);
     return true;
 error:
-    x509_fingerprint = ov_data_pointer_free(x509_fingerprint);
     return false;
 }
 
@@ -466,6 +586,19 @@ static bool init_dtls(ov_ice *self) {
     if (!self->dtls.ctx)
         goto error;
 
+    /* No sessions are resumed: each of them verifies the certificate of the
+     * peer. (A client which tried to failed, as there is no session id
+     * context.) */
+    SSL_CTX_set_options(self->dtls.ctx, SSL_OP_NO_TICKET);
+    SSL_CTX_set_session_cache_mode(self->dtls.ctx, SSL_SESS_CACHE_OFF);
+
+    if (!self->dtls.client_ctx) {
+        self->dtls.client_ctx = SSL_CTX_new(DTLS_client_method());
+    }
+
+    if (!self->dtls.client_ctx)
+        goto error;
+
     if (!self->dtls.cookies) {
         self->dtls.cookies = ov_ice_dtls_cookie_store_create();
         if (!self->dtls.cookies)
@@ -480,7 +613,10 @@ static bool init_dtls(ov_ice *self) {
 
     self->timer.dtls_key_renew = OV_TIMER_INVALID;
 
-    if (!load_certificates(self->dtls.ctx, &self->config, "DTLS"))
+    if (!init_dtls_ctx(self, self->dtls.ctx, "DTLS"))
+        goto error;
+
+    if (!init_dtls_ctx(self, self->dtls.client_ctx, "DTLS client"))
         goto error;
 
     if (!ov_ice_dtls_cookie_store_initialize(
@@ -488,12 +624,12 @@ static bool init_dtls(ov_ice *self) {
             self->config.dtls.dtls.keys.length))
         goto error;
 
-    SSL_CTX_set_min_proto_version(self->dtls.ctx, DTLS1_2_VERSION);
-    SSL_CTX_set_max_proto_version(self->dtls.ctx, DTLS1_2_VERSION);
-
     SSL_CTX_set_cookie_generate_cb(self->dtls.ctx, ov_ice_dtls_cookie_generate);
-
     SSL_CTX_set_cookie_verify_cb(self->dtls.ctx, ov_ice_dtls_cookie_verify);
+    SSL_CTX_set_stateless_cookie_generate_cb(
+        self->dtls.ctx, ice_dtls_stateless_cookie_generate);
+    SSL_CTX_set_stateless_cookie_verify_cb(self->dtls.ctx,
+                                           ice_dtls_stateless_cookie_verify);
 
     self->timer.dtls_key_renew = self->config.loop->timer.set(
         self->config.loop, self->config.dtls.dtls.keys.lifetime_usec, self,
@@ -502,23 +638,9 @@ static bool init_dtls(ov_ice *self) {
     if (OV_TIMER_INVALID == self->timer.dtls_key_renew)
         goto error;
 
-    if (0 == SSL_CTX_set_tlsext_use_srtp(self->dtls.ctx,
-                                         self->config.dtls.srtp.profile)) {
-
-        ov_log_debug("SSL context enabled SRTP profiles %s",
-                     self->config.dtls.srtp.profile);
-
-    } else {
-
-        ov_log_error("SSL failed to enabled SRTP profiles %s",
-                     self->config.dtls.srtp.profile);
-
-        goto error;
-    }
-
-    if (!create_fingerprint_cert(self->config.dtls.cert, OV_HASH_SHA256,
-                                 self->dtls.fingerprint)) {
-
+    if (!ov_dtls_cert_file_fingerprint(self->config.dtls.cert, OV_HASH_SHA256,
+                                       self->dtls.fingerprint,
+                                       OV_ICE_DTLS_FINGERPRINT_MAX)) {
         ov_log_error("SSL failed to create certificate fingerprint.");
         goto error;
     }
@@ -526,6 +648,13 @@ static bool init_dtls(ov_ice *self) {
     return true;
 error:
     return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_ice_init_srtp(void) {
+
+    return ov_sdes_srtp_init();
 }
 
 /*----------------------------------------------------------------------------*/
@@ -542,9 +671,11 @@ ov_ice *ov_ice_create(ov_ice_config *config) {
     // init openssl
     SSL_library_init();
     SSL_load_error_strings();
-    ov_ice_dtls_filter_init();
 
-    srtp_init();
+    if (!ov_ice_init_srtp()) {
+        ov_log_error("Failed to init SRTP");
+        goto error;
+    }
 
     self = calloc(1, sizeof(ov_ice));
     if (!self)
@@ -553,27 +684,39 @@ ov_ice *ov_ice_create(ov_ice_config *config) {
     self->magic_bytes = OV_ICE_MAGIC_BYTES;
     self->config = *config;
 
-    if (!init_dtls(self)) {
+    self->consent.interval_min_usecs = OV_ICE_CONSENT_INTERVAL_MIN_USECS;
+    self->consent.interval_max_usecs = OV_ICE_CONSENT_INTERVAL_MAX_USECS;
+    self->consent.timeout_usecs = OV_ICE_CONSENT_TIMEOUT_USECS;
 
+    // counted: ov_ice_free gives it back
+    ov_ice_dtls_filter_init();
+
+    if (!init_dtls(self)) {
         ov_log_error("Failed to init DTLS");
         goto error;
     }
 
     ov_dict_config d_config = ov_dict_string_key_config(255);
-
     d_config.value.data_function.free = interface_free;
+
     self->interfaces = ov_dict_create(d_config);
     if (!self->interfaces)
         goto error;
 
-    d_config.value.data_function.free = transaction_free;
+    // the transactions are owned by their list
+    d_config.value.data_function.free = NULL;
+
     self->transactions = ov_dict_create(d_config);
     if (!self->transactions)
         goto error;
 
     d_config.value.data_function.free = ov_ice_session_free;
+
     self->sessions = ov_dict_create(d_config);
     if (!self->sessions)
+        goto error;
+
+    if (!expire_transactions(0, self))
         goto error;
 
     return self;
@@ -589,7 +732,7 @@ ov_ice *ov_ice_cast(const void *data) {
     if (!data)
         goto error;
 
-    if (*(uint16_t *)data == OV_ICE_MAGIC_BYTES)
+    if (ov_magic_u16(data) == OV_ICE_MAGIC_BYTES)
         return (ov_ice *)data;
 error:
     return NULL;
@@ -602,9 +745,18 @@ ov_ice *ov_ice_free(ov_ice *self) {
     if (!ov_ice_cast(self))
         goto error;
 
+    if (self->resolver)
+        self->resolver = ov_socket_async_free(self->resolver);
+
     self->sessions = ov_dict_free(self->sessions);
     self->interfaces = ov_dict_free(self->interfaces);
+
+    transactions_clear(self);
     self->transactions = ov_dict_free(self->transactions);
+
+    if (OV_TIMER_INVALID != self->timer.transactions)
+        ov_event_loop_timer_unset(self->config.loop, self->timer.transactions,
+                                  NULL);
 
     if (OV_TIMER_INVALID != self->timer.dtls_key_renew)
         ov_event_loop_timer_unset(self->config.loop, self->timer.dtls_key_renew,
@@ -616,15 +768,11 @@ ov_ice *ov_ice_free(ov_ice *self) {
         SSL_CTX_free(self->dtls.ctx);
     }
 
+    if (self->dtls.client_ctx) {
+        SSL_CTX_free(self->dtls.client_ctx);
+    }
+
     ov_ice_dtls_filter_deinit();
-    // clean other openssl initializations
-    // TBD check if this are all required
-    // FIPS_mode_set(0);
-    EVP_cleanup();
-    CRYPTO_cleanup_all_ex_data();
-    ERR_free_strings();
-    CONF_modules_finish();
-    RAND_cleanup();
 
     ov_ice_server *server = NULL;
 
@@ -634,6 +782,7 @@ ov_ice *ov_ice_free(ov_ice *self) {
         server = ov_ice_server_free(server);
     }
 
+    self->magic_bytes = 0;
     self = ov_data_pointer_free(self);
 error:
     return self;
@@ -641,34 +790,48 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-ov_ice_config ov_ice_config_from_json(const ov_json_value *input) {
+static uint64_t ice_value_to_u64(const ov_value *val) {
+    if (!ov_value_is_number(val))
+        return 0;
+    double d = ov_value_get_number(val);
+    if (!isfinite(d) || (d < 0.0) || (d >= 18446744073709551616.0))
+        return 0;
+    return (uint64_t)d;
+}
+
+/*----------------------------------------------------------------------------*/
+
+ov_ice_config ov_ice_config_from_value(const ov_value *input) {
 
     ov_ice_config out = {0};
 
     if (!input)
         goto error;
 
-    const ov_json_value *conf = ov_json_object_get(input, OV_KEY_ICE);
+    const ov_value *conf = ov_value_object_get(input, OV_KEY_ICE);
     if (!conf)
         conf = input;
 
-    out.dtls = ov_ice_dtls_config_from_json(conf);
+    out.dtls = ov_ice_dtls_config_from_value(conf);
 
-    ov_json_value *limits = ov_json_object_get(conf, OV_KEY_LIMITS);
+    ov_value *limits = ov_value_object_get(conf, OV_KEY_LIMITS);
     if (!limits)
         goto done;
 
-    out.limits.transaction_lifetime_usecs = ov_json_number_get(
-        ov_json_get(limits, "/" OV_ICE_KEY_TRANSACTION_LIFETIME_USECS));
+    out.limits.transaction_lifetime_usecs = ice_value_to_u64(
+        ov_value_pointer_get(limits, "/" OV_ICE_KEY_TRANSACTION_LIFETIME_USECS));
 
-    out.limits.stun.session_timeout_usecs = ov_json_number_get(ov_json_get(
+    out.limits.deny_private_candidates = ov_value_is_true(
+        ov_value_pointer_get(limits, "/" OV_ICE_KEY_DENY_PRIVATE_CANDIDATES));
+
+    out.limits.stun.session_timeout_usecs = ice_value_to_u64(ov_value_pointer_get(
         limits, "/" OV_KEY_STUN "/" OV_ICE_KEY_SESSION_TIMEOUT_USECS));
 
-    out.limits.stun.connectivity_pace_usecs = ov_json_number_get(
-        ov_json_get(limits, "/" OV_KEY_STUN "/" OV_ICE_KEY_STUN_PACE_USECS));
+    out.limits.stun.connectivity_pace_usecs = ice_value_to_u64(
+        ov_value_pointer_get(limits, "/" OV_KEY_STUN "/" OV_ICE_KEY_STUN_PACE_USECS));
 
-    out.limits.stun.keepalive_usecs = ov_json_number_get(
-        ov_json_get(limits, "/" OV_KEY_STUN "/" OV_ICE_KEY_KEEPALIVE_USECS));
+    out.limits.stun.keepalive_usecs = ice_value_to_u64(
+        ov_value_pointer_get(limits, "/" OV_KEY_STUN "/" OV_ICE_KEY_KEEPALIVE_USECS));
 done:
     return out;
 error:
@@ -725,6 +888,33 @@ bool ov_ice_add_server(ov_ice *self, ov_ice_server server) {
 
     return true;
 error:
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_ice_update_server_auth(ov_ice *self, ov_ice_server server) {
+
+    if (!self || (OV_ICE_TURN_SERVER != server.type) ||
+        (0 == server.auth.user[0]) || (0 == server.auth.pass[0]))
+        return false;
+
+    for (ov_ice_server *srv = self->server; srv; srv = ov_node_next(srv)) {
+
+        if ((OV_ICE_TURN_SERVER != srv->type) ||
+            (srv->socket.type != server.socket.type) ||
+            (srv->socket.port != server.socket.port) ||
+            (0 != strncmp(srv->socket.host, server.socket.host,
+                          sizeof(srv->socket.host))))
+            continue;
+
+        // candidates hold a copy: only later gatherings use the new one
+        ov_arch_explicit_bzero(&srv->auth, sizeof(srv->auth));
+        memcpy(&srv->auth, &server.auth, sizeof(srv->auth));
+        ov_arch_explicit_bzero(&server.auth, sizeof(server.auth));
+        return true;
+    }
+
     return false;
 }
 
@@ -836,13 +1026,18 @@ const char *ov_ice_create_session_offer(ov_ice *self, ov_sdp_session *sdp) {
     if (!self || !sdp)
         goto error;
 
+    if (ov_dict_count(self->sessions) >= OV_ICE_SESSIONS_MAX) {
+        ov_log_warning("ICE session limit (%u) reached", OV_ICE_SESSIONS_MAX);
+        goto error;
+    }
+
     ov_ice_session *session = ov_ice_session_create_offer(self, sdp);
 
     if (!session)
         goto error;
 
     char *key = ov_string_dup(session->uuid);
-    if (!ov_dict_set(self->sessions, key, session, NULL)) {
+    if (!key || !ov_dict_set(self->sessions, key, session, NULL)) {
 
         key = ov_data_pointer_free(key);
         session = ov_ice_session_free(session);
@@ -861,13 +1056,18 @@ const char *ov_ice_create_session_answer(ov_ice *self, ov_sdp_session *sdp) {
     if (!self || !sdp)
         goto error;
 
+    if (ov_dict_count(self->sessions) >= OV_ICE_SESSIONS_MAX) {
+        ov_log_warning("ICE session limit (%u) reached", OV_ICE_SESSIONS_MAX);
+        goto error;
+    }
+
     ov_ice_session *session = ov_ice_session_create_answer(self, sdp);
 
     if (!session)
         goto error;
 
     char *key = ov_string_dup(session->uuid);
-    if (!ov_dict_set(self->sessions, key, session, NULL)) {
+    if (!key || !ov_dict_set(self->sessions, key, session, NULL)) {
 
         key = ov_data_pointer_free(key);
         session = ov_ice_session_free(session);
@@ -902,6 +1102,19 @@ bool ov_ice_drop_session(ov_ice *self, const char *uuid) {
 
     if (!self || !uuid)
         return false;
+
+    if (0 < self->callbacks_running) {
+
+        /* Called out of a callback of this ICE, or while the IO of the
+         * session is processed: whatever called still uses the session,
+         * it is dropped once that is done. */
+
+        ov_ice_session *session = ov_dict_get(self->sessions, uuid);
+        if (!session)
+            return false;
+
+        return ov_ice_session_drop_later(session);
+    }
 
     return ov_dict_del(self->sessions, uuid);
 }
@@ -966,6 +1179,15 @@ bool ov_ice_set_port_range(ov_ice *self, uint32_t min, uint32_t max) {
     if (!self)
         goto error;
 
+    /* min 0: any free port. Otherwise min .. max, both included. */
+
+    if ((0 != min) && ((max < min) || (max > UINT16_MAX))) {
+
+        ov_log_error("ICE port range %" PRIu32 ":%" PRIu32 " is not valid", min,
+                     max);
+        goto error;
+    }
+
     self->ports.min = min;
     self->ports.max = max;
 
@@ -994,551 +1216,6 @@ const char *ov_ice_get_fingerprint(const ov_ice *self) {
 
 /*----------------------------------------------------------------------------*/
 
-static bool interface_permit_ipv4(const struct sockaddr_in *sock) {
-
-    OV_ASSERT(sock);
-
-    if (!sock)
-        goto error;
-
-    char host[OV_HOST_NAME_MAX + 1] = {0};
-
-    if (!inet_ntop(AF_INET, &sock->sin_addr, host, OV_HOST_NAME_MAX))
-        goto error;
-    /*
-     *      ignore local IP4 interfaces
-     */
-
-    if (0 == strncmp("127", host, 3))
-        goto error;
-
-    return true;
-error:
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool interface_permit_ipv6(const struct sockaddr_in6 *sock) {
-
-    OV_ASSERT(sock);
-
-    if (!sock)
-        goto error;
-
-    char host[OV_HOST_NAME_MAX + 1] = {0};
-
-    if (!inet_ntop(AF_INET6, &sock->sin6_addr, host, OV_HOST_NAME_MAX))
-        goto error;
-
-    /*
-     *      (1) ignore local IP6 interfaces
-     */
-
-    bool zero = true;
-
-    if (0xFE & sock->sin6_addr.s6_addr[0]) {
-
-        zero = false;
-        if (0x80 == sock->sin6_addr.s6_addr[1]) {
-
-            zero = true;
-            for (size_t i = 2; i < 8; i++) {
-
-                if (sock->sin6_addr.s6_addr[i] != 0x00) {
-                    zero = false;
-                    break;
-                }
-            }
-        }
-
-        // Link-Local IPv6 Unicast Addresses
-        if (zero)
-            goto error;
-
-        // Site-Local IPv6 Unicast Addresses
-        if (0xC0 & sock->sin6_addr.s6_addr[1])
-            goto error;
-    }
-
-    zero = true;
-    for (size_t i = 0; i < 10; i++) {
-
-        if (sock->sin6_addr.s6_addr[i] != 0x00) {
-            zero = false;
-            break;
-        }
-    }
-
-    if (zero) {
-
-        // ignore IPv4 compatible
-        if ((sock->sin6_addr.s6_addr[10] == 0x00) &&
-            (sock->sin6_addr.s6_addr[11] == 0x00))
-            goto error;
-
-        // ignore IPv4 mapped
-        if ((sock->sin6_addr.s6_addr[10] == 0xFF) &&
-            (sock->sin6_addr.s6_addr[11] == 0xFF))
-            goto error;
-
-        for (size_t i = 10; i < 15; i++) {
-
-            if (sock->sin6_addr.s6_addr[i] != 0x00) {
-                zero = false;
-                break;
-            }
-        }
-
-        if (zero) {
-
-            // loopback address ::1
-            if (sock->sin6_addr.s6_addr[15] & 0x01)
-                goto error;
-
-            // any address ::0 | ::
-            if (sock->sin6_addr.s6_addr[15] & 0x00)
-                goto error;
-        }
-    }
-
-    // done:
-    return true;
-error:
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static int socket_create_range(ov_ice *core, ov_socket_configuration config) {
-
-    if (!core)
-        goto error;
-
-    int socket = -1;
-
-    if (0 != core->ports.min) {
-
-        for (uint32_t i = core->ports.min; i < core->ports.max; i++) {
-
-            config.port = i;
-            socket = ov_socket_create(config, false, NULL);
-            if (-1 != socket)
-                return socket;
-        }
-
-        goto error;
-    }
-
-    config.port = 0;
-    socket = ov_socket_create(config, false, NULL);
-
-    return socket;
-
-error:
-    return -1;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool core_gather_autodiscovery(ov_ice *self, ov_ice_stream *stream) {
-
-    ov_ice_base *base = NULL;
-
-    struct ifaddrs *ifaddr, *ifa;
-
-    if (!self || !stream)
-        goto error;
-
-    ov_socket_configuration socket_config = {0};
-    int socket = -1, n = 0;
-
-    if (getifaddrs(&ifaddr) == -1) {
-        goto error;
-    }
-
-    for (ifa = ifaddr, n = 0; ifa != NULL; ifa = ifa->ifa_next, n++) {
-
-        if (ifa->ifa_addr == NULL)
-            continue;
-
-        socket = -1;
-        socket_config = (ov_socket_configuration){0};
-        socket_config.type = UDP;
-
-        bool ignore = true;
-
-        switch (ifa->ifa_addr->sa_family) {
-
-        case AF_INET:
-
-            if (interface_permit_ipv4((struct sockaddr_in *)ifa->ifa_addr)) {
-
-                if (0 == getnameinfo(ifa->ifa_addr, sizeof(struct sockaddr_in),
-                                     socket_config.host, OV_HOST_NAME_MAX, NULL,
-                                     0, NI_NUMERICHOST)) {
-
-                    ignore = false;
-                }
-            }
-
-            break;
-
-        case AF_INET6:
-
-            if (interface_permit_ipv6((struct sockaddr_in6 *)ifa->ifa_addr)) {
-
-                if (0 == getnameinfo(ifa->ifa_addr, sizeof(struct sockaddr_in6),
-                                     socket_config.host, OV_HOST_NAME_MAX, NULL,
-                                     0, NI_NUMERICHOST)) {
-
-                    ignore = false;
-                }
-            }
-
-            break;
-
-        default:
-            break;
-        }
-
-        if (ignore)
-            continue;
-
-        if (0 == socket_config.host[0])
-            continue;
-
-        socket = socket_create_range(self, socket_config);
-
-        if (-1 == socket) {
-
-            continue;
-
-        } else {
-
-            base = ov_ice_base_create(stream, socket);
-
-            if (!base) {
-                close(socket);
-                goto error;
-            }
-        }
-    }
-
-    freeifaddrs(ifaddr);
-    ifaddr = NULL;
-
-    return true;
-error:
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-struct container {
-
-    ov_ice *core;
-    ov_ice_stream *stream;
-};
-
-/*----------------------------------------------------------------------------*/
-
-static bool gather_interface(const void *key, void *value, void *data) {
-
-    if (!key)
-        return true;
-    UNUSED(value);
-
-    struct container *container = (struct container *)data;
-
-    ov_socket_configuration config = {.type = UDP};
-    strncpy(config.host, key, OV_HOST_NAME_MAX);
-
-    int socket = socket_create_range(container->core, config);
-    if (-1 == socket) {
-
-        ov_log_error("failed to gather socket at interface %s in range %i:%i",
-                     key, container->core->ports.min,
-                     container->core->ports.max);
-
-        return true;
-    }
-
-    ov_ice_base *base = ov_ice_base_create(container->stream, socket);
-    if (!base) {
-
-        ov_log_error("failed to gather base at interface %s in range %i:%i",
-                     key, container->core->ports.min,
-                     container->core->ports.max);
-
-        return true;
-    }
-
-    return true;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool base_gather_remote(ov_ice *ice, ov_ice_base *base,
-                               const ov_ice_server *server) {
-
-    if (!ice || !base || !server)
-        goto error;
-
-    ov_ice_candidate_type type = OV_ICE_INVALID;
-
-    switch (server->type) {
-
-    case OV_ICE_STUN_SERVER:
-
-        type = OV_ICE_SERVER_REFLEXIVE;
-
-        break;
-
-    case OV_ICE_TURN_SERVER:
-
-        type = OV_ICE_RELAYED;
-
-        if ((0 == server->auth.user[0]) || (0 == server->auth.pass[0])) {
-
-            ov_log_error("No auth data for TURN server, skipping %s",
-                         server->socket.host);
-
-            goto done;
-        }
-
-        break;
-
-    default:
-        ov_log_error("Failure in remote server config.");
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
-
-    ov_socket_data socket_data = {0};
-
-    int socket = ov_socket_create(server->socket, true, NULL);
-    if (socket < 0)
-        goto done;
-
-    if (!ov_socket_get_data(socket, &socket_data, NULL)) {
-
-        close(socket);
-        goto error;
-    }
-
-    close(socket);
-
-    if (base->local.data.sa.ss_family != socket_data.sa.ss_family)
-        goto done;
-
-    /* We found some base with the same socket type as the remote server */
-
-    ov_ice_candidate *candidate = ov_ice_candidate_create(base->stream);
-    if (!candidate)
-        goto error;
-
-    candidate->base = base;
-    candidate->gathering = OV_ICE_GATHERING;
-    candidate->server = *server;
-    candidate->server.timer.keepalive = ice->config.limits.stun.keepalive_usecs;
-
-    candidate->type = type;
-    candidate->transport = UDP;
-    candidate->component_id = 1;
-    candidate->rport = base->local.data.port;
-    memcpy(candidate->raddr, base->local.data.host, OV_HOST_NAME_MAX);
-    ov_ice_candidate_calculate_priority(
-        candidate, ov_ice_get_interfaces(base->stream->session->ice));
-
-    ov_node_push((void **)&base->stream->candidates.local, candidate);
-    ov_list_push(base->candidates, candidate);
-
-    if (!ov_ice_session_set_foundation(base->stream->session, candidate))
-        goto error;
-
-    switch (server->type) {
-
-    case OV_ICE_STUN_SERVER:
-
-        if (!ov_ice_base_send_stun_binding_request(base, candidate)) {
-
-            ov_ice_candidate_free(candidate);
-            goto error;
-        }
-
-        break;
-
-    case OV_ICE_TURN_SERVER:
-
-        if (!ov_ice_base_send_turn_allocate_request(base, candidate)) {
-
-            ov_ice_candidate_free(candidate);
-            goto error;
-        }
-
-        break;
-
-    default:
-        ov_log_error("Failure in remote server config.");
-        OV_ASSERT(1 == 0);
-        goto error;
-    }
-
-done:
-    return true;
-error:
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool start_gather_remote_candidates(ov_ice *self,
-                                           ov_ice_stream *stream) {
-
-    if (!self || !stream)
-        goto error;
-
-    ov_ice_base *base = stream->bases;
-    ov_ice_server *server = NULL;
-
-    while (base) {
-
-        server = self->server;
-        while (server) {
-
-            base_gather_remote(self, base, server);
-            server = ov_node_next(server);
-        }
-
-        base = ov_node_next(base);
-    }
-
-    return true;
-error:
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-bool ov_ice_gather_candidates(ov_ice *self, ov_ice_stream *stream) {
-
-    bool local_gathering = false;
-
-    if (!self || !stream)
-        goto error;
-
-    if (self->autodiscovery) {
-
-        local_gathering = core_gather_autodiscovery(self, stream);
-
-    } else {
-
-        struct container container = (struct container){
-
-            .core = self, .stream = stream};
-
-        local_gathering =
-            ov_dict_for_each(self->interfaces, &container, gather_interface);
-    }
-
-    if (local_gathering) {
-
-        start_gather_remote_candidates(self, stream);
-    }
-
-    return local_gathering;
-
-error:
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static int interfaces_count(const ov_ice *core) {
-
-    OV_ASSERT(core);
-    if (!core)
-        goto error;
-
-    struct ifaddrs *ifaddr, *ifa;
-
-    if (getifaddrs(&ifaddr) == -1) {
-        ov_log_error("getifaddrs failed");
-        goto error;
-    }
-
-    char hostname[OV_HOST_NAME_MAX + 1] = {0};
-    int counter = 0;
-    int n = 0;
-
-    for (ifa = ifaddr, n = 0; ifa != NULL; ifa = ifa->ifa_next, n++) {
-
-        if (ifa->ifa_addr == NULL)
-            continue;
-
-        memset(hostname, 0, OV_HOST_NAME_MAX);
-
-        switch (ifa->ifa_addr->sa_family) {
-
-        case AF_INET:
-
-            if (!interface_permit_ipv4((struct sockaddr_in *)ifa->ifa_addr))
-                continue;
-
-            if (0 != getnameinfo(ifa->ifa_addr, sizeof(struct sockaddr_in),
-                                 hostname, OV_HOST_NAME_MAX, NULL, 0,
-                                 NI_NUMERICHOST)) {
-                continue;
-            }
-
-            counter++;
-            break;
-
-        case AF_INET6:
-
-            if (!interface_permit_ipv6((struct sockaddr_in6 *)ifa->ifa_addr))
-                continue;
-
-            if (0 != getnameinfo(ifa->ifa_addr, sizeof(struct sockaddr_in6),
-                                 hostname, OV_HOST_NAME_MAX, NULL, 0,
-                                 NI_NUMERICHOST)) {
-                continue;
-            }
-
-            counter++;
-            break;
-
-        default:
-            break;
-        }
-    }
-
-    freeifaddrs(ifaddr);
-    return counter;
-
-error:
-    return 0;
-}
-
-/*----------------------------------------------------------------------------*/
-
-int ov_ice_get_interfaces(const ov_ice *self) {
-
-    if (!self)
-        goto error;
-
-    if (self->autodiscovery)
-        return interfaces_count(self);
-
-    return ov_dict_count(self->interfaces);
-
-error:
-    return 0;
-}
-
-/*----------------------------------------------------------------------------*/
-
 bool ov_ice_trickle_candidate(ov_ice *self, const char *session_uuid,
                               const char *ufrag, int stream_id,
                               const ov_ice_candidate *candidate) {
@@ -1549,9 +1226,15 @@ bool ov_ice_trickle_candidate(ov_ice *self, const char *session_uuid,
     if (!self->config.callbacks.candidates.new)
         goto done;
 
-    return self->config.callbacks.candidates.new(
+    ov_ice_callback_enter(self);
+
+    bool result = self->config.callbacks.candidates.new(
         self->config.callbacks.userdata, session_uuid, ufrag, stream_id,
         *candidate);
+
+    ov_ice_callback_leave(self);
+
+    return result;
 
 done:
     return true;
@@ -1570,12 +1253,57 @@ bool ov_ice_trickle_end_of_candidates(ov_ice *self, const char *session_uuid,
     if (!self->config.callbacks.candidates.end_of_candidates)
         goto done;
 
-    return self->config.callbacks.candidates.end_of_candidates(
+    ov_ice_callback_enter(self);
+
+    bool result = self->config.callbacks.candidates.end_of_candidates(
         self->config.callbacks.userdata, session_uuid, stream_id);
+
+    ov_ice_callback_leave(self);
+
+    return result;
+
 done:
     return true;
 error:
     return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+void ov_ice_session_state_callback(ov_ice *self, const char *session_uuid,
+                                   ov_ice_state state) {
+
+    if (!self || !session_uuid)
+        return;
+
+    if (!self->config.callbacks.session.state)
+        return;
+
+    ov_ice_callback_enter(self);
+
+    self->config.callbacks.session.state(self->config.callbacks.userdata,
+                                         session_uuid, state);
+
+    ov_ice_callback_leave(self);
+}
+
+/*----------------------------------------------------------------------------*/
+
+void ov_ice_stream_io_callback(ov_ice *self, const char *session_uuid,
+                               int stream_id, uint8_t *buffer, size_t size) {
+
+    if (!self || !session_uuid || !buffer)
+        return;
+
+    if (!self->config.callbacks.stream.io)
+        return;
+
+    ov_ice_callback_enter(self);
+
+    self->config.callbacks.stream.io(self->config.callbacks.userdata,
+                                     session_uuid, stream_id, buffer, size);
+
+    ov_ice_callback_leave(self);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -1585,9 +1313,15 @@ bool ov_ice_session_drop_callback(ov_ice *self, const char *session_uuid) {
     if (!self || !session_uuid)
         goto error;
 
-    if (self->config.callbacks.session.drop)
+    if (self->config.callbacks.session.drop) {
+
+        ov_ice_callback_enter(self);
+
         self->config.callbacks.session.drop(self->config.callbacks.userdata,
                                             session_uuid);
+
+        ov_ice_callback_leave(self);
+    }
 
     return true;
 error:

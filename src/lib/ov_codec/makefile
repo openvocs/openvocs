@@ -45,10 +45,13 @@ OV_FLAGS      += `pkg-config --cflags opus`
 OV_LIBS        = -L$(OV_LIBDIR)
 
 OV_LIBS       += -l ov_log$(OV_EDITION)
-OV_LIBS       += -l ov_test$(OV_EDITION)
+OV_TEST_LIBS  += -l ov_test$(OV_EDITION)
+OV_LIBS       += -l ov_value$(OV_EDITION)
 OV_LIBS       += -l ov_base$(OV_EDITION)
 OV_LIBS       += -l ov_arch$(OV_EDITION)
 OV_LIBS       += -l ov_pcm16s$(OV_EDITION)
+OV_LIBS       += -l ov_mp3$(OV_EDITION)
+OV_LIBS       += -l ov_amr_wb$(OV_EDITION)
 
 OV_LIBS       += `pkg-config --libs opus`
 
@@ -60,3 +63,17 @@ OV_LIBS       += -ldl
 #-----------------------------------------------------------------------------
 
 include ../../../makefiles/makefile_targets.mk
+
+#-----------------------------------------------------------------------------
+# A codec in a shared object - the tests of the codec factory load it.
+# It is built for the tests only and never installed.
+
+OV_CODEC_TEST_PLUGIN = $(OV_TESTDIR)/$(OV_DIRNAME)/plugins/ov_codec_test_plugin.so
+
+target_test         : $(OV_CODEC_TEST_PLUGIN)
+
+$(OV_CODEC_TEST_PLUGIN): test_plugin/ov_codec_test_plugin.c include/ov_codec.h
+	@echo "[CC     ] $<"
+	$(OV_QUIET)$(OV_MKDIR) $(dir $@)
+	$(OV_QUIET)$(CC) $(BUILD_DEFINITIONS) $(CFLAGS) $(OV_FLAGS) -shared -o $@ $<
+	@echo "[PLUGIN ] $(notdir $@) created"

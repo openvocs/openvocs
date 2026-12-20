@@ -1,6 +1,6 @@
 #!/bin/bash
 
-process=ov_mc_vocs
+process=ov_cc_vocs
 
 if [ "X$1" != "X" ]; then
     process=$1

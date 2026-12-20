@@ -32,6 +32,17 @@
 
         ------------------------------------------------------------------------
 */
+#include "../../include/ov_random.h"
+
+/* While set, the code under test finds no random source */
+static bool g_random_fails = false;
+
+static bool random_bytes_or_fail(uint8_t *buffer, size_t size) {
+
+    return !g_random_fails && ov_random_bytes_with_zeros(buffer, size);
+}
+
+#define ov_random_bytes_with_zeros random_bytes_or_fail
 #include "ov_hash_functions.c"
 #include <ov_test/testrun.h>
 
@@ -138,7 +149,7 @@ void helper_hash_function_c_string(uint64_t (*f)(const void *),
  *      ------------------------------------------------------------------------
  */
 
-int test_ov_hash_simple_c_string() {
+int test_ov_hash_simple_c_string(void) {
 
     helper_hash_function_c_string(ov_hash_simple_c_string, UINT8_MAX / 2);
 
@@ -147,7 +158,7 @@ int test_ov_hash_simple_c_string() {
 
 /*---------------------------------------------------------------------------*/
 
-int test_ov_hash_pearson_c_string() {
+int test_ov_hash_pearson_c_string(void) {
 
     helper_hash_function_c_string(ov_hash_pearson_c_string, UINT8_MAX / 2);
 
@@ -156,7 +167,7 @@ int test_ov_hash_pearson_c_string() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_hash_intptr() {
+int test_ov_hash_intptr(void) {
 
     for (intptr_t i = 0; i < 0xffff; i++) {
 
@@ -168,7 +179,7 @@ int test_ov_hash_intptr() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_hash_uint64() {
+int test_ov_hash_uint64(void) {
 
     uint64_t i = 0;
 
@@ -186,7 +197,7 @@ int test_ov_hash_uint64() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_hash_int64() {
+int test_ov_hash_int64(void) {
 
     int64_t i = 0;
 
@@ -194,6 +205,63 @@ int test_ov_hash_int64() {
 
         testrun((uint64_t)i == ov_hash_int64(&i));
     }
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static size_t g_random_calls = 0;
+
+static bool random_fails_twice(uint8_t *buffer, size_t size) {
+
+    memset(buffer, 7, size);
+    return 3 == ++g_random_calls;
+}
+
+/*----------------------------------------------------------------------------*/
+
+int check_hash_seed_without_random(void) {
+
+    uint64_t keys[2] = {0};
+
+    testrun(!ov_hash_seed(0, 1, random_fails_twice));
+    testrun(!ov_hash_seed(keys, 0, random_fails_twice));
+    testrun(0 == g_random_calls);
+
+    // asked again, if it failed
+    testrun(ov_hash_seed(keys, 2, random_fails_twice));
+    testrun(3 == g_random_calls);
+    testrun(0x0707070707070707ULL == keys[0]);
+    testrun(0x0707070707070707ULL == keys[1]);
+
+    // made up: no constant, the keys differ
+    testrun(!ov_hash_seed(keys, 2, 0));
+    testrun(keys[0] != keys[1]);
+    testrun((0 != keys[0]) && (0 != keys[1]));
+
+    // the seed of the string hash: not 0 without random bytes
+    const uint64_t hash = ov_hash_c_string_64("key");
+    const uint64_t seed = g_hash_seed[0];
+    const uint64_t seed1 = g_hash_seed[1];
+
+    g_random_fails = true;
+
+    init_hash_seed();
+    const uint64_t first = g_hash_seed[0];
+    const uint64_t first_hash = ov_hash_c_string_64("key");
+
+    init_hash_seed();
+    const uint64_t second = g_hash_seed[0];
+
+    g_random_fails = false;
+    g_hash_seed[0] = seed;
+    g_hash_seed[1] = seed1;
+
+    testrun((0 != first) && (seed != first));
+    testrun(first != second);
+    testrun(hash != first_hash);
+    testrun(hash == ov_hash_c_string_64("key"));
 
     return testrun_log_success();
 }
@@ -208,7 +276,7 @@ int test_ov_hash_int64() {
  *      ------------------------------------------------------------------------
  */
 
-int all_tests() {
+int all_tests(void) {
 
     testrun_init();
     testrun_test(test_ov_hash_simple_c_string);
@@ -216,6 +284,7 @@ int all_tests() {
     testrun_test(test_ov_hash_intptr);
     testrun_test(test_ov_hash_uint64);
     testrun_test(test_ov_hash_int64);
+    testrun_test(check_hash_seed_without_random);
 
     return testrun_counter;
 }

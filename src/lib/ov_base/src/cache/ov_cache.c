@@ -42,6 +42,7 @@
 
 #ifndef OV_DISABLE_CACHING
 
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 
@@ -56,7 +57,7 @@ struct ov_cache_struct {
     void **elements;
     atomic_flag in_use;
 
-    bool (*element_checker)(void *);
+    _Atomic(bool (*)(void *)) element_checker;
 };
 
 static ov_cache *cache_create(size_t capacity) {
@@ -64,7 +65,15 @@ static ov_cache *cache_create(size_t capacity) {
     ov_cache *cache = 0;
 
     cache = calloc(1, sizeof(ov_cache));
+    if (0 == cache)
+        return 0;
+
     cache->elements = calloc(capacity, sizeof(void *));
+    if (0 == cache->elements) {
+        free(cache);
+        return 0;
+    }
+
     cache->capacity = capacity;
     cache->next_free = 0;
 
@@ -87,11 +96,26 @@ ov_cache *ov_cache_extend(ov_cache *cache, size_t capacity) {
         return cache_create(capacity);
     }
 
-    capacity += cache->capacity;
+    /* The elements are moved by realloc: nobody may get or put meanwhile.
+     * The cache keeps its size if it is in use or there is no memory. */
 
-    cache->elements = realloc(cache->elements, sizeof(void *) * capacity);
+    if (atomic_flag_test_and_set(&cache->in_use))
+        return cache;
 
-    cache->capacity = capacity;
+    if (capacity <= SIZE_MAX / sizeof(void *) - cache->capacity) {
+
+        capacity += cache->capacity;
+
+        void **elements =
+            realloc(cache->elements, sizeof(void *) * capacity);
+
+        if (0 != elements) {
+            cache->elements = elements;
+            cache->capacity = capacity;
+        }
+    }
+
+    atomic_flag_clear(&cache->in_use);
 
     return cache;
 }
@@ -111,11 +135,12 @@ ov_cache *ov_cache_free(ov_cache *restrict self, uint64_t timeout_usec,
 
         current = ov_time_get_current_time_usecs();
 
-        if (0 == timeout_usec)
-            continue;
-
-        if (current > timeout_usec + start)
+        if ((0 != timeout_usec) && (current >= start) &&
+            (current - start > timeout_usec))
             goto error;
+
+        // the holder may run on this CPU: spinning kept it from releasing
+        sched_yield();
     }
 
     if ((0 != self->elements) && (item_free != 0)) {
@@ -152,12 +177,10 @@ void *ov_cache_get(ov_cache *restrict self) {
         goto error;
     }
 
-    if (0 == self->elements)
-        goto error;
-
     void *object = 0;
 
-    if (0 != self->next_free) {
+    // the flag is cleared on every way out, it stayed set without elements
+    if ((0 != self->elements) && (0 != self->next_free)) {
         --self->next_free;
         object = self->elements[self->next_free];
     }
@@ -176,19 +199,23 @@ error:
 static bool element_type_correct_nocheck(ov_cache *restrict self,
                                          void *object) {
 
-    if (0 == self->element_checker) {
+    bool (*checker)(void *) =
+        atomic_load_explicit(&self->element_checker, memory_order_acquire);
+
+    if (0 == checker) {
 
         return true;
     }
 
-    return self->element_checker(object);
+    return checker(object);
 }
 
 /*----------------------------------------------------------------------------*/
 
 void *ov_cache_put(ov_cache *restrict self, void *object) {
 
-    if (0 == self)
+    // NULL is refused: in a slot, a get would return it as "cache empty"
+    if ((0 == self) || (0 == object))
         goto error;
 
     if (!element_type_correct_nocheck(self, object)) {
@@ -202,11 +229,22 @@ void *ov_cache_put(ov_cache *restrict self, void *object) {
         goto error;
     }
 
+    // the flag stayed set here
     if (0 == self->elements)
-        goto error;
+        goto set_unused_and_return;
 
     if (self->capacity == self->next_free) {
         goto set_unused_and_return;
+    }
+
+    /* An object which is in the cache already MUST NOT get in twice: two
+     * gets would hand out the same object. */
+    for (size_t i = 0; i < self->next_free; i++) {
+
+        if (object == self->elements[i]) {
+            object = 0;
+            goto set_unused_and_return;
+        }
     }
 
     self->elements[self->next_free] = object;
@@ -233,7 +271,8 @@ void ov_cache_set_element_checker(ov_cache *self,
         return;
     }
 
-    self->element_checker = element_checker;
+    atomic_store_explicit(&self->element_checker, element_checker,
+                          memory_order_release);
 }
 
 /******************************************************************************
@@ -277,9 +316,9 @@ void *ov_cache_get(ov_cache *restrict self) {
 
 void *ov_cache_put(ov_cache *restrict self, void *object) {
 
+    // nothing is cached: the object is returned and stays with the caller
     UNUSED(self);
-    UNUSED(object);
-    return 0;
+    return object;
 }
 
 /*----------------------------------------------------------------------------*/

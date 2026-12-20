@@ -51,7 +51,7 @@
  * Requires a samplerate obviously.
  */
 #define ov_convert_msecs_to_samples(msecs, samplerate_hz)                      \
-    ((msecs * samplerate_hz) / 1000)
+    (((uint64_t)(msecs) * (uint64_t)(samplerate_hz)) / 1000)
 
 /**
  * Give time span in msecs formed by a number of samples.
@@ -59,7 +59,9 @@
  * Returns 0 in case of the samplerate being 0.
  */
 #define ov_convert_samples_to_msecs(samples, samplerate_hz)                    \
-    (0 == samplerate_hz ? 0 : ((samples * 1000) / samplerate_hz))
+    (0 == (samplerate_hz)                                                      \
+         ? 0                                                                   \
+         : (((uint64_t)(samples)*1000) / (uint64_t)(samplerate_hz)))
 
 /*
  *      ------------------------------------------------------------------------
@@ -74,21 +76,27 @@
  *      ------------------------------------------------------------------------
  */
 
+/** Convert a string of up to size bytes into an unsigned integer <= max. */
 bool ov_convert_string_to_uint(const char *string, uint64_t size,
                                uint64_t *number, uint64_t max);
 
+/** Convert a string of up to size bytes into a uint64_t. */
 bool ov_convert_string_to_uint64(const char *string, uint64_t size,
                                  uint64_t *number);
 
+/** Convert a string of up to size bytes into a uint32_t. */
 bool ov_convert_string_to_uint32(const char *string, uint64_t size,
                                  uint32_t *number);
 
+/** Convert a string of up to size bytes into a uint16_t. */
 bool ov_convert_string_to_uint16(const char *string, uint64_t size,
                                  uint16_t *number);
 
+/** Convert a string of up to size bytes into an int64_t. */
 bool ov_convert_string_to_int64(const char *string, uint64_t size,
                                 int64_t *number);
 
+/** Convert a string of up to size bytes into a double. */
 bool ov_convert_string_to_double(const char *string, uint64_t size,
                                  double *number);
 
@@ -110,6 +118,8 @@ bool ov_convert_string_to_double(const char *string, uint64_t size,
  *      ------------------------------------------------------------------------
  */
 
+/** Format a double as a decimal string (preallocated or allocated output): the
+ * shortest one which is read as the same number. */
 bool ov_convert_double_to_string(double number, char **string, size_t *size);
 
 /*
@@ -129,10 +139,13 @@ bool ov_convert_double_to_string(double number, char **string, size_t *size);
  *      ------------------------------------------------------------------------
  */
 
+/** Format an int64_t as a decimal string (preallocated or allocated output). */
 bool ov_convert_int64_to_string(int64_t number, char **string, size_t *size);
 
+/** Format a uint64_t as a decimal string (preallocated or allocated output). */
 bool ov_convert_uint64_to_string(uint64_t number, char **string, size_t *size);
 
+/** Format a uint32_t as a decimal string (preallocated or allocated output). */
 bool ov_convert_uint32_to_string(uint32_t number, char **string, size_t *size);
 
 /*
@@ -144,8 +157,8 @@ bool ov_convert_uint32_to_string(uint32_t number, char **string, size_t *size);
  */
 
 /**
-        Convert the first (upto 20 byte) of the input string to an UINT64
-        value.
+        Convert the input string to an UINT64 value. Any length is fine, as
+        long as the value is of 64 bit at most.
 */
 bool ov_convert_hex_string_to_uint64(const char *string, size_t size,
                                      uint64_t *number);
@@ -168,16 +181,46 @@ bool ov_convert_hex_string_to_uint64(const char *string, size_t size,
  *      ------------------------------------------------------------------------
  */
 
+/** Encode a binary buffer into a hexadecimal string. */
 bool ov_convert_binary_to_hex(const uint8_t *binary, size_t binary_length,
                               uint8_t **out, size_t *out_length);
 
+/** Decode a hexadecimal string into raw binary bytes. */
 bool ov_convert_hex_to_binary(const uint8_t *hex, size_t hex_length,
                               uint8_t **out, size_t *out_length);
 
+/**
+ * Convert a decibel value to a power ratio: 10^(db / 10).
+ *
+ * This is a power factor, not an amplitude factor (that would be
+ * 10^(db / 20)), e.g. 10 dB gives 10, 20 dB gives 100.
+ */
 double ov_convert_from_db(double db);
 
+/**
+ * Convert a volume percentage to a multiplier of 0 .. 100.
+ *
+ * Follows a fixed table for 0, 10, 20 .. 100 percent, linear between its
+ * entries. A higher percentage is never less loud, only 0 percent is mute, more
+ * than 100 percent is 100.
+ *
+ * @param percent               volume percentage
+ * @param db_drop_per_decade    unused, has no influence on the result
+ */
 uint8_t ov_convert_from_vol_percent(uint8_t percent,
                                     uint8_t db_drop_per_decade);
+
+/**
+ * Convert a multiplier of 0 .. 100 to a volume percentage.
+ *
+ * Inverse of ov_convert_from_vol_percent: the lowest percentage whose
+ * multiplier is at least the one given (10 for the multiplier 1, which is the
+ * one of 1 .. 10 percent). For each multiplier ov_convert_from_vol_percent
+ * returns, the percentage converts back to this multiplier.
+ *
+ * @param multiplier            more than 100 is 100
+ * @param db_drop_per_decade    unused, has no influence on the result
+ */
 uint8_t ov_convert_to_vol_percent(uint8_t multiplier,
                                   uint8_t db_drop_per_decade);
 

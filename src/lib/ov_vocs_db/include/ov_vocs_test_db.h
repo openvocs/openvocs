@@ -40,6 +40,7 @@
  *      ------------------------------------------------------------------------
  */
 
-ov_vocs_db *ov_vocs_test_db_create();
+/** Create a pre-populated in-memory ov_vocs_db instance for unit and integration tests. */
+ov_vocs_db *ov_vocs_test_db_create(void);
 
 #endif /* ov_vocs_test_db_h */

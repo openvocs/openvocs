@@ -22,119 +22,48 @@
         @file           ov_interconnect_dtls_filter.c
         @author         Töpfer, Markus
 
-        @date           2026-01-15
-
-
         ------------------------------------------------------------------------
 */
 #include "../include/ov_interconnect_dtls_filter.h"
 
-#include <ov_base/ov_utils.h>
-
-#include <openssl/bio.h>
-#include <openssl/err.h>
-#include <openssl/ssl.h>
-
-static BIO_METHOD *ov_interconnect_dtls_filter_methods = NULL;
-
-/*----------------------------------------------------------------------------*/
-
-static long dtls_bio_ctrl(BIO *bio, int cmd, long num, void *ptr) {
-
-    UNUSED(bio);
-    UNUSED(num);
-    UNUSED(ptr);
-
-    switch (cmd) {
-    case BIO_CTRL_FLUSH:
-        return 1;
-    case BIO_CTRL_WPENDING:
-    case BIO_CTRL_PENDING:
-        return 0L;
-    default:
-        break;
-    }
-
-    return 0;
-}
-
-/*----------------------------------------------------------------------------*/
+#include <errno.h>
+#include <ov_encryption/ov_dtls.h>
 
 static int dtls_bio_write(BIO *bio, const char *in, int size) {
 
-    if (size <= 0)
-        goto error;
+    if (size <= 0 || !bio || !in)
+        return -1;
 
     ov_interconnect_session *session =
         (ov_interconnect_session *)BIO_get_data(bio);
 
-    return ov_interconnect_session_send(session, (uint8_t *)in, size);
-error:
-    return -1;
+    /* Whether a failed write is to be repeated is told by the errno of the
+     * send, taken right after it. ov_interconnect_session_send fails
+     * without a system call as well (no session, no destination): it sets
+     * EINVAL then, and errno is cleared before so that nothing left by an
+     * earlier call is taken for the error of the send. */
+
+    errno = 0;
+    int result =
+        ov_interconnect_session_send(session, (uint8_t *)in, (size_t)size);
+
+    /* (the error of the send, taken at once: nothing runs in between) */
+    int error = (result < 0) ? errno : 0;
+
+    return ov_dtls_bio_write_result_error(bio, result, error);
 }
 
-/*----------------------------------------------------------------------------*/
+static ov_dtls_bio_filter g_interconnect_dtls_filter =
+    OV_DTLS_BIO_FILTER_INIT("Interconnect DTLS writer", dtls_bio_write);
 
-static int dtls_bio_create(BIO *bio) {
-
-    BIO_set_init(bio, 1);
-    BIO_set_data(bio, NULL);
-    BIO_set_shutdown(bio, 0);
-    return 1;
+bool ov_interconnect_dtls_filter_init(void) {
+    return ov_dtls_bio_filter_init(&g_interconnect_dtls_filter);
 }
 
-/*----------------------------------------------------------------------------*/
-
-static int dtls_bio_free(BIO *bio) {
-
-    if (bio == NULL) {
-        return 0;
-    }
-
-    BIO_set_data(bio, NULL);
-    return 1;
+void ov_interconnect_dtls_filter_deinit(void) {
+    ov_dtls_bio_filter_deinit(&g_interconnect_dtls_filter);
 }
-
-/*----------------------------------------------------------------------------*/
-
-bool ov_interconnect_dtls_filter_init() {
-
-    ov_interconnect_dtls_filter_methods =
-        BIO_meth_new(BIO_TYPE_BIO, "DTLS writer");
-    if (!ov_interconnect_dtls_filter_methods) {
-        goto error;
-    }
-    BIO_meth_set_write(ov_interconnect_dtls_filter_methods, dtls_bio_write);
-    BIO_meth_set_ctrl(ov_interconnect_dtls_filter_methods, dtls_bio_ctrl);
-    BIO_meth_set_create(ov_interconnect_dtls_filter_methods, dtls_bio_create);
-    BIO_meth_set_destroy(ov_interconnect_dtls_filter_methods, dtls_bio_free);
-
-    return true;
-error:
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
-void ov_interconnect_dtls_filter_deinit() {
-
-    if (ov_interconnect_dtls_filter_methods) {
-        BIO_meth_free(ov_interconnect_dtls_filter_methods);
-        ov_interconnect_dtls_filter_methods = NULL;
-    }
-
-    return;
-}
-
-/*----------------------------------------------------------------------------*/
 
 BIO *ov_interconnect_dtls_bio_create(ov_interconnect_session *session) {
-
-    BIO *bio = BIO_new(ov_interconnect_dtls_filter_methods);
-    if (bio == NULL) {
-        return NULL;
-    }
-
-    BIO_set_data(bio, session);
-    return bio;
+    return ov_dtls_bio_filter_create_bio(&g_interconnect_dtls_filter, session);
 }

@@ -1,0 +1,3 @@
+usr/bin/ov_cc_mixer
+usr/lib/systemd/system/ov_cc_mixer.target
+usr/lib/systemd/system/ov_cc_mixer@.service

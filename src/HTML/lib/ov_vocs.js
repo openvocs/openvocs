@@ -42,8 +42,13 @@ export var EVENT = {
     SWITCH_LOOP_STATE: "client_switch_loop_state",
     SWITCH_LOOP_VOLUME: "client_switch_loop_volume",
     TALKING: "client_talking",
-    VAD: "vad"
+    VAD: "vad",
+
+    GET_ICE_SERVERS: "get_ice_servers"
 };
+
+// an older vocs does not know get_ice_servers, and does not answer it
+const ICE_SERVERS_TIMEOUT_MS = 3000;
 
 export async function update_user_role_settings(role_settings, websocket) {
     let parameter = await ov_DB.collect_user_settings(websocket ? websocket : ov_Websockets.current_lead_websocket);
@@ -109,6 +114,33 @@ export async function talk_in_loop(loop_id, ptt, websocket) {
         }
     }
     return await lead_promise;
+}
+
+// The TURN server(s) with a username and a credential which end, see
+// ov_vocs_turn.h. undefined if the vocs has none: ICE_SERVERS of the config
+// are used then.
+export async function get_ice_servers(websocket) {
+    let timeout;
+    try {
+        let response = await Promise.race([
+            websocket.send_event(EVENT.GET_ICE_SERVERS),
+            new Promise((resolve) => {
+                timeout = setTimeout(() => resolve(undefined), ICE_SERVERS_TIMEOUT_MS);
+            })
+        ]);
+        if (response && Array.isArray(response.ice_servers) &&
+            response.ice_servers.length > 0) {
+            console.log(log_prefix(websocket) + "using the ICE servers of the server, valid for " +
+                response.ttl + " s");
+            return response.ice_servers;
+        }
+        console.log(log_prefix(websocket) + "no ICE servers of the server, using ICE_SERVERS");
+    } catch (error) {
+        console.log(log_prefix(websocket) + "no ICE servers of the server, using ICE_SERVERS", error.error);
+    } finally {
+        clearTimeout(timeout);
+    }
+    return undefined;
 }
 
 export async function request_media_connection(websocket) {

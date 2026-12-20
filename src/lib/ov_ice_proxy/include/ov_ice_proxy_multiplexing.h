@@ -43,6 +43,7 @@
  *      ------------------------------------------------------------------------
  */
 
+/** Create a single-port multiplexing ICE proxy implementing the ov_ice_proxy_generic interface. */
 ov_ice_proxy_generic *
 ov_ice_proxy_multiplexing_create(ov_ice_proxy_generic_config config);
 

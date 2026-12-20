@@ -30,10 +30,25 @@
 
 const SESSION_ID_DURATION = 3000000;//ms = 50min
 
+/* The session id logs in whoever knows it, for as long as the server keeps
+ * the session (24 h): it is kept in the storage of this tab, which is gone
+ * with the tab, not on the disk of the console for whoever uses it next.
+ * Ids of former versions there are removed. */
+const session_store = window.sessionStorage;
+
+function remove_former(id) {
+    try {
+        window.localStorage.removeItem(id);
+    } catch (error) {
+        // no storage: nothing kept
+    }
+}
+
 /* based on https://www.sohamkamani.com/javascript/localstorage-with-ttl-expiry/ */
 export function set_session(app, url, client_id, user_id, session_id) {
     let id = app + "_" + url;
-    console.log("set session", id, client_id, user_id, session_id);
+    // not the session id: whoever knows it is logged in
+    console.log("set session", id, client_id, user_id);
     let current_time = new Date().getTime();
     let item = {
         user: user_id,
@@ -41,23 +56,24 @@ export function set_session(app, url, client_id, user_id, session_id) {
         client: client_id,
         expiration: current_time + SESSION_ID_DURATION
     }
-    localStorage.setItem(id, JSON.stringify(item));
+    session_store.setItem(id, JSON.stringify(item));
     return item;
 }
 
 /* based on https://www.sohamkamani.com/javascript/localstorage-with-ttl-expiry/ */
 export function get_session(app, url) {
     let id = app + "_" + url;
-    let item_string = localStorage.getItem(id);
+    remove_former(id);
+    let item_string = session_store.getItem(id);
     if (!item_string)
         return null;
     let item = JSON.parse(item_string);
     let current_time = new Date().getTime();
     if (current_time > item.expiration) {
-        localStorage.removeItem(id);
+        session_store.removeItem(id);
         return null;
     }
-    console.log("got session", id, item);
+    console.log("got session", id, item.client, item.user);
     return item;
 }
 
@@ -72,40 +88,41 @@ export function extend_session(app, url, client_id, user_id, session_id) {
         session.session = session_id;
         session.client = client_id;
         session.expiration = current_time + SESSION_ID_DURATION;
-        console.log("new session information", id, session);
-        localStorage.setItem(id, JSON.stringify(session));
+        console.log("new session information", id, client_id, user_id);
+        session_store.setItem(id, JSON.stringify(session));
     }
     return session;
 }
 
 export function add_role_to_session(app, url, role_id) {
     let id = app + "_" + url;
-    let item_string = localStorage.getItem(id);
+    let item_string = session_store.getItem(id);
     if (!item_string)
         return null;
     let item = JSON.parse(item_string);
     item.role = role_id;
-    console.log("new session information", id, item);
-    localStorage.setItem(id, JSON.stringify(item));
+    console.log("new session information", id, item.client, item.user, item.role);
+    session_store.setItem(id, JSON.stringify(item));
     return item;
 }
 
 export function add_anchor_to_session(app, url, domain, project, page) {
     let id = app + "_" + url;
-    let item_string = localStorage.getItem(id);
+    let item_string = session_store.getItem(id);
     if (!item_string)
         return null;
     let item = JSON.parse(item_string);
     item.project = project;
     item.domain = domain;
     item.page = page;
-    console.log("new session information", id, item);
-    localStorage.setItem(id, JSON.stringify(item));
+    console.log("new session information", id, item.client, item.user, domain, project, page);
+    session_store.setItem(id, JSON.stringify(item));
     return item;
 }
 
 export function clear(app, url) {
     let id = app + "_" + url;
+    remove_former(id);
     console.log("clear session", id);
-    localStorage.removeItem(id);
+    session_store.removeItem(id);
 }

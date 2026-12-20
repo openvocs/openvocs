@@ -1,0 +1,5 @@
+# Crashes of scripts/ci.sh fault which are known and do not fail the step.
+#
+#       <library>/<test> <key of the site>      # why
+#
+# The key is the first column of the line "[FAULT  ] CRASH ..." after '|'.

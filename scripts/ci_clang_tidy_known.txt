@@ -1,0 +1,5 @@
+# Findings of clang-tidy (scripts/ci.sh lint) not fixed yet: <file> <check> <count>
+# Remove what is fixed, never add: a new finding is fixed or, where the
+# code is right, marked with NOLINT(<check>) and the reason.
+#
+# None at the moment.

@@ -27,12 +27,19 @@
 
 #include "../include/ov_os_event_loop.h"
 #include <ov_arch/ov_arch.h>
+#include <ov_log/ov_log.h>
 
 #if OV_ARCH == OV_LINUX
 
 #include <ov_os_linux/ov_event_loop_linux.h>
 
 #define EVENT_LOOP_CREATOR ov_event_loop_linux
+
+#elif OV_ARCH == OV_MACOS
+
+#include <ov_os_macOS/ov_event_loop_kqueue.h>
+
+#define EVENT_LOOP_CREATOR ov_event_loop_kqueue
 
 #else
 
@@ -46,11 +53,10 @@
 
 #define EVENT_LOOP_CREATOR_STR STR(EVENT_LOOP_CREATOR)
 
-// _Static_assert(EVENT_LOOP_CREATOR);
 
 ov_event_loop *ov_os_event_loop(ov_event_loop_config config) {
 
-    ov_log_info("Using " EVENT_LOOP_CREATOR_STR);
+    ov_log_debug("Using " EVENT_LOOP_CREATOR_STR);
     return EVENT_LOOP_CREATOR(config);
 }
 

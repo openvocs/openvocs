@@ -50,7 +50,7 @@ struct data {
 
 /*----------------------------------------------------------------------------*/
 
-int check_node_list() {
+int check_node_list(void) {
 
     struct data item1 = (struct data){.value = 1};
     struct data item2 = (struct data){.value = 2};
@@ -140,7 +140,7 @@ int check_node_list() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_node_next() {
+int test_ov_node_next(void) {
 
     struct data item1 = (struct data){.value = 1};
     struct data item2 = (struct data){.value = 2};
@@ -180,7 +180,7 @@ int test_ov_node_next() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_node_prev() {
+int test_ov_node_prev(void) {
 
     struct data item1 = (struct data){.value = 1};
     struct data item2 = (struct data){.value = 2};
@@ -216,7 +216,7 @@ int test_ov_node_prev() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_node_get() {
+int test_ov_node_get(void) {
 
     struct data item1 = (struct data){.value = 1};
     struct data item2 = (struct data){.value = 2};
@@ -248,7 +248,7 @@ int test_ov_node_get() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_node_set() {
+int test_ov_node_set(void) {
 
     struct data item1 = (struct data){.value = 1};
     struct data item2 = (struct data){.value = 2};
@@ -322,7 +322,7 @@ int test_ov_node_set() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_node_count() {
+int test_ov_node_count(void) {
 
     struct data item1 = (struct data){.value = 1};
     struct data item2 = (struct data){.value = 2};
@@ -357,7 +357,7 @@ int test_ov_node_count() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_node_unplug() {
+int test_ov_node_unplug(void) {
 
     struct data item1 = (struct data){.value = 1};
     struct data item2 = (struct data){.value = 2};
@@ -460,7 +460,7 @@ int test_ov_node_unplug() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_node_get_position() {
+int test_ov_node_get_position(void) {
 
     struct data item1 = (struct data){.value = 1};
     struct data item2 = (struct data){.value = 2};
@@ -501,7 +501,7 @@ int test_ov_node_get_position() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_node_is_included() {
+int test_ov_node_is_included(void) {
 
     struct data item1 = (struct data){.value = 1};
     struct data item2 = (struct data){.value = 2};
@@ -542,7 +542,7 @@ int test_ov_node_is_included() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_node_remove_if_included() {
+int test_ov_node_remove_if_included(void) {
 
     struct data item1 = (struct data){.value = 1};
     struct data item2 = (struct data){.value = 2};
@@ -602,7 +602,7 @@ int test_ov_node_remove_if_included() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_node_pop() {
+int test_ov_node_pop(void) {
 
     struct data item1 = (struct data){.value = 1};
     struct data item2 = (struct data){.value = 2};
@@ -665,7 +665,7 @@ int test_ov_node_pop() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_node_pop_first() {
+int test_ov_node_pop_first(void) {
 
     struct data item1 = (struct data){.value = 1};
     struct data item2 = (struct data){.value = 2};
@@ -722,7 +722,7 @@ int test_ov_node_pop_first() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_node_pop_last() {
+int test_ov_node_pop_last(void) {
 
     struct data item1 = (struct data){.value = 1};
     struct data item2 = (struct data){.value = 2};
@@ -778,7 +778,16 @@ int test_ov_node_pop_last() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_node_push() {
+int test_ov_node_push(void) {
+
+    /* The only item of a list once more: refused, it must not be its own
+     * next one */
+    struct data only = {0};
+    void *one = &only;
+    testrun(!ov_node_push(&one, &only));
+    testrun(!ov_node_push_front(&one, &only));
+    testrun(!ov_node_set(&one, 1, &only));
+    testrun(1 == ov_node_count(one));
 
     struct data item1 = (struct data){.value = 1};
     struct data item2 = (struct data){.value = 2};
@@ -828,7 +837,7 @@ int test_ov_node_push() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_node_push_last() {
+int test_ov_node_push_last(void) {
 
     struct data item1 = (struct data){.value = 1};
     struct data item2 = (struct data){.value = 2};
@@ -878,7 +887,7 @@ int test_ov_node_push_last() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_node_push_front() {
+int test_ov_node_push_front(void) {
 
     struct data item1 = (struct data){.value = 1};
     struct data item2 = (struct data){.value = 2};
@@ -928,7 +937,7 @@ int test_ov_node_push_front() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_node_insert_before() {
+int test_ov_node_insert_before(void) {
 
     struct data item1 = (struct data){.value = 1};
     struct data item2 = (struct data){.value = 2};
@@ -1176,7 +1185,7 @@ int test_ov_node_insert_before() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_node_insert_after() {
+int test_ov_node_insert_after(void) {
 
     struct data item1 = (struct data){.value = 1};
     struct data item2 = (struct data){.value = 2};
@@ -1305,7 +1314,7 @@ int test_ov_node_insert_after() {
  *      ------------------------------------------------------------------------
  */
 
-int all_tests() {
+int all_tests(void) {
 
     testrun_init();
     testrun_test(check_node_list);

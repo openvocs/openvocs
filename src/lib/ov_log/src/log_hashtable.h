@@ -2,6 +2,7 @@
         ------------------------------------------------------------------------
 
         Copyright (c) 2019 German Aerospace Center DLR e.V. (GSOC)
+        Copyright (c) 2026 Spacecomms GmbH
 
         Licensed under the Apache License, Version 2.0 (the "License");
         you may not use this file except in compliance with the License.
@@ -15,22 +16,18 @@
         See the License for the specific language governing permissions and
         limitations under the License.
 
-        This file is part of the openvocs project. https://openvocs.org
+        This file is part of the openvocs project. http://openvocs.org
 
         ------------------------------------------------------------------------
 *//**
+        @file           log_hashtable.h
         @author         Michael Beer
 
         @date           2018-01-23
 
-        Copy of ov_base/ov_log_hashtable
-
-        This is a nasty hack.
-        We will have to split ov_base into a 'real base' and the rest.
-        The 'real base' should contain data structures like ov_log_hashtable etc.
-        that do not need to log.
-
-        Then ov_log_ng can be based upon that.
+        @brief          Minimal, zero-dependency internal string hashtable for
+                        ov_log (Layer 1, below ov_base, to avoid circular
+                        dependencies with ov_base logging).
 
         ------------------------------------------------------------------------
 */
@@ -50,30 +47,43 @@
 
 /*----------------------------------------------------------------------------*/
 
+#define OV_LOG_INTERNAL __attribute__((visibility("hidden")))
+
 struct log_hashtable_struct;
 typedef struct log_hashtable_struct log_hashtable;
 
-log_hashtable *log_hashtable_create(size_t num_buckets);
+OV_LOG_INTERNAL log_hashtable *log_hashtable_create(size_t num_buckets);
 
 /*---------------------------------------------------------------------------*/
 
-void *log_hashtable_get(const log_hashtable *table, const void *key);
+OV_LOG_INTERNAL void *log_hashtable_get(const log_hashtable *table,
+                                        const void *key);
 
 /*---------------------------------------------------------------------------*/
 
-void *log_hashtable_set(log_hashtable *table, const void *key, void *value);
+OV_LOG_INTERNAL bool log_hashtable_put(log_hashtable *table, const void *key,
+                                       void *value, void **old_value);
+
+/*---------------------------------------------------------------------------*/
+
+OV_LOG_INTERNAL void *log_hashtable_set(log_hashtable *table, const void *key,
+                                        void *value);
+
+/*---------------------------------------------------------------------------*/
+
+OV_LOG_INTERNAL void *log_hashtable_remove(log_hashtable *table,
+                                           const void *key);
 
 /*----------------------------------------------------------------------------*/
 
-size_t log_hashtable_for_each(const log_hashtable *table,
-                              bool (*process_func)(void const *key,
-                                                   void const *value,
-                                                   void *arg),
-                              void *arg);
+OV_LOG_INTERNAL size_t log_hashtable_for_each(
+    const log_hashtable *table,
+    bool (*process_func)(void const *key, void const *value, void *arg),
+    void *arg);
 
 /*----------------------------------------------------------------------------*/
 
-log_hashtable *log_hashtable_free(log_hashtable *table);
+OV_LOG_INTERNAL log_hashtable *log_hashtable_free(log_hashtable *table);
 
 /*---------------------------------------------------------------------------*/
 

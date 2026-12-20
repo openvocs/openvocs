@@ -25,11 +25,15 @@
         ------------------------------------------------------------------------
 */
 
-#include "ov_base/ov_socket.h"
+#include <errno.h>
+#include <math.h>
+#include <ov_net/ov_socket.h>
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
-#include <ov_base/ov_mc_socket.h>
-#include <ov_base/ov_rtp_frame.h>
+#include <unistd.h>
+#include <ov_net/ov_mc_socket.h>
+#include <ov_rtp/ov_rtp_frame.h>
 #include <ov_base/ov_string.h>
 #include <ov_codec/ov_codec_factory.h>
 #include <ov_pcm16s/ov_pcm16_mod.h>
@@ -46,8 +50,41 @@ static int recv_socket(char const *mc_group, int port) {
     scfg.host[max_hostlen - 1] = 0;
 
     int fd = ov_mc_socket(scfg);
-    ov_socket_set_reuseaddress(fd);
+
+    if (0 > fd)
+        return fd;
+
+    /* ov_mc_socket is nonblocking: the receive loop spun with EAGAIN at
+     * full CPU load. */
+    int flags = fcntl(fd, F_GETFL);
+
+    if ((-1 == flags) || (-1 == fcntl(fd, F_SETFL, flags & ~O_NONBLOCK))) {
+        close(fd);
+        return -1;
+    }
+
     return fd;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int parse_port(char const *str) {
+
+    /* atoi took e.g. "abc" as 0 and 70000 as 4464 */
+
+    char *end = NULL;
+    errno = 0;
+
+    unsigned long port = strtoul(str, &end, 10);
+
+    if ((0 != errno) || (end == str) || (0 != *end) || ('-' == str[0]) ||
+        (0 == port) || (port > UINT16_MAX)) {
+
+        fprintf(stderr, "Invalid port: %s\n", str);
+        return -1;
+    }
+
+    return (int)port;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -57,10 +94,10 @@ static ov_codec *get_codec(char const *codec_json_str) {
     ov_codec *codec = 0;
 
     if (ov_ptr_valid(codec_json_str, "No codec given")) {
-        ov_json_value *codec_json =
-            ov_json_value_from_string(codec_json_str, strlen(codec_json_str));
-        codec = ov_codec_factory_get_codec_from_json(0, codec_json, 1);
-        codec_json = ov_json_value_free(codec_json);
+        ov_value *codec_json =
+            ov_value_json_parse(codec_json_str, strlen(codec_json_str), ov_value_config_default(), NULL);
+        codec = ov_codec_factory_get_codec_from_value(0, codec_json, 1);
+        codec_json = ov_value_free(codec_json);
     }
 
     if (0 == codec) {
@@ -156,7 +193,8 @@ static bool check__plausibility(FILE *out, ov_vad_parameters params,
 /*----------------------------------------------------------------------------*/
 
 static bool print_audio_characteristics(uint8_t *pcm, size_t pcm_octets,
-                                        ov_vad_config vad, FILE *out) {
+                                        bool detect_voice, ov_vad_config vad,
+                                        FILE *out) {
 
     OV_ASSERT(0 != pcm);
 
@@ -174,7 +212,8 @@ static bool print_audio_characteristics(uint8_t *pcm, size_t pcm_octets,
 
     check__plausibility(out, params, zero_crossings_hz, powerlevel_density_db);
 
-    if (vad.zero_crossings_rate_threshold_hertz != 0) {
+    // a ZERO_CROSSINGS of 0 switched the detection off
+    if (detect_voice) {
 
         if (ov_pcm_vad_detected(48000, params, vad)) {
 
@@ -219,13 +258,14 @@ static void sockaddr_address(struct sockaddr *addr, char *target,
 static uint16_t sockaddr_port(struct sockaddr *addr) {
 
     switch (addr->sa_family) {
+    // the port was printed in network byte order
     case AF_INET:
 
-        return ((struct sockaddr_in *)addr)->sin_port;
+        return ntohs(((struct sockaddr_in *)addr)->sin_port);
 
     case AF_INET6:
 
-        return ((struct sockaddr_in6 *)addr)->sin6_port;
+        return ntohs(((struct sockaddr_in6 *)addr)->sin6_port);
 
     default:
 
@@ -236,7 +276,8 @@ static uint16_t sockaddr_port(struct sockaddr *addr) {
 /*----------------------------------------------------------------------------*/
 
 static void receive_from(int fd, char const *mc_ip, char const *mc_port,
-                         ov_codec *codec, ov_vad_config vad, FILE *out) {
+                         ov_codec *codec, bool detect_voice, ov_vad_config vad,
+                         FILE *out) {
     // One UDP frame wont exceed 1500 bytes in 'our' ethernet world
     // In linux, it's likely even less than 768 (the minimum required
     // supported UDP frame length - 2000 and we are safe for the near future
@@ -248,6 +289,10 @@ static void receive_from(int fd, char const *mc_ip, char const *mc_port,
     char srcaddr_str[1000] = {0};
 
     while (true) {
+
+        // value-result: an address of some other length was cut short
+        srcaddr_len = sizeof(srcaddr);
+
         ssize_t read_octets =
             recvfrom(fd, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&srcaddr,
                      &srcaddr_len);
@@ -259,7 +304,8 @@ static void receive_from(int fd, char const *mc_ip, char const *mc_port,
 
             // We send frames of length 20ms@48000Hz with 2 bytes per sample
             // -> one frame is 20 * 48000 /1000 * 2 = 960 octets
-            uint8_t pcm[8000] = {0};
+            // Opus frames are up to 120ms: 5760 samples, which failed with 8000
+            uint8_t pcm[2 * 5760] = {0};
 
             ssize_t pcm_octets = sizeof(pcm);
 
@@ -272,25 +318,57 @@ static void receive_from(int fd, char const *mc_ip, char const *mc_port,
 
             if (print_rtp_characteristics(frame, out) &&
                 decode_to_pcm(frame, codec, pcm, &pcm_octets)) {
-                print_audio_characteristics(pcm, (size_t)pcm_octets, vad, out);
+                print_audio_characteristics(pcm, (size_t)pcm_octets,
+                                            detect_voice, vad, out);
             }
 
             fprintf(out, "\n");
+            // to a pipe, the lines came late or were lost at the end
+            fflush(out);
 
             frame = ov_rtp_frame_free(frame);
 
-        } else if (EAGAIN != errno) {
+        } else if ((EAGAIN != errno) && (EINTR != errno)) {
+
+            // the error was printed again and again
             fprintf(stderr, "Could not read from socket: %s\n",
                     strerror(errno));
+            return;
         }
     }
 }
 
 /*----------------------------------------------------------------------------*/
 
+static bool parse_double(char const *str, double *out) {
+
+    /* atof took e.g. "abc" as 0 */
+
+    char *end = NULL;
+    errno = 0;
+
+    double value = strtod(str, &end);
+
+    if ((0 != errno) || (end == str) || (0 != *end) || !isfinite(value)) {
+
+        fprintf(stderr, "Invalid number: %s\n", str);
+        return false;
+    }
+
+    *out = value;
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
 int main(int argc, char const **argv) {
-    if (3 > argc) {
-        fprintf(stderr,
+
+    bool help = (argc > 1) && ((0 == strcmp(argv[1], "-h")) ||
+                               (0 == strcmp(argv[1], "--help")));
+
+    // a POWERLEVEL without ZERO_CROSSINGS, or more, was ignored
+    if (help || ((3 != argc) && (5 != argc))) {
+        fprintf(help ? stdout : stderr,
                 " Multicast test client\n\n"
                 " Joins multicast group, tries to decode as RTP/OPUS and "
                 " prints audio parameters, i.e. zero crossings  rate and "
@@ -303,7 +381,7 @@ int main(int argc, char const **argv) {
                 "\n\n",
                 argv[0]);
 
-        return EXIT_FAILURE;
+        return help ? EXIT_SUCCESS : EXIT_FAILURE;
 
     } else {
         bool detect_voice = !(argc < 5);
@@ -311,11 +389,23 @@ int main(int argc, char const **argv) {
         ov_vad_config vad_config = {0};
 
         if (detect_voice) {
-            vad_config.powerlevel_density_threshold_db = atof(argv[3]);
-            vad_config.zero_crossings_rate_threshold_hertz = atof(argv[4]);
+
+            double powerlevel = 0;
+            double zero_crossings = 0;
+
+            if (!parse_double(argv[3], &powerlevel) ||
+                !parse_double(argv[4], &zero_crossings))
+                return EXIT_FAILURE;
+
+            vad_config.powerlevel_density_threshold_db = powerlevel;
+            vad_config.zero_crossings_rate_threshold_hertz = zero_crossings;
         }
 
-        int recv_fd = recv_socket(argv[1], atoi(argv[2]));
+        int port = parse_port(argv[2]);
+        if (0 > port)
+            return EXIT_FAILURE;
+
+        int recv_fd = recv_socket(argv[1], port);
         ov_codec *codec = get_codec(OV_INTERNAL_CODEC);
 
         int retval = EXIT_FAILURE;
@@ -324,9 +414,10 @@ int main(int argc, char const **argv) {
             fprintf(stderr, "Could not open socket: %s\n", strerror(errno));
 
         } else {
-            receive_from(recv_fd, argv[1], argv[2], codec, vad_config, stdout);
+            receive_from(recv_fd, argv[1], argv[2], codec, detect_voice,
+                         vad_config, stdout);
             close(recv_fd);
-            retval = EXIT_SUCCESS;
+            // the loop ends on errors only
         }
 
         codec = ov_codec_free(codec);

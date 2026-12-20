@@ -1,0 +1,1 @@
+{"event":"connect_media","uuid":"11111111-2222-3333-4444-555555555556","parameter":{"name":"loop1","codec":"opus","host":"127.0.0.1","port":12345,"fingerprint":"sha-256 AA:BB:CC"}}

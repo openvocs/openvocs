@@ -33,7 +33,7 @@
                         It is intent to be used for network protocols, to write
                         in big endian network byte order.
 
-                        @NOTE There are most probably more efficient plattform
+                        @note There are most probably more efficient plattform
                         specific implementations.
 
         ------------------------------------------------------------------------

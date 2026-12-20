@@ -53,9 +53,13 @@
 
 typedef struct ov_data_function ov_data_function;
 
+/** Function pointer type to clear the contents of a data structure. */
 typedef bool (*OV_DATA_CLEAR)(void *source);
+/** Function pointer type to free a data structure and return NULL on success. */
 typedef void *(*OV_DATA_FREE)(void *source);
+/** Function pointer type to copy a data structure into destination. */
 typedef void *(*OV_DATA_COPY)(void **destination, const void *source);
+/** Function pointer type to dump a data structure to a FILE stream. */
 typedef bool (*OV_DATA_DUMP)(FILE *stream, const void *source);
 
 /*
@@ -69,18 +73,19 @@ typedef bool (*OV_DATA_DUMP)(FILE *stream, const void *source);
  *      related to handle some kind of "undefined" void data structure,
  *      within some kind of data structure container.
  *
- *      @NOTE create is not a standard function (MAY use parameter init)
- *      @NOTE clear MUST clear and reinit a structure to default
- *      @NOTE copy  MUST create, or fill the structure destination.
- *      @NOTE free  MUST free the structure and set the pointer to NULL
+ *      @note create is not a standard function (MAY use parameter init)
+ *      @note clear MUST clear and reinit a structure to default
+ *      @note copy  MUST create, or fill the structure destination.
+ *      @note free  MUST free the structure and set the pointer to NULL
  */
 
+/** Table of standard lifecycle and debug callbacks for generic data containers. */
 struct ov_data_function {
 
-    OV_DATA_FREE free;   // terminate struct  and content
-    OV_DATA_CLEAR clear; // terminate content of a struct
-    OV_DATA_COPY copy;   // copy a struct including content
-    OV_DATA_DUMP dump;   // default dump a struct (e.g. debug)
+    OV_DATA_FREE free;   /**< Free struct and its content. */
+    OV_DATA_CLEAR clear; /**< Clear content of a struct. */
+    OV_DATA_COPY copy;   /**< Copy a struct including its content. */
+    OV_DATA_DUMP dump;   /**< Dump a struct to a stream (e.g. for debugging). */
 };
 
 /*
@@ -101,7 +106,7 @@ struct ov_data_function {
 /**
         Allocate a default empty ov_data_function structure.
 */
-ov_data_function *ov_data_function_create();
+ov_data_function *ov_data_function_create(void);
 
 /*----------------------------------------------------------------------------*/
 
@@ -140,12 +145,18 @@ bool ov_data_function_dump(FILE *stream, const ov_data_function *func);
  *      ------------------------------------------------------------------------
  */
 
+/** Zero out a C string in place. */
 bool ov_data_string_clear(void *string);
+/** Free a heap-allocated C string. */
 void *ov_data_string_free(void *string);
+/** Duplicate a C string into destination. */
 void *ov_data_string_copy(void **destination, const void *string);
+/** Dump a C string to stream. */
 bool ov_data_string_dump(FILE *stream, const void *string);
 
-ov_data_function ov_data_string_data_functions();
+/** Return the standard ov_data_function callbacks for C strings. */
+ov_data_function ov_data_string_data_functions(void);
+/** Verify that functions matches the standard C string data functions. */
 bool ov_data_string_data_functions_are_valid(const ov_data_function *functions);
 
 /*
@@ -156,27 +167,45 @@ bool ov_data_string_data_functions_are_valid(const ov_data_function *functions);
  *      ------------------------------------------------------------------------
  */
 
+/** Reset an int64_t pointed to by number to 0. */
 bool ov_data_int64_clear(void *number);
+/** Free a heap-allocated int64_t. */
 void *ov_data_int64_free(void *number);
+/** Copy an int64_t pointed to by number into destination. */
 void *ov_data_int64_copy(void **destination, const void *number);
+/** Dump an int64_t pointed to by number to stream. */
 bool ov_data_int64_dump(FILE *stream, const void *number);
-ov_data_function ov_data_int64_data_functions();
+/** Return the standard ov_data_function callbacks for heap-allocated int64_t values. */
+ov_data_function ov_data_int64_data_functions(void);
 
+/** Copy an int64_t value stored directly in a pointer into destination. */
 void *ov_data_int64_direct_copy(void **destination, const void *number);
+/** Dump an int64_t value stored directly in a pointer to stream. */
 bool ov_data_int64_direct_dump(FILE *stream, const void *number);
 
+/** Free a heap-allocated uint64_t. */
 void *ov_data_uint64_free(void *data);
+/** Reset a uint64_t pointed to by number to 0. */
 bool ov_data_uint64_clear(void *number);
+/** Copy a uint64_t pointed to by number into destination. */
 void *ov_data_uint64_copy(void **destination, const void *number);
+/** Dump a uint64_t pointed to by number to stream. */
 bool ov_data_uint64_dump(FILE *stream, const void *number);
-ov_data_function ov_data_uint64_data_functions();
+/** Return the standard ov_data_function callbacks for heap-allocated uint64_t values. */
+ov_data_function ov_data_uint64_data_functions(void);
 
+/** Free a heap-allocated struct timeval. */
 void *ov_data_timeval_free(void *data);
+/** Reset a struct timeval pointed to by number to zero. */
 bool ov_data_timeval_clear(void *number);
+/** Copy a struct timeval pointed to by number into destination. */
 void *ov_data_timeval_copy(void **destination, const void *number);
+/** Dump a struct timeval pointed to by number to stream. */
 bool ov_data_timeval_dump(FILE *stream, const void *number);
-ov_data_function ov_data_timeval_data_functions();
+/** Return the standard ov_data_function callbacks for heap-allocated struct timeval values. */
+ov_data_function ov_data_timeval_data_functions(void);
 
+/** Free a generic heap-allocated pointer via free() and return NULL. */
 void *ov_data_pointer_free(void *data);
 
 /*
@@ -186,6 +215,7 @@ void *ov_data_pointer_free(void *data);
  *
  *      ------------------------------------------------------------------------
  */
+/** Wrapper around ov_data_function_free() matching OV_DATA_FREE signature. */
 void *ov_data_function_wrapper_free(void *ptr);
 
 /*
@@ -201,6 +231,6 @@ void *ov_data_function_wrapper_free(void *ptr);
         the struct using a custom function.
 */
 ov_data_function *
-    ov_data_function_allocated(ov_data_function (*function_fill_struct)());
+    ov_data_function_allocated(ov_data_function (*function_fill_struct)(void));
 
 #endif /* ov_data_function_h */

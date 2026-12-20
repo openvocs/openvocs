@@ -40,19 +40,30 @@
 #include <openssl/sha.h>
 #include <stdbool.h>
 
+/** Supported cryptographic hash algorithms. */
 typedef enum {
 
-    OV_HASH_UNSPEC = 0,
-    OV_HASH_SHA1,
-    OV_HASH_SHA256,
-    OV_HASH_SHA512,
-    OV_HASH_MD5
+    OV_HASH_UNSPEC = 0, /**< Unspecified / invalid hash function. */
+    OV_HASH_SHA1,       /**< SHA-1 (160-bit digest). */
+    OV_HASH_SHA256,     /**< SHA-256 (256-bit digest). */
+    OV_HASH_SHA512,     /**< SHA-512 (512-bit digest). */
+    OV_HASH_MD5,        /**< MD5 (128-bit digest). */
+    OV_HASH_SHA224,     /**< SHA-224 (224-bit digest). */
+    OV_HASH_SHA384      /**< SHA-384 (384-bit digest). */
 
 } ov_hash_function;
 
+/** SHA-1 digest size in bytes. */
 #define OV_SHA1_SIZE SHA_DIGEST_LENGTH
+/** SHA-224 digest size in bytes. */
+#define OV_SHA224_SIZE SHA224_DIGEST_LENGTH
+/** SHA-256 digest size in bytes. */
 #define OV_SHA256_SIZE SHA256_DIGEST_LENGTH
+/** SHA-384 digest size in bytes. */
+#define OV_SHA384_SIZE SHA384_DIGEST_LENGTH
+/** SHA-512 digest size in bytes. */
 #define OV_SHA512_SIZE SHA512_DIGEST_LENGTH
+/** MD5 digest size in bytes. */
 #define OV_MD5_SIZE MD5_DIGEST_LENGTH
 
 /*----------------------------------------------------------------------------*/
@@ -110,13 +121,13 @@ bool ov_hash(ov_hash_function func, const char *array[], size_t items,
 /**
         HASH a string with some HASH function. FILL / CREATE mode @see ov_hash
 
-        This function will use up to src_len bytes
-        of the buffer provided at source
+        This function hashes exactly src_len bytes of the buffer provided
+        at source, whatever they are (0 bytes included).
 
         @param func     MUST be a known (enabled) ov_hash_function
         @param source   pointer to source buffer
         @param src_len  size of the source buffer to use
-        @param result   pointer to reusult buffer
+        @param result   pointer to result buffer
         @param length   length of result buffer (will be set to used length)
 
 */

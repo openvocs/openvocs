@@ -44,36 +44,37 @@
 
 #include <ov_log/ov_log.h>
 
-#include "ov_json.h"
-
+/** Granularity scope for formatted time strings. */
 typedef enum ov_time_scope {
-    TIME_SCOPE_YEAR,
-    TIME_SCOPE_MONTH,
-    TIME_SCOPE_DAY,
-    TIME_SCOPE_HOUR,
-    TIME_SCOPE_MINUTE,
-    TIME_SCOPE_SECOND,
-    TIME_SCOPE_MILLISECOND,
-    TIME_SCOPE_MICROSECOND
+    TIME_SCOPE_YEAR,        /**< Year precision (YYYY). */
+    TIME_SCOPE_MONTH,       /**< Month precision (YYYY-MM). */
+    TIME_SCOPE_DAY,         /**< Day precision (YYYY-MM-DD). */
+    TIME_SCOPE_HOUR,        /**< Hour precision (YYYY-MM-DD HH). */
+    TIME_SCOPE_MINUTE,      /**< Minute precision (YYYY-MM-DD HH:MM). */
+    TIME_SCOPE_SECOND,      /**< Second precision (YYYY-MM-DD HH:MM:SS). */
+    TIME_SCOPE_MILLISECOND, /**< Millisecond precision. */
+    TIME_SCOPE_MICROSECOND  /**< Microsecond precision. */
 } ov_time_scope_t;
 
 /*----------------------------------------------------------------------------*/
 
+/** Output unit for ov_time_to_string(). */
 typedef enum ov_time_unit {
-    SEC = 1,
-    USEC,
+    SEC = 1, /**< Format time in seconds. */
+    USEC,    /**< Format time in microseconds. */
 } ov_time_unit;
 
 /*----------------------------------------------------------------------------*/
 
+/** Broken-down UTC calendar timestamp. */
 typedef struct {
 
-    uint16_t year;
-    uint8_t month;
-    uint8_t day;
-    uint8_t hour;
-    uint8_t minute;
-    uint8_t second;
+    uint16_t year;  /**< Full calendar year (e.g. 2024). */
+    uint8_t month;  /**< Month of year (1..12). */
+    uint8_t day;    /**< Day of month (1..31). */
+    uint8_t hour;   /**< Hour of day (0..23). */
+    uint8_t minute; /**< Minute of hour (0..59). */
+    uint8_t second; /**< Second of minute (0..59, 60 is a leap second). */
 
 } ov_time;
 
@@ -143,26 +144,39 @@ char *ov_time_string(ov_time_scope_t scope);
 
 /*----------------------------------------------------------------------------*/
 
+/** Format calendar components into a newly allocated ISO 8601 UTC timestamp string. */
 char *ov_timestamp_from_data(uint16_t year, uint8_t month, uint8_t day,
                              uint8_t hour, uint8_t minute, uint8_t second);
 
 /*----------------------------------------------------------------------------*/
 
+/** Parse an ISO 8601 UTC timestamp string into individual calendar components. */
 bool ov_timestamp_parse(const char *timestamp, uint16_t *year, uint8_t *month,
                         uint8_t *day, uint8_t *hour, uint8_t *minute,
                         uint8_t *second);
 
 /*----------------------------------------------------------------------------*/
 
+/** Parse an ISO 8601 UTC timestamp string into an ov_time struct. */
 ov_time ov_timestamp_from_string(const char *timestamp);
+/** Format an ov_time struct into a newly allocated ISO 8601 UTC timestamp string. */
 char *ov_timestamp_to_string(ov_time time);
 
 /*----------------------------------------------------------------------------*/
 
-ov_time ov_timestamp_create();
+/** Return the current UTC time as an ov_time struct. */
+ov_time ov_timestamp_create(void);
 
 /*----------------------------------------------------------------------------*/
 
+/**
+    Convert a UTC time to seconds since the Unix epoch.
+
+    Out of range hour, minute and second values are normalized
+    (e.g. second 75 counts as one minute and 15 seconds).
+
+    @returns 0 if year, month or day is 0, or the time is before 1970
+*/
 uint64_t ov_time_to_epoch(ov_time time);
 
 /*----------------------------------------------------------------------------*/
@@ -179,15 +193,25 @@ bool ov_time_write_to(ov_time_scope_t scope, char *buffer, size_t size);
 
 /*----------------------------------------------------------------------------*/
 
+/** Return the absolute monotonic timestamp (in microseconds) rel_timeout_usec from now. */
 uint64_t ov_time_get_abs_timeout_usec(uint64_t rel_timeout_usec);
 
 /*----------------------------------------------------------------------------*/
 
-uint64_t ov_time_get_current_time_usecs();
+/** Return the current monotonic time in microseconds. */
+uint64_t ov_time_get_current_time_usecs(void);
 
 /*----------------------------------------------------------------------------*/
 
-bool ov_time_to_string(char *target, size_t size, uint64_t usecs,
+/** Format a timestamp into target buffer.
+ *
+ * @param target  buffer to write to
+ * @param size    size of target
+ * @param timeval timestamp in unit (not always microseconds)
+ * @param unit    unit of the timestamp, SEC or USEC
+ * @return false if it was not written, e.g. as target is too small
+ */
+bool ov_time_to_string(char *target, size_t size, uint64_t timeval,
                        ov_time_unit unit);
 
 /*----------------------------------------------------------------------------*/

@@ -27,10 +27,13 @@
 
 #include "../include/ov_format_ogg_opus.h"
 #include "../include/ov_format_ogg.h"
+#include "ov_format_ogg_internal.h"
+#include <ctype.h>
 #include <math.h>
 #include <ov_arch/ov_byteorder.h>
-#include <ov_base/ov_chunker.h>
+#include <ov_base/ov_random.h>
 #include <ov_base/ov_string.h>
+#include <ov_base/ov_utils.h>
 
 /*----------------------------------------------------------------------------*/
 
@@ -85,7 +88,7 @@ static uint16_t decode16(uint8_t const **in) {
     if (ov_ptr_valid(in, "Cannot decode integer - no input") &&
         ov_ptr_valid(*in, "Cannot decode integer - no input")) {
 
-        uint32_t val = 0;
+        uint16_t val = 0;
         memcpy(&val, *in, 2);
         *in += 2;
         return OV_LE16TOH(val);
@@ -104,11 +107,13 @@ static size_t encode_string(char const *str, uint8_t *write_ptr,
 
     size_t str_len = ov_string_len(str);
 
-    if (ov_cond_valid(4 + str_len <= write_capacity_octets,
+    if (ov_cond_valid((write_capacity_octets >= 4) &&
+                          (str_len <= write_capacity_octets - 4) &&
+                          (str_len <= UINT32_MAX),
                       "Cannot write Comment Header - string too long") &&
         ov_ptr_valid(write_ptr,
-                     "cannot write Comment Header - no memory (0 poiner)") &&
-        ov_cond_valid(4 == encode32(str_len, write_ptr),
+                     "cannot write Comment Header - no memory (0 pointer)") &&
+        ov_cond_valid(4 == encode32((uint32_t)str_len, write_ptr),
                       "Cannot write Comment Header - could not write string "
                       "length")) {
 
@@ -126,51 +131,31 @@ static size_t encode_string(char const *str, uint8_t *write_ptr,
                             Q7.8 Fixed point format
  ****************************************************************************/
 
+/* Gain in dB as a signed number with 8 fractional bits (RFC 7845, 5.1).
+ * This wrote 0 for each gain, and announced on stderr that it does. */
 static uint16_t to_q7_8(float f) {
 
-    TODO("IMPLEMENT");
-
-    const uint16_t UNITY_GAIN = 0x0000;
-
-    // Formally, conversion has to be done like:
-
-    // Separate f into N . FRACTION
-
-    // Turn fraction into binary fraction of 8 bits length
-    // Ensure N < 128
-
-    // Move both into single 16 bit value:
-
-    // 0 [7 Bits of N][8 Bits of FRACTION]
-
-    // Invert -> 1 [Inverted 7 bits of N][inverted 8 bits of FRACTION]
-
-    // Tread as 16bit unsigned int and add 1:
-
-    // uint16: 1 [Inverted 7 bits N][inverted 8 bits of FRACTION] + 1
-    //
-    // Return
-
-    double whole_number_double = 0;
-    modf(f, &whole_number_double);
-
-    if (ov_cond_valid(whole_number_double != whole_number_double,
-                      "OGG OPUS gain is NaN") &&
-        ov_cond_valid(whole_number_double < 128.0,
-                      "OGG OPUS gain too high, must not exceed 128")) {
-        return UNITY_GAIN;
-    } else {
-        return UNITY_GAIN;
+    if (f != f) {
+        ov_log_error("OGG OPUS gain is NaN");
+        return 0;
     }
+
+    double scaled = round((double)f * 256.0);
+
+    if (scaled > INT16_MAX) {
+        scaled = INT16_MAX;
+    } else if (scaled < INT16_MIN) {
+        scaled = INT16_MIN;
+    }
+
+    return (uint16_t)(int16_t)scaled;
 }
 
 /*----------------------------------------------------------------------------*/
 
 static float from_q_7_8(uint16_t q7_8_val) {
 
-    TODO("IMPLEMENT");
-    UNUSED(q7_8_val);
-    return 0.0;
+    return (float)(int16_t)q7_8_val / 256.0f;
 }
 
 /*****************************************************************************
@@ -184,11 +169,12 @@ typedef struct {
 
 } IdHeader;
 
-const size_t ID_HEADER_SIZE = 19;
-const char *ID_OGG_OPUS = "OpusHead";
+static const size_t ID_HEADER_SIZE = 19;
+static const char *ID_OGG_OPUS = "OpusHead";
 
-uint8_t *write_id_header_to(IdHeader header, uint8_t ogg_opus_version,
-                            uint8_t *write_ptr, size_t write_capacity_octets) {
+static uint8_t *write_id_header_to(IdHeader header, uint8_t ogg_opus_version,
+                                   uint8_t *write_ptr,
+                                   size_t write_capacity_octets) {
 
     if (ov_cond_valid(write_capacity_octets >= ID_HEADER_SIZE,
                       "Cannot write ID header - insufficient memory "
@@ -223,8 +209,18 @@ uint8_t *write_id_header_to(IdHeader header, uint8_t ogg_opus_version,
 
 /*----------------------------------------------------------------------------*/
 
-size_t read_id_header_from(uint8_t const *read_ptr, size_t available_octets,
-                           IdHeader *header) {
+/**
+ * Reads the ID header from the start of `read_ptr`. Octets behind the 19
+ * octets of the header are ignored (RFC 7845, 5.1).
+ *
+ * The version: the major version (upper 4 bits) must be 0, any minor version
+ * is read (RFC 7845, 5.1), not version 1 only.
+ *
+ * Only 1 channel of channel mapping family 0 is read: 2 channels (stereo)
+ * and other families are refused, there is nobody who decodes them.
+ */
+static size_t read_id_header_from(uint8_t const *read_ptr,
+                                  size_t available_octets, IdHeader *header) {
 
     if (ov_cond_valid(ID_HEADER_SIZE <= available_octets,
                       "Cannot read ID header - header incomplete") &&
@@ -235,7 +231,7 @@ size_t read_id_header_from(uint8_t const *read_ptr, size_t available_octets,
                      "data") &&
         ov_cond_valid(0 == memcmp(read_ptr, ID_OGG_OPUS, strlen(ID_OGG_OPUS)),
                       "Cannot read ID Header - Invalid magic bytes") &&
-        ov_cond_valid(1 == read_ptr[8],
+        ov_cond_valid((0 != read_ptr[8]) && (0 == (read_ptr[8] & 0xf0)),
                       "Cannot read ID Header - unsupported format version") &&
         ov_cond_valid(1 == read_ptr[9],
                       "Cannot read ID Header - unsupported number of channels "
@@ -294,7 +290,7 @@ typedef struct {
 
 } CommentHeader;
 
-void comment_header_clear(CommentHeader *header) {
+static void comment_header_clear(CommentHeader *header) {
 
     if (0 != header) {
 
@@ -311,17 +307,17 @@ void comment_header_clear(CommentHeader *header) {
 
 /*----------------------------------------------------------------------------*/
 
-const size_t MIN_COMMENT_HEADER_SIZE = 8;
-
-char const *COMMENT_HEADER_ID = "OpusTags";
-const size_t COMMENT_HEADER_ID_LEN = 8;
+static const size_t MIN_COMMENT_HEADER_SIZE = 8;
+static char const *COMMENT_HEADER_ID = "OpusTags";
+static const size_t COMMENT_HEADER_ID_LEN = 8;
 
 /**
  * Writes comment header start, i.e. magic bytes and vendor info.
  * vendor must be ASCII-encoded!
  */
-size_t write_start_comment_header_to(char const *vendor, uint8_t *write_ptr,
-                                     size_t write_capacity_octets) {
+static size_t write_start_comment_header_to(char const *vendor,
+                                            uint8_t *write_ptr,
+                                            size_t write_capacity_octets) {
 
     size_t vendor_len = ov_string_len(vendor);
 
@@ -332,8 +328,12 @@ size_t write_start_comment_header_to(char const *vendor, uint8_t *write_ptr,
                       "")) {
 
         memcpy(write_ptr, COMMENT_HEADER_ID, COMMENT_HEADER_ID_LEN);
-        return 8 +
-               encode_string(vendor, write_ptr + 8, write_capacity_octets - 8);
+        size_t encoded =
+            encode_string(vendor, write_ptr + 8, write_capacity_octets - 8);
+        if (0 == encoded) {
+            return 0;
+        }
+        return 8 + encoded;
 
     } else {
 
@@ -343,9 +343,10 @@ size_t write_start_comment_header_to(char const *vendor, uint8_t *write_ptr,
 
 /*----------------------------------------------------------------------------*/
 
-uint8_t *write_comments_to(uint8_t *write_ptr, size_t write_capacity_octets,
-                           char const *const *const comments,
-                           size_t num_comments) {
+static uint8_t *write_comments_to(uint8_t *write_ptr,
+                                  size_t write_capacity_octets,
+                                  char const *const *const comments,
+                                  size_t num_comments) {
 
     if (ov_ptr_valid(write_ptr, "Cannot write Comment Header - no memory") &&
         ov_cond_valid(4 <= write_capacity_octets, "")) {
@@ -357,17 +358,17 @@ uint8_t *write_comments_to(uint8_t *write_ptr, size_t write_capacity_octets,
 
         for (size_t n = 0; n < num_comments; ++n) {
 
-            size_t written_octets =
+            size_t written =
                 encode_string(comments[n], write_ptr, write_capacity_octets);
 
-            if (4 > written_octets) {
+            if (4 > written) {
 
                 return 0;
 
             } else {
 
-                write_ptr += written_octets;
-                write_capacity_octets -= written_octets;
+                write_ptr += written;
+                write_capacity_octets -= written;
             }
         }
 
@@ -396,7 +397,8 @@ static size_t comments_length(const CommentHeader header) {
 
 static size_t comment_header_calc_required_octets(const CommentHeader header) {
 
-    return 8 + 4 + ov_string_len(header.vendor) + 4 + comments_length(header);
+    return MIN_COMMENT_HEADER_SIZE + 4 + ov_string_len(header.vendor) + 4 +
+           comments_length(header);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -420,10 +422,35 @@ static uint8_t *write_comment_header_to(const CommentHeader header,
 
 /*----------------------------------------------------------------------------*/
 
+/* A key of a Vorbis comment: ASCII 0x20 to 0x7D, without '=' */
+static bool comment_key_valid(char const *key) {
+
+    if ((0 == key) || (0 == *key)) {
+        return false;
+    }
+
+    for (; 0 != *key; ++key) {
+
+        if ((0x20 > *key) || (0x7d < *key) || ('=' == *key)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static char *make_comment_string(char const *key, char const *value) {
 
+    /* A '=' in the key was written, and the comment was another key and
+     * value for whoever read it */
+
     if (ov_ptr_valid(key, "Cannot add comment - no key") &&
-        ov_ptr_valid(value, "Cannot create comment - no value")) {
+        ov_ptr_valid(value, "Cannot create comment - no value") &&
+        ov_cond_valid(comment_key_valid(key),
+                      "Cannot add comment - key empty or not printable "
+                      "ASCII without '='")) {
 
         size_t keylen = strlen(key);
         size_t vallen = strlen(value);
@@ -431,6 +458,10 @@ static char *make_comment_string(char const *key, char const *value) {
         //                       KEY      =  VALUE   \0
         size_t required_octets = keylen + 1 + vallen + 1;
         char *comment = malloc(required_octets);
+
+        if (0 == comment) {
+            return 0;
+        }
 
         char *orig = comment;
 
@@ -454,36 +485,58 @@ static char *make_comment_string(char const *key, char const *value) {
 
 /*----------------------------------------------------------------------------*/
 
-static void expand_comment_array_if_required(CommentHeader *header) {
+#define MAX_VORBIS_COMMENTS 4096
+#define MAX_COMMENT_PACKET_OCTETS (1024U * 1024U)
 
-    char **old = 0;
+static bool expand_comment_array_if_required(CommentHeader *header) {
 
-    if (ov_ptr_valid(header, "Cannot add comment - no comment header") &&
-        header->comments_capacity <= header->num_comments) {
-
-        old = header->comments;
-
-        header->comments_capacity += 10;
-
-        header->comments = calloc(header->comments_capacity, sizeof(char *));
+    if (!ov_ptr_valid(header, "Cannot add comment - no comment header")) {
+        return false;
     }
 
-    if (0 != old) {
-        memcpy(header->comments, old, header->num_comments * sizeof(char *));
-        old = ov_free(old);
+    if (header->comments_capacity > header->num_comments) {
+        return true;
     }
+
+    if (header->comments_capacity >= MAX_VORBIS_COMMENTS) {
+        return false;
+    }
+
+    size_t capacity =
+        (0 == header->comments_capacity) ? 16 : (header->comments_capacity * 2);
+    if (capacity > MAX_VORBIS_COMMENTS) {
+        capacity = MAX_VORBIS_COMMENTS;
+    }
+
+    char **comments = calloc(capacity, sizeof(char *));
+
+    if (0 == comments) {
+        return false;
+    }
+
+    if (0 != header->comments) {
+        memcpy(comments, header->comments,
+               header->num_comments * sizeof(char *));
+    }
+
+    ov_free(header->comments);
+
+    header->comments = comments;
+    header->comments_capacity = capacity;
+
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
 
-bool comment_add(CommentHeader *header, char const *key, char const *value) {
+static bool comment_add(CommentHeader *header, char const *key,
+                        char const *value) {
 
     char *comment = make_comment_string(key, value);
 
     if (ov_ptr_valid(header, "Cannot add comment - no header") &&
-        (0 != comment)) {
+        (0 != comment) && expand_comment_array_if_required(header)) {
 
-        expand_comment_array_if_required(header);
         header->comments[header->num_comments++] = comment;
         return true;
 
@@ -501,8 +554,13 @@ static char const *match_comment(char const *comment, char const *key) {
     if (ov_ptr_valid(comment, "Cannot get comment: No comment") &&
         ov_ptr_valid(key, "Cannot get comment - no key")) {
 
+        /* Keys are case-insensitive ASCII (Vorbis comments): "title" is
+         * "TITLE". */
+
         for (; 0 != *key; ++key, ++comment) {
-            if ((0 == *comment) || (*key != *comment)) {
+            if ((0 == *comment) ||
+                (tolower((unsigned char)*key) !=
+                 tolower((unsigned char)*comment))) {
                 return 0;
             }
         }
@@ -528,7 +586,7 @@ static char const *match_comment(char const *comment, char const *key) {
 
 /*----------------------------------------------------------------------------*/
 
-char const *comment_get(CommentHeader const *header, char const *key) {
+static char const *comment_get(CommentHeader const *header, char const *key) {
 
     char const *value = 0;
 
@@ -563,10 +621,17 @@ typedef struct {
         bool comments_serialized : 1;
 
         bool id_deserialized : 1;
+
+        /* A header could not be written, for good: see headers_writable() */
+        bool headers_failed : 1;
     };
 
     IdHeader id;
     CommentHeader comments;
+
+    /* The stream of the OGG format below the headers were written to
+     * (OggOut.streams) */
+    uint32_t headers_stream;
 
     ov_format *ogg_format;
 
@@ -578,13 +643,11 @@ typedef struct {
 
 static OggOpus const *as_ogg_opus(void const *vptr) {
 
-    OggOpus const *opus = vptr;
-
-    if (ov_ptr_valid(opus, "No Ogg Opus object (0 pointer)") &&
-        ov_cond_valid(opus->magic_bytes,
+    if (ov_ptr_valid(vptr, "No Ogg Opus object (0 pointer)") &&
+        ov_cond_valid(MAGIC_BYTES == ov_magic_u32(vptr),
                       "No Ogg Opus object (Magic bytes mismatch)")) {
 
-        return opus;
+        return (OggOpus const *)vptr;
 
     } else {
 
@@ -612,235 +675,270 @@ static IdHeader get_id_header(OggOpus *self) {
 
 /*----------------------------------------------------------------------------*/
 
+/* A header which could not be written is not written again: its packet
+ * was handed to the OGG layer already, which drops a page it could not
+ * flush. Written again, the header would come behind half a page, on a
+ * page which is not the first one of the stream any more - nothing a reader
+ * accepts. The stream is lost, each later write fails. */
+static bool headers_writable(OggOpus const *self) {
+
+    return ov_cond_valid(!self->headers_failed,
+                         "Cannot write Ogg Opus: its headers could not be "
+                         "written");
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool serialize_id_header(ov_format *f, OggOpus *self) {
 
-    ov_buffer *buffer = ov_buffer_create(24);
-
-    uint8_t *ptr = write_id_header_to(get_id_header(self), 1, buffer->start,
-                                      buffer->capacity);
-
-    bool retval = false;
-
-    if (ov_ptr_valid(self, "Cannot write ID header: No OggOpus object") &&
-        ov_ptr_valid(ptr, "Could not write Ogg Opus ID header")) {
-
-        if (!self->id_serialized) {
-
-            buffer->length = ptr - buffer->start;
-
-            ov_format_payload_write_chunk(f, buffer);
-            ov_format_ogg_new_page(f, 0); // Force new Page
-
-            self->id_serialized = true;
-        }
-
-        retval = true;
-    }
-
-    buffer = ov_buffer_free(buffer);
-    return retval;
-}
-
-/*----------------------------------------------------------------------------*/
-
-typedef struct {
-
-    ov_chunker *chunker;
-    ov_format *format;
-
-} OurChunker;
-
-static ov_buffer *next_chunk(OurChunker chunker, size_t requested_octets) {
-
-    ov_buffer *chunk = ov_chunker_next_chunk(chunker.chunker, requested_octets);
-
-    bool data_available = true;
-
-    while (data_available && (0 == chunk)) {
-
-        ov_buffer *buf =
-            ov_format_payload_read_chunk(chunker.format, requested_octets);
-
-        data_available = ov_chunker_add(chunker.chunker, buf);
-        buf = ov_buffer_free(buf);
-
-        chunk = ov_chunker_next_chunk(chunker.chunker, requested_octets);
-    }
-
-    return chunk;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool deserialize_id_header(OurChunker chunker, OggOpus *self) {
-
-    if (ov_ptr_valid(
-            self, "Cannot deserialize id header - invalid Ogg Opus object")) {
-
-        ov_buffer *chunk = next_chunk(chunker, ID_HEADER_SIZE);
-
-        bool ok = (0 != chunk) &&
-                  (chunk->length ==
-                   read_id_header_from(chunk->start, chunk->length, &self->id));
-
-        chunk = ov_buffer_free(chunk);
-
-        self->id_deserialized = true;
-        return ok;
-
-    } else {
-
+    if (!ov_ptr_valid(self, "Cannot write ID header: No OggOpus object")) {
         return false;
     }
+
+    if (self->id_serialized) {
+        return true;
+    }
+
+    uint8_t header[24] = {0};
+
+    uint8_t *ptr =
+        write_id_header_to(get_id_header(self), 1, header, sizeof(header));
+
+    if (!ov_ptr_valid(ptr, "Could not write Ogg Opus ID header")) {
+        return false;
+    }
+
+    ov_buffer buffer = {
+        .start = header,
+        .length = (size_t)(ptr - header),
+    };
+
+    /* The header pages have position 0 (RFC 7845, 3): no audio. A failure
+     * marks the headers failed. */
+    if ((0 > ov_format_ogg_write_packet(f, &buffer, 0)) ||
+        (!ov_format_ogg_new_page(f, -1))) { // Force new Page
+
+        ov_log_error("Could not write Ogg Opus ID header");
+        self->headers_failed = true;
+        return false;
+    }
+
+    self->id_serialized = true;
+
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
 
 static bool serialize_comment_header(ov_format *f, OggOpus *self) {
 
-    if (ov_ptr_valid(self, "Cannot serialize comment header - Invalid Ogg Opus "
-                           "object")) {
-
-        if (!self->comments_serialized) {
-
-            size_t required_octets =
-                comment_header_calc_required_octets(self->comments);
-
-            ov_buffer *buf = ov_buffer_create(required_octets);
-
-            uint8_t *ptr = write_comment_header_to(self->comments, buf->start,
-                                                   buf->capacity);
-
-            buf->length = ptr - buf->start;
-
-            ov_format_payload_write_chunk(f, buf);
-
-            buf = ov_buffer_free(buf);
-
-            ov_format_ogg_new_page(f, 0); // Force new Page
-            self->comments_serialized = true;
-            // and we are good to start writing opus audio ...
-        }
-
-        return true;
-
-    } else {
-
+    if (!ov_ptr_valid(self, "Cannot serialize comment header - Invalid Ogg "
+                            "Opus object")) {
         return false;
     }
-}
 
-/*----------------------------------------------------------------------------*/
-
-static void set_bool_ptr(bool *bptr, bool val) {
-
-    if (0 != bptr) {
-        *bptr = val;
-    }
-}
-
-/*----------------------------------------------------------------------------*/
-
-static uint32_t u32_from_format(OurChunker chunker, bool *ok_ptr) {
-
-    ov_buffer *chunk = next_chunk(chunker, 4);
-    uint32_t val = 0;
-
-    if (ov_cond_valid((0 != chunk) && (4 == chunk->length),
-                      "Cannot decode unsigned 32bit int - not enough data")) {
-
-        memcpy(&val, chunk->start, 4);
-        set_bool_ptr(ok_ptr, true);
-
-    } else {
-
-        set_bool_ptr(ok_ptr, false);
+    if (self->comments_serialized) {
+        return true;
     }
 
-    chunk = ov_buffer_free(chunk);
-    return OV_LE32TOH(val);
-}
+    size_t required_octets =
+        comment_header_calc_required_octets(self->comments);
 
-/*----------------------------------------------------------------------------*/
+    ov_buffer *buf = ov_buffer_create(required_octets);
 
-static char *buffer_start_as_cptr(ov_buffer *buf) {
-
-    if (0 != buf) {
-
-        char *str = calloc(1, buf->length + 1);
-        memcpy(str, buf->start, buf->length);
-        return str;
-
-    } else {
-        return 0;
+    if ((0 == buf) || (0 == buf->start)) {
+        buf = ov_buffer_free(buf);
+        return false;
     }
-}
 
-/*----------------------------------------------------------------------------*/
+    uint8_t *ptr =
+        write_comment_header_to(self->comments, buf->start, buf->capacity);
 
-static char *string_from_format(OurChunker chunker) {
+    // no length from a 0 pointer
+    if (!ov_ptr_valid(ptr, "Could not write Ogg Opus comment header")) {
+        buf = ov_buffer_free(buf);
+        return false;
+    }
 
-    bool ok = false;
-    uint32_t octets = u32_from_format(chunker, &ok);
+    buf->length = (size_t)(ptr - buf->start);
+
+    bool ok = (0 <= ov_format_ogg_write_packet(f, buf, 0)) &&
+              ov_format_ogg_new_page(f, -1); // Force new Page
+
+    buf = ov_buffer_free(buf);
 
     if (ok) {
-        ov_buffer *chunk = next_chunk(chunker, octets);
-
-        char *str = buffer_start_as_cptr(chunk);
-        chunk = ov_buffer_free(chunk);
-
-        return str;
-
+        self->comments_serialized = true;
     } else {
-
-        return 0;
+        self->headers_failed = true;
     }
+
+    return ok;
 }
 
 /*----------------------------------------------------------------------------*/
 
-static bool comment_header_from_format(OurChunker chunker,
-                                       CommentHeader *header) {
+/**
+ * The next packet of the OGG stream, which must be there.
+ * Each header is read from a packet of its own, not as a stream of octets
+ * across packets: a length of a comment larger than the comment header must
+ * not take the audio packets behind it as text, and octets behind the 19 of
+ * an ID header are not the start of the comment header.
+ */
+static ov_buffer next_packet(ov_format *f, char const *what) {
 
-    ov_buffer *chunk = next_chunk(chunker, COMMENT_HEADER_ID_LEN);
+    ov_buffer packet = ov_format_payload_read_chunk_nocopy(f, 0);
 
-    bool ok = ov_buffer_equals(chunk, COMMENT_HEADER_ID);
+    if (0 == packet.start) {
+        ov_log_error("Ogg Opus: no %s", what);
+    }
 
-    chunk = ov_buffer_free(chunk);
+    return packet;
+}
 
-    if (ov_cond_valid(ok, "Cannot deserialize comment header ID not found") &&
-        ov_ptr_valid(header, "Cannot deserialize comment header - no target "
-                             "CommentHeader object")) {
+/*----------------------------------------------------------------------------*/
 
-        char *vendor = string_from_format(chunker);
-        if (0 != vendor) {
-            header->vendor = ov_free(header->vendor);
-            header->vendor = vendor;
-            vendor = 0;
-        }
+static bool deserialize_id_header(ov_format *f, OggOpus *self) {
 
-        header->num_comments = u32_from_format(chunker, &ok);
-
-        header->comments = calloc(1, header->num_comments * sizeof(char *));
-
-        bool ok = true;
-
-        for (size_t i = 0; ok && (i < header->num_comments); ++i) {
-            header->comments[i] = string_from_format(chunker);
-            ok = (0 != header->comments[i]);
-        }
-
-        return ok;
-
-    } else {
-
+    if (!ov_ptr_valid(self,
+                      "Cannot deserialize id header - invalid Ogg Opus object")) {
         return false;
     }
+
+    ov_buffer packet = next_packet(f, "ID header");
+
+    bool ok = (0 != packet.start) &&
+              (ID_HEADER_SIZE ==
+               read_id_header_from(packet.start, packet.length, &self->id));
+
+    self->id_deserialized = ok;
+
+    return ok;
 }
 
 /*----------------------------------------------------------------------------*/
 
-static bool deserialize_comment_header(OurChunker chunker, OggOpus *self) {
+static bool u32_from_packet(uint8_t const **ptr, size_t *length,
+                            uint32_t *value) {
+
+    if (4 > *length) {
+        return false;
+    }
+
+    *value = decode32(ptr);
+    *length -= 4;
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A string of the comment header: its length, then its octets, all within
+ * the packet */
+static char *string_from_packet(uint8_t const **ptr, size_t *length) {
+
+    uint32_t octets = 0;
+
+    if (!u32_from_packet(ptr, length, &octets)) {
+
+        ov_log_error("Ogg Opus comment header cut off");
+        return 0;
+
+    } else if (octets > *length) {
+
+        ov_log_error("Ogg Opus comment of %" PRIu32
+                     " octets exceeds the comment header (%zu octets left)",
+                     octets, *length);
+        return 0;
+
+    } else {
+
+        char *str = calloc(1, (size_t)octets + 1);
+
+        if (0 != str) {
+
+            memcpy(str, *ptr, octets);
+            *ptr += octets;
+            *length -= octets;
+        }
+
+        return str;
+    }
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool comment_header_from_packet(uint8_t const *ptr, size_t length,
+                                       CommentHeader *header) {
+
+    if (!ov_cond_valid((COMMENT_HEADER_ID_LEN <= length) &&
+                           (0 == memcmp(ptr, COMMENT_HEADER_ID,
+                                        COMMENT_HEADER_ID_LEN)),
+                       "Cannot deserialize comment header ID not found") ||
+        !ov_ptr_valid(header, "Cannot deserialize comment header - no target "
+                              "CommentHeader object")) {
+        return false;
+    }
+
+    ptr += COMMENT_HEADER_ID_LEN;
+    length -= COMMENT_HEADER_ID_LEN;
+
+    // Cap comment header size upfront before allocating vendor string
+    if (length > MAX_COMMENT_PACKET_OCTETS) {
+        ov_log_error("Ogg Opus comment header too large (%zu octets)", length);
+        return false;
+    }
+
+    char *vendor = string_from_packet(&ptr, &length);
+
+    if (!vendor) {
+        ov_log_error("Cannot deserialize comment header - no vendor");
+        return false;
+    }
+
+    comment_header_clear(header);
+    header->vendor = vendor;
+
+    uint32_t num_comments = 0;
+
+    if (!u32_from_packet(&ptr, &length, &num_comments)) {
+        ov_log_error("Ogg Opus comment header without number of comments");
+        return false;
+    }
+
+    // Each comment takes 4 octets at least
+    if ((num_comments > MAX_VORBIS_COMMENTS) || (num_comments > length / 4)) {
+
+        ov_log_error("Ogg Opus comment header: %" PRIu32
+                     " comments do not fit %zu octets (max %u)",
+                     num_comments, length, MAX_VORBIS_COMMENTS);
+        return false;
+    }
+
+    /* The array grows with the comments which are there, not with the
+     * number the file states (8 octets for each of up to 2^32 comments). */
+
+    for (uint32_t i = 0; i < num_comments; ++i) {
+
+        char *comment = string_from_packet(&ptr, &length);
+
+        if ((0 == comment) || (!expand_comment_array_if_required(header))) {
+
+            comment = ov_free(comment);
+            return false;
+        }
+
+        header->comments[header->num_comments++] = comment;
+    }
+
+    // What follows the comments may be binary data (RFC 7845, 5.2): ignored
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool deserialize_comment_header(ov_format *f, OggOpus *self) {
 
     if (!ov_ptr_valid(self,
                       "Cannot deserialize comment header - invalid Ogg Opus "
@@ -856,7 +954,11 @@ static bool deserialize_comment_header(OurChunker chunker, OggOpus *self) {
 
     } else {
 
-        return comment_header_from_format(chunker, &self->comments);
+        ov_buffer packet = next_packet(f, "comment header");
+
+        return (0 != packet.start) &&
+               comment_header_from_packet(packet.start, packet.length,
+                                          &self->comments);
     }
 }
 
@@ -867,17 +969,8 @@ static bool deserialize_headers(ov_format *f, OggOpus *self) {
     if (ov_ptr_valid(self,
                      "Cannot deserialize headers - Invalid Ogg Opus object")) {
 
-        OurChunker chunker = {
-            .chunker = ov_chunker_create(),
-            .format = f,
-        };
-
-        bool ok = deserialize_id_header(chunker, self) &&
-                  deserialize_comment_header(chunker, self);
-
-        chunker.chunker = ov_chunker_free(chunker.chunker);
-
-        return ok;
+        return deserialize_id_header(f, self) &&
+               deserialize_comment_header(f, self);
 
     } else {
 
@@ -892,8 +985,25 @@ static bool serialize_headers(ov_format *f, OggOpus *self) {
     if (ov_ptr_valid(self,
                      "Cannot serialze headers - Invalid Ogg Opus object")) {
 
-        return self->comments_serialized || (serialize_id_header(f, self) &&
-                                             serialize_comment_header(f, self));
+        /* Each stream of a chain starts with the headers (RFC 7845, 3): a
+         * new stream of the OGG format below (ov_format_ogg_new_stream())
+         * got audio packets only, nobody could decode it. */
+
+        OggOut const *out = as_ogg_out(ov_format_get_custom_data(f));
+
+        if ((0 != out) && self->id_serialized &&
+            (out->streams != self->headers_stream)) {
+            self->id_serialized = false;
+            self->comments_serialized = false;
+        }
+
+        if ((0 != out) && !self->id_serialized) {
+            self->headers_stream = out->streams;
+        }
+
+        return self->comments_serialized ||
+               (headers_writable(self) && serialize_id_header(f, self) &&
+                serialize_comment_header(f, self));
 
     } else {
 
@@ -903,32 +1013,102 @@ static bool serialize_headers(ov_format *f, OggOpus *self) {
 
 /*----------------------------------------------------------------------------*/
 
+/**
+ * The audio of an Opus packet in samples of 48 kHz, from its TOC octet
+ * (RFC 6716, 3.1), not 20 ms for each packet.
+ */
+static uint64_t opus_packet_samples(ov_buffer const *packet) {
+
+    // frame sizes of the configurations in samples of 48 kHz
+    static const uint16_t SILK[] = {480, 960, 1920, 2880};
+    static const uint16_t HYBRID[] = {480, 960};
+    static const uint16_t CELT[] = {120, 240, 480, 960};
+
+    if ((0 == packet) || (0 == packet->start) || (0 == packet->length)) {
+
+        // a packet without content: a frame lost, no audio (RFC 7845, 3)
+        return 0;
+    }
+
+    uint8_t toc = packet->start[0];
+    uint8_t config = toc >> 3;
+
+    uint64_t frame_samples = (12 > config)   ? SILK[config & 0x03]
+                             : (16 > config) ? HYBRID[config & 0x01]
+                                             : CELT[config & 0x03];
+
+    uint64_t frames = 0;
+
+    switch (toc & 0x03) {
+
+    case 0:
+        frames = 1;
+        break;
+
+    case 1:
+    case 2:
+        frames = 2;
+        break;
+
+    default:
+
+        if (2 > packet->length) {
+            ov_log_error("Opus packet without frame count");
+            return 0;
+        }
+
+        frames = packet->start[1] & 0x3f;
+    }
+
+    uint64_t samples = frames * frame_samples;
+
+    // RFC 6716, 3.2.5: not more than 120 ms in a packet
+    if (5760 < samples) {
+
+        ov_log_error("Opus packet of %" PRIu64 " samples (more than 120 ms)",
+                     samples);
+        return 0;
+    }
+
+    return samples;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static void *impl_free_data(void *data);
 
 static void *impl_create_data(ov_format *f, void *options) {
-
-    UNUSED(f);
 
     ov_format_ogg_opus_options *opus_opts =
         OV_OR_DEFAULT(options, &default_options);
 
     OggOpus *opus = calloc(1, sizeof(OggOpus));
 
+    if (0 == opus) {
+        return 0;
+    }
+
     opus->magic_bytes = MAGIC_BYTES;
-    opus->id.num_channels = 1;
     opus->id.options = *opus_opts;
     opus->id.num_channels = 1;
-
     opus->comments.vendor = strdup("Ivaldi");
 
-    if (OV_WRITE == ov_format_get_mode(f)) {
+    bool ok = (0 != opus->comments.vendor);
 
-        serialize_id_header(f, opus);
+    /* Nothing is written here: the headers are written with the first
+     * audio packet, or when the format is readied (closed). Whoever cannot
+     * create the format gets nothing written into a lower layer which is
+     * still theirs. */
 
-    } else if ((OV_READ == ov_format_get_mode(f)) &&
-               (!deserialize_headers(f, opus))) {
+    if (ok && (OV_READ == ov_format_get_mode(f))) {
 
-        opus = impl_free_data(opus);
+        ok = deserialize_headers(f, opus);
+    }
+
+    if (!ok) {
+        comment_header_clear(&opus->comments);
+        free(opus);
+        return 0;
     }
 
     return opus;
@@ -965,11 +1145,39 @@ static ov_buffer impl_next_chunk(ov_format *f, size_t requested_bytes,
 static ssize_t impl_write_chunk(ov_format *f, ov_buffer const *chunk,
                                 void *data) {
 
+    if (!ov_ptr_valid(chunk, "Cannot write Ogg Opus: no chunk")) {
+        return -1;
+    }
+
+    /* The position of the pages counts the samples of the packets, which
+     * are as long as their TOC octet says */
+
     if (serialize_headers(f, as_ogg_opus_mut(data))) {
-        return ov_format_payload_write_chunk(f, chunk);
+        return ov_format_ogg_write_packet(f, chunk, opus_packet_samples(chunk));
     } else {
         return -1;
     }
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool impl_ready_format(ov_format *f, void *data) {
+
+    OggOpus *opus = as_ogg_opus_mut(data);
+
+    if (0 == opus) {
+        return false;
+    }
+
+    /* Both headers are written here too, not with the first audio packet
+     * only: a file closed without audio has both, and our own reader takes
+     * it. */
+
+    if (OV_WRITE == ov_format_get_mode(f)) {
+        return serialize_headers(f, opus);
+    }
+
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -980,7 +1188,7 @@ bool ov_format_ogg_opus_install(ov_format_registry *registry) {
         .next_chunk = impl_next_chunk,
         .write_chunk = impl_write_chunk,
         .overwrite = 0,
-        .ready_format = 0,
+        .ready_format = impl_ready_format,
         .create_data = impl_create_data,
         .free_data = impl_free_data,
     };
@@ -997,22 +1205,59 @@ ov_format *ov_format_ogg_opus_create(ov_format *lower_layer,
     ov_format_ogg_install(0);
     ov_format_ogg_opus_install(0);
 
+    /* The position of a page is counted in samples of 48 kHz, whatever the
+     * sample rate of the input is (RFC 7845, 4), not in samples of the
+     * input: else the duration is wrong for anything but 48 kHz.
+     *
+     * Each stream written gets a random serial number: two recordings
+     * chained into one file need serials of their own (RFC 3533 requires
+     * them unique). Reading does not require a serial, so files of anybody
+     * else can be read: the first stream is read. */
+
     ov_format_ogg_options oggopts = {
-
-        .stream_serial = 0x205c8959,
+        .stream_serial = ov_random_uint32(),
         .chunk_length_ms = 20,
-        .samplerate_hz = default_options.samplerate_hz,
-
+        .samplerate_hz = 48000,
     };
 
-    if (0 != opts) {
-        oggopts.samplerate_hz = opts->samplerate_hz;
-    };
+    bool writing = (0 != lower_layer) && (OV_WRITE == lower_layer->mode);
 
-    ov_format *ogg =
-        ov_format_as(lower_layer, OV_FORMAT_OGG_TYPE_STRING, &oggopts, 0);
+    ov_format *ogg = ov_format_as(lower_layer, OV_FORMAT_OGG_TYPE_STRING,
+                                  writing ? &oggopts : 0, 0);
 
-    return ov_format_as(ogg, OV_FORMAT_OGG_OPUS_TYPE_STRING, opts, 0);
+    if (0 == ogg) {
+        return 0;
+    }
+
+    ov_format *opus =
+        ov_format_as(ogg, OV_FORMAT_OGG_OPUS_TYPE_STRING, opts, 0);
+
+    if (0 == opus) {
+
+        // the lower layer still is of whoever called
+        ogg = ov_format_close_non_recursive(ogg);
+    }
+
+    return opus;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_format_ogg_opus_get_header(ov_format *self,
+                                   ov_format_ogg_opus_options *options) {
+
+    OggOpus *opus = as_ogg_opus_mut(ov_format_get_custom_data(self));
+
+    if (ov_ptr_valid(opus, "Cannot get header: Not an Ogg Opus format") &&
+        ov_ptr_valid(options, "Cannot get header: No options")) {
+
+        *options = opus->id.options;
+        return true;
+
+    } else {
+
+        return false;
+    }
 }
 
 /*----------------------------------------------------------------------------*/
@@ -1027,7 +1272,7 @@ char const *ov_format_ogg_opus_comment(ov_format *self, char const *key) {
 
     } else {
 
-        return false;
+        return 0;
     }
 }
 
@@ -1039,12 +1284,13 @@ bool ov_format_ogg_opus_comment_set(ov_format *self, char const *key,
     OggOpus *opus = as_ogg_opus_mut(ov_format_get_custom_data(self));
 
     if (ov_ptr_valid(opus, "Cannot add comment: Not an Ogg Opus format") &&
+        ov_cond_valid(OV_WRITE == ov_format_get_mode(self),
+                      "Cannot add comment: format is not written") &&
         ov_cond_valid(!opus->comments_serialized,
                       "Cannot add comment: Writing audio payload already "
                       "started")) {
 
-        comment_add(&opus->comments, key, value);
-        return true;
+        return comment_add(&opus->comments, key, value);
 
     } else {
 

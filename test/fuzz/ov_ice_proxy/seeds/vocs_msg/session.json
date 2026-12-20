@@ -1,0 +1,1 @@
+{"event":"ice_session_create","uuid":"1","parameter":{"session":"s1","sdp":"v=0\r\n"},"response":{"session":"s1","sdp":"v=0\r\n","type":"offer","streams":[{"id":0,"ssrc":1,"socket":{"host":"127.0.0.1","port":5000,"type":"UDP"}}]}}

@@ -95,8 +95,10 @@
         @returns                pointer to or behind last valid character
                                 NULL if pointer to start is NULL (input error)
 
-        @NOTE                   If the first byte is non valid UTF8, this
-                                function will return a pointer to start.
+        @note                   If the first byte is non valid UTF8, this
+                                function will return a pointer to start when
+                                character_start is false, or NULL when
+                                character_start is true.
                                 This function will check input bytes for valid
                                 UTF8 encoding until an encoding error
                                 is identified.
@@ -160,16 +162,16 @@ bool ov_utf8_encode_code_point(uint64_t number, uint8_t **start, uint64_t open,
         @param bytes            bytes decoded with the codepoint.
         @returns                unicode code point or 0.
 
-        @NOTE                   To check for success check if bytes > 0.
+        @note                   To check for success check if bytes > 0.
 
-        @DISCUSSION             A '0' ascii input at the start of an UTF8 string
+        @par Discussion:        A '0' ascii input at the start of an UTF8 string
                                 will return 0 as first character, but bytes used
                                 set to 1.
                                 Otherwise an ascii NULL at the start of an UTF8
                                 string may be missed. Otherwise this means the
                                 string is empty in terms of standard C strings.
 
-        @IMPLEMENTATIONS        Implementations using this decode function need
+        @par Implementations:   Implementations using this decode function need
                                 to clarify: Do we want to support 0 as the first
                                 UTF8 char of a valid UTF8 string?
 */
@@ -190,7 +192,7 @@ uint64_t ov_utf8_decode_code_point(const uint8_t *start, uint64_t length,
         @returns                true if the amount of unicode chars was
                                 written to buffer.
 
-        @NOTE
+        @note
 */
 bool ov_utf8_generate_random_buffer(uint8_t **buffer, size_t *size,
                                     uint16_t unicode_chars);

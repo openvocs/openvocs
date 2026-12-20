@@ -30,7 +30,8 @@ Copyright   2018        German Aerospace Center DLR e.V.,
  **/
 
 #include "../include/ov_codec_g711.h"
-#include <ov_base/ov_json.h>
+#include "ov_codec_internal.h"
+#include <ov_value/ov_value.h>
 #include <ov_base/ov_utils.h>
 
 /*---------------------------------------------------------------------------*/
@@ -38,7 +39,14 @@ Copyright   2018        German Aerospace Center DLR e.V.,
 /* Ensures same memory content on all archictectures */
 static const uint8_t MAGIC_NUMBER_CHARS[] = {'7', '1', '1', 0};
 
-#define MAGIC_NUMBER (*(uint32_t *)&MAGIC_NUMBER_CHARS[0])
+/* The chars are not necessarily aligned like an uint32_t - copy them */
+static uint32_t magic_number(void) {
+    uint32_t magic = 0;
+    memcpy(&magic, MAGIC_NUMBER_CHARS, sizeof(magic));
+    return magic;
+}
+
+#define MAGIC_NUMBER magic_number()
 
 #define CONFIG_KEY_G711_LAW "law"
 #define CONFIG_KEY_G711_ALAW "alaw"
@@ -68,7 +76,7 @@ typedef enum { ULAW, ALAW, INVALID } Law;
  ******************************************************************************/
 
 static ov_codec *impl_codec_create(uint32_t ssid,
-                                   const ov_json_value *parameters);
+                                   const ov_value *parameters);
 
 static ov_codec *impl_free(ov_codec *self);
 
@@ -79,11 +87,11 @@ static int32_t impl_decode(ov_codec *self, uint64_t seq_number,
                            const uint8_t *input, size_t length, uint8_t *output,
                            size_t max_out_length);
 
-static ov_json_value *impl_get_parameters(const ov_codec *);
+static ov_value *impl_get_parameters(const ov_codec *);
 
 static uint32_t impl_get_samplerate_hertz(const ov_codec *);
 
-static Law law_from_parameters(const ov_json_value *parameters);
+static Law law_from_parameters(const ov_value *parameters);
 
 static int16_t alaw_expand(const uint8_t x);
 static uint8_t alaw_compress(const int16_t x);
@@ -96,21 +104,15 @@ static uint8_t ulaw_compress(int16_t x);
  *                              PUBLIC FUNCTIONS
  ******************************************************************************/
 
-const char *ov_codec_g711_id() { return "G.711"; }
+const char *ov_codec_g711_id(void) { return "G.711"; }
 
 /*---------------------------------------------------------------------------*/
 
 ov_codec_generator ov_codec_g711_install(ov_codec_factory *factory) {
 
-    if (0 == factory)
-        goto error;
-
+    // (0: the default factory)
     return ov_codec_factory_install_codec(factory, ov_codec_g711_id(),
                                           impl_codec_create);
-
-error:
-
-    return 0;
 }
 
 /******************************************************************************
@@ -131,8 +133,13 @@ static int8_t impl_rtp_payload_type_ulaw(ov_codec const *codec) {
 
 /*----------------------------------------------------------------------------*/
 
+static const char *impl_type_id(const ov_codec *codec) {
+    UNUSED(codec);
+    return ov_codec_g711_id();
+}
+
 static ov_codec *impl_codec_create(uint32_t ssid,
-                                   const ov_json_value *parameters) {
+                                   const ov_value *parameters) {
 
     UNUSED(ssid);
 
@@ -145,12 +152,15 @@ static ov_codec *impl_codec_create(uint32_t ssid,
 
     g711 = calloc(1, sizeof(struct codec_g711_struct));
 
+    if (0 == g711)
+        goto error;
+
     ov_codec *public = &g711->codec;
 
     *public = (ov_codec){
 
         .type = MAGIC_NUMBER,
-        .type_id = ov_codec_g711_id,
+        .type_id = impl_type_id,
         .free = impl_free,
         .encode = impl_encode,
         .decode = impl_decode,
@@ -192,8 +202,12 @@ error:
 static ov_codec *impl_free(ov_codec *self) {
 
     if (0 == self)
+        return 0;
+
+    if (MAGIC_NUMBER != self->type)
         goto error;
 
+    self->type = 0;
     free(self);
 
     return 0;
@@ -216,51 +230,54 @@ static int32_t impl_encode(ov_codec *self, const uint8_t *input, size_t length,
         goto error;
 
     if ((0 == length) || (2 * (unsigned)INT_MAX < length)) {
-
-        ov_log_error("input buffer length out of range");
         goto error;
     }
 
     if (MAGIC_NUMBER != self->type) {
-
-        ov_log_error("Wrong codec type received");
         goto error;
     }
 
-    unsigned num_samples = length / 2;
+    unsigned num_samples = (unsigned)(length / 2);
 
     if (num_samples * 2 != length) {
-
-        ov_log_error("Expect input to have a length multiple to 2");
         goto error;
     }
 
     codec_g711 *g711 = (codec_g711 *)self;
 
     if (0 == g711->compress) {
-
-        ov_log_error("Encoder was no initialized!");
         goto error;
     }
 
     size_t samples_to_write = num_samples;
     if (samples_to_write > max_out_length) {
-        ov_log_error("encode buffer too small");
         goto error;
     }
 
-    int16_t *in = (int16_t *)input;
+    /* Byte i is written after bytes 2i and 2i + 1 of the input were read:
+     * in place, or to an output before the input, is fine. An output
+     * behind the start of the input, within it, overwrites samples which
+     * are not read yet. */
+
+    if (((uintptr_t)output > (uintptr_t)input) &&
+        ov_codec_ranges_overlap(input, length, output, samples_to_write)) {
+        goto error;
+    }
 
     for (size_t i = 0; i < samples_to_write; ++i) {
 
-        output[i] = g711->compress(in[i]);
+        /* The buffer of the caller is not necessarily aligned for samples */
+        int16_t sample = 0;
+        memcpy(&sample, input + i * sizeof(sample), sizeof(sample));
+
+        output[i] = g711->compress(sample);
     }
 
-    return samples_to_write;
+    return (int32_t)samples_to_write;
 
 error:
 
-    return 0;
+    return -1;
 }
 
 /*---------------------------------------------------------------------------*/
@@ -282,64 +299,51 @@ static int32_t impl_decode(ov_codec *self, uint64_t seq_number,
         goto error;
 
     if (MAGIC_NUMBER != self->type) {
-
-        ov_log_error("Wrong codec type received");
         goto error;
     }
 
     codec_g711 *g711 = (codec_g711 *)self;
 
     if (0 == g711->expand) {
-
-        ov_log_error("Codec misconfigured");
         goto error;
     }
 
-    if ((max_out_length == 0) || (max_out_length > 2 * (unsigned)INT_MAX)) {
-
-        ov_log_error("Decode buffer length out of range");
+    if ((max_out_length == 0) || (length > (size_t)(INT32_MAX / 2)) ||
+        (max_out_length < length * 2)) {
         goto error;
     }
 
-    size_t samples_to_decode = max_out_length / 2;
+    size_t samples_to_decode = length;
 
-    if (samples_to_decode * 2 != max_out_length) {
+    /* Two bytes are written for each one read: in place the bytes of the
+     * input are overwritten before they are read, any overlap is
+     * refused */
 
-        ov_log_error("Decode buffer length no multiple of 2");
+    if (ov_codec_ranges_overlap(input, length, output, 2 * samples_to_decode)) {
         goto error;
     }
-
-    if (samples_to_decode > length) {
-        samples_to_decode = length;
-    }
-
-    if (samples_to_decode < length) {
-        ov_log_error("Decode buffer too small");
-        goto error;
-    }
-
-    int16_t *out_16 = (int16_t *)output;
 
     for (size_t i = 0; i < samples_to_decode; ++i) {
-        out_16[i] = g711->expand(input[i]);
+
+        /* The buffer of the caller is not necessarily aligned for samples */
+        int16_t sample = g711->expand(input[i]);
+        memcpy(output + i * sizeof(sample), &sample, sizeof(sample));
     }
 
-    return samples_to_decode * 2;
+    return (int32_t)(samples_to_decode * 2);
 
 error:
 
-    return 0;
+    return -1;
 }
 
 /*---------------------------------------------------------------------------*/
 
-static ov_json_value *impl_get_parameters(const ov_codec *self) {
+static ov_value *impl_get_parameters(const ov_codec *self) {
 
     if (0 == self)
         goto error;
     if (MAGIC_NUMBER != self->type) {
-
-        ov_log_error("Called on invalid codec");
         goto error;
     }
 
@@ -356,13 +360,18 @@ static ov_json_value *impl_get_parameters(const ov_codec *self) {
     }
 
     if (0 == law) {
-        ov_log_error("Codec misconfigured: neither A nor U law");
         goto error;
     }
 
-    ov_json_value *json = ov_json_object();
+    ov_value *json = ov_value_object();
+    ov_value *law_json = ov_value_string(law);
 
-    ov_json_object_set(json, CONFIG_KEY_G711_LAW, ov_json_string(law));
+    if ((0 == json) || (0 == law_json) ||
+        (!ov_value_object_set(json, CONFIG_KEY_G711_LAW, law_json))) {
+
+        law_json = ov_value_free(law_json);
+        json = ov_value_free(json);
+    }
 
     return json;
 
@@ -383,16 +392,19 @@ static uint32_t impl_get_samplerate_hertz(const ov_codec *self) {
 
 /*----------------------------------------------------------------------------*/
 
-static Law law_from_parameters(const ov_json_value *parameters) {
+static Law law_from_parameters(const ov_value *parameters) {
 
     if (0 == parameters)
         return ULAW;
 
-    char const *law_string =
-        ov_json_string_get(ov_json_get(parameters, "/" CONFIG_KEY_G711_LAW));
-
-    if (0 == law_string)
+    const ov_value *law_val =
+        ov_value_pointer_get(parameters, "/" CONFIG_KEY_G711_LAW);
+    if (0 == law_val)
         return ULAW;
+
+    char const *law_string = ov_value_get_string(law_val);
+    if (0 == law_string)
+        return INVALID;
 
     Law law = INVALID;
 
@@ -406,9 +418,33 @@ static Law law_from_parameters(const ov_json_value *parameters) {
     return law;
 }
 
+/*---------------------------------------------------------------------------*/
+
+bool ov_codec_g711_encode_size_ok(ov_codec const *codec, size_t length,
+                                  size_t max_out_length) {
+
+    if ((0 == codec) || (MAGIC_NUMBER != codec->type)) return false;
+
+    // One octet for each sample, as impl_encode checks it
+    return (0 < length) && (length <= 2 * (size_t)INT_MAX) &&
+           (0 == length % 2) && (length / 2 <= max_out_length);
+}
+
 /******************************************************************************
  *                                CODING STUFF
  ******************************************************************************/
+
+/*
+ * G.711 is defined on 13 bit (A-law) and 14 bit (u-law) samples.
+ * Our PCM is 16 bit: Its lower bits are dropped before compressing, and
+ * expanded samples are scaled back to 16 bit.
+ */
+#define ALAW_SHIFT 3
+#define ALAW_MAX 4032
+
+#define ULAW_SHIFT 2
+#define ULAW_CLIP 8158
+#define ULAW_MAX 8031
 
 #define HIGH_ORDER_BIT ((uint8_t)0x80)
 
@@ -429,7 +465,7 @@ static Law law_from_parameters(const ov_json_value *parameters) {
 #define REMOVE_HIGH_ORDER_BIT(x) ((x) & ~HIGH_ORDER_BIT)
 
 #define A_LAW_SIGN(x)                                                          \
-    (((x & HIGH_ORDER_BIT) == HIGH_ORDER_BIT) ? (int8_t)1 : (int8_t)-1)
+    (((x & HIGH_ORDER_BIT) == HIGH_ORDER_BIT) ? (int8_t)1 : (int8_t) - 1)
 
 /*----------------------------------------------------------------------------*
  *                                   A-Law
@@ -442,22 +478,22 @@ static int16_t alaw_expand(uint8_t x) {
     uint8_t intermediate = INVERT_EVEN_BITS(x);
 
     uint16_t mantissa = intermediate & MANTISSA_MASK;
-    uint16_t exponent = intermediate & EXPONENT_MASK;
-    exponent = exponent >> 4;
+    uint16_t exponent = (uint16_t)((intermediate & EXPONENT_MASK) >> 4);
 
-    if (0 < exponent)
+    if (0 < exponent) {
         mantissa += 0x10;
-
-    if (0 == exponent)
+    } else {
         exponent = 1;
+    }
 
-    uint16_t result_abs = mantissa << exponent;
+    uint16_t result_abs = (uint16_t)((uint32_t)mantissa << exponent);
 
-    result_abs += 1 << (exponent - 1);
+    result_abs += (uint16_t)(1U << (exponent - 1U));
 
-    OV_ASSERT(result_abs < 0x8000);
+    OV_ASSERT(result_abs <= ALAW_MAX);
 
-    int16_t res = (int16_t)result_abs;
+    /* 13 bit -> 16 bit */
+    int16_t res = (int16_t)(result_abs << ALAW_SHIFT);
 
     return s * res;
 }
@@ -466,21 +502,21 @@ static int16_t alaw_expand(uint8_t x) {
 
 static uint8_t alaw_compress(int16_t x) {
 
-    if (x > 4032)
-        return INVERT_EVEN_BITS(0xff);
-    if (x < -4032)
-        return INVERT_EVEN_BITS(0x7f);
-
     int s = 1;
+    int32_t magnitude = x;
 
-    if (0 > x) {
-        x = -x;
+    if (0 > magnitude) {
+        magnitude = -magnitude;
         s = -1;
     }
 
-    OV_ASSERT(-1 < x);
+    /* 16 bit -> 13 bit */
+    magnitude = magnitude >> ALAW_SHIFT;
 
-    uint16_t abs = (uint16_t)x;
+    if (magnitude > ALAW_MAX)
+        return (0 < s) ? INVERT_EVEN_BITS(0xff) : INVERT_EVEN_BITS(0x7f);
+
+    uint16_t abs = (uint16_t)magnitude;
 
     OV_ASSERT(0x1000 > abs);
 
@@ -529,7 +565,7 @@ static uint8_t alaw_get_exponent(uint16_t x) {
  *----------------------------------------------------------------------------*/
 
 #define U_LAW_SIGN(x)                                                          \
-    (((x & HIGH_ORDER_BIT) == HIGH_ORDER_BIT) ? (int8_t)-1 : (int8_t)1)
+    (((x & HIGH_ORDER_BIT) == HIGH_ORDER_BIT) ? (int8_t) - 1 : (int8_t)1)
 
 /*---------------------------------------------------------------------------*/
 
@@ -543,13 +579,18 @@ static int16_t ulaw_expand(uint8_t x) {
     exponent = exponent >> 4;
 
     uint16_t mantissa = x & MANTISSA_MASK;
-    mantissa = mantissa << 1;
+    mantissa = (uint16_t)(mantissa << 1);
     mantissa |= 0x21;
 
-    mantissa = mantissa << exponent;
+    mantissa = (uint16_t)(mantissa << exponent);
 
-    int16_t result = mantissa;
+    int16_t result = (int16_t)mantissa;
     result -= 0x21;
+
+    OV_ASSERT(result <= ULAW_MAX);
+
+    /* 14 bit -> 16 bit */
+    result = (int16_t)(result << ULAW_SHIFT);
 
     return s * result;
 }
@@ -558,19 +599,21 @@ static int16_t ulaw_expand(uint8_t x) {
 
 static uint8_t ulaw_compress(int16_t x) {
 
-    if (8158 < x)
-        return 0x80;
-    if (-8158 > x)
-        return 0x00;
-
     int8_t s = 1;
+    int32_t magnitude = x;
 
-    if (0 > x) {
+    if (0 > magnitude) {
         s = -1;
-        x = -x;
+        magnitude = -magnitude;
     }
 
-    uint16_t u = x;
+    /* 16 bit -> 14 bit */
+    magnitude = magnitude >> ULAW_SHIFT;
+
+    if (ULAW_CLIP < magnitude)
+        return (0 < s) ? 0x80 : 0x00;
+
+    uint16_t u = (uint16_t)magnitude;
 
     /* 8159 == '1111111011111' == 0x1fdf */
     OV_ASSERT(8159 == 0x1fdf);
@@ -603,7 +646,7 @@ static uint8_t ulaw_compress(int16_t x) {
     u &= 0x0f;
 
     /* We got '0000 abcd', We need to add the exponent bits: '0EXP abcd' */
-    uint8_t result = u | (exp << 4);
+    uint8_t result = (uint8_t)(u | (exp << 4));
 
     /* Set the SIGN bit if negative */
     if (0 > s)

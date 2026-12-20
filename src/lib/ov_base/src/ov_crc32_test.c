@@ -24,6 +24,7 @@
 
         ------------------------------------------------------------------------
 */
+#include <unistd.h>
 #include "ov_crc32.c"
 #include <ov_test/ov_test.h>
 
@@ -45,7 +46,7 @@ static uint32_t checksum(uint32_t init, char const *str, bool rfin, bool rfout,
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_crc32_sum() {
+int test_ov_crc32_sum(void) {
 
     testrun(0 == ov_crc32_sum(0, 0, 0, false, false, 0));
 
@@ -75,7 +76,7 @@ int test_ov_crc32_sum() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_crc32_posix() {
+int test_ov_crc32_posix(void) {
 
     // Checked against https://crccalc.com
 
@@ -99,7 +100,7 @@ static uint32_t crc32_ogg_equals(char const *str) {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_crc32_ogg() {
+static int test_ov_crc32_ogg(void) {
 
     // Ref value found in the net for OGG CRC32
     testrun(0x9f858776 == ov_crc32_ogg(0, (uint8_t const *)"==!", 3));
@@ -127,7 +128,7 @@ static int test_ov_crc32_ogg() {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_crc32_zlib() {
+static int test_ov_crc32_zlib(void) {
 
     testrun(0x0 == ov_crc32_zlib(0, (uint8_t const *)"", 0));
     testrun(0xe8b7be43 == ov_crc32_zlib(0, (uint8_t const *)"a", 1));
@@ -155,5 +156,39 @@ static int test_ov_crc32_zlib() {
 
 /*----------------------------------------------------------------------------*/
 
+static int check_no_output(void) {
+
+    /* Each checksum wrote a newline to stderr. */
+
+    FILE *capture = tmpfile();
+    testrun(capture);
+
+    fflush(stderr);
+    int saved = dup(STDERR_FILENO);
+    testrun(-1 < saved);
+    testrun(-1 < dup2(fileno(capture), STDERR_FILENO));
+
+    uint32_t ogg = ov_crc32_ogg(0, (uint8_t const *)"123456789", 9);
+    uint32_t posix = ov_crc32_posix((uint8_t const *)"123456789", 9);
+    uint32_t zlib = ov_crc32_zlib(0, (uint8_t const *)"123456789", 9);
+
+    fflush(stderr);
+    off_t written = lseek(STDERR_FILENO, 0, SEEK_END);
+
+    testrun(-1 < dup2(saved, STDERR_FILENO));
+    close(saved);
+    fclose(capture);
+
+    testrun(0 == written);
+
+    testrun(0x89a1897f == ogg);
+    testrun(0x765e7680 == posix);
+    testrun(0xcbf43926 == zlib);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 OV_TEST_RUN("ov_crc32", test_ov_crc32_sum, test_ov_crc32_posix,
-            test_ov_crc32_ogg, test_ov_crc32_zlib);
+            test_ov_crc32_ogg, test_ov_crc32_zlib, check_no_output);

@@ -38,7 +38,7 @@
  *      ------------------------------------------------------------------------
  */
 
-int test_ov_data_init() {
+int test_ov_data_init(void) {
 
     ov_data source = {0};
 
@@ -63,7 +63,7 @@ int test_ov_data_init() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_cast() {
+int test_ov_data_cast(void) {
 
     ov_data source = {0};
 
@@ -109,7 +109,7 @@ static ov_data *dummy_free_with_free(ov_data *data) {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_data_free() {
+int test_ov_data_free(void) {
 
     ov_data source = {0};
 
@@ -152,7 +152,7 @@ int test_ov_data_free() {
  *      ------------------------------------------------------------------------
  */
 
-int all_tests() {
+int all_tests(void) {
 
     testrun_init();
 

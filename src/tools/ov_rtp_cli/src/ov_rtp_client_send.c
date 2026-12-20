@@ -22,14 +22,16 @@ This file is part of the openvocs project. http://openvocs.org
  * @author Michael J. Beer
  *
  */
+#include <ov_codec/ov_codec_opus.h>
 #include <ov_base/ov_utils.h>
+#include <errno.h>
 #include <stdlib.h>
 
-#include <ov_base/ov_rtp_frame.h>
+#include <ov_rtp/ov_rtp_frame.h>
 
 #include "ov_rtp_client.h"
 #include "ov_rtp_client_send.h"
-#include <ov_base/ov_rtcp.h>
+#include <ov_rtp/ov_rtcp.h>
 
 /*----------------------------------------------------------------------------*/
 
@@ -49,27 +51,20 @@ This file is part of the openvocs project. http://openvocs.org
  */
 static int64_t get_jitter_usec(ov_rtp_client *client) {
 
-    return 0;
-    if (0 == client->send.max_jitter_usec)
+    /* Was 'return 0' - the option -j was ignored. The remainder returned
+     * a jitter of at least the frame length (max instead of a lower
+     * bound of minus the frame length). */
+
+    if (0 >= client->send.max_jitter_usec)
         return 0;
-    int64_t jitter = (RAND_MAX / 2 - random()) % client->send.max_jitter_usec;
-    jitter = max(
-        jitter, (int64_t)(client->audio.general_config.frame_length_usecs - 1));
+
+    int64_t jitter = ((int64_t)(RAND_MAX / 2) - (int64_t)random()) %
+                     (client->send.max_jitter_usec + 1);
+
+    jitter = max(jitter,
+                 -(int64_t)client->audio.general_config.frame_length_usecs + 1);
 
     return jitter;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static ov_pcm_gen *pcm_gen_create(ov_pcm_gen_type type,
-                                  ov_pcm_gen_config config, void *additional) {
-
-    if (OV_PULSEAUDIO == type) {
-
-        return ov_pcm_gen_pulse_create(config, additional);
-    }
-
-    return ov_pcm_gen_create(type, config, additional);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -91,11 +86,9 @@ static bool setup_pcm_generator(ov_rtp_client *client,
     case OV_FROM_FILE:
         additional = &ap->send.file;
         break;
-    case OV_PULSEAUDIO:
-        additional = &ap->send.pulse;
-        break;
     default:
-        OV_ASSERT(!"MUST NEVER HAPPEN");
+        ov_log_error("Unknown PCM source %i", ap->send.type);
+        return false;
     };
 
     ov_pcm_gen_config pcm_gen_config = {
@@ -106,7 +99,14 @@ static bool setup_pcm_generator(ov_rtp_client *client,
     };
 
     client->send.pcm_generator =
-        pcm_gen_create(ap->send.type, pcm_gen_config, additional);
+        ov_pcm_gen_create(ap->send.type, pcm_gen_config, additional);
+
+    /* e.g. an input file that cannot be read - was a crash with the
+     * first frame to send */
+    if (0 == client->send.pcm_generator) {
+        fprintf(stderr, "Could not create the PCM source\n");
+        return false;
+    }
 
     return true;
 }
@@ -123,8 +123,12 @@ static void reschedule_send_timer(ov_rtp_client *restrict const client) {
         client->audio.general_config.frame_length_usecs +
         get_jitter_usec(client);
 
-    client->event->timer.set(client->event, next_timeout_usecs, client,
-                             trigger_send_next_frame);
+    if (OV_TIMER_INVALID == client->event->timer.set(client->event,
+                                                     next_timeout_usecs, client,
+                                                     trigger_send_next_frame)) {
+        fprintf(stderr, "Could not schedule the next frame - stopping\n");
+        client->event->stop(client->event);
+    }
 }
 
 /*----------------------------------------------------------------------------*/
@@ -157,14 +161,29 @@ static bool send_to(int sd, const void *buf, size_t len,
 }
 
 /*----------------------------------------------------------------------------*/
+
+/* Duration of PCM (16 bit, OV_DEFAULT_SAMPLERATE) in units of the RTP timestamp:
+ * samples of the codec, always 48 kHz for opus (RFC 7587) */
+static uint32_t rtp_samples(ov_codec const *codec, size_t pcm_bytes) {
+
+    const uint64_t samples = pcm_bytes / sizeof(int16_t);
+    char const *type = ov_codec_type_id(codec);
+
+    if (type && (0 == strcmp(type, ov_codec_opus_id())))
+        return (uint32_t)(samples * 48000 / OV_DEFAULT_SAMPLERATE);
+
+    return (uint32_t)(samples * ov_codec_get_samplerate_hertz(codec) /
+                      OV_DEFAULT_SAMPLERATE);
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool trigger_send_next_frame(uint32_t id, void *userdata) {
     UNUSED(id);
 
     ov_buffer *buffer = 0;
     ov_buffer *encoded = 0;
     ov_rtp_frame *frame = 0;
-
-    uint64_t usecs = ov_time_get_current_time_usecs();
 
     if (!userdata) {
         fprintf(stderr, "No userdata received");
@@ -187,31 +206,49 @@ static bool trigger_send_next_frame(uint32_t id, void *userdata) {
 
     reschedule_send_timer(client);
 
-    const size_t num_bytes_to_send =
-        client->audio.general_config.frame_length_usecs / 1000.0 *
-        OV_DEFAULT_SAMPLERATE / 1000 * sizeof(int16_t);
     /* Get more PCM */
 
     ov_pcm_gen *pcm_gen = client->send.pcm_generator;
-    OV_ASSERT(0 != pcm_gen);
+
+    if (0 == pcm_gen) {
+        fprintf(stderr, "No PCM source\n");
+        goto error;
+    }
 
     buffer = pcm_gen->generate_frame(pcm_gen);
-    OV_ASSERT(0 != buffer);
-    OV_ASSERT(0 < buffer->capacity);
+
+    if ((0 == buffer) || (0 == buffer->length)) {
+        fprintf(stderr, "Got no PCM to send\n");
+        goto error;
+    }
+
+    /* The size of the PCM generated (the frame length rounded to samples),
+     * not the frame length cut to octets. Room for an opus packet. */
+    const size_t num_bytes_to_send = max(buffer->length, (size_t)1500);
 
     encoded = ov_buffer_create(num_bytes_to_send);
 
-    OV_ASSERT(0 != encoded);
-    OV_ASSERT(num_bytes_to_send <= encoded->capacity);
+    if (0 == encoded) {
+        fprintf(stderr, "Out of memory\n");
+        goto error;
+    }
 
     int encoded_length =
         ov_codec_encode(codec, buffer->start, buffer->length,
                         (uint8_t *)encoded->start, encoded->capacity);
 
+    const uint32_t samples = rtp_samples(codec, buffer->length);
     buffer = ov_buffer_free(buffer);
 
     if (0 > encoded_length) {
         fprintf(stderr, "Could NOT ENCODE pcm data\n");
+        goto error;
+    }
+
+    /* No complete frame yet (mp3). It was sent as empty packet with a sequence
+     * number of its own, which the receiver took for a lost frame. */
+    if (0 == encoded_length) {
+        client->send.timestamp += samples;
         goto error;
     }
 
@@ -221,7 +258,7 @@ static bool trigger_send_next_frame(uint32_t id, void *userdata) {
         .ssrc = client->send.ssrc_id,
         .payload_type = client->send.payload_type,
         .sequence_number = client->send.sequence_number++,
-        .timestamp = usecs,
+        .timestamp = client->send.timestamp,
         .payload.data = (uint8_t *)encoded->start,
         .payload.length = encoded_length,
         // First frame needs marker bit in order to tell recv 'start of stream'
@@ -229,7 +266,14 @@ static bool trigger_send_next_frame(uint32_t id, void *userdata) {
 
     };
 
+    client->send.timestamp += samples;
+
     frame = ov_rtp_frame_encode(&exp);
+
+    if (0 == frame) {
+        fprintf(stderr, "Could not encode RTP frame\n");
+        goto error;
+    }
 
     size_t send_repeats = 1;
 
@@ -242,9 +286,10 @@ static bool trigger_send_next_frame(uint32_t id, void *userdata) {
     bool sent_properly = false;
 
     for (size_t i = 0; i < send_repeats; ++i) {
-        sent_properly =
-            send_to(client->udp_socket, frame->bytes.data, frame->bytes.length,
-                    client->send.dest_sockaddr, client->send.dest_sockaddr_len);
+        sent_properly = send_to(client->udp_socket, frame->bytes.data,
+                                frame->bytes.length, client->send.dest_sockaddr,
+                                client->send.dest_sockaddr_len) ||
+                        sent_properly;
     }
 
     client->send.first_frame = false;
@@ -266,6 +311,12 @@ static bool trigger_send_next_frame(uint32_t id, void *userdata) {
         ov_buffer *encoded = ov_rtcp_message_encode(msg);
 
         msg = ov_rtcp_message_free(msg);
+
+        /* e.g. a CNAME of more than 255 octets */
+        if (0 == encoded) {
+            fprintf(stderr, "Could not encode RTCP\n");
+            goto error;
+        }
 
         sent_properly =
             send_to(client->rtcp_socket, encoded->start, encoded->length,
@@ -332,6 +383,8 @@ bool setup_sending_client(ov_rtp_client *client, ov_rtp_client_parameters *cp,
 
     client->send.ssrc_id = cp->ssrc_id;
     client->send.payload_type = cp->payload_type;
+    client->send.sequence_number = cp->sequence_number;
+    client->send.max_jitter_usec = cp->max_jitter_usec;
 
     client->send.sdes = cp->sdes;
 
@@ -340,8 +393,13 @@ bool setup_sending_client(ov_rtp_client *client, ov_rtp_client_parameters *cp,
         get_jitter_usec(client);
 
     client->send.first_frame = true;
-    client->event->timer.set(client->event, next_timeout_usecs, client,
-                             trigger_send_next_frame);
+
+    if (OV_TIMER_INVALID == client->event->timer.set(client->event,
+                                                     next_timeout_usecs, client,
+                                                     trigger_send_next_frame)) {
+        ov_log_error("Could not schedule the first frame");
+        goto error;
+    }
 
     return true;
 
@@ -365,4 +423,10 @@ void shutdown_sending_client(ov_rtp_client *client) {
     }
 
     client->send.dest_sockaddr = 0;
+
+    if (0 != client->send.rtcp_dest_sockaddr) {
+        free(client->send.rtcp_dest_sockaddr);
+    }
+
+    client->send.rtcp_dest_sockaddr = 0;
 }

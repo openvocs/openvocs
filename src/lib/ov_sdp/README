@@ -1,0 +1,19 @@
+ov_sdp parses, builds, validates and prints SDP (RFC 8866), the session
+descriptions of offer and answer of WebRTC and SIP:
+
+ov_sdp            an SDP session as a struct (origin, connection, media
+                  descriptions, attributes): parse from a string, build,
+                  validate, stringify, and convert to and from ov_value.
+                  Strings point into an internal buffer: a session which is
+                  changed MUST be persisted with ov_sdp_session_persist()
+                  before the changed strings go out of scope.
+ov_sdp_attribute  access to attributes, e.g. a=rtpmap, a=fmtp, a=candidate,
+                  a=fingerprint, a=ice-ufrag/ice-pwd
+ov_sdp_grammar    checks of the grammar of single items (tokens, addresses,
+                  times), to validate content before it is added
+
+Users: ov_ice and ov_ice_proxy (offers and answers of ICE sessions), and
+the modules pbx and sip_gateway.
+
+SDP is input of the remote: parse and validate it, never trust a field
+because it parsed.

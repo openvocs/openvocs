@@ -1,0 +1,1 @@
+{"name":"fuzz-app","mfa":true,"limits":{"threads":2,"login_threads":1}}

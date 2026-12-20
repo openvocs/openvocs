@@ -170,8 +170,10 @@ export async function init() {
         DOM.mute_browser_options.classList.remove("removed");
 
     const urlParams = new URLSearchParams(window.location.search);
-    const keyset = urlParams.get('keysetname')
-    document.getElementById("keyset_name").innerText = keyset;
+    // a name of a key set, no text of whoever made the link
+    const keyset = urlParams.get('keysetname');
+    document.getElementById("keyset_name").innerText =
+        (keyset && /^[\w .-]{0,40}$/.test(keyset)) ? keyset : "";
 }
 
 function update_hid_device_list() {

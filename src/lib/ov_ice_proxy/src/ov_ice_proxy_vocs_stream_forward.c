@@ -29,11 +29,24 @@
 */
 #include "../include/ov_ice_proxy_vocs_stream_forward.h"
 
-#include <ov_core/ov_event_api.h>
+#include <math.h>
+#include <ov_value/ov_value_api.h>
+
+static uint32_t fwd_json_u32(const ov_value *val) {
+
+    if (!ov_value_is_number(val))
+        return 0;
+
+    double d = ov_value_get_number(val);
+    if (!isfinite(d) || (d < 0.0) || (d > (double)UINT32_MAX))
+        return 0;
+
+    return (uint32_t)d;
+}
 
 ov_ice_proxy_vocs_stream_forward_data
 ov_ice_proxy_vocs_stream_forward_data_from_resmgr_response(
-    const ov_json_value *input) {
+    const ov_value *input) {
 
     ov_ice_proxy_vocs_stream_forward_data out =
         (ov_ice_proxy_vocs_stream_forward_data){0};
@@ -41,14 +54,14 @@ ov_ice_proxy_vocs_stream_forward_data_from_resmgr_response(
     if (!input)
         goto error;
 
-    const ov_json_value *conf = ov_event_api_get_response(input);
+    const ov_value *conf = ov_value_api_get_response(input);
     if (!conf)
         conf = input;
 
     out.id = 1;
-    out.ssrc = ov_json_number_get(ov_json_object_get(conf, OV_KEY_MSID));
-    out.socket = ov_socket_configuration_from_json(
-        ov_json_object_get(conf, OV_KEY_MEDIA), (ov_socket_configuration){0});
+    out.ssrc = fwd_json_u32(ov_value_object_get(conf, OV_KEY_MSID));
+    out.socket = ov_socket_configuration_from_value(
+        ov_value_object_get(conf, OV_KEY_MEDIA), (ov_socket_configuration){0});
 
     return out;
 error:
@@ -57,41 +70,41 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-ov_json_value *ov_ice_proxy_vocs_stream_forward_data_to_json(
+ov_value *ov_ice_proxy_vocs_stream_forward_data_to_value(
     ov_ice_proxy_vocs_stream_forward_data data) {
 
-    ov_json_value *out = NULL;
-    ov_json_value *val = NULL;
+    ov_value *out = NULL;
+    ov_value *val = NULL;
 
-    out = ov_json_object();
+    out = ov_value_object();
 
-    val = ov_json_number(data.id);
-    if (!ov_json_object_set(out, OV_KEY_ID, val))
+    val = ov_value_number(data.id);
+    if (!ov_value_object_set(out, OV_KEY_ID, val))
         goto error;
 
-    val = ov_json_number(data.ssrc);
-    if (!ov_json_object_set(out, OV_KEY_SSRC, val))
+    val = ov_value_number(data.ssrc);
+    if (!ov_value_object_set(out, OV_KEY_SSRC, val))
         goto error;
 
     val = NULL;
-    if (!ov_socket_configuration_to_json(data.socket, &val))
+    if (!ov_socket_configuration_to_value(data.socket, &val))
         goto error;
 
-    if (!ov_json_object_set(out, OV_KEY_SOCKET, val))
+    if (!ov_value_object_set(out, OV_KEY_SOCKET, val))
         goto error;
 
     return out;
 
 error:
-    ov_json_value_free(out);
-    ov_json_value_free(val);
+    ov_value_free(out);
+    ov_value_free(val);
     return NULL;
 }
 
 /*----------------------------------------------------------------------------*/
 
 ov_ice_proxy_vocs_stream_forward_data
-ov_ice_proxy_vocs_stream_forward_data_from_json(const ov_json_value *input) {
+ov_ice_proxy_vocs_stream_forward_data_from_value(const ov_value *input) {
 
     ov_ice_proxy_vocs_stream_forward_data out =
         (ov_ice_proxy_vocs_stream_forward_data){0};
@@ -99,10 +112,17 @@ ov_ice_proxy_vocs_stream_forward_data_from_json(const ov_json_value *input) {
     if (!input)
         goto error;
 
-    out.id = ov_json_number_get(ov_json_object_get(input, OV_KEY_ID));
-    out.ssrc = ov_json_number_get(ov_json_object_get(input, OV_KEY_SSRC));
-    out.socket = ov_socket_configuration_from_json(
-        ov_json_object_get(input, OV_KEY_SOCKET), (ov_socket_configuration){0});
+    /* an id which is none of a stream is no id: it was cut to 16 bit */
+
+    uint32_t id = fwd_json_u32(ov_value_object_get(input, OV_KEY_ID));
+
+    if (id > UINT16_MAX)
+        goto error;
+
+    out.id = (uint16_t)id;
+    out.ssrc = fwd_json_u32(ov_value_object_get(input, OV_KEY_SSRC));
+    out.socket = ov_socket_configuration_from_value(
+        ov_value_object_get(input, OV_KEY_SOCKET), (ov_socket_configuration){0});
 
     return out;
 error:

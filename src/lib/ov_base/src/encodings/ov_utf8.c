@@ -37,6 +37,9 @@
         ------------------------------------------------------------------------
 */
 #include "../../include/ov_utf8.h"
+#include "../../include/ov_random.h"
+
+#include <string.h>
 
 /*----------------------------------------------------------------------------*/
 
@@ -52,6 +55,24 @@ uint8_t *ov_utf8_last_valid(const uint8_t *start, uint64_t length,
     uint64_t open = length;
 
     while (open > 0) {
+
+        /* Most of the text is ASCII: 8 bytes at once, none with its high
+         * bit set */
+        while (open >= sizeof(uint64_t)) {
+
+            uint64_t block = 0;
+            memcpy(&block, p, sizeof(block));
+
+            if (block & 0x8080808080808080ULL)
+                break;
+
+            c = p + sizeof(block) - 1;
+            p += sizeof(block);
+            open -= sizeof(block);
+        }
+
+        if (0 == open)
+            break;
 
         if (p[0] <= 0x7f) {
             /* ASCII UTF8-1 = %x00-7F*/
@@ -185,6 +206,8 @@ bool ov_utf8_encode_code_point(uint64_t number, uint8_t **start, uint64_t open,
         if (array == NULL) {
 
             array = calloc(1, sizeof(uint8_t));
+            if (!array)
+                return false;
             *start = array;
 
         } else if (open < 1) {
@@ -203,6 +226,8 @@ bool ov_utf8_encode_code_point(uint64_t number, uint8_t **start, uint64_t open,
         if (array == NULL) {
 
             array = calloc(2, sizeof(uint8_t));
+            if (!array)
+                return false;
             *start = array;
 
         } else if (open < 2) {
@@ -227,6 +252,8 @@ bool ov_utf8_encode_code_point(uint64_t number, uint8_t **start, uint64_t open,
         if (array == NULL) {
 
             array = calloc(3, sizeof(uint8_t));
+            if (!array)
+                return false;
             *start = array;
 
         } else if (open < 3) {
@@ -247,6 +274,8 @@ bool ov_utf8_encode_code_point(uint64_t number, uint8_t **start, uint64_t open,
         if (array == NULL) {
 
             array = calloc(4, sizeof(uint8_t));
+            if (!array)
+                return false;
             *start = array;
 
         } else if (open < 4) {
@@ -271,10 +300,14 @@ bool ov_utf8_encode_code_point(uint64_t number, uint8_t **start, uint64_t open,
 uint64_t ov_utf8_decode_code_point(const uint8_t *p, uint64_t open,
                                    uint64_t *bytes) {
 
-    if (!p || open < 1 || !bytes)
+    if (!bytes)
         return 0;
 
+    // the sign of an error, whatever it is
     *bytes = 0;
+
+    if (!p || open < 1)
+        return 0;
 
     if (p[0] <= 0x7f) {
 
@@ -421,12 +454,12 @@ bool ov_utf8_generate_random_buffer(uint8_t **buffer, size_t *size,
         done = false;
         while (!done) {
 
-            number = random();
-
-            // get a random value of the basic multilungual plane
-            // only
-            // 0x0000 - 0xFFFF
-            number = (number * 0xFFFF) / RAND_MAX;
+            /* a random value of the basic multilungual plane only
+             * 0x0000 - 0xFFFF
+             *
+             * This used random(), which nothing seeds: every process got
+             * the same sequence of "random" buffers. */
+            number = ov_random_uint32() & 0xFFFF;
 
             // a uint64_t in range 0x0000 to 0xFFFF
             // may not be a valid utf8 input

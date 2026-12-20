@@ -39,19 +39,18 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "ov_json.h"
-
+/** Parsed RFC 3986 URI components. */
 typedef struct ov_uri {
 
-    char *scheme;
-    char *path;
+    char *scheme;   /**< URI scheme (e.g. "http", "wss"), or NULL. */
+    char *path;     /**< URI path component, or NULL. */
 
-    char *user;
-    char *host;
-    uint32_t port;
+    char *user;     /**< Optional userinfo component, or NULL. */
+    char *host;     /**< Hostname or IP literal, or NULL. */
+    uint32_t port;  /**< Port number, or 0 if omitted. */
 
-    char *query;
-    char *fragment;
+    char *query;    /**< Optional query string (with the leading '?'), or NULL. */
+    char *fragment; /**< Optional fragment identifier (with the leading '#'), or NULL. */
 
 } ov_uri;
 
@@ -93,7 +92,7 @@ ov_uri *ov_uri_from_string(const char *string, size_t length);
 /**
         Calculate the string length of an uri.
 
-        @NOTE This function performs content validation.
+        @note This function performs content validation.
 */
 size_t ov_uri_string_length(const ov_uri *uri);
 
@@ -156,9 +155,5 @@ bool ov_uri_string_is_reference(const char *string, size_t length);
         @returns error if the path will run over (too many ../ contained)
 */
 bool ov_uri_path_remove_dot_segments(const char *in, char *out);
-
-/*----------------------------------------------------------------------------*/
-
-ov_json_value *ov_uri_to_json(const ov_uri *self);
 
 #endif /* ov_uri_h */

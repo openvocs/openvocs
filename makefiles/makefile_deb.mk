@@ -23,7 +23,9 @@
 #
 #       ------------------------------------------------------------------------
 #
-#       Create deb archives for ubuntu/debian
+#       Create deb archives for ubuntu/debian: openvocs-common, one package
+#       per service (openvocs-cc ...), the meta package openvocs, and the
+#       transitional openvocs-services and openvocs-config, see resources/debian
 #
 #       ------------------------------------------------------------------------
 
@@ -37,50 +39,32 @@ deb:
 
 else
 
-OV_WHICH_DISTRO=$(shell lsb_release -si)
-
 OV_DEB_ARCH=$(shell dpkg --print-architecture)
 
-DEB_PACKAGE_BASE_NAME=openvocs_$(OV_VERSION)-$(OV_VERSION_BUILD_ID)_$(OV_DEB_ARCH)
 DEB_BUILD_DIR=$(OV_BUILDDIR)/deb
-DEB_PACKAGE_DIR=$(DEB_BUILD_DIR)/$(DEB_PACKAGE_BASE_NAME)
-
-# Unfortunately, we use deb12 and ubuntu20.04, which provide different versions 
-# of certain packages...
-OV_DEB_CONTROL_FILE=$(OPENVOCS_ROOT)/resources/debian/control_$(OV_WHICH_DISTRO)
+OV_DEB_SHLIBDEPS=$(DEB_BUILD_DIR)/shlibdeps
 
 .PHONY: deb
-deb: $(OV_BUILDDIR)/$(DEB_PACKAGE_BASE_NAME).deb
+deb: $(OV_DEB_SHLIBDEPS)
+	$(OV_QUIET)echo "Building the packages $(OV_VERSION)-$(OV_VERSION_BUILD_ID)"
+	$(OV_QUIET)OV_DEB_LIBRARIES="$$(cat $(OV_DEB_SHLIBDEPS)/depends)" \
+	    bash $(OPENVOCS_ROOT)/scripts/package_deb.sh $(OV_LOCAL_DIST_DIR) \
+	    $(OPENVOCS_ROOT)/resources/debian $(DEB_BUILD_DIR)/packages $(OV_BUILDDIR) \
+	    bash $(OPENVOCS_ROOT)/scripts/fill_placeholders.sh \
+	    $(OV_VERSION) $(OV_DEB_ARCH) $(OV_VERSION_BUILD_ID)
 
-$(DEB_PACKAGE_DIR):
-	$(OV_MKDIR) $(DEB_PACKAGE_DIR)
-
-.PHONY: deb_dist_tree
-deb_dist_tree: localdist $(DEB_PACKAGE_DIR)
-	$(OV_QUIET)echo "Populating $(DEB_PACKAGE_DIR)"
-	$(OV_QUIET)$(OV_COPY) $(OV_LOCAL_DIST_DIR)/*  $(DEB_PACKAGE_DIR)
-
-$(DEB_BUILD_DIR)/$(DEB_PACKAGE_BASE_NAME).deb: deb_dist_tree \
-                          $(DEB_PACKAGE_DIR)/DEBIAN
-	$(OV_QUIET)echo "Building $@"
-	$(OV_QUIET)$(OV_COPY) $(OV_LOCAL_DIST_DIR)/* $(DEB_PACKAGE_DIR)
-	$(OV_QUIET)cd $(DEB_BUILD_DIR) && dpkg-deb --build --root-owner-group $(DEB_PACKAGE_BASE_NAME)
-
-$(OV_BUILDDIR)/$(DEB_PACKAGE_BASE_NAME).deb: $(DEB_BUILD_DIR)/$(DEB_PACKAGE_BASE_NAME).deb
-	$(OV_QUIET)mv $< $@
-
-# control must be built every time since it incorporates VARIABLES that might
-# change - make would not realize a change in the variables though
-.PHONY: $(DEB_BUILD_DIR)/control
-$(DEB_BUILD_DIR)/control: $(OV_DEB_CONTROL_FILE)
-	$(OV_QUIET)cat $< | bash $(OPENVOCS_ROOT)/scripts/fill_placeholders.sh $(OV_VERSION) $(OV_DEB_ARCH) $(OV_VERSION_BUILD_ID) > $@
-
-$(DEB_BUILD_DIR)/conffiles:
-	$(OV_QUIET)ln $(OPENVOCS_ROOT)/resources/debian/conffiles $@
-
-$(DEB_PACKAGE_DIR)/DEBIAN: $(DEB_BUILD_DIR)/control $(DEB_BUILD_DIR)/conffiles
-	$(OV_QUIET)echo "Creating $@"
-	$(OV_QUIET)$(OV_MKDIR) $@
-	$(OV_QUIET)$(OV_COPY)  $< $@
+# The libraries needed, with the names and the least versions of the distribution
+# the package is built on. (The ones of openvocs are part of the package, there
+# is no information about them.)
+.PHONY: $(OV_DEB_SHLIBDEPS)
+$(OV_DEB_SHLIBDEPS): localdist
+	$(OV_QUIET)$(OV_MKDIR) $(OV_DEB_SHLIBDEPS)/debian
+	$(OV_QUIET)printf 'Source: openvocs\n\nPackage: openvocs\nArchitecture: any\n' > $(OV_DEB_SHLIBDEPS)/debian/control
+	$(OV_QUIET)cd $(OV_DEB_SHLIBDEPS) && dpkg-shlibdeps -O --ignore-missing-info \
+	    -l$(OV_LOCAL_DIST_DIR)/usr/lib \
+	    $(OV_LOCAL_DIST_DIR)/usr/bin/ov_* $(OV_LOCAL_DIST_DIR)/usr/lib/libov_*.so \
+	    > shlibs 2> warnings || { cat warnings; exit 1; }
+	$(OV_QUIET)sed -n 's/^shlibs:Depends=//p' $(OV_DEB_SHLIBDEPS)/shlibs > $(OV_DEB_SHLIBDEPS)/depends
+	$(OV_QUIET)test -s $(OV_DEB_SHLIBDEPS)/depends
 
 endif

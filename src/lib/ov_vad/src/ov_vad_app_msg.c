@@ -30,20 +30,20 @@
 #include "../include/ov_vad_app_msg.h"
 
 #include <ov_base/ov_config_keys.h>
-#include <ov_core/ov_event_api.h>
+#include <ov_value/ov_value_api.h>
 
 /*---------------------------------------------------------------------------*/
 
-ov_json_value *ov_vad_app_msg_register() {
+ov_value *ov_vad_app_msg_register(void) {
 
-    ov_json_value *out = ov_event_api_message_create(OV_KEY_REGISTER, NULL, 0);
+    ov_value *out = ov_value_api_message_create(OV_KEY_REGISTER, NULL, 0);
     return out;
 }
 
 /*---------------------------------------------------------------------------*/
 
-ov_json_value *ov_vad_app_msg_loops() {
+ov_value *ov_vad_app_msg_loops(void) {
 
-    ov_json_value *out = ov_event_api_message_create(OV_KEY_LOOPS, NULL, 0);
+    ov_value *out = ov_value_api_message_create(OV_KEY_LOOPS, NULL, 0);
     return out;
 }

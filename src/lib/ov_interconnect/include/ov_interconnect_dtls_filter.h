@@ -34,11 +34,27 @@
 #include <openssl/bio.h>
 #include <stdbool.h>
 
-bool ov_interconnect_dtls_filter_init();
-void ov_interconnect_dtls_filter_deinit();
+/**
+        Init the BIO method of the write BIOs. MAY be called several times
+        (e.g. once for each ov_interconnect), each successful call MUST be
+        followed by one call of ov_interconnect_dtls_filter_deinit.
+*/
+bool ov_interconnect_dtls_filter_init(void);
 
 /**
-        Create a write bio for the session.
+        The method is freed with the deinit of the last init. All BIOs
+        created MUST be freed before.
+*/
+void ov_interconnect_dtls_filter_deinit(void);
+
+/**
+        Create a write bio for the session: whatever is written is sent as
+        one datagram to the media address of the session
+        (ov_interconnect_session_send).
+
+        The session MUST outlive the BIO.
+
+        @returns NULL without ov_interconnect_dtls_filter_init
 */
 BIO *ov_interconnect_dtls_bio_create(ov_interconnect_session *session);
 

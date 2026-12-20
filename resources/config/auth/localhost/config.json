@@ -16,6 +16,7 @@
 		"admin":
 		{
 			"id":"admin",
+			"mfa_enrol":true,
 			"password":
 			{
 				"hash":"4Ky/Oh0Z9OSrG1vx4gZ4LVAFqhBmHoIb0h8vsxi/u/M=",

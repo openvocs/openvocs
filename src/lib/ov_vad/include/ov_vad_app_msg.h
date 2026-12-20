@@ -30,10 +30,12 @@
 #ifndef ov_vad_app_msg_h
 #define ov_vad_app_msg_h
 
-#include <ov_base/ov_json.h>
+#include <ov_value/ov_value.h>
 
-ov_json_value *ov_vad_app_msg_register();
+/** Build a VAD service registration event message for the manager. */
+ov_value *ov_vad_app_msg_register(void);
 
-ov_json_value *ov_vad_app_msg_loops();
+/** Build a request event message querying active loops from the manager. */
+ov_value *ov_vad_app_msg_loops(void);
 
 #endif /* ov_vad_app_msg_h */

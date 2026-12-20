@@ -33,6 +33,8 @@
 */
 #include "../include/ov_hmac.h"
 
+#include <limits.h>
+#include <openssl/crypto.h>
 #include <openssl/hmac.h>
 #include <string.h>
 
@@ -42,19 +44,37 @@ bool ov_hmac(ov_hash_function type, const uint8_t *buffer, size_t size,
              const void *key, size_t key_len, uint8_t *result,
              size_t *result_len) {
 
+    unsigned char mac[EVP_MAX_MD_SIZE] = {0};
+    unsigned int mac_len = 0;
+
     if (!buffer || !key || !result || !result_len)
+        goto error;
+
+    // the key length is an int for openssl
+    if (key_len > INT_MAX)
         goto error;
 
     const EVP_MD *hash_func = ov_hash_function_to_EVP(type);
     if (!hash_func)
         goto error;
 
-    if (!HMAC(hash_func, key, key_len, buffer, size, result,
-              (unsigned int *)result_len))
+    /* Into a buffer which is big enough for any hash, with the length
+     * openssl uses: result might be too small, and result_len is no
+     * unsigned int. */
+
+    if (!HMAC(hash_func, key, (int)key_len, buffer, size, mac, &mac_len))
         goto error;
 
+    if ((size_t)mac_len > *result_len)
+        goto error;
+
+    memcpy(result, mac, mac_len);
+    *result_len = mac_len;
+
+    OPENSSL_cleanse(mac, sizeof(mac));
     return true;
 
 error:
+    OPENSSL_cleanse(mac, sizeof(mac));
     return false;
 }

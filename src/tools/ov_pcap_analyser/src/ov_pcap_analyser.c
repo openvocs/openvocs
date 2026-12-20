@@ -39,6 +39,7 @@
 #include <opus.h>
 #include <ov_base/ov_utils.h>
 
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -77,6 +78,7 @@ analyser_config configuration = {0};
 #define PANIC(...)                                                             \
     do {                                                                       \
         fprintf(stderr, __VA_ARGS__);                                          \
+        fprintf(stderr, "\n");                                                 \
         exit(EXIT_FAILURE);                                                    \
     } while (0)
 
@@ -86,26 +88,52 @@ analyser_config configuration = {0};
 
 /*----------------------------------------------------------------------------*/
 
-static const char usage_string[] = "Prints analysis of an IP/UDP/RTP/OPUS "
-                                   "stream captured in a PCAP file\n\n"
-                                   "      PATH_TO_FILE\n"
-                                   "      OPTION might be one of\n"
-                                   "      -s SSID, --stream=SSID Analyse Opus "
-                                   "stream with SSID\n"
-                                   "      -L, --log      turn on logging\n"
-                                   "      -l, --list     list ssids of all "
-                                   "streams found at the end of the report\n"
-                                   "      -c, --csv      Output PCM as Tex \n";
+static const char usage_string[] =
+    "Prints analysis of an IP/UDP/RTP/OPUS "
+    "stream captured in a PCAP file\n\n"
+    "      -f PATH_TO_FILE, --file=PATH_TO_FILE  PCAP file to analyse\n"
+    "      OPTION might be one of\n"
+    "      -s SSID, --stream=SSID Decode Opus "
+    "stream with SSID to SSID.pcm\n"
+    "                     (PCM16 signed, host byte order, 48 kHz) in the\n"
+    "                     current directory (overwritten if it exists)\n"
+    "      -L, --log      turn on logging\n"
+    "      -l, --list     list ssids of all "
+    "streams found at the end of the report\n"
+    "      -c, --csv      With -s: Output PCM as text to SSID.csv\n"
+    "      -h, --help     Print this help\n";
 
-_Noreturn void usage(char const *binary_path) {
+// Exited with success for errors (unknown option, no file) as well
+static _Noreturn void usage(char const *binary_path, int exit_code) {
 
-    fprintf(stderr,
+    fprintf((EXIT_SUCCESS == exit_code) ? stdout : stderr,
             "Usage:\n\n"
             "    %s -f PATH_TO_FILE [OPTION [...]]\n\n"
             "%s\n\n\n",
             binary_path, usage_string);
 
-    exit(EXIT_SUCCESS);
+    exit(exit_code);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* strtol without checks: garbage was SSID 0, larger values were cut */
+static bool parse_ssid(char const *str, uint32_t *ssid) {
+
+    if ((0 == str) || (0 == ssid) || ('-' == str[0]) || (0 == str[0]))
+        return false;
+
+    char *endptr = 0;
+    errno = 0;
+    unsigned long long value = strtoull(str, &endptr, 0);
+
+    if ((0 != errno) || (endptr == str) || (0 != *endptr) ||
+        (value > UINT32_MAX)) {
+        return false;
+    }
+
+    *ssid = (uint32_t)value;
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -167,17 +195,27 @@ static analyser_config get_config(int argc, char **argv) {
 
     };
 
+    struct option opt_help = {
+
+        .name = "help",
+        .has_arg = no_argument,
+        .flag = 0,
+        .val = 'h',
+
+    };
+
     struct option opt_null = {0};
 
-    struct option longopts[] = {opt_list_streams, opt_csv,       opt_stream,
-                                opt_log,          opt_pcap_file, opt_null};
+    struct option longopts[] = {opt_list_streams, opt_csv,  opt_stream,
+                                opt_log,          opt_help, opt_pcap_file,
+                                opt_null};
 
     int c = 0;
 
     while (true) {
 
         int option_index = 0;
-        c = getopt_long(argc, argv, "lLf:s:c", longopts, &option_index);
+        c = getopt_long(argc, argv, "hlLf:s:c", longopts, &option_index);
 
         if (-1 == c) {
             break;
@@ -193,7 +231,11 @@ static analyser_config get_config(int argc, char **argv) {
 
         case 's':
 
-            cfg.stream.ssid = strtol(optarg, 0, 0);
+            if (!parse_ssid(optarg, &cfg.stream.ssid)) {
+                LOG_WARN("Invalid SSID: %s\n", optarg);
+                usage(argv[0], EXIT_FAILURE);
+            }
+
             cfg.stream.analyze = true;
 
             LOG("Analysing single stream SSID %" PRIu32 "\n", cfg.stream.ssid);
@@ -217,11 +259,27 @@ static analyser_config get_config(int argc, char **argv) {
             cfg.enable_log = true;
             break;
 
+        case 'h':
+
+            usage(argv[0], EXIT_SUCCESS);
+
         default:
 
             LOG_WARN("unknown option %c\n", c);
-            usage(argv[0]);
+            usage(argv[0], EXIT_FAILURE);
         };
+    }
+
+    // Further arguments (e.g. the file without -f) were ignored
+    if (optind < argc) {
+        LOG_WARN("Unexpected argument %s\n", argv[optind]);
+        usage(argv[0], EXIT_FAILURE);
+    }
+
+    // -c without -s was ignored
+    if (cfg.stream.csv && !cfg.stream.analyze) {
+        LOG_WARN("--csv requires --stream\n");
+        usage(argv[0], EXIT_FAILURE);
     }
 
     return cfg;
@@ -237,7 +295,7 @@ ov_dict *g_codecs = 0;
 
 static bool create_codec(char const *name, uint32_t ssid) {
 
-    ov_json_value *parameters = 0;
+    ov_value *parameters = 0;
 
     ov_codec *codec = ov_codec_factory_get_codec(0, name, ssid, parameters);
 
@@ -267,7 +325,7 @@ static void *free_codec(void *vptr) {
 
 /*----------------------------------------------------------------------------*/
 
-static bool initialize_codec_registry() {
+static bool initialize_codec_registry(void) {
 
     ov_dict_config cfg = ov_dict_intptr_key_config(MAX_NUM_STREAMS);
     cfg.value.data_function.free = free_codec;
@@ -286,7 +344,7 @@ static bool initialize_codec_registry() {
 
 /*----------------------------------------------------------------------------*/
 
-static bool free_codec_registry() {
+static bool free_codec_registry(void) {
 
     g_codecs = ov_dict_free(g_codecs);
     return 0 == g_codecs;
@@ -303,23 +361,33 @@ static ov_codec *get_codec_for(uint32_t ssid) {
 
 /*----------------------------------------------------------------------------*/
 
+/* To be called on a frame with payload only: WebRTC sends frames of
+ * padding only, which are no SRTP. The padding is no copy to be freed (a copy
+ * of it was handed out, and leaked for each padded frame). */
 static bool is_srtp(ov_format *rtp_fmt) {
 
-    ov_buffer *padding = ov_format_rtp_get_padding(rtp_fmt);
+    ov_buffer padding = {0};
 
-    if (0 == padding)
-        return false;
-    if (OV_FORMAT_RTP_NO_PADDING == padding)
-        return false;
+    return ov_format_rtp_get_padding(rtp_fmt, &padding);
+}
 
-    return true;
+/*----------------------------------------------------------------------------*/
+
+/* A read without payload is either a frame which could not be read, or a
+ * valid frame without payload (e.g. RTP of header and padding only). Both
+ * were "faulty". The RTP header is there only for a valid frame. */
+static bool is_empty_frame(ov_format *rtp_fmt) {
+
+    ov_format_rtp_header hdr = {0};
+
+    return ov_format_rtp_get_header(rtp_fmt, &hdr);
 }
 
 /*****************************************************************************
                                    RTP FORMAT
  ****************************************************************************/
 
-ov_format *open_pcap_as_rtp_format(char const *pcap_path) {
+static ov_format *open_pcap_as_rtp_format(char const *pcap_path) {
 
     ov_format *file_fmt = 0;
     ov_format *pcap_fmt = 0;
@@ -368,6 +436,10 @@ ov_format *open_pcap_as_rtp_format(char const *pcap_path) {
     network_layer_fmt = 0;
 
     rtp_fmt = ov_format_as(udp_fmt, "rtp", 0, 0);
+
+    // udp_fmt was lost if rtp could not be created
+    if (0 == rtp_fmt)
+        goto error;
 
     udp_fmt = 0;
 
@@ -436,27 +508,42 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-static void write_binary(int fd, uint8_t *pcm_buffer, size_t num_bytes) {
+/* Errors were reported, but the exit was success. Partial writes lost the
+ * rest */
+static bool write_binary(int fd, uint8_t *pcm_buffer, size_t num_bytes) {
 
-    if (0 >= fd)
-        return;
+    if (0 > fd)
+        return true;
 
-    int retval = write(fd, pcm_buffer, num_bytes);
+    while (0 < num_bytes) {
 
-    if (0 > retval) {
+        ssize_t retval = write(fd, pcm_buffer, num_bytes);
 
-        LOG_WARN("Could not write to file: %s (%i)\n", strerror(errno), errno);
+        if ((0 > retval) && (EINTR == errno))
+            continue;
+
+        if (0 >= retval) {
+
+            LOG_WARN("Could not write to file: %s (%i)\n", strerror(errno),
+                     errno);
+            return false;
+        }
+
+        pcm_buffer += retval;
+        num_bytes -= (size_t)retval;
     }
+
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
 
-static void write_csv(FILE *fh, uint8_t *pcm_buffer, size_t num_bytes) {
+static bool write_csv(FILE *fh, uint8_t *pcm_buffer, size_t num_bytes) {
 
     int16_t *sample = (int16_t *)pcm_buffer;
 
     if (0 == fh)
-        return;
+        return true;
 
     fprintf(fh, "# Frame: %zu samples\n", num_bytes / 2);
 
@@ -468,12 +555,15 @@ static void write_csv(FILE *fh, uint8_t *pcm_buffer, size_t num_bytes) {
     /* 'Frame delimiter' */
 
     fprintf(fh, "%" PRIuMAX "\n", (uintmax_t)UINT16_MAX);
+
+    return !ferror(fh);
 }
 
 /*----------------------------------------------------------------------------*/
 
-static void analyse_stream(int out_fd, FILE *out_file, ov_buffer encoded_audio,
-                           ov_format *fmt, uint32_t ssid) {
+/* @param found  incremented if the frame is one of the stream */
+static bool analyse_stream(int out_fd, FILE *out_file, ov_buffer encoded_audio,
+                           ov_format *fmt, uint32_t ssid, size_t *found) {
 
     OV_ASSERT((0 != out_fd) || (0 != out_file));
     OV_ASSERT(0 != fmt);
@@ -487,46 +577,55 @@ static void analyse_stream(int out_fd, FILE *out_file, ov_buffer encoded_audio,
     if ((0 == rtp) || (!ov_format_rtp_get_header(rtp, &rhdr))) {
 
         LOG_WARN("Could not get RTP header\n");
-        return;
+        return true;
     }
 
     if (ssid != rhdr.ssrc) {
 
         LOG("Wrong ssid: %" PRIu32 " - ignoring\n", rhdr.ssrc);
-        return;
+        return true;
     }
 
     LOG("Found another frame for %" PRIu32 " (%" PRIu32 " in header)\n", ssid,
         rhdr.ssrc);
 
+    ++*found;
+
     ov_codec *codec = get_codec_for(ssid);
 
     OV_ASSERT(0 != codec);
 
+    if (0 == codec) {
+        return false;
+    }
+
     uint8_t pcm_buffer[MAX_SAMPLES_PER_FRAME * sizeof(int16_t)] = {0};
 
-    size_t num_bytes_written =
+    const int32_t num_bytes =
         codec->decode(codec, rhdr.sequence_number, encoded_audio.start,
                       encoded_audio.length, pcm_buffer, sizeof(pcm_buffer));
 
-    if (0 == num_bytes_written) {
+    /* Negative for an invalid packet: as a size it was the one of a buffer
+     * which is far larger. The packet is skipped, the next ones are not. */
+    if ((0 >= num_bytes) || (sizeof(pcm_buffer) < (size_t)num_bytes)) {
         LOG_WARN("Could not decode audio\n");
+        return true;
     }
 
-    write_binary(out_fd, pcm_buffer, num_bytes_written);
-
-    write_csv(out_file, pcm_buffer, num_bytes_written);
+    return write_binary(out_fd, pcm_buffer, (size_t)num_bytes) &&
+           write_csv(out_file, pcm_buffer, (size_t)num_bytes);
 }
 
 /*----------------------------------------------------------------------------*/
 
-static void parse_rtp_analyze_stream(ov_format *rtp_fmt, uint32_t ssid) {
+static bool parse_rtp_analyze_stream(ov_format *rtp_fmt, uint32_t ssid) {
 
     OV_ASSERT(0 != rtp_fmt);
 
     ov_buffer encoded_audio = {0};
 
     size_t num_frames_read = 0;
+    size_t num_empty_frames = 0;
     size_t num_faulty_chunks = 0;
     size_t total_payload_bytes = 0;
 
@@ -543,30 +642,44 @@ static void parse_rtp_analyze_stream(ov_format *rtp_fmt, uint32_t ssid) {
     snprintf(out_file_path, sizeof(out_file_path), "%" PRIu32 ".%s", ssid,
              extension);
 
-    int out_fd =
-        open(out_file_path, O_CREAT | O_CLOEXEC | O_TRUNC | O_RDWR, S_IRWXU);
+    /* Was created executable (S_IRWXU), a failure to open only asserted:
+     * nothing written, and success */
+    int out_fd = open(out_file_path, O_CREAT | O_CLOEXEC | O_TRUNC | O_WRONLY,
+                      S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
 
-    OV_ASSERT(0 < out_fd);
+    if (0 > out_fd) {
+        LOG_WARN("Could not open %s: %s\n", out_file_path, strerror(errno));
+        return false;
+    }
 
     if (configuration.stream.csv) {
 
         out_file = fdopen(out_fd, "w");
-        OV_ASSERT(0 != out_file);
+
+        if (0 == out_file) {
+            LOG_WARN("Could not open %s: %s\n", out_file_path, strerror(errno));
+            close(out_fd);
+            return false;
+        }
+
         out_fd = -1;
     }
+
+    bool ok = true;
 
     while (ov_format_has_more_data(rtp_fmt)) {
 
         encoded_audio = ov_format_payload_read_chunk_nocopy(rtp_fmt, 0);
 
-        if (is_srtp(rtp_fmt)) {
-            LOG_WARN("Ignoring SRTP frame...\n");
-            continue;
-        }
+        bool pcap_ok = analyse_frame(rtp_fmt);
 
-        if (!analyse_frame(rtp_fmt)) {
+        /* Padding and the like were checked of frames which could not be
+         * read */
 
-            LOG_WARN("Ignoring frame...\n");
+        if ((0 == encoded_audio.start) && is_empty_frame(rtp_fmt)) {
+
+            ++num_empty_frames;
+            LOG_WARN("RTP frame without payload - ignoring frame\n");
             continue;
         }
 
@@ -577,28 +690,66 @@ static void parse_rtp_analyze_stream(ov_format *rtp_fmt, uint32_t ssid) {
             continue;
         }
 
-        ++num_frames_read;
-        total_payload_bytes += encoded_audio.length;
+        if (!pcap_ok) {
 
-        analyse_stream(out_fd, out_file, encoded_audio, rtp_fmt, ssid);
+            LOG_WARN("Ignoring frame...\n");
+            continue;
+        }
+
+        if (is_srtp(rtp_fmt)) {
+            LOG_WARN("Ignoring SRTP frame...\n");
+            continue;
+        }
+
+        // (the ones of all streams were counted)
+        const size_t before = num_frames_read;
+
+        if (!analyse_stream(out_fd, out_file, encoded_audio, rtp_fmt, ssid,
+                            &num_frames_read)) {
+            ok = false;
+            break;
+        }
+
+        if (before < num_frames_read)
+            total_payload_bytes += encoded_audio.length;
     }
 
     if (out_file) {
 
-        fclose(out_file);
+        if (0 != fclose(out_file)) {
+            ok = false;
+        }
+
         out_file = 0;
     }
 
-    if (out_fd > 0) {
+    if (out_fd > -1) {
 
-        close(out_fd);
+        if (0 != close(out_fd)) {
+            ok = false;
+        }
+
         out_fd = -1;
+    }
+
+    if (!ok) {
+        LOG_WARN("Could not write %s\n", out_file_path);
     }
 
     fprintf(stdout,
             "Analysed %zu RTP frames, totalling to %zu bytes of encoded "
-            "audio.    Encountered %zu faulty chunks\n",
-            num_frames_read, total_payload_bytes, num_faulty_chunks);
+            "audio.    Encountered %zu without payload, %zu faulty chunks\n",
+            num_frames_read, total_payload_bytes, num_empty_frames,
+            num_faulty_chunks);
+
+    // an empty file and success, e.g. with a typo
+    if (ok && (0 == num_frames_read)) {
+        LOG_WARN("No stream %" PRIu32 " within the file, see -l\n", ssid);
+        unlink(out_file_path);
+        ok = false;
+    }
+
+    return ok;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -654,13 +805,21 @@ static void analyse_audio(FILE *out, ov_buffer encoded_audio, ov_format *fmt) {
         return;
     }
 
-    int num_samples =
-        opus_packet_get_samples_per_frame(encoded_audio.start, 48000);
+    // The opus functions read the first octet of the packet
+    if ((0 == encoded_audio.start) || (0 == encoded_audio.length)) {
+        LOG_WARN("RTP frame without payload\n");
+        return;
+    }
+
+    // of all frames of the packet, negative for an invalid one
+    int num_samples = opus_packet_get_nb_samples(
+        encoded_audio.start, (opus_int32)encoded_audio.length, 48000);
 
     int num_channels = opus_packet_get_nb_channels(encoded_audio.start);
 
+    // the microseconds without their leading zeros were another time
     fprintf(out,
-            "%" PRIu32 ".%" PRIu32 "   %" PRIu32 "   %" PRIu32 " (%" PRIu16
+            "%" PRIu32 ".%06" PRIu32 "   %" PRIu32 "   %" PRIu32 " (%" PRIu16
             ">%" PRIu16 ")   %" PRIu16 "    %i   %i   %zu\n",
             phdr.timestamp_secs, phdr.timestamp_usecs, rhdr.timestamp,
             rhdr.ssrc, uhdr.source_port, uhdr.destination_port,
@@ -676,7 +835,7 @@ static void track_ssrc(ov_dict *ssrc_dict, ov_format *fmt) {
 
     if (!ov_format_rtp_get_header(fmt, &hdr)) {
 
-        LOG_WARN("Could not get RTP header - ignoring frame");
+        LOG_WARN("Could not get RTP header - ignoring frame\n");
         return;
     }
 
@@ -724,7 +883,7 @@ static bool match_uintptr_t(const void *uintptr1, const void *uintptr2) {
 
 /*----------------------------------------------------------------------------*/
 
-static void parse_rtp(ov_format *rtp_fmt, bool print_ssrcs) {
+static bool parse_rtp(ov_format *rtp_fmt, bool print_ssrcs) {
 
     OV_ASSERT(0 != rtp_fmt);
 
@@ -738,10 +897,15 @@ static void parse_rtp(ov_format *rtp_fmt, bool print_ssrcs) {
 
     OV_ASSERT(0 != ssrc_dict);
 
+    if (0 == ssrc_dict) {
+        return false;
+    }
+
     ov_buffer encoded_audio = {0};
 
     size_t num_srtp_frames = 0;
     size_t num_frames_read = 0;
+    size_t num_empty_frames = 0;
     size_t num_faulty_chunks = 0;
     size_t total_payload_bytes = 0;
 
@@ -751,19 +915,30 @@ static void parse_rtp(ov_format *rtp_fmt, bool print_ssrcs) {
 
         encoded_audio = ov_format_payload_read_chunk_nocopy(rtp_fmt, 0);
 
-        if (is_srtp(rtp_fmt)) {
-            ++num_srtp_frames;
-            continue;
-        }
+        bool pcap_ok = analyse_frame(rtp_fmt);
 
-        if (!analyse_frame(rtp_fmt)) {
-            LOG_WARN("Ignoring frame...\n");
+        /* Padding and the like were checked of frames which could not be
+         * read */
+
+        if ((0 == encoded_audio.start) && is_empty_frame(rtp_fmt)) {
+            ++num_empty_frames;
+            LOG_WARN("RTP frame without payload - ignoring frame\n");
             continue;
         }
 
         if (0 == encoded_audio.start) {
             ++num_faulty_chunks;
             fprintf(stderr, "Did not get any data - ignoring chunk\n");
+            continue;
+        }
+
+        if (!pcap_ok) {
+            LOG_WARN("Ignoring frame...\n");
+            continue;
+        }
+
+        if (is_srtp(rtp_fmt)) {
+            ++num_srtp_frames;
             continue;
         }
 
@@ -779,15 +954,18 @@ static void parse_rtp(ov_format *rtp_fmt, bool print_ssrcs) {
 
     fprintf(stdout,
             "Analysed %zu RTP frames, totalling to %zu bytes of encoded "
-            "audio.    Encountered %zu SRTP, %zu faulty chunks\n",
+            "audio.    Encountered %zu SRTP, %zu without payload, %zu faulty "
+            "chunks\n",
             num_frames_read, total_payload_bytes, num_srtp_frames,
-            num_faulty_chunks);
+            num_empty_frames, num_faulty_chunks);
 
     if (print_ssrcs) {
         print_ssrc_dict(stdout, ssrc_dict);
     }
 
     ssrc_dict = ov_dict_free(ssrc_dict);
+
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -810,7 +988,7 @@ int main(int argc, char **argv) {
 
     if (0 == configuration.pcap_file) {
 
-        usage(argv[0]);
+        usage(argv[0], EXIT_FAILURE);
     }
 
     if (!ov_format_registry_register_default(0)) {
@@ -831,13 +1009,15 @@ int main(int argc, char **argv) {
               configuration.pcap_file);
     }
 
+    bool ok = false;
+
     if (configuration.stream.analyze) {
 
-        parse_rtp_analyze_stream(rtp_fmt, configuration.stream.ssid);
+        ok = parse_rtp_analyze_stream(rtp_fmt, configuration.stream.ssid);
 
     } else {
 
-        parse_rtp(rtp_fmt, configuration.list_streams);
+        ok = parse_rtp(rtp_fmt, configuration.list_streams);
     }
 
     rtp_fmt = ov_format_close(rtp_fmt);
@@ -847,7 +1027,8 @@ int main(int argc, char **argv) {
         LOG_WARN("Could not free codec registry");
     }
 
-    if (!ov_format_registry_clear(0)) {
+    // 0 is success: "Could not free" was printed when it was freed
+    if (0 != ov_format_registry_clear(0)) {
 
         LOG_WARN("Could not free format registry");
     }
@@ -858,5 +1039,10 @@ int main(int argc, char **argv) {
 
     ov_log_close();
 
-    return EXIT_SUCCESS;
+    // Errors writing the output were success
+    if (0 != fflush(stdout)) {
+        ok = false;
+    }
+
+    return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

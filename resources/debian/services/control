@@ -1,0 +1,9 @@
+Package: openvocs-services
+Version: @OV_VERSION@-@OV_BUILD_ID@
+Architecture: all
+Maintainer: Internal Pointers <info@openvocs.org>
+Section: oldlibs
+Description: Transitional package, it may be removed.
+ The units of systemd are part of the package of each service now
+ (openvocs-cc, openvocs-vocs ...).
+Depends: openvocs (= @OV_VERSION@-@OV_BUILD_ID@)

@@ -85,134 +85,6 @@ export async function check_id(id, scope, ws) {
     return result.response;
 }
 
-export async function verify(type, config, ws) {
-    ws = ws ? ws : ov_Websockets.prime_websocket;
-    try {
-        console.log(log_prefix(ws) + "verify " + type + " config...");
-        let parameter = {
-            type: type,
-            id: config.id,
-            data: config
-        };
-        let result = await ws.send_event(ov_Websocket.EVENT.VERIFY, parameter);
-        console.log(log_prefix(ws) + "verified " + type + " config");
-        return result;
-    } catch (error) {
-        console.warn(log_prefix(ws) + "verifying " + type + " failed.", error.error);
-        return false;
-    }
-}
-
-export async function create(type, id, scope, scope_id, ws) {
-    ws = ws ? ws : ov_Websockets.prime_websocket;
-    try {
-        console.log(log_prefix(ws) + "create " + type + " " + id + "...");
-        let parameter = {
-            type: type,
-            id: id,
-            scope: {
-                type: scope,
-                id: scope_id
-            }
-        };
-        await ws.send_event(ov_Websocket.EVENT.CREATE, parameter);
-        console.log(log_prefix(ws) + "created new " + type + " " + id);
-        return { updated: true };
-    } catch (error) {
-        console.warn(log_prefix(ws) + "creating " + type + " failed.", error.error);
-        return { updated: false, error: error.error };
-    }
-}
-
-export async function ldap_import(domain, ws) {
-    ws = ws ? ws : ov_Websockets.prime_websocket;
-    let result = false;
-    try {
-        console.log(log_prefix(ws) + "import from ldap...");
-        let parameter = {
-            domain: domain
-        };
-        result = await ws.send_event(ov_Websocket.EVENT.LDAP_IMPORT, parameter);
-        console.log(log_prefix(ws) + "imported from ldap");
-    } catch (error) {
-        console.warn(log_prefix(ws) +
-            "importing from ldap failed.", error.error);
-        result = error.error;
-    }
-    return result;
-}
-
-export async function update(type, config, ws) {
-    ws = ws ? ws : ov_Websockets.prime_websocket;
-    try {
-        console.log(log_prefix(ws) + "update " + type + " " + config.id + "...");
-        let parameter = {
-            type: type,
-            id: config.id,
-            data: config
-        };
-        await ws.send_event(ov_Websocket.EVENT.UPDATE, parameter);
-        console.log(log_prefix(ws) + "updated " + type + " " + config.id);
-        return { updated: true };
-    } catch (error) {
-        console.warn(log_prefix(ws) + "update " + type + " " + config.id + " failed.", error.error);
-        return { updated: false, error: error.error };
-    }
-}
-
-export async function update_key(type, id, key, config, ws) {
-    ws = ws ? ws : ov_Websockets.prime_websocket;
-    try {
-        console.log(log_prefix(ws) + "update " + key + " of " + type + " " + id + "...");
-        let parameter = {
-            type: type,
-            id: id,
-            key: key,
-            data: config
-        };
-        await ws.send_event(ov_Websocket.EVENT.UPDATE_KEY, parameter);
-        console.log(log_prefix(ws) + "update " + key + " of " + type + " " + id);
-        return { updated: true };
-    } catch (error) {
-        console.warn(log_prefix(ws) + "update " + key + " of " + type + " " + id + " failed.", error.error);
-        return { updated: false, error: error.error };
-    }
-}
-
-export async function update_password(id, password, ws) {
-    ws = ws ? ws : ov_Websockets.prime_websocket;
-    try {
-        console.log(log_prefix(ws) + "update password for user " + id + "...");
-        let parameter = {
-            password: password,
-            user: id
-        };
-        let result = await ws.send_event(ov_Websocket.EVENT.UPDATE_PASSWORD, parameter);
-        console.log(log_prefix(ws) + "updated password for user " + id);
-        return { updated: true };
-    } catch (error) {
-        console.warn(log_prefix(ws) + "update password of user " + id + " failed.", error.error);
-        return { updated: false, error: error.error };
-    }
-}
-
-export async function remove(type, id, ws) {
-    ws = ws ? ws : ov_Websockets.prime_websocket;
-    try {
-        console.log(log_prefix(ws) + "delete " + type + " " + id + "...");
-        let parameter = {
-            type: type,
-            id: id
-        };
-        let result = await ws.send_event(ov_Websocket.EVENT.DELETE, parameter);
-        console.log(log_prefix(ws) + "deleted " + type + " " + id);
-        return { updated: true };
-    } catch (error) {
-        console.warn(log_prefix(ws) + "delete " + type + " " + id + " failed.", error.error);
-        return { updated: false, error: error.error };
-    }
-}
-
 // delete_key
 
 export async function get_config(type, id, ws) {
@@ -333,24 +205,6 @@ export async function get_highest_multicast_port(ws) {
     }
 }
 
-export async function set_keyset_layout(id, domain, layout, ws) {
-    ws = ws ? ws : ov_Websockets.current_lead_websocket;
-    try {
-        console.log(log_prefix(ws) + "save layout " + id + " in domain " + domain + "...");
-        let parameter = {
-            name: id,
-            layout: layout,
-            domain: domain
-        };
-        let result = await ws.send_event(ov_Websocket.EVENT.SET_KEYSET_LAYOUT, parameter);
-        console.log(log_prefix(ws) + "saved layout " + id + " in domain " + domain);
-        return result;
-    } catch (error) {
-        console.warn(log_prefix(ws) + "saving layout " + id + " in domain " + domain + " failed.", error.error);
-        return false;
-    }
-}
-
 export async function collect_keyset_layout(layout_id, ws) {
     ws = ws ? ws : ov_Websockets.current_lead_websocket;
     if (!layout_id)
@@ -388,19 +242,6 @@ export async function collect_user_settings(ws) {
         return result.data;
     } catch (error) {
         console.warn(log_prefix(ws) + "collect user settings failed.", error.error);
-        return false;
-    }
-}
-
-export async function persist(ws) {
-    ws = ws ? ws : ov_Websockets.prime_websocket;
-    try {
-        console.log(log_prefix(ws) + "persist saved data...");
-        let result = await ws.send_event(ov_Websocket.EVENT.PERSIST);
-        console.log(log_prefix(ws) + "persisted saved data");
-        return result;
-    } catch (error) {
-        console.warn(log_prefix(ws) + "persisted saved data", error.error);
         return false;
     }
 }

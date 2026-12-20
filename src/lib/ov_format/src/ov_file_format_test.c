@@ -32,7 +32,7 @@
 #include <ov_test/ov_test.h>
 
 #include <ctype.h>
-#include <ov_base/ov_json.h>
+#include <ov_value/ov_value.h>
 #include <ov_base/ov_random.h>
 #include <ov_base/ov_time.h>
 
@@ -104,7 +104,7 @@ static bool handlers_in_format_registry(ov_format_registry *registry,
  *      ------------------------------------------------------------------------
  */
 
-int check_parse_extensions() {
+int check_parse_extensions(void) {
 
     ov_file_desc desc = {0};
 
@@ -383,7 +383,7 @@ int check_parse_extensions() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_file_encoding_is_utf8() {
+int test_ov_file_encoding_is_utf8(void) {
 
     char *file_ascii = ov_test_get_resource_path("ascii.file");
     char *file_utf8 = ov_test_get_resource_path("utf8.file");
@@ -472,7 +472,7 @@ static ov_buffer dummy_next_chunk(ov_format *f, size_t requested_bytes,
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_file_format_register() {
+int test_ov_file_format_register(void) {
 
     ov_file_format_registry *reg = NULL;
 
@@ -555,6 +555,13 @@ int test_ov_file_format_register() {
     testrun(0 == strcmp(params->mime, para.mime));
     params2 = ov_file_format_get_ext(reg, ext[0]);
     testrun(params == params2);
+
+    // the case of an extension is of no meaning
+    char upper[50] = {0};
+    for (size_t i = 0; ext[0][i] && (i + 1 < sizeof(upper)); i++)
+        upper[i] = (char)toupper((unsigned char)ext[0][i]);
+    testrun(params == ov_file_format_get_ext(reg, upper));
+
     testrun(0 == strcmp(params->name, para.name));
     testrun(0 == strcmp(params->mime, para.mime));
 
@@ -679,7 +686,7 @@ int test_ov_file_format_register() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_file_format_free_registry() {
+int test_ov_file_format_free_registry(void) {
 
     ov_file_format_registry *reg = NULL;
 
@@ -702,7 +709,7 @@ int test_ov_file_format_free_registry() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_file_desc_from_path() {
+int test_ov_file_desc_from_path(void) {
 
     size_t size = 100;
     uint8_t buf[size];
@@ -797,7 +804,7 @@ int test_ov_file_desc_from_path() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_file_format_get_desc() {
+int test_ov_file_format_get_desc(void) {
 
     size_t size = 100;
     uint8_t buf[size];
@@ -910,7 +917,7 @@ int test_ov_file_format_get_desc() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_file_format_get() {
+int test_ov_file_format_get(void) {
 
     ov_file_format_registry *reg = NULL;
 
@@ -944,7 +951,7 @@ int test_ov_file_format_get() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_file_format_get_ext() {
+int test_ov_file_format_get_ext(void) {
 
     ov_file_format_registry *reg = NULL;
 
@@ -1029,7 +1036,7 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-int check_parallel_requests() {
+int check_parallel_requests(void) {
 
     /*
      *  This test is to verify threadsafe use of ov_file_format_get_desc
@@ -1127,84 +1134,88 @@ int check_parallel_requests() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_file_format_register_values_to_json() {
+int test_ov_file_format_register_values_to_value(void) {
 
-    ov_json_value *out = NULL;
-    ov_json_value *arr = NULL;
+    ov_value *out = NULL;
+    ov_value *arr = NULL;
 
-    testrun(!ov_file_format_register_values_to_json(
+    testrun(!ov_file_format_register_values_to_value(
         (ov_file_format_parameter){0}, 0, NULL));
 
-    testrun(!ov_file_format_register_values_to_json(
+    testrun(!ov_file_format_register_values_to_value(
         (ov_file_format_parameter){0}, 0, NULL));
 
-    testrun(!ov_file_format_register_values_to_json(
+    testrun(!ov_file_format_register_values_to_value(
         (ov_file_format_parameter){0}, 1, NULL));
 
-    testrun(!ov_file_format_register_values_to_json(
+    testrun(!ov_file_format_register_values_to_value(
         (ov_file_format_parameter){0}, 0, (char const *[]){"1"}));
 
     // check min vaid input
-    out = ov_file_format_register_values_to_json((ov_file_format_parameter){0},
+    out = ov_file_format_register_values_to_value((ov_file_format_parameter){0},
                                                  1, (char const *[]){"1"});
 
     testrun(out);
-    testrun(1 == ov_json_object_count(out));
-    arr = ov_json_object_get(out, OV_KEY_EXTENSION);
-    testrun(1 == ov_json_array_count(arr)) testrun(
-        0 == strcmp("1", ov_json_string_get(ov_json_array_get(arr, 1))));
-    out = ov_json_value_free(out);
+    testrun(1 == ov_value_object_count(out));
+    arr = ov_value_object_get(out, OV_KEY_EXTENSION);
+    testrun(1 == ov_value_array_count(arr));
+    testrun(
+        0 == strcmp("1", ov_value_get_string(ov_value_array_get(arr, 0))));
+    out = ov_value_free(out);
 
-    out = ov_file_format_register_values_to_json(
+    out = ov_file_format_register_values_to_value(
         (ov_file_format_parameter){0}, 3, (char const *[]){"1", "2", "3"});
 
     testrun(out);
-    testrun(1 == ov_json_object_count(out));
-    arr = ov_json_object_get(out, OV_KEY_EXTENSION);
-    testrun(3 == ov_json_array_count(arr)) testrun(
-        0 == strcmp("1", ov_json_string_get(ov_json_array_get(arr, 1))));
-    testrun(0 == strcmp("2", ov_json_string_get(ov_json_array_get(arr, 2))));
-    testrun(0 == strcmp("3", ov_json_string_get(ov_json_array_get(arr, 3))));
-    out = ov_json_value_free(out);
+    testrun(1 == ov_value_object_count(out));
+    arr = ov_value_object_get(out, OV_KEY_EXTENSION);
+    testrun(3 == ov_value_array_count(arr));
+    testrun(
+        0 == strcmp("1", ov_value_get_string(ov_value_array_get(arr, 0))));
+    testrun(0 == strcmp("2", ov_value_get_string(ov_value_array_get(arr, 1))));
+    testrun(0 == strcmp("3", ov_value_get_string(ov_value_array_get(arr, 2))));
+    out = ov_value_free(out);
 
-    out = ov_file_format_register_values_to_json(
+    out = ov_file_format_register_values_to_value(
         (ov_file_format_parameter){.name = "name", .mime = "mime"}, 3,
         (char const *[]){"1", "2", "3"});
 
     testrun(out);
-    testrun(2 == ov_json_object_count(out));
-    testrun(0 == strcmp("mime", ov_json_string_get(
-                                    ov_json_object_get(out, OV_KEY_MIME))));
-    arr = ov_json_object_get(out, OV_KEY_EXTENSION);
-    testrun(3 == ov_json_array_count(arr)) testrun(
-        0 == strcmp("1", ov_json_string_get(ov_json_array_get(arr, 1))));
-    testrun(0 == strcmp("2", ov_json_string_get(ov_json_array_get(arr, 2))));
-    testrun(0 == strcmp("3", ov_json_string_get(ov_json_array_get(arr, 3))));
-    out = ov_json_value_free(out);
+    testrun(2 == ov_value_object_count(out));
+    testrun(0 == strcmp("mime", ov_value_get_string(
+                                    ov_value_object_get(out, OV_KEY_MIME))));
+    arr = ov_value_object_get(out, OV_KEY_EXTENSION);
+    testrun(3 == ov_value_array_count(arr));
+    testrun(
+        0 == strcmp("1", ov_value_get_string(ov_value_array_get(arr, 0))));
+    testrun(0 == strcmp("2", ov_value_get_string(ov_value_array_get(arr, 1))));
+    testrun(0 == strcmp("3", ov_value_get_string(ov_value_array_get(arr, 2))));
+    out = ov_value_free(out);
 
     return testrun_log_success();
 }
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_file_format_register_values_from_json() {
+int test_ov_file_format_register_values_from_value(void) {
 
-    ov_json_value *val = NULL;
-    ov_json_value *arr = NULL;
+    ov_value *val = NULL;
+    ov_value *arr = NULL;
 
-    val = ov_file_format_register_values_to_json(
+    val = ov_file_format_register_values_to_value(
         (ov_file_format_parameter){.name = "name", .mime = "mime"}, 3,
         (char const *[]){"1", "2", "3"});
 
     testrun(val);
-    testrun(2 == ov_json_object_count(val));
-    testrun(0 == strcmp("mime", ov_json_string_get(
-                                    ov_json_object_get(val, OV_KEY_MIME))));
-    arr = ov_json_object_get(val, OV_KEY_EXTENSION);
-    testrun(3 == ov_json_array_count(arr)) testrun(
-        0 == strcmp("1", ov_json_string_get(ov_json_array_get(arr, 1))));
-    testrun(0 == strcmp("2", ov_json_string_get(ov_json_array_get(arr, 2))));
-    testrun(0 == strcmp("3", ov_json_string_get(ov_json_array_get(arr, 3))));
+    testrun(2 == ov_value_object_count(val));
+    testrun(0 == strcmp("mime", ov_value_get_string(
+                                    ov_value_object_get(val, OV_KEY_MIME))));
+    arr = ov_value_object_get(val, OV_KEY_EXTENSION);
+    testrun(3 == ov_value_array_count(arr));
+    testrun(
+        0 == strcmp("1", ov_value_get_string(ov_value_array_get(arr, 0))));
+    testrun(0 == strcmp("2", ov_value_get_string(ov_value_array_get(arr, 1))));
+    testrun(0 == strcmp("3", ov_value_get_string(ov_value_array_get(arr, 2))));
 
     ov_file_format_parameter para = {0};
     size_t size = OV_FILE_EXT_MAX;
@@ -1212,18 +1223,18 @@ int test_ov_file_format_register_values_from_json() {
     char *array[OV_FILE_EXT_MAX];
     memset(array, 0, sizeof(array));
 
-    testrun(!ov_file_format_register_values_from_json(NULL, NULL, NULL, NULL,
+    testrun(!ov_file_format_register_values_from_value(NULL, NULL, NULL, NULL,
                                                       NULL));
-    testrun(!ov_file_format_register_values_from_json(NULL, NULL, &para,
+    testrun(!ov_file_format_register_values_from_value(NULL, NULL, &para,
                                                       &p_size, array));
-    testrun(!ov_file_format_register_values_from_json(val, NULL, NULL, &p_size,
+    testrun(!ov_file_format_register_values_from_value(val, NULL, NULL, &p_size,
                                                       array));
-    testrun(!ov_file_format_register_values_from_json(val, NULL, &para, NULL,
+    testrun(!ov_file_format_register_values_from_value(val, NULL, &para, NULL,
                                                       array));
-    testrun(!ov_file_format_register_values_from_json(val, NULL, &para, &p_size,
+    testrun(!ov_file_format_register_values_from_value(val, NULL, &para, &p_size,
                                                       NULL));
 
-    testrun(ov_file_format_register_values_from_json(val, NULL, &para, &p_size,
+    testrun(ov_file_format_register_values_from_value(val, NULL, &para, &p_size,
                                                      array));
     testrun(p_size == 3);
     testrun(0 == strcmp(array[0], "1"));
@@ -1233,7 +1244,7 @@ int test_ov_file_format_register_values_from_json() {
     testrun(0 == para.name[0]);
 
     p_size = size;
-    testrun(ov_file_format_register_values_from_json(val, "x", &para, &p_size,
+    testrun(ov_file_format_register_values_from_value(val, "x", &para, &p_size,
                                                      array));
     testrun(p_size == 3);
     testrun(0 == strcmp(array[0], "1"));
@@ -1243,13 +1254,13 @@ int test_ov_file_format_register_values_from_json() {
     testrun(0 == strcmp(para.name, "x"));
 
     p_size = 1;
-    testrun(!ov_file_format_register_values_from_json(val, "x", &para, &p_size,
+    testrun(!ov_file_format_register_values_from_value(val, "x", &para, &p_size,
                                                       array));
     p_size = 2;
-    testrun(!ov_file_format_register_values_from_json(val, "x", &para, &p_size,
+    testrun(!ov_file_format_register_values_from_value(val, "x", &para, &p_size,
                                                       array));
     p_size = 3;
-    testrun(ov_file_format_register_values_from_json(val, "new", &para, &p_size,
+    testrun(ov_file_format_register_values_from_value(val, "new", &para, &p_size,
                                                      array));
     testrun(p_size == 3);
     testrun(0 == strcmp(array[0], "1"));
@@ -1259,12 +1270,12 @@ int test_ov_file_format_register_values_from_json() {
     testrun(0 == strcmp(para.name, "new"));
 
     // check as integrated object
-    ov_json_value *obj = ov_json_object();
-    testrun(ov_json_object_set(obj, "name", val));
+    ov_value *obj = ov_value_object();
+    testrun(ov_value_object_set(obj, "name", val));
     p_size = size;
-    testrun(!ov_file_format_register_values_from_json(obj, "other_name", &para,
+    testrun(!ov_file_format_register_values_from_value(obj, "other_name", &para,
                                                       &p_size, array));
-    testrun(ov_file_format_register_values_from_json(obj, "name", &para,
+    testrun(ov_file_format_register_values_from_value(obj, "name", &para,
                                                      &p_size, array));
     testrun(p_size == 3);
     testrun(0 == strcmp(array[0], "1"));
@@ -1274,15 +1285,15 @@ int test_ov_file_format_register_values_from_json() {
     testrun(0 == strcmp(para.name, "name"));
 
     // check without mime
-    testrun(ov_json_object_del(val, OV_KEY_MIME));
-    testrun(!ov_file_format_register_values_from_json(val, "name", &para,
+    testrun(ov_value_object_del(val, OV_KEY_MIME));
+    testrun(!ov_file_format_register_values_from_value(val, "name", &para,
                                                       &p_size, array));
-    testrun(!ov_file_format_register_values_from_json(obj, "name", &para,
+    testrun(!ov_file_format_register_values_from_value(obj, "name", &para,
                                                       &p_size, array));
 
-    ov_json_value *mime = ov_json_string("image/jpeg");
-    testrun(ov_json_object_set(val, OV_KEY_MIME, mime));
-    testrun(ov_file_format_register_values_from_json(obj, "name", &para,
+    ov_value *mime = ov_value_string("image/jpeg");
+    testrun(ov_value_object_set(val, OV_KEY_MIME, mime));
+    testrun(ov_file_format_register_values_from_value(obj, "name", &para,
                                                      &p_size, array));
     testrun(p_size == 3);
     testrun(0 == strcmp(array[0], "1"));
@@ -1292,11 +1303,11 @@ int test_ov_file_format_register_values_from_json() {
     testrun(0 == strcmp(para.name, "name"));
 
     memset(array, 0, sizeof(array));
-    testrun(ov_json_array_clear(ov_json_object_get(val, OV_KEY_EXTENSION)));
+    testrun(ov_value_clear(ov_value_object_get(val, OV_KEY_EXTENSION)));
     testrun(0 ==
-            ov_json_array_count(ov_json_object_get(val, OV_KEY_EXTENSION)));
+            ov_value_array_count(ov_value_object_get(val, OV_KEY_EXTENSION)));
 
-    testrun(ov_file_format_register_values_from_json(obj, "name", &para,
+    testrun(ov_file_format_register_values_from_value(obj, "name", &para,
                                                      &p_size, array));
     testrun(p_size == 0);
     testrun(0 == (array[0]));
@@ -1305,13 +1316,13 @@ int test_ov_file_format_register_values_from_json() {
     testrun(0 == strcmp(para.mime, "image/jpeg"));
     testrun(0 == strcmp(para.name, "name"));
 
-    obj = ov_json_value_free(obj);
+    obj = ov_value_free(obj);
     return testrun_log_success();
 }
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_file_format_register_from_json_from_path() {
+int test_ov_file_format_register_from_json_from_path(void) {
 
     char *dir = ov_test_get_resource_path("mime");
 
@@ -1540,6 +1551,36 @@ int test_ov_file_format_register_from_json_from_path() {
     testrun(!ov_file_format_register_from_json_from_path(&reg, dir, NULL));
     testrun(reg == NULL);
 
+    /* One of two is refused when it is registered: the other one is not
+     * registered either */
+
+    char too_long[OV_FILE_EXT_STRING_MAX + 1] = {0};
+    memset(too_long, 'x', OV_FILE_EXT_STRING_MAX);
+
+    for (size_t i = 0; i < 3; i++) {
+
+        char pairs[1000] = {0};
+        snprintf(pairs, sizeof(pairs),
+                 "{\"good\":{\"mime\":\"a/b\",\"extension\":[\"good\"]},"
+                 "\"%s\":{\"mime\":\"%s\",\"extension\":[\"%s\"]}}",
+                 (0 == i) ? "a name of 21 letters." : "bad",
+                 (1 == i) ? too_long : "a/b", (2 == i) ? too_long : "bad");
+
+        char file[PATH_MAX] = {0};
+        snprintf(file, sizeof(file), "%s/pairs.two", dir);
+        testrun(OV_FILE_SUCCESS ==
+                ov_file_write(file, (uint8_t *)pairs, strlen(pairs), "w"));
+        testrun(!ov_file_format_register_from_json_from_path(&reg, dir, "two"));
+        testrun(reg == NULL);
+        testrun(0 == unlink(file));
+
+        // a file which is there, and cannot be read
+        testrun(0 == symlink("/nowhere/at/all", file));
+        testrun(!ov_file_format_register_from_json_from_path(&reg, dir, "two"));
+        testrun(reg == NULL);
+        testrun(0 == unlink(file));
+    }
+
     for (size_t i = 0; i < items; i++) {
 
         unlink(files[i]);
@@ -1553,7 +1594,7 @@ int test_ov_file_format_register_from_json_from_path() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_file_format_as() {
+int test_ov_file_format_as(void) {
 
     TODO(" ... to be implemented");
 
@@ -1562,12 +1603,827 @@ int test_ov_file_format_as() {
 
 /*----------------------------------------------------------------------------*/
 
-OV_TEST_RUN("ov_file_format", check_parse_extensions,
+static int count_open_descriptors(void) {
+
+    int open_descriptors = 0;
+
+    for (int fd = 0; fd < 1024; ++fd) {
+
+        if (-1 != fcntl(fd, F_GETFD))
+            ++open_descriptors;
+    }
+
+    return open_descriptors;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_limits(void) {
+
+    char dir[] = "/tmp/ov_file_format_XXXXXX";
+    testrun(0 != mkdtemp(dir));
+
+    /* More extensions than the descriptor has room for: nothing is written
+     * behind its array, which is on the stack of the caller. */
+
+    char path[PATH_MAX] = {0};
+    int len = snprintf(path, sizeof(path), "%s/file", dir);
+
+    for (int i = 0; i < 2 * OV_FILE_EXT_MAX; ++i) {
+        len += snprintf(path + len, sizeof(path) - len, ".x%i", i);
+    }
+
+    FILE *file = fopen(path, "w");
+    testrun(0 != file);
+    fputc('a', file);
+    fclose(file);
+
+    ov_file_desc desc = ov_file_desc_from_path(path);
+    testrun(1 == desc.bytes);
+    testrun(0 == strcmp(desc.ext[0], "x39"));
+    testrun(0 == strcmp(desc.ext[OV_FILE_EXT_MAX - 1], "x20"));
+
+    testrun(0 == unlink(path));
+
+    /* An extension which fills its array: no room for the 0 behind it.
+     * (One of 255 octets cannot be created as a file: NAME_MAX.) */
+
+    char long_ext[OV_FILE_EXT_STRING_MAX + 10] = {0};
+    long_ext[0] = 'a';
+    long_ext[1] = '.';
+    memset(long_ext + 2, 'b', OV_FILE_EXT_STRING_MAX);
+
+    desc = (ov_file_desc){0};
+    testrun(!parse_extensions(&desc, long_ext, '/'));
+
+    long_ext[2 + OV_FILE_EXT_STRING_MAX - 1] = 0;
+    testrun(parse_extensions(&desc, long_ext, '/'));
+    testrun(OV_FILE_EXT_STRING_MAX - 1 == strlen(desc.ext[0]));
+
+    /* A file which is no UTF8: its descriptor stayed open */
+
+    snprintf(path, sizeof(path), "%s/no_utf8", dir);
+
+    file = fopen(path, "w");
+    testrun(0 != file);
+    fputc(0xff, file);
+    fputc(0xfe, file);
+    fclose(file);
+
+    int open_descriptors = count_open_descriptors();
+
+    for (int i = 0; i < 10; ++i) {
+        testrun(!ov_file_encoding_is_utf8(path));
+    }
+
+    testrun(open_descriptors == count_open_descriptors());
+
+    testrun(0 == unlink(path));
+    testrun(0 == rmdir(dir));
+
+    /* An extension which is too long: the registration fails, and nothing
+     * is left of it. (It aborted on an assertion of its error path, and
+     * freed the name of the format which the registry held.) */
+
+    ov_file_format_registry *reg = NULL;
+
+    ov_file_format_parameter parameter = {.name = "format"};
+
+    char const *extensions[] = {"ok", long_ext};
+    long_ext[2 + OV_FILE_EXT_STRING_MAX - 1] = 'b';
+
+    testrun(!ov_file_format_register(&reg, parameter, 2, extensions));
+    testrun(0 == ov_file_format_get(reg, "format"));
+    testrun(0 == ov_file_format_get_ext(reg, "ok"));
+
+    /* A format which is registered once more with other extensions: the
+     * old extensions must not point to the parameter which is freed. */
+
+    char const *first[] = {"one", "two"};
+    char const *second[] = {"two", "three"};
+
+    testrun(ov_file_format_register(&reg, parameter, 2, first));
+
+    const ov_file_format_parameter *registered =
+        ov_file_format_get(reg, "format");
+    testrun(0 != registered);
+    testrun(registered == ov_file_format_get_ext(reg, "one"));
+    testrun(registered == ov_file_format_get_ext(reg, "two"));
+
+    testrun(ov_file_format_register(&reg, parameter, 2, second));
+
+    registered = ov_file_format_get(reg, "format");
+    testrun(0 != registered);
+    testrun(0 == ov_file_format_get_ext(reg, "one"));
+    testrun(registered == ov_file_format_get_ext(reg, "two"));
+    testrun(registered == ov_file_format_get_ext(reg, "three"));
+
+    testrun(ov_file_format_free_registry(&reg));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static uint8_t marker_first[] = "first";
+static uint8_t marker_second[] = "second";
+
+static ov_buffer next_first(ov_format *f, size_t requested, void *data) {
+    UNUSED(f);
+    UNUSED(requested);
+    UNUSED(data);
+    return (ov_buffer){.start = marker_first, .length = sizeof(marker_first)};
+}
+
+static ov_buffer next_second(ov_format *f, size_t requested, void *data) {
+    UNUSED(f);
+    UNUSED(requested);
+    UNUSED(data);
+    return (ov_buffer){.start = marker_second, .length = sizeof(marker_second)};
+}
+
+/*----------------------------------------------------------------------------*/
+
+static void *create_nothing(ov_format *f, void *options) {
+    UNUSED(f);
+    UNUSED(options);
+    return 0;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool reads_marker(ov_file_format_registry *reg, uint8_t *marker) {
+
+    uint8_t data[] = "data";
+
+    ov_format *mem = ov_format_from_memory(data, sizeof(data), OV_READ);
+    ov_format *fmt = ov_file_format_as(mem, "format", 0, reg);
+
+    if (0 == fmt) {
+        ov_format_close(mem);
+        return false;
+    }
+
+    ov_buffer read = ov_format_payload_read_chunk_nocopy(fmt, 0);
+    ov_format_close(fmt);
+
+    return read.start == marker;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool write_file(char const *path, uint8_t const *content,
+                       size_t length) {
+
+    FILE *file = fopen(path, "w");
+
+    if (0 == file)
+        return false;
+
+    bool ok = (length == fwrite(content, 1, length, file));
+    return (0 == fclose(file)) && ok;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_registration_checks(void) {
+
+    ov_file_format_registry *reg = NULL;
+
+    /* A registration which fails leaves the format registered before as it
+     * was: the extensions are checked before its handler is replaced */
+
+    ov_file_format_parameter first = {.name = "format",
+                                      .handler.next_chunk = next_first};
+
+    ov_file_format_parameter second = {.name = "format",
+                                       .handler.next_chunk = next_second};
+
+    char const *extensions[] = {"one"};
+
+    testrun(ov_file_format_register(&reg, first, 1, extensions));
+    testrun(reads_marker(reg, marker_first));
+
+    char long_ext[OV_FILE_EXT_STRING_MAX + 1] = {0};
+    memset(long_ext, 'e', OV_FILE_EXT_STRING_MAX);
+
+    char const *bad_extensions[] = {"two", long_ext};
+
+    testrun(!ov_file_format_register(&reg, second, 2, bad_extensions));
+    testrun(reads_marker(reg, marker_first));
+    testrun(0 == ov_file_format_get_ext(reg, "two"));
+    testrun(ov_file_format_get(reg, "format") ==
+            ov_file_format_get_ext(reg, "one"));
+
+    // a handler which would leak its data is refused up front as well
+    ov_file_format_parameter leaking = second;
+    leaking.handler.create_data = create_nothing;
+
+    testrun(!ov_file_format_register(&reg, leaking, 1, extensions));
+    testrun(reads_marker(reg, marker_first));
+
+    testrun(ov_file_format_register(&reg, second, 1, extensions));
+    testrun(reads_marker(reg, marker_second));
+
+    /* The format registry takes names of OV_FORMAT_TYPE_MAX_STR_LEN at
+     * most: longer ones are refused here too */
+
+    ov_file_format_parameter named = {0};
+    memset(named.name, 'n', OV_FORMAT_TYPE_MAX_STR_LEN);
+
+    testrun(ov_file_format_register(&reg, named, 1, (char const *[]){"n"}));
+
+    named.name[OV_FORMAT_TYPE_MAX_STR_LEN] = 'n';
+    testrun(!ov_file_format_register(&reg, named, 1, (char const *[]){"m"}));
+    testrun(0 == ov_file_format_get(reg, named.name));
+    testrun(0 == ov_file_format_get_ext(reg, "m"));
+
+    // not terminated
+    memset(named.name, 'n', sizeof(named.name));
+    testrun(!ov_file_format_register(&reg, named, 0, 0));
+
+    testrun(ov_file_format_free_registry(&reg));
+
+    /* A MIME type of the maximum length is kept whole, not cut by one
+     * char */
+
+    char mime[OV_FILE_FORMAT_MIME_MAX + 1] = {0};
+    memset(mime, 'm', OV_FILE_FORMAT_MIME_MAX);
+
+    ov_value *json = ov_value_object();
+    ov_value_object_set(json, OV_KEY_MIME, ov_value_string(mime));
+    ov_value_object_set(json, OV_KEY_EXTENSION, ov_value_array());
+
+    ov_file_format_parameter parameter = {0};
+    char *array[OV_FILE_EXT_MAX] = {0};
+    size_t size = OV_FILE_EXT_MAX;
+
+    testrun(!ov_file_format_register_values_from_value(json, 0, &parameter,
+                                                      &size, array));
+
+    mime[OV_FILE_FORMAT_MIME_MAX - 1] = 0;
+    ov_value_object_set(json, OV_KEY_MIME, ov_value_string(mime));
+
+    testrun(ov_file_format_register_values_from_value(json, 0, &parameter,
+                                                     &size, array));
+    testrun(0 == strcmp(mime, parameter.mime));
+
+    json = ov_value_free(json);
+
+    /* Files with a format without extensions: refused by the check, not
+     * when it is registered - after the formats before it */
+
+    char dir[] = "/tmp/ov_file_format_XXXXXX";
+    testrun(0 != mkdtemp(dir));
+
+    char path[PATH_MAX] = {0};
+    snprintf(path, sizeof(path), "%s/formats.mime", dir);
+
+    char content[4096] = "{";
+    size_t len = 1;
+
+    for (int i = 0; i < 20; ++i) {
+        len += snprintf(content + len, sizeof(content) - len,
+                        "\"f%i\":{\"mime\":\"a/b\",\"extension\":[\"e%i\"]},",
+                        i, i);
+    }
+
+    len += snprintf(content + len, sizeof(content) - len,
+                    "\"empty\":{\"mime\":\"a/b\",\"extension\":[]}}");
+
+    testrun(write_file(path, (uint8_t *)content, len));
+
+    testrun(!ov_file_format_register_from_json_from_path(&reg, dir, "mime"));
+
+    for (int i = 0; i < 20; ++i) {
+        char name[10] = {0};
+        snprintf(name, sizeof(name), "f%i", i);
+        testrun(0 == ov_file_format_get(reg, name));
+    }
+
+    testrun(ov_file_format_free_registry(&reg));
+
+    testrun(0 == unlink(path));
+    testrun(0 == rmdir(dir));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_utf8_of_files(void) {
+
+    char path[] = "/tmp/ov_file_format_XXXXXX";
+    int fd = mkstemp(path);
+    testrun(-1 < fd);
+    close(fd);
+
+    /* An empty file: mapping 0 octets failed */
+
+    testrun(ov_file_encoding_is_utf8(path));
+
+    /* Characters split between the pieces read: 3 octets each, the pieces
+     * are no multiple of 3 */
+
+    size_t length = 3 * 20000;
+    uint8_t *content = calloc(1, length + 4);
+    testrun(0 != content);
+
+    for (size_t i = 0; i < length; i += 3) {
+        // U+20AC, the Euro sign
+        content[i] = 0xe2;
+        content[i + 1] = 0x82;
+        content[i + 2] = 0xac;
+    }
+
+    testrun(write_file(path, content, length));
+    testrun(ov_file_encoding_is_utf8(path));
+
+    // a character which is cut at the end of the file
+    testrun(write_file(path, content, length - 1));
+    testrun(!ov_file_encoding_is_utf8(path));
+
+    // an invalid octet in a later piece
+    content[length - 30] = 0xff;
+    testrun(write_file(path, content, length));
+    testrun(!ov_file_encoding_is_utf8(path));
+
+    free(content);
+
+    testrun(0 == unlink(path));
+
+    /* A FIFO without a writer: the open blocked forever */
+
+    testrun(0 == mkfifo(path, S_IRUSR | S_IWUSR));
+    testrun(!ov_file_encoding_is_utf8(path));
+    testrun(0 == unlink(path));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_extension_handling(void) {
+
+    ov_file_desc desc = {0};
+
+    /* A path which ends with a dot has an empty extension: refused, and no
+     * extension is left behind */
+
+    snprintf(desc.ext[0], sizeof(desc.ext[0]), "old");
+    testrun(!parse_extensions(&desc, "file.tar.", 0));
+    testrun(0 == desc.ext[0][0]);
+
+    testrun(parse_extensions(&desc, "file.TAR.Gz", 0));
+    testrun(0 == strcmp("gz", desc.ext[0]));
+    testrun(0 == strcmp("tar", desc.ext[1]));
+    testrun(0 == desc.ext[2][0]);
+
+    /* ... the same for a file which exists */
+
+    char dir[] = "/tmp/ov_file_format_XXXXXX";
+    testrun(0 != mkdtemp(dir));
+
+    char path[PATH_MAX] = {0};
+    snprintf(path, sizeof(path), "%s/file.", dir);
+    testrun(write_file(path, (uint8_t *)"abc", 3));
+
+    testrun(-1 == ov_file_desc_from_path(path).bytes);
+    testrun(-1 == ov_file_format_get_desc(0, path).desc.bytes);
+    testrun(0 == unlink(path));
+
+    /* Extensions are registered in lower case, items with a leading dot are
+     * ignored, and the array ends at the first null item */
+
+    ov_file_format_registry *reg = NULL;
+
+    ov_file_format_parameter with_mime = {.name = "with", .mime = "a/with"};
+    ov_file_format_parameter no_mime = {.name = "without"};
+
+    char const *extensions[] = {"Mp3", ".dot", "X-1y", 0, "never"};
+
+    testrun(ov_file_format_register(&reg, with_mime, 5, extensions));
+
+    const ov_file_format_parameter *registered = ov_file_format_get(reg, "with");
+    testrun(0 != registered);
+    testrun(registered == ov_file_format_get_ext(reg, "mp3"));
+    testrun(registered == ov_file_format_get_ext(reg, "x-1y"));
+    testrun(registered == ov_file_format_get_ext(reg, "Mp3"));
+    testrun(registered == ov_file_format_get_ext(reg, "X-1Y"));
+    testrun(0 == ov_file_format_get_ext(reg, ".dot"));
+    testrun(0 == ov_file_format_get_ext(reg, "dot"));
+    testrun(0 == ov_file_format_get_ext(reg, "never"));
+
+    testrun(ov_file_format_register(&reg, no_mime, 1, (char const *[]){"raw"}));
+
+    /* A size without an array is refused */
+
+    ov_file_format_parameter other = {.name = "other"};
+    testrun(!ov_file_format_register(&reg, other, 1, 0));
+    testrun(0 == ov_file_format_get(reg, "other"));
+
+    /* A handler with create_data and free_data is accepted */
+
+    other.handler.create_data = create_nothing;
+    other.handler.free_data = ov_data_pointer_free;
+    other.handler.next_chunk = next_first;
+    testrun(ov_file_format_register(&reg, other, 0, 0));
+    testrun(0 != ov_file_format_get(reg, "other"));
+
+    /* get_desc: MIME of the extension, none for a format without MIME, none
+     * for a file without extension */
+
+    snprintf(path, sizeof(path), "%s/file.MP3", dir);
+    testrun(write_file(path, (uint8_t *)"abcd", 4));
+    ov_file_format_desc format = ov_file_format_get_desc(reg, path);
+    testrun(4 == format.desc.bytes);
+    testrun(0 == strcmp("mp3", format.desc.ext[0]));
+    testrun(0 == strcmp("a/with", format.mime));
+    testrun(0 == unlink(path));
+
+    snprintf(path, sizeof(path), "%s/file.raw", dir);
+    testrun(write_file(path, (uint8_t *)"ab", 2));
+    format = ov_file_format_get_desc(reg, path);
+    testrun(2 == format.desc.bytes);
+    testrun(0 == strcmp("raw", format.desc.ext[0]));
+    testrun(0 == format.mime[0]);
+    testrun(0 == unlink(path));
+
+    snprintf(path, sizeof(path), "%s/file", dir);
+    testrun(write_file(path, (uint8_t *)"a", 1));
+    format = ov_file_format_get_desc(reg, path);
+    testrun(1 == format.desc.bytes);
+    testrun(0 == format.desc.ext[0][0]);
+    testrun(0 == format.mime[0]);
+    testrun(0 == unlink(path));
+
+    testrun(0 == rmdir(dir));
+
+    /* Replacing a format forgets its extensions */
+
+    testrun(ov_file_format_register(&reg, with_mime, 1,
+                                    (char const *[]){"ogg"}));
+    testrun(0 == ov_file_format_get_ext(reg, "mp3"));
+    testrun(0 == ov_file_format_get_ext(reg, "x-1y"));
+    testrun(ov_file_format_get(reg, "with") ==
+            ov_file_format_get_ext(reg, "ogg"));
+
+    /* forget_extensions_of: without dict or parameter nothing is done */
+
+    forget_extensions_of(0, ov_file_format_get(reg, "with"));
+    forget_extensions_of(reg->extensions, 0);
+    testrun(ov_file_format_get(reg, "with") ==
+            ov_file_format_get_ext(reg, "ogg"));
+
+    forget_extensions_of(reg->extensions, ov_file_format_get(reg, "with"));
+    testrun(0 == ov_file_format_get_ext(reg, "ogg"));
+    testrun(0 != ov_file_format_get_ext(reg, "raw"));
+
+    struct key_of_value found = {.value = reg};
+    testrun(find_key_of_value(0, reg, &found));
+    testrun(0 == found.key);
+    testrun(find_key_of_value("key", &found, &found));
+    testrun(0 == found.key);
+    testrun(!find_key_of_value("key", reg, &found));
+    testrun(0 == strcmp("key", found.key));
+
+    /* Something which is no registry is not freed */
+
+    uint64_t no_registry = 0;
+    ov_file_format_registry *fake = (ov_file_format_registry *)&no_registry;
+
+    testrun(&no_registry == free_registry(&no_registry));
+    testrun(!ov_file_format_free_registry(&fake));
+    testrun((void *)&no_registry == (void *)fake);
+
+    testrun(ov_file_format_free_registry(&reg));
+    testrun(0 == reg);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_json_validation(void) {
+
+    /* check_mime_object: an object with exactly a MIME string and an array
+     * of extension strings */
+
+    struct {
+        char const *json;
+        bool valid;
+    } objects[] = {
+        {"{\"mime\":\"a/b\",\"extension\":[\"one\",\"two\"]}", true},
+        {"{\"mime\":\"a/b\",\"extension\":[]}", true},
+        {"[\"mime\",\"extension\"]", false},
+        {"{\"mime\":\"a/b\"}", false},
+        {"{\"mime\":\"a/b\",\"extension\":[],\"more\":1}", false},
+        {"{\"other\":\"a/b\",\"extension\":[]}", false},
+        {"{\"mime\":1,\"extension\":[]}", false},
+        {"{\"mime\":\"a/b\",\"other\":[]}", false},
+        {"{\"mime\":\"a/b\",\"extension\":\"one\"}", false},
+        {"{\"mime\":\"a/b\",\"extension\":[\"one\",2]}", false},
+    };
+
+    for (size_t i = 0; i < sizeof(objects) / sizeof(objects[0]); ++i) {
+
+        ov_value *value = ov_value_json_decode(objects[i].json);
+        testrun(0 != value);
+        testrun(objects[i].valid == check_mime_object(value));
+        value = ov_value_free(value);
+    }
+
+    ov_value *string = ov_value_string("string");
+    ov_value *number = ov_value_int(1);
+    int unused = 0;
+
+    testrun(check_is_json_string(0, string, 0));
+    testrun(check_is_json_string(0, string, &unused));
+    testrun(!check_is_json_string(0, number, 0));
+    testrun(!check_is_json_string(0, number, &unused));
+
+    string = ov_value_free(string);
+    number = ov_value_free(number);
+
+    /* check_pairs: 1 to 255 extensions are required in addition */
+
+    ov_value *pair =
+        ov_value_json_decode("{\"mime\":\"a/b\",\"extension\":[\"one\"]}");
+    testrun(0 != pair);
+
+    testrun(check_pairs(0, pair, 0));
+    testrun(check_pairs("name", pair, 0));
+    testrun(check_pairs("name", pair, &unused));
+
+    ov_value *array = ov_value_object_get(pair, OV_KEY_EXTENSION);
+
+    for (size_t i = 1; i < 255; ++i) {
+        testrun(ov_value_array_push(array, ov_value_string("e")));
+    }
+
+    testrun(255 == ov_value_array_count(array));
+    testrun(check_pairs("name", pair, 0));
+
+    testrun(ov_value_array_push(array, ov_value_string("e")));
+    testrun(!check_pairs("name", pair, 0));
+
+    /* ... and that many are refused by register_pairs as well, nothing is
+     * registered */
+
+    ov_file_format_registry *reg = NULL;
+
+    testrun(!register_pairs("name", pair, &reg));
+    testrun(0 == reg);
+
+    pair = ov_value_free(pair);
+
+    pair = ov_value_json_decode("{\"mime\":\"a/b\",\"extension\":[]}");
+    testrun(!check_pairs("name", pair, 0));
+    testrun(!register_pairs("name", pair, &reg));
+    testrun(0 == reg);
+    pair = ov_value_free(pair);
+
+    pair = ov_value_json_decode("{\"mime\":1,\"extension\":[\"one\"]}");
+    testrun(!check_pairs("name", pair, 0));
+    testrun(!register_pairs("name", pair, &reg));
+    testrun(0 == reg);
+    pair = ov_value_free(pair);
+
+    // an extension which is no string
+    pair = ov_value_json_decode("{\"mime\":\"a/b\",\"extension\":[\"one\",2]}");
+    testrun(!register_pairs("name", pair, &reg));
+    testrun(0 == reg);
+    pair = ov_value_free(pair);
+
+    /* validate_file_content_is_mime_format: each format of a file */
+
+    ov_value *file = ov_value_json_decode(
+        "{\"one\":{\"mime\":\"a/b\",\"extension\":[\"one\"]},"
+        "\"two\":{\"mime\":\"a/c\",\"extension\":[\"two\",\"zwei\"]}}");
+    testrun(0 != file);
+
+    testrun(validate_file_content_is_mime_format(0, file, 0));
+    testrun(validate_file_content_is_mime_format("file", file, 0));
+
+    testrun(ov_value_object_set(
+        file, "three", ov_value_json_decode("{\"mime\":\"a/d\"}")));
+
+    testrun(!validate_file_content_is_mime_format("file", file, 0));
+    testrun(!validate_file_content_is_mime_format("file", file, &unused));
+
+    /* register_file_content: key, content and registry are required */
+
+    testrun(register_file_content(0, 0, 0));
+    testrun(!register_file_content("file", 0, &reg));
+    testrun(!register_file_content("file", file, 0));
+    testrun(0 == reg);
+
+    file = ov_value_free(file);
+
+    file = ov_value_json_decode(
+        "{\"one\":{\"mime\":\"a/b\",\"extension\":[\"one\"]},"
+        "\"two\":{\"mime\":\"a/c\",\"extension\":[\"two\",\"ZWEI\"]}}");
+
+    testrun(register_file_content("file", file, &reg));
+    testrun(0 != reg);
+
+    const ov_file_format_parameter *two = ov_file_format_get(reg, "two");
+    testrun(0 != two);
+    testrun(0 == strcmp("a/c", two->mime));
+    testrun(0 == strcmp("two", two->name));
+    testrun(two == ov_file_format_get_ext(reg, "two"));
+    testrun(two == ov_file_format_get_ext(reg, "zwei"));
+    testrun(ov_file_format_get(reg, "one") == ov_file_format_get_ext(reg, "one"));
+
+    file = ov_value_free(file);
+
+    /* register_pairs: no key is skipped, name and MIME are limited */
+
+    pair = ov_value_json_decode("{\"mime\":\"a/b\",\"extension\":[\"long\"]}");
+
+    testrun(register_pairs(0, pair, &reg));
+    testrun(0 == ov_file_format_get_ext(reg, "long"));
+
+    char long_name[OV_FILE_FORMAT_TYPE_NAME_MAX + 1] = {0};
+    memset(long_name, 'n', OV_FILE_FORMAT_TYPE_NAME_MAX);
+
+    testrun(!register_pairs(long_name, pair, &reg));
+    testrun(0 == ov_file_format_get_ext(reg, "long"));
+
+    char long_mime[OV_FILE_FORMAT_MIME_MAX + 1] = {0};
+    memset(long_mime, 'm', OV_FILE_FORMAT_MIME_MAX);
+
+    testrun(ov_value_object_set(pair, OV_KEY_MIME, ov_value_string(long_mime)));
+    testrun(!register_pairs("long", pair, &reg));
+    testrun(0 == ov_file_format_get(reg, "long"));
+    testrun(0 == ov_file_format_get_ext(reg, "long"));
+
+    long_mime[OV_FILE_FORMAT_MIME_MAX - 1] = 0;
+    testrun(ov_value_object_set(pair, OV_KEY_MIME, ov_value_string(long_mime)));
+    testrun(register_pairs("long", pair, &reg));
+    testrun(0 != ov_file_format_get(reg, "long"));
+    testrun(0 == strcmp(long_mime, ov_file_format_get(reg, "long")->mime));
+    testrun(ov_file_format_get(reg, "long") ==
+            ov_file_format_get_ext(reg, "long"));
+
+    /* ov_file_format_register_values_from_value: the name is limited too */
+
+    ov_file_format_parameter parameter = {0};
+    char *items[OV_FILE_EXT_MAX] = {0};
+    size_t size = OV_FILE_EXT_MAX;
+
+    testrun(ov_value_object_set(pair, OV_KEY_MIME, ov_value_string("a/b")));
+
+    testrun(!ov_file_format_register_values_from_value(pair, long_name,
+                                                      &parameter, &size, items));
+
+    testrun(ov_file_format_register_values_from_value(pair, "short", &parameter,
+                                                     &size, items));
+    testrun(1 == size);
+    testrun(0 == strcmp("long", items[0]));
+    testrun(0 == strcmp("short", parameter.name));
+    testrun(0 == strcmp("a/b", parameter.mime));
+
+    // more extensions than the array takes
+    size = 0;
+    testrun(!ov_file_format_register_values_from_value(pair, "short",
+                                                      &parameter, &size, items));
+
+    pair = ov_value_free(pair);
+
+    /* ov_file_format_register_values_to_value: the array ends at the first
+     * null item, no MIME is no key */
+
+    ov_file_format_parameter no_mime = {.name = "none"};
+    char const *out_items[] = {"one", "two", 0, "never"};
+
+    ov_value *out = ov_file_format_register_values_to_value(no_mime, 4, out_items);
+    testrun(0 != out);
+    testrun(1 == ov_value_object_count(out));
+    testrun(0 == ov_value_object_get(out, OV_KEY_MIME));
+
+    array = ov_value_object_get(out, OV_KEY_EXTENSION);
+    testrun(2 == ov_value_array_count(array));
+    testrun(0 == strcmp("one", ov_value_get_string(ov_value_array_get(array, 0))));
+    testrun(0 == strcmp("two", ov_value_get_string(ov_value_array_get(array, 1))));
+
+    out = ov_value_free(out);
+
+    testrun(0 == ov_file_format_register_values_to_value(no_mime, 0, out_items));
+    testrun(0 == ov_file_format_register_values_to_value(no_mime, 4, 0));
+
+    testrun(ov_file_format_free_registry(&reg));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_json_dir(void) {
+
+    testrun(0 == read_json_dir(0, "mime"));
+    testrun(0 == read_json_dir("/tmp/ov_file_format_no_such_dir", "mime"));
+
+    char dir[] = "/tmp/ov_file_format_XXXXXX";
+    testrun(0 != mkdtemp(dir));
+
+    // nothing to read
+    testrun(0 == read_json_dir(dir, "mime"));
+    testrun(0 == read_json_dir(dir, 0));
+
+    char valid[PATH_MAX] = {0};
+    char other[PATH_MAX] = {0};
+    char hidden[PATH_MAX] = {0};
+    char broken[PATH_MAX] = {0};
+    char only_ext[PATH_MAX] = {0};
+    char no_dot[PATH_MAX] = {0};
+    char subdir[PATH_MAX] = {0};
+
+    snprintf(valid, sizeof(valid), "%s/valid.mime", dir);
+    snprintf(other, sizeof(other), "%s/other.json", dir);
+    snprintf(hidden, sizeof(hidden), "%s/.hidden.mime", dir);
+    snprintf(broken, sizeof(broken), "%s/broken.mime", dir);
+    snprintf(only_ext, sizeof(only_ext), "%s/mime", dir);
+    snprintf(no_dot, sizeof(no_dot), "%s/xmime", dir);
+    snprintf(subdir, sizeof(subdir), "%s/dir.mime", dir);
+
+    char const *one = "{\"one\":{\"mime\":\"a/b\",\"extension\":[\"one\"]}}";
+    char const *two = "{\"two\":{\"mime\":\"a/c\",\"extension\":[\"two\"]}}";
+    char const *three = "{\"three\":{\"mime\":\"a/d\",\"extension\":[\"x\"]}}";
+
+    testrun(write_file(valid, (uint8_t *)one, strlen(one)));
+    testrun(write_file(other, (uint8_t *)two, strlen(two)));
+    testrun(write_file(hidden, (uint8_t *)three, strlen(three)));
+    testrun(write_file(broken, (uint8_t *)"{\"one\":", 7));
+    testrun(write_file(only_ext, (uint8_t *)three, strlen(three)));
+    testrun(write_file(no_dot, (uint8_t *)three, strlen(three)));
+    testrun(0 == mkdir(subdir, S_IRWXU));
+
+    /* Only regular files which are not hidden and end with ".<ext>" are read.
+     * One of them without valid JSON: nothing is read, it is not just left
+     * out with the formats of it missing. */
+
+    ov_value *content = read_json_dir(dir, "mime");
+    testrun(0 == content);
+    testrun(0 == unlink(broken));
+
+    content = read_json_dir(dir, "mime");
+    testrun(0 != content);
+    testrun(1 == ov_value_object_count(content));
+
+    ov_value *file = ov_value_object_get(content, "valid.mime");
+    testrun(0 != file);
+    testrun(0 != ov_value_object_get(file, "one"));
+
+    content = ov_value_free(content);
+
+    /* Without extension each file which is not hidden is read */
+
+    content = read_json_dir(dir, 0);
+    testrun(0 != content);
+    testrun(4 == ov_value_object_count(content));
+    testrun(0 != ov_value_object_get(content, "valid.mime"));
+    testrun(0 != ov_value_object_get(content, "other.json"));
+    testrun(0 != ov_value_object_get(content, "mime"));
+    testrun(0 != ov_value_object_get(content, "xmime"));
+    testrun(0 == ov_value_object_get(content, ".hidden.mime"));
+    testrun(0 == ov_value_object_get(content, "broken.mime"));
+    testrun(0 == ov_value_object_get(content, "dir.mime"));
+
+    content = ov_value_free(content);
+
+    /* ... which is what is registered */
+
+    ov_file_format_registry *reg = NULL;
+
+    testrun(ov_file_format_register_from_json_from_path(&reg, dir, "mime"));
+    testrun(0 != ov_file_format_get(reg, "one"));
+    testrun(0 == ov_file_format_get(reg, "two"));
+    testrun(0 == ov_file_format_get(reg, "three"));
+
+    testrun(ov_file_format_free_registry(&reg));
+
+    testrun(0 == unlink(valid));
+    testrun(0 == unlink(other));
+    testrun(0 == unlink(hidden));
+    testrun(0 == unlink(only_ext));
+    testrun(0 == unlink(no_dot));
+    testrun(0 == rmdir(subdir));
+    testrun(0 == rmdir(dir));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+OV_TEST_RUN("ov_file_format", check_limits, check_registration_checks,
+            check_extension_handling, check_json_validation, check_json_dir,
+            check_utf8_of_files, check_parse_extensions,
             test_ov_file_encoding_is_utf8, test_ov_file_format_register,
             test_ov_file_format_free_registry, test_ov_file_desc_from_path,
             test_ov_file_format_get_desc, test_ov_file_format_get,
             test_ov_file_format_get_ext, test_ov_file_format_as,
             check_parallel_requests,
-            test_ov_file_format_register_values_to_json,
+            test_ov_file_format_register_values_to_value,
             test_ov_file_format_register_from_json_from_path,
-            test_ov_file_format_register_values_from_json);
+            test_ov_file_format_register_values_from_value);

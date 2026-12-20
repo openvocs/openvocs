@@ -1,0 +1,8 @@
+Package: openvocs-mixer
+Version: @OV_VERSION@-@OV_BUILD_ID@
+Architecture: @OV_DEB_ARCH@
+Maintainer: Internal Pointers <info@openvocs.org>
+Description: ov_cc_mixer of openvocs: the mixers of the users.
+Depends: openvocs-common (= @OV_VERSION@-@OV_BUILD_ID@)
+Replaces: openvocs (<< @OV_VERSION@-@OV_BUILD_ID@), openvocs-services (<< @OV_VERSION@-@OV_BUILD_ID@)
+Breaks: openvocs (<< @OV_VERSION@-@OV_BUILD_ID@), openvocs-services (<< @OV_VERSION@-@OV_BUILD_ID@)

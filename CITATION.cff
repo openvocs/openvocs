@@ -1,0 +1,40 @@
+# Zitier-Metadaten für OPENVOCS
+# Wird von GitHub ("Cite this repository") und von Zenodo bei jedem Release gelesen.
+cff-version: 1.2.0
+message: "If you use OPENVOCS in your work, please cite it using the metadata below."
+type: software
+title: "OPENVOCS"
+abstract: >-
+  OPENVOCS is a pure software-based voice communication system developed
+  at the German Space Operations Center (GSOC) of the German Aerospace
+  Center (DLR) for space mission operations. Voice communication is
+  organized in voice loops (multiple audio conferences held in parallel)
+  using a simple server-client architecture; the voice interface runs in a
+  standard web browser via WebRTC.
+authors:
+  - family-names: "Töpfer"
+    given-names: "Markus"
+    affiliation: "spacecomms GmbH"
+  - family-names: "Beer"
+    given-names: "Michael J."
+    affiliation: "German Aerospace Center (DLR)"
+  - family-names: "Bertard"
+    given-names: "Anja"
+    affiliation: "spacecomms GmbH"
+  - family-names: "Kolb"
+    given-names: "Tobias"
+    affiliation: "spacecomms GmbH"
+  - family-names: "Schiffner"
+    given-names: "Falk"
+    affiliation: "German Aerospace Center (DLR)"
+license: Apache-2.0
+repository-code: "https://github.com/openvocs/openvocs"
+url: "http://openvocs.org"
+keywords:
+  - voice communication
+  - voice loops
+  - space operations
+  - mission control
+  - WebRTC
+  - VoIP
+  - audio conferencing

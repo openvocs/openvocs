@@ -32,6 +32,8 @@
         ------------------------------------------------------------------------
 */
 #include "../../include/ov_base64.h"
+#include <string.h>
+#include <stdio.h>
 
 /*----------------------------------------------------------------------------*/
 
@@ -67,15 +69,27 @@ static uint8_t padding = 0x3D;
 static int ov_base64_alphabetPosition(uint8_t byte, uint8_t alphabet[]) {
 
     if (!byte || !alphabet)
-        goto error;
+        return -1;
 
-    int i;
-    for (i = 0; i < 64; i++) {
+    if ((alphabet == base64Alphabet) || (alphabet == base64urlAlphabet)) {
+        if ((byte >= 'A') && (byte <= 'Z'))
+            return (int)(byte - 'A');
+        if ((byte >= 'a') && (byte <= 'z'))
+            return (int)(byte - 'a') + 26;
+        if ((byte >= '0') && (byte <= '9'))
+            return (int)(byte - '0') + 52;
+        if (byte == alphabet[62])
+            return 62;
+        if (byte == alphabet[63])
+            return 63;
+        return -1;
+    }
+
+    for (int i = 0; i < 64; i++) {
         if (alphabet[i] == byte)
             return i;
     }
 
-error:
     return -1;
 }
 
@@ -94,6 +108,9 @@ static bool ov_base64_encode_with_alphabet(const uint8_t *source,
                                            uint8_t alphabet[]) {
 
     if (!source || source_length < 1 || !dest || !dest_length)
+        return false;
+
+    if (source_length > (((SIZE_MAX - 5) / 4) * 3))
         return false;
 
     uint8_t *result = NULL;
@@ -159,6 +176,8 @@ static bool ov_base64_encode_with_alphabet(const uint8_t *source,
         result[k + 2] = padding;
         result[k + 3] = padding;
         break;
+    default:
+        break;
     }
 
     return true;
@@ -180,6 +199,64 @@ bool ov_base64_url_encode(const uint8_t *buffer, size_t length,
 
     return ov_base64_encode_with_alphabet(buffer, length, result, result_length,
                                           base64urlAlphabet);
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_base64_url_strip_equals(uint8_t *buffer, size_t *length){
+
+    /* Searches the padding from the last byte to the front, bound by the
+     * length: a length of 0, or a buffer of "=" only, never touches the
+     * bytes in front of the buffer. */
+
+    if (!buffer || !length) return false;
+
+    size_t len = *length;
+
+    while ((len > 0) && (buffer[len - 1] == '=')){
+
+        buffer[len - 1] = 0;
+        len--;
+
+    }
+
+    *length = len;
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_base64_url_add_equals(const uint8_t *buffer, size_t length,
+        uint8_t **result, size_t *result_length){
+
+    if (!buffer || !result || !result_length) goto error;
+
+    /* 4 characters are 3 bytes: 1 character over is no base64 of any
+     * length, refused, not padded with "===". */
+    if (1 == (length % 4)) goto error;
+
+    if (length > (SIZE_MAX - 5)) goto error;
+
+    char *data = calloc(1, length + 5);
+    if (!data) goto error;
+
+    memcpy(data, buffer, length);
+    data[length] = '=';
+    data[length + 1] = '=';
+    data[length + 2] = '=';
+    data[length + 3] = '=';
+
+    while( 0 != (length % 4)){
+        length++;
+    }
+
+    data[length] = 0;
+
+    *result = (uint8_t*) data;
+    *result_length = length;
+    return true;
+error:
+    return false;
 }
 
 /*
@@ -213,7 +290,7 @@ static bool ov_base64_decode_with_alphabet(const uint8_t *source,
     if (source[source_length - 2] == padding)
         fillbits++;
 
-    length = length - fillbits;
+    length = length - (size_t)fillbits;
 
     if (*dest) {
 
@@ -229,7 +306,6 @@ static bool ov_base64_decode_with_alphabet(const uint8_t *source,
     }
 
     result = *dest;
-    *dest_length = length;
 
     int pos0 = 0;
     int pos1 = 0;
@@ -259,9 +335,9 @@ static bool ov_base64_decode_with_alphabet(const uint8_t *source,
 
         // xxAA AAAA xxAA BBBB xxBB BBCC xxCC CCCC
 
-        result[i] = pos0 << 2 | pos1 >> 4;
-        result[i + 1] = pos1 << 4 | pos2 >> 2;
-        result[i + 2] = pos2 << 6 | pos3;
+        result[i] = (uint8_t)(pos0 << 2 | pos1 >> 4);
+        result[i + 1] = (uint8_t)(pos1 << 4 | pos2 >> 2);
+        result[i + 2] = (uint8_t)(pos2 << 6 | pos3);
         i += 3;
         k += 4;
     }
@@ -284,9 +360,9 @@ static bool ov_base64_decode_with_alphabet(const uint8_t *source,
         if (pos3 < 0)
             goto error;
 
-        result[i] = pos0 << 2 | pos1 >> 4;
-        result[i + 1] = pos1 << 4 | pos2 >> 2;
-        result[i + 2] = pos2 << 6 | pos3;
+        result[i] = (uint8_t)(pos0 << 2 | pos1 >> 4);
+        result[i + 1] = (uint8_t)(pos1 << 4 | pos2 >> 2);
+        result[i + 2] = (uint8_t)(pos2 << 6 | pos3);
         break;
 
     case 1:
@@ -302,9 +378,13 @@ static bool ov_base64_decode_with_alphabet(const uint8_t *source,
         if (pos2 < 0)
             goto error;
 
+        // RFC 4648 Section 3.5: non-canonical trailing padding bits MUST be 0
+        if (0 != (pos2 & 0x03))
+            goto error;
+
         pos3 = 0;
-        result[i] = pos0 << 2 | pos1 >> 4;
-        result[i + 1] = pos1 << 4 | pos2 >> 2;
+        result[i] = (uint8_t)(pos0 << 2 | pos1 >> 4);
+        result[i + 1] = (uint8_t)(pos1 << 4 | pos2 >> 2);
         break;
     case 2:
         pos0 = ov_base64_alphabetPosition(source[k], alphabet);
@@ -315,12 +395,19 @@ static bool ov_base64_decode_with_alphabet(const uint8_t *source,
         if (pos1 < 0)
             goto error;
 
+        // RFC 4648 Section 3.5: non-canonical trailing padding bits MUST be 0
+        if (0 != (pos1 & 0x0F))
+            goto error;
+
         pos2 = 0;
         pos3 = 0;
-        result[i] = pos0 << 2 | pos1 >> 4;
+        result[i] = (uint8_t)(pos0 << 2 | pos1 >> 4);
+        break;
+    default:
         break;
     }
 
+    *dest_length = length;
     return true;
 
 error:

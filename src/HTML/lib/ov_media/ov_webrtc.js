@@ -174,15 +174,31 @@ export default class ov_WebRTC {
             }
         };
 
-        this.#peer_connection.oniceconnectionstatechange = () => {
-            console.log(this.#log_prefix + "new ICE connection state: " +
-                this.#peer_connection.iceConnectionState);
-            if (this.#peer_connection.iceConnectionState === "disconnected") {
-                console.warn(this.#log_prefix + "peer connection ice connection disconnected");
-                this.disconnect();
-            } else if (this.#peer_connection.iceConnectionState === "connected") {
+        const peer_connection = this.#peer_connection;
+        peer_connection.oniceconnectionstatechange = () => {
+            const state = peer_connection.iceConnectionState;
+            console.log(this.#log_prefix + "new ICE connection state: " + state);
+            if (peer_connection !== this.#peer_connection)
+                return;
+            if (state === "disconnected") {
+                /* Often for a moment only (another WLAN access point, a lost
+                 * packet or two): the browser goes back to connected by itself,
+                 * or on to failed. Closed if it does not recover in time. */
+                console.warn(this.#log_prefix + "peer connection ice connection disconnected, waiting " +
+                    ov_WebRTC.#disconnected_grace_ms() + " ms");
+                this.#clear_disconnected_timer();
+                this.#disconnected_timer = setTimeout(() => {
+                    this.#disconnected_timer = undefined;
+                    if (peer_connection === this.#peer_connection &&
+                        peer_connection.iceConnectionState === "disconnected") {
+                        console.warn(this.#log_prefix + "peer connection ice connection did not recover");
+                        this.disconnect();
+                    }
+                }, ov_WebRTC.#disconnected_grace_ms());
+            } else if (state === "connected" || state === "completed") {
+                this.#clear_disconnected_timer();
                 console.log(this.#log_prefix + "peer connection ice connection established");
-            } else if (this.#peer_connection.iceConnectionState === "failed") {
+            } else if (state === "failed") {
                 console.warn(this.#log_prefix + "peer connection ice connection failed");
                 this.disconnect();
             }
@@ -248,7 +264,25 @@ export default class ov_WebRTC {
             this.#resolve_init_media();
     }
 
+    // Credentials of the TURN server with an end, handed out by the vocs. Without
+    // them the ICE servers of the configuration (ICE_SERVERS) stay.
+    async #update_ice_servers() {
+        let ice_servers = await ov_Vocs.get_ice_servers(this.#websocket);
+        if (!ice_servers)
+            return;
+        // used by set_up_peer_connection as well
+        this.#peer_configuration = Object.assign({}, this.#peer_configuration,
+            { iceServers: ice_servers });
+        try {
+            if (this.#peer_connection)
+                this.#peer_connection.setConfiguration(this.#peer_configuration);
+        } catch (error) {
+            console.warn(this.#log_prefix + "failed to set the ICE servers", error);
+        }
+    }
+
     async init_media_connection() {
+        await this.#update_ice_servers();
         try {
             await new Promise(async (resolve, reject) => {
                 // allow for the promise to be resolved from outside the promise
@@ -291,7 +325,8 @@ export default class ov_WebRTC {
     // send media events to signaling server
     // ----------------------------------------------------------------------------
     async #send_ice_candidate(candidate) {
-        if (candidate.candidate)
+        // the ICE proxy uses UDP only, and refuses others
+        if (candidate.candidate && candidate.protocol !== "tcp")
             return await ov_Vocs.send_ice_candidate(candidate.candidate,
                 candidate.sdpMid, candidate.sdpMLineIndex, candidate.usernameFragment,
                 this.#websocket);
@@ -339,8 +374,22 @@ export default class ov_WebRTC {
     //-----------------------------------------------------------------------------
     // disconnect handling
     //-----------------------------------------------------------------------------
+    // time an ICE connection may stay disconnected (ICE_DISCONNECTED_GRACE_MS of the config)
+    static #disconnected_grace_ms() {
+        return (typeof ICE_DISCONNECTED_GRACE_MS === "number" && ICE_DISCONNECTED_GRACE_MS >= 0) ?
+            ICE_DISCONNECTED_GRACE_MS : 10000;
+    }
+
+    #disconnected_timer;
+    #clear_disconnected_timer() {
+        if (this.#disconnected_timer !== undefined)
+            clearTimeout(this.#disconnected_timer);
+        this.#disconnected_timer = undefined;
+    }
+
     disconnect() {
         console.log(this.#log_prefix + "close WebRTC connection");
+        this.#clear_disconnected_timer();
         this.#peer_connection.close();
         if (!!this.#disconnect_handler)
             this.#disconnect_handler();

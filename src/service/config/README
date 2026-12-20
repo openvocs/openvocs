@@ -1,0 +1,340 @@
+# Configuration of the services
+
+All keys of all services, with defaults and limits, are listed in
+docs/configuration.md. This file explains how the pieces fit together.
+
+Each service but ov_cc is a daemon of ov_cc: it connects to ov_cc, logs in,
+registers with its type and name, and gets its configuration from there. It
+starts to work once there is one, and goes on if ov_cc is gone.
+
+    service             type
+    ov_cc_vocs          vocs
+    ov_cc_ice_proxy     ice_proxy
+    ov_cc_mixer         mixer
+    ov_cc_vad           vad
+    ov_cc_interconnect  interconnect
+
+(ov_mfa has a config of its own, and is not part of the packages)
+
+The user a service logs in with has to be an admin of the control, or
+one of "control/daemon_users" of the config of ov_cc, an array of names. Without
+it this is ov_services, the user created by ov_config.sh. Others are refused.
+
+A vocs gets the users, roles and loops, with the password hashes of all users. So
+it has a user of its own: only the ones of "control/vocs_users" (an array of names
+as well), and the admins, may be a vocs. Without "vocs_users" this is ov_vocs, the
+user created by ov_config.sh for that; a user of "daemon_users" (e.g. the one of
+a mixer) is no vocs. ov_cc_vocs logs in with "control/login_vocs" of its config,
+if there is one, all others with "control/login". Keep the password of ov_vocs as
+safe as the one of an admin, and only on the hosts with a vocs.
+
+A service gets the configuration of the type and name it registers with, which
+are its own choice: whoever knows the password of one service gets the
+configurations of the others, with the passwords within. To bind a user to what
+it may register as, set "control/daemon_identities" of the config of ov_cc:
+
+    "daemon_identities" : [
+        { "user" : "ov_mixer1", "type" : "mixer", "name" : "host1" },
+        { "user" : "ov_services", "type" : "vad" },
+        { "user" : "ov_vocs", "type" : "vocs" }
+    ]
+
+A user with entries registers with the type and name of one of them only, an
+entry without "type" or "name" allows any. It still has to be one of
+"daemon_users" (for a vocs: "vocs_users"). Users without entry, the admins too,
+are not bound. Without "daemon_identities" nobody is, and ov_cc logs a warning
+when it starts. At most 64 entries; ov_cc does not start with an entry which is
+not usable. Type and name of a service are printable ASCII without spaces, at
+most 63 and 255 characters: a service with another "control/name" is refused.
+
+What a plugin of a vocs changes within users, roles and loops is sent to ov_cc
+("db_changed"). ov_cc refuses changes which add, remove or change an admin of a
+domain or project, or a user of "admins", "daemon_users" or "vocs_users": change
+these at ov_cc itself.
+
+## Admins of the control
+
+They see and change the configurations of all services at the web page of ov_cc,
+with the passwords within. "control/admins" of the config of ov_cc is an array of
+their names. Without it these are the admins of any domain: set it if there are
+domains whose admins must not see the ones of the others. The admin of a project
+has access to the users, roles and loops of this project only.
+
+A user who lost the authenticator (MFA) asks an admin, who resets it at the page
+"Users and loops". If no admin is able to sign in any more, write their names to
+the file "reset_mfa" within "control/path", one in each line, and restart ov_cc:
+
+    echo admin > <control/path>/reset_mfa
+
+The file is removed, and they set up a new authenticator with their next login.
+
+## Connection
+
+The connection to ov_cc is tried again every few seconds. A service whose login
+is refused or not answered (e.g. ov_cc is busy, all services of a host start
+together) logs in again after "control/limits/retry_usec" times 0.5 up to 1.5,
+which is 30 to 90 seconds by default. A service or ov_cc whose host is gone is
+noticed after about 40 seconds.
+
+"control/plaintext" : true allows a login over TCP to an ov_cc which is not at a
+loopback address (the password is sent in the clear). This holds for all
+services, ov_cc_vocs as well. Use TLS instead wherever possible.
+
+## Log messages
+
+Each service sends all of its log messages to ov_cc, whatever the "level" of its
+own "log" is (this one is for the local output only). To send less of them set
+"forward" within "log" to the last level to be sent, e.g. "info". ov_cc stores
+them, with its own ones, for each host and process:
+
+    <control/messages/path>/<host>/<pid>/audit_YYYY-MM-DD.log
+
+Each store is one of ov_worm: append only, encrypted, and each record is chained
+to the one before, so that a change is found. The tool ov_cc_log checks and
+shows them, as one JSON object in each line:
+
+    ov_cc_log -k <control/messages/key> <path>/<host>/<pid>
+
+The messages are encrypted with a key derived from the key file (PBKDF2) and a
+random salt, a new one each time ov_cc is started. The salt is no secret and part of
+each record, nothing but the key file has to be kept safe. A file .salt of a store
+is of a development version and not used any more. Messages of versions before
+are still read, but a version before cannot read the ones written now: use the
+ov_cc_log of the same version as ov_cc, and copy the stores before a downgrade.
+
+The entries of a message:
+
+    uuid            of the message, unique
+    time            UTC
+    host            of the service, or of the client
+    application     name of the program, e.g. ov_cc_vocs
+    pid             of the process
+    level, file, function, line, message
+    daemon          type and name the service is registered with at ov_cc
+                    (none for the messages of ov_cc)
+    origin          messages of clients only: user and address of the client
+
+"control/messages" of the config of ov_cc:
+
+    path    directory of the stores, default: log within "control/path", or
+            /var/log/openvocs/messages if "control/path" is below /etc
+    key     file with the key, created if there is none. The messages cannot be
+            read without it. Default: log.key within "control/path"
+    days    a file is removed that many days after the last message was written
+            to it, default 10
+    max_mb  size of all files in MB, default 10240. If they are larger, the
+            files which were not written to for the longest time are removed,
+            even if they are not that old. The ones of the clients have a
+            quarter of it. Each file counts with 64 kB in addition
+
+Clients send their messages with the event "log" to ov_cc_vocs, which passes
+them on, see ov_vocs_api.h. They have to set the entries above themselves, host
+and pid as well, and are stored by these, as <host>/<pid>.client. As this is only
+what the client claims, ov_cc_vocs adds the origin.
+
+A service cannot create any number of stores: the messages it sends at once are
+written to the stores of 16 processes at most, and the ones of 5 minutes to the
+stores of 64. The messages of further processes are not lost, they are written to
+the overflow store of the service, with their own host and pid:
+
+    <control/messages/path>/<name of the service>/0.client/audit_YYYY-MM-DD.log
+
+ov_cc logs a warning with their number. This may happen with many voice clients
+which send messages at the same time: if the ones of a client are missing, look
+there as well. The store counts as one of the clients for "max_mb". These limits
+cannot be configured.
+
+The voice client sends whatever is written to the console of the browser, once a
+user is logged in, without passwords and session ids. A web page cannot read the
+name of the host: start it as /app/vocs/?host=console1, which is remembered by
+the browser, else it is a random name (browser-1234abcd). Its pid is a random
+number, a new one each time the page is loaded.
+
+A service keeps its messages while ov_cc is gone, the last 10000 of them. It
+sends a message again if ov_cc did not confirm it: if one is found twice, it has
+the same uuid. Use a socket of type TLS, the messages name users and hosts.
+
+Further keys of the local config file, see docs/configuration.md: "log"
+(file, format, rotation with messages_per_file and num_files, "forward"),
+"io/limits" (timeouts of the connections), "control/limits" (threads,
+retry_usec).
+
+## default_config.yaml
+
+The config file of all these services. It contains "log" and "control", which
+is how to connect to ov_cc: socket, certificates, login. The name is the
+hostname, unless "control/name" is set.
+
+The services load it without -c. Built for the packages (OV_BUILD_MODE=STRIP,
+or make OV_SERVICE_CONFIG_DIR=<dir>) they load /etc/openvocs/config.yaml
+instead, ov_cc /etc/openvocs/ov_cc/config.json.
+
+The password file next to it is the one of the user admin of the default config
+of ov_cc, for local development only.
+
+## Configuration of a service
+
+It is kept by ov_cc for the type and the name of the service. Create and edit it
+at the web page of ov_cc (https://<host of ov_cc>:1445/index.html): sign in as
+an admin of the control, all services connected are listed there.
+
+A new configuration is prefilled with the files ov_config.sh creates:
+/etc/openvocs/services/password_media, /etc/openvocs/certificate/<host>.crt and
+.key, certificate/openvocs.local.crt (the CA), the DB
+/var/lib/openvocs/ov_cc_vocs, the domains /etc/openvocs/ov_cc_vocs/domains and
+the sessions /var/lib/openvocs/sessions.
+
+The page uses the events of the websocket of ov_cc. "get_configurations" is
+answered with all of them, "set_configuration" replaces one, which takes effect
+at once:
+
+    { "event" : "set_configuration",
+      "parameter" : {
+        "type" : "ice_proxy",
+        "name" : "<name>",
+        "configuration" : { "proxy" : { ... } } } }
+
+ov_cc stores all of them in config_store.json, within the directory
+"control/path" of its config. config_store.example.json is an example for local
+development: replace <hostname>, and copy it there before ov_cc is started.
+
+The mixers, ice_proxy, vad and interconnect only read password files named by
+ov_cc below /etc/openvocs/services/, given as an absolute path. The example
+names /etc/openvocs/services/password_media, as ov_config.sh does. For local
+development copy src/service/config/proxy_password there (mode 0600, owned by
+the user who runs the services), or build with
+make OV_SERVICE_PASSWORD_DIR=$OPENVOCS_ROOT/src/service/config/ and name
+$OPENVOCS_ROOT/src/service/config/proxy_password with its full path.
+
+Files named in a configuration are the ones of the host of the service.
+
+## Configuration of ov_cc_vocs
+
+Required:
+
+    domain          name of the domain of the web clients, they connect to
+                    wss://<domain>/api
+    io/domain/path  directory with the domains: one JSON file each, with name,
+                    certificate, and the path of the web pages
+    webserver       socket of the web server. It is always HTTPS (TLS) with
+                    the certificate of the domain, whatever "type" says.
+                    "require_origin" : true refuses websocket upgrades
+                    without an Origin header (one which is sent is always
+                    checked).
+    db              path of the DB (auth/ and state.json), and its timeouts
+    frontend        socket the ICE proxies connect to, and the file with the
+                    password they log in with
+    backend         the same for the mixers. With "backend/mixer" (the audio
+                    settings of ov_cc_mixer) each mixer is configured by the
+                    vocs, whatever is configured for it at ov_cc.
+
+Optional:
+
+    vad             the same for the voice detection (ov_cc_vad): "socket" and
+                    "password/path". Without it the clients are not told in which
+                    loops somebody speaks. With "vad" (zero_crossings_rate_hertz,
+                    powerlevel_density_dbfs) it replaces the thresholds of
+                    ov_cc_vad.
+    session/path    directory of the sessions of the clients
+                    (/var/lib/openvocs/sessions)
+    ldap            "enabled" : true to check passwords with an LDAP server:
+                    host, tls/mode (starttls, ldaps or none), tls/ca/file,
+                    user_dn_tree, domain (of openvocs, the one the users are
+                    imported to). Only users of this domain itself may log in.
+                    domain may be left out if there is just one domain. The
+                    users are imported by ov_cc only, see below.
+    mfa             true to require a second factor
+    frontend/plaintext, backend/plaintext, vad/plaintext
+                    true: a TCP socket at an address other than loopback is
+                    allowed (the passwords are sent in the clear)
+    db/password     length, min_length, workfactor, blocksize, parallel and
+                    upgrade of the password hashes, see docs/configuration.md
+    plugins/load    plugins of the vocs and their settings, e.g. the recorder
+                    (ov_config.sh with SETUP_RECORDER=yes). "plugins/path" and
+                    "license" are taken from the local config file only.
+    turn            TURN server(s) for the web clients, with passwords which
+                    end, made of the secret shared with ov_turn_server:
+                    "turn" : { "secret" : { "path" : "<file>" },
+                               "ttl" : 86400,
+                               "urls" : [ "turn:<host>:3478",
+                               "turns:<name>:5349?transport=tcp" ] }
+                    A client asks for them after its login (get_ice_servers),
+                    they are valid for ttl seconds (default 86400, 60 up to 30
+                    days). The secret is the first line of the file (0600,
+                    readable by the user openvocs), e.g. the one of the package
+                    of ov_turn_server, /etc/openvocs/ov_turn_server/secret.
+                    Without "turn" the clients use ICE_SERVERS of their page
+                    (default_config.js), with a password anybody can read.
+    limits/threads  number of threads
+    limits/media_per_user
+                    audio connections (event "media") of one user at the same
+                    time, over all of its clients, default 10 (as well with 0).
+                    Each one takes a mixer. A further one is refused with the
+                    error 5004, and logged. Raise it if many consoles share one
+                    user. The web page has no field for it, use the JSON view:
+                    "limits" : { "media_per_user" : 20 }
+
+ov_cc_vocs starts nothing before it has all of it. With another configuration
+it saves its DB and starts again, all clients have to connect again.
+
+The example stores its DB in /tmp/ov_cc_vocs/db, which is empty: nobody can log
+in. For the example users (their passwords are their names) copy one before
+ov_cc_vocs is started:
+
+    mkdir -p -m 700 /tmp/ov_cc_vocs/db
+    cp -R src/service/ov_cc_vocs/config/auth /tmp/ov_cc_vocs/db/
+
+## Users, roles and loops
+
+They are changed at ov_cc only: at its web page ("Users and loops"), or with the
+events of src/lib/ov_vocs_db/include/ov_vocs_db_api.h. ov_cc sends them to each
+ov_cc_vocs when it connects, and after each change. ov_cc_vocs stores them in its
+own DB, so users can log in there while ov_cc is gone. What was changed in the DB
+of an ov_cc_vocs is replaced.
+
+ov_cc sends them only to an ov_cc_vocs which is logged in as a user who may be a
+vocs, see above.
+
+Users (and roles) of LDAP are imported by ov_cc, on request of an admin or daily.
+This is part of the config file of ov_cc, within "control":
+
+    ldap:
+      enabled: true
+      host: ldap.example.org
+      tls:
+        mode: starttls              # or ldaps, none
+        ca:
+          file: /etc/openvocs/certificate/ldap.crt
+      domain: localhost             # of openvocs, the users are imported to
+      user_dn_tree: ou=people,dc=example,dc=org
+      user: cn=import,dc=example,dc=org
+      password: secret
+      update_time: "03:00:00"       # daily, local time. Without: never
+      roles: true
+      role_dn_tree: ou=groups,dc=example,dc=org
+
+With it the users log in at the web page of ov_cc with LDAP as well. To log in at
+an ov_cc_vocs with LDAP, set "ldap" of its configuration too.
+
+## Configuration of ov_cc_ice_proxy
+
+See the README of ov_cc_ice_proxy. "manager" is the socket of the frontend,
+"login" the file with its password.
+
+## Configuration of ov_cc_mixer
+
+See the README of ov_cc_mixer. "manager" is who assigns users to the mixer, and
+"login" the file with its password: the socket and the password of the backend
+of ov_cc_vocs.
+
+## Configuration of ov_cc_vad
+
+See the README of ov_cc_vad. "socket" is the manager it tells the active loops,
+"login" the file with its password: "vad/socket" and "vad/password" of ov_cc_vocs.
+
+## Configuration of ov_cc_interconnect
+
+See the README of ov_cc_interconnect, and the examples for both instances within
+its directory config. It starts mixers of its own: these are daemons of ov_cc
+with the config file of ov_cc_interconnect, and get their audio settings from the
+configuration of type "mixer" with the same name.

@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>openvocs control</title>
+	<link rel="icon" href="favicon.ico">
+	<link rel="stylesheet" href="ov_cc.css">
+	<script src="ov_cc_config.js" defer></script>
+	<script src="ov_cc_db.js" defer></script>
+	<script src="ov_cc_live.js" defer></script>
+	<script src="ov_cc_modules.js" defer></script>
+	<script src="ov_cc.js" defer></script>
+</head>
+
+<body>
+
+	<header>
+		<img src="openvocs_logo_white.svg" alt="openvocs">
+		<div id="account" hidden>
+			<p>Signed in as <strong id="account_user"></strong></p>
+			<button type="button" id="sign_out">Sign out</button>
+		</div>
+		<!-- the modules are added once signed in (see ov_cc_modules.js) -->
+		<nav id="nav" aria-label="Pages" hidden></nav>
+		<p id="connection" role="status">Connecting</p>
+	</header>
+
+	<main>
+
+		<!-- step 1: password -->
+		<section id="view_password">
+			<h1>Sign in to control</h1>
+			<form id="password_form">
+				<label for="user">User</label>
+				<input id="user" name="user" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+				<label for="password">Password</label>
+				<input id="password" name="password" type="password" autocomplete="current-password" required>
+				<button type="submit">Sign in</button>
+			</form>
+		</section>
+
+		<!-- step 2, first time only: register an authenticator -->
+		<section id="view_register" hidden>
+			<h1>Set up your authenticator</h1>
+			<p>Your password is correct. This account has no authenticator yet. Use Touch ID, Windows Hello or a
+				security key. You will need it for every sign-in. If it is refused, an admin has to allow it
+				first ("Reset authenticator").</p>
+			<button type="button" id="register">Set up authenticator</button>
+		</section>
+
+		<!-- step 2: second factor -->
+		<section id="view_confirm" hidden>
+			<h1>Confirm it's you</h1>
+			<p>Use your authenticator when the browser asks for it.</p>
+			<div class="actions">
+				<button type="button" id="confirm">Ask again</button>
+			</div>
+			<p class="help">Lost it? An admin can reset it, on the page "Users and loops".</p>
+		</section>
+
+		<section id="view_services" hidden>
+			<div class="title">
+				<h1>Services</h1>
+				<div class="actions">
+					<button type="button" id="create">New configuration</button>
+					<button type="button" id="open_db" class="quiet">Users and loops</button>
+					<button type="button" id="refresh" class="quiet">Refresh list</button>
+				</div>
+			</div>
+			<p id="services_summary"></p>
+			<table id="services" hidden>
+				<thead>
+					<tr>
+						<th scope="col">Name</th>
+						<th scope="col">Service</th>
+						<th scope="col">Connection</th>
+						<th scope="col">Configuration</th>
+						<td></td>
+					</tr>
+				</thead>
+				<tbody></tbody>
+			</table>
+		</section>
+
+		<!-- users, roles and loops, sent to each vocs (see ov_cc_db.js) -->
+		<section id="view_db" hidden>
+			<div class="title">
+				<h1>Users, roles and loops</h1>
+				<button type="button" id="db_close" class="quiet">Back to services</button>
+			</div>
+			<div id="db_select">
+				<label>Edit <select id="db_entity"></select></label>
+				<label>Show <select id="db_shown"></select></label>
+			</div>
+			<div class="switch" id="db_views" role="group" aria-label="View"></div>
+			<div id="db_content"></div>
+			<div class="actions" id="db_end">
+				<button type="button" id="db_save">Save changes</button>
+				<button type="button" id="db_discard" class="quiet">Discard changes</button>
+			</div>
+		</section>
+
+		<!-- clients of each vocs, and messages to them (see ov_cc_live.js) -->
+		<section id="view_live" hidden>
+			<div class="title">
+				<h1>Clients</h1>
+				<button type="button" id="live_refresh" class="quiet">Refresh</button>
+			</div>
+			<p id="live_summary"></p>
+			<div id="live_content"></div>
+			<form id="live_form" class="add">
+				<h2>Message to the voice clients</h2>
+				<label>Message <select id="live_kind"></select></label>
+				<label id="live_server_field">Server <input id="live_server" autocapitalize="none"
+						autocomplete="off" spellcheck="false"></label>
+				<label>To <select id="live_target">
+						<option value="">All of your clients</option>
+						<option value="domain">Clients of a domain</option>
+						<option value="project">Clients of a project</option>
+						<option value="role">Clients in a role</option>
+						<option value="loop">Clients in roles of a loop</option>
+					</select></label>
+				<label id="live_target_field">ID <input id="live_target_id" autocapitalize="none"
+						autocomplete="off" spellcheck="false"></label>
+				<label id="live_json_field" class="wide">JSON object
+					<textarea id="live_json" rows="4" spellcheck="false" autocapitalize="none">{}</textarea></label>
+				<button type="submit">Send</button>
+			</form>
+		</section>
+
+		<!-- page of a module (see ov_cc_modules.js) -->
+		<section id="view_module" hidden>
+			<div class="title">
+				<h1 id="module_title"></h1>
+				<button type="button" id="module_refresh" class="quiet">Refresh</button>
+			</div>
+			<p id="module_help"></p>
+			<div id="module_content"></div>
+		</section>
+
+		<!-- which service to configure -->
+		<section id="view_create" hidden>
+			<h1>New configuration</h1>
+			<form id="create_form">
+				<label for="create_type">Service</label>
+				<select id="create_type"></select>
+				<label for="create_name">Name</label>
+				<input id="create_name" list="names" autocapitalize="none" autocomplete="off" spellcheck="false"
+					aria-describedby="create_name_help" required>
+				<datalist id="names"></datalist>
+				<p id="create_name_help" class="help">The name the service has at this control: the name of its host,
+					or control/name of its config file. It does not need to be connected yet.</p>
+				<div class="actions">
+					<button type="submit">Continue</button>
+					<button type="button" id="create_cancel" class="quiet">Cancel</button>
+				</div>
+			</form>
+		</section>
+
+		<section id="view_editor" hidden>
+			<div class="title">
+				<div>
+					<h1 id="editor_name"></h1>
+					<p id="editor_service"></p>
+				</div>
+				<div class="switch" role="group" aria-label="View">
+					<button type="button" id="view_form" aria-pressed="true">Form</button>
+					<button type="button" id="view_json" aria-pressed="false">JSON</button>
+				</div>
+			</div>
+			<form id="editor" novalidate>
+				<div id="editor_fields"></div>
+				<div id="editor_text" hidden>
+					<label for="json">Configuration as JSON</label>
+					<textarea id="json" rows="28" spellcheck="false" autocapitalize="none"></textarea>
+				</div>
+				<p id="editor_unknown" hidden></p>
+				<div id="editor_end">
+					<p id="editor_restart"></p>
+					<div class="actions">
+						<button type="submit" id="editor_save">Save configuration</button>
+						<button type="button" id="editor_cancel" class="quiet">Back to services</button>
+						<button type="button" id="editor_remove" class="danger">Remove configuration</button>
+					</div>
+				</div>
+			</form>
+		</section>
+
+		<p id="notice" role="status"></p>
+		<p id="message" role="alert"></p>
+
+		<noscript>
+			<p>This page needs JavaScript.</p>
+		</noscript>
+	</main>
+
+</body>
+
+</html>

@@ -35,16 +35,25 @@ const struct ov_rtp_client_opt_entry OV_RTP_CLIENT_OPTIONS[] = {
 
     {OPT_HELP, "help", "print help", false},
 
-    {OPT_RHOST, "rhost", "remote host to send to", true},
-    {OPT_RPORT, "rport", "remote port to send to", true},
-    {OPT_LISTENIF, "listenif", "interface to bind to", true},
-    {OPT_LPORT, "lport", "local port to bind to", true},
+    {OPT_RHOST, "rhost", "remote host to send to (default 127.0.0.1)", true},
+    {OPT_RPORT, "rport",
+     "remote port to send to, RTCP to port + 1 (1 - 65534, default 55555)",
+     true},
+    {OPT_LISTENIF, "listenif",
+     "interface to bind to (default 127.0.0.1 to receive, 0.0.0.0 to send)",
+     true},
+    {OPT_LPORT, "lport",
+     "local port to bind to, RTCP to port + 1 (0 - 65534, default 0: any)",
+     true},
 
-    {OPT_INTERVAL, "interval", "interval to send out rtp frames (usecs)", true},
-    {OPT_JITTER, "jitter", "max jitter to emulate (usecs)", true},
+    {OPT_INTERVAL, "interval",
+     "interval to send out rtp frames (usecs, 1000 - 65535, default 20000)",
+     true},
+    {OPT_JITTER, "jitter", "max jitter to emulate (usecs, 0 - 65535)", true},
 
-    {OPT_SAMPLERATE, "samplerate", "samplerate to use (Hz)", true},
-    {OPT_CODEC, "codec", "codec to use", true},
+    {OPT_SAMPLERATE, "samplerate",
+     "samplerate to use (Hz, 1 - 192000, default 48000)", true},
+    {OPT_CODEC, "codec", "codec to use (default opus)", true},
 
     {OPT_TONEFREQ, "tonefreq", "Frequency of tone to generate (Hz)", true},
     {OPT_WOBBLEFREQ, "wobblefreq",
@@ -55,19 +64,16 @@ const struct ov_rtp_client_opt_entry OV_RTP_CLIENT_OPTIONS[] = {
      true},
 
     {OPT_SSID, "ssid", "ssid to use in outgoing rtp frames", true},
-    {OPT_PAYLOAD_TYPE, "payload", "Payload type to use for outbound RTP", true},
-
-    {OPT_PULSEOUT, "pulseout",
-     "pulse device to use for output (use '-' for default device", true},
-
-    {OPT_PULSEIN, "pulsein",
-     "pulse device to use for input (use '-' for default device", true},
+    {OPT_PAYLOAD_TYPE, "payload",
+     "Payload type to use for outbound RTP (0 - 127)", true},
 
     {OPT_OUTPUTFILE, "outputfile", "file to write received PCM to", true},
 
     {OPT_INPUTFILE, "inputfile", "file to read PCM to send from", true},
 
-    {OPT_SEND_SDES, "send_sdes", "Source description to send via RTCP", true},
+    {OPT_SEND_SDES, "send_sdes",
+     "Source description (CNAME, at most 255 characters) to send via RTCP",
+     true},
 
     {OPT_MULTICAST, "multicast",
      "Receive multicast group. Don't set '-f', otherwise you might not receive "
@@ -78,7 +84,7 @@ const struct ov_rtp_client_opt_entry OV_RTP_CLIENT_OPTIONS[] = {
 
 /*----------------------------------------------------------------------------*/
 
-size_t ov_rtp_client_opt_size() {
+size_t ov_rtp_client_opt_size(void) {
 
     return sizeof(OV_RTP_CLIENT_OPTIONS) / sizeof(OV_RTP_CLIENT_OPTIONS[0]);
 }

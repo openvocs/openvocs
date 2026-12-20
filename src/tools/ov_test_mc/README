@@ -1,3 +1,7 @@
-ov_rtp_client
+ov_test_mc
 
-Command line tool that generates RTP streams for testing purposes.
+Multicast test server/client: joins a multicast group and prints what it
+receives, sends a sequence number to another group once per second, or with
+--loopback sends back what it receives.
+
+    ov_test_mc OUR_MULTICAST_IP THEIR_MULTICAST_IP PORT [--loopback]

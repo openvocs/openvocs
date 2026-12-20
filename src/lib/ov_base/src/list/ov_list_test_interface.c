@@ -98,7 +98,7 @@ bool check_teststrings(void *item, void *data) {
  *      ------------------------------------------------------------------------
  */
 
-int test_impl_list_is_empty() {
+int test_impl_list_is_empty(void) {
 
     ov_list *list = list_creator((ov_list_config){
         .item = ov_data_string_data_functions(),
@@ -134,7 +134,7 @@ int test_impl_list_is_empty() {
 
 /*---------------------------------------------------------------------------*/
 
-int test_impl_list_clear() {
+int test_impl_list_clear(void) {
 
     ov_list *list = list_creator((ov_list_config){
         .item = ov_data_string_data_functions(),
@@ -188,7 +188,7 @@ int test_impl_list_clear() {
 
 /*---------------------------------------------------------------------------*/
 
-int test_impl_list_free() {
+int test_impl_list_free(void) {
 
     ov_list *list = list_creator((ov_list_config){
         .item = ov_data_string_data_functions(),
@@ -235,7 +235,7 @@ int test_impl_list_free() {
 
 /*---------------------------------------------------------------------------*/
 
-int test_impl_list_copy() {
+int test_impl_list_copy(void) {
 
     ov_list *list = list_creator((ov_list_config){
         .item = ov_data_string_data_functions(),
@@ -297,7 +297,7 @@ int test_impl_list_copy() {
 
 /*---------------------------------------------------------------------------*/
 
-int test_impl_list_set() {
+int test_impl_list_set(void) {
 
     ov_list *list = list_creator((ov_list_config){
         .item = ov_data_string_data_functions(),
@@ -342,7 +342,7 @@ int test_impl_list_set() {
 
 /*---------------------------------------------------------------------------*/
 
-int test_impl_list_get_pos() {
+int test_impl_list_get_pos(void) {
 
     ov_list *list = list_creator((ov_list_config){
         .item = ov_data_string_data_functions(),
@@ -383,7 +383,7 @@ int test_impl_list_get_pos() {
 
 /*---------------------------------------------------------------------------*/
 
-int test_impl_list_get() {
+int test_impl_list_get(void) {
 
     ov_list *list = list_creator((ov_list_config){
         .item = ov_data_string_data_functions(),
@@ -424,7 +424,7 @@ int test_impl_list_get() {
 
 /*---------------------------------------------------------------------------*/
 
-int test_impl_list_insert() {
+int test_impl_list_insert(void) {
 
     ov_list *list = list_creator((ov_list_config){
         .item = ov_data_string_data_functions(),
@@ -479,7 +479,7 @@ int test_impl_list_insert() {
 
 /*---------------------------------------------------------------------------*/
 
-int test_impl_list_remove() {
+int test_impl_list_remove(void) {
 
     ov_list *list = list_creator((ov_list_config){0});
 
@@ -536,7 +536,7 @@ int test_impl_list_remove() {
 
 /*---------------------------------------------------------------------------*/
 
-int test_impl_list_push() {
+int test_impl_list_push(void) {
 
     ov_list *list = list_creator((ov_list_config){
         .item = ov_data_string_data_functions(),
@@ -580,7 +580,7 @@ int test_impl_list_push() {
 
 /*---------------------------------------------------------------------------*/
 
-int test_impl_list_pop() {
+int test_impl_list_pop(void) {
 
     ov_list *list = list_creator((ov_list_config){
         .item = ov_data_string_data_functions(),
@@ -684,7 +684,7 @@ int test_impl_list_pop() {
 
 /*---------------------------------------------------------------------------*/
 
-int test_impl_list_count() {
+int test_impl_list_count(void) {
 
     ov_list *list = list_creator((ov_list_config){0});
 
@@ -721,7 +721,7 @@ int test_impl_list_count() {
 }
 /*---------------------------------------------------------------------------*/
 
-int test_impl_list_for_each() {
+int test_impl_list_for_each(void) {
 
     ov_list *list = list_creator((ov_list_config){
         .item = ov_data_string_data_functions(),
@@ -768,7 +768,7 @@ int test_impl_list_for_each() {
 
 /*---------------------------------------------------------------------------*/
 
-int test_impl_list_iter() {
+int test_impl_list_iter(void) {
 
     ov_list *list = list_creator((ov_list_config){
         .item = ov_data_string_data_functions(),
@@ -824,7 +824,7 @@ int test_impl_list_iter() {
 
 /*---------------------------------------------------------------------------*/
 
-int test_impl_list_next() {
+int test_impl_list_next(void) {
 
     ov_list *list = list_creator((ov_list_config){
         .item = ov_data_string_data_functions(),

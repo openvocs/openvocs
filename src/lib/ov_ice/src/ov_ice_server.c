@@ -29,6 +29,7 @@
 */
 #include "../include/ov_ice_server.h"
 #include "../include/ov_ice_string.h"
+#include <ov_arch/ov_arch_memory.h>
 
 /*----------------------------------------------------------------------------*/
 
@@ -53,7 +54,7 @@ ov_ice_server_type ov_ice_server_type_from_string(const char *string) {
     if (!string)
         goto error;
 
-    if (0 == strncmp(string, OV_ICE_STRING_TURN, strlen(OV_ICE_STRING_TURN)))
+    if (0 == strcmp(string, OV_ICE_STRING_TURN))
         return OV_ICE_TURN_SERVER;
 
 error:
@@ -62,15 +63,15 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-ov_json_value *ov_ice_server_config_to_json(const ov_ice_server *config) {
+ov_value *ov_ice_server_config_to_value(const ov_ice_server *config) {
 
-    ov_json_value *out = NULL;
-    ov_json_value *val = NULL;
+    ov_value *out = NULL;
+    ov_value *val = NULL;
 
     if (!config)
         goto error;
 
-    out = ov_json_object();
+    out = ov_value_object();
     if (!out)
         goto error;
 
@@ -78,68 +79,85 @@ ov_json_value *ov_ice_server_config_to_json(const ov_ice_server *config) {
     if (config->type == OV_ICE_TURN_SERVER)
         type = OV_ICE_STRING_TURN;
 
-    val = ov_json_string(type);
-    if (!ov_json_object_set(out, OV_KEY_TYPE, val))
+    val = ov_value_string(type);
+    if (!ov_value_object_set(out, OV_KEY_TYPE, val))
         goto error;
 
     val = NULL;
-    if (!ov_socket_configuration_to_json(config->socket, &val))
+    if (!ov_socket_configuration_to_value(config->socket, &val))
         goto error;
 
-    if (!ov_json_object_set(out, OV_KEY_SOCKET, val))
+    if (!ov_value_object_set(out, OV_KEY_SOCKET, val))
         goto error;
 
     if (0 != config->auth.user[0]) {
-        val = ov_json_string(config->auth.user);
-        if (!ov_json_object_set(out, OV_KEY_USER, val))
+        val = ov_value_string(config->auth.user);
+        if (!ov_value_object_set(out, OV_KEY_USER, val))
             goto error;
     }
 
     if (0 != config->auth.pass[0]) {
-        val = ov_json_string(config->auth.pass);
-        if (!ov_json_object_set(out, OV_KEY_PASSWORD, val))
+        val = ov_value_string(config->auth.pass);
+        if (!ov_value_object_set(out, OV_KEY_PASSWORD, val))
             goto error;
     }
 
     return out;
 error:
-    ov_json_value_free(out);
-    ov_json_value_free(val);
+    ov_value_free(out);
+    ov_value_free(val);
     return NULL;
 }
 
 /*----------------------------------------------------------------------------*/
 
-ov_ice_server ov_ice_server_config_from_json(ov_json_value *value) {
+ov_ice_server ov_ice_server_config_from_value(ov_value *value) {
 
     ov_ice_server config = {0};
 
     if (!value)
         goto done;
 
-    ov_json_value *conf = ov_json_object_get(value, OV_KEY_SERVER);
+    ov_value *conf = ov_value_object_get(value, OV_KEY_SERVER);
 
     if (!conf)
         conf = value;
 
     config.type = ov_ice_server_type_from_string(
-        ov_json_string_get(ov_json_object_get(conf, OV_KEY_TYPE)));
+        ov_value_get_string(ov_value_object_get(conf, OV_KEY_TYPE)));
 
-    config.socket = ov_socket_configuration_from_json(
-        ov_json_object_get(conf, OV_KEY_SOCKET), (ov_socket_configuration){0});
+    config.socket = ov_socket_configuration_from_value(
+        ov_value_object_get(conf, OV_KEY_SOCKET), (ov_socket_configuration){0});
 
     const char *string =
-        ov_json_string_get(ov_json_object_get(conf, OV_KEY_USER));
+        ov_value_get_string(ov_value_object_get(conf, OV_KEY_USER));
 
-    if (string)
-        strncpy(config.auth.user, string, OV_ICE_STUN_USER_MAX);
+    /* Credentials which do not fit are no credentials: cut they were not
+     * terminated, and not the ones of the server either */
 
-    string = ov_json_string_get(ov_json_object_get(conf, OV_KEY_PASSWORD));
+    if (string) {
 
-    if (string)
-        strncpy(config.auth.pass, string, OV_ICE_STUN_PASS_MAX);
+        size_t len = strlen(string);
+        if (len >= OV_ICE_STUN_USER_MAX)
+            goto error;
+
+        memcpy(config.auth.user, string, len + 1);
+    }
+
+    string = ov_value_get_string(ov_value_object_get(conf, OV_KEY_PASSWORD));
+
+    if (string) {
+
+        size_t len = strlen(string);
+        if (len >= OV_ICE_STUN_PASS_MAX)
+            goto error;
+
+        memcpy(config.auth.pass, string, len + 1);
+    }
 done:
     return config;
+error:
+    return (ov_ice_server){0};
 }
 
 /*----------------------------------------------------------------------------*/
@@ -147,6 +165,9 @@ done:
 ov_ice_server *ov_ice_server_create(ov_event_loop *loop) {
 
     ov_ice_server *self = calloc(1, sizeof(ov_ice_server));
+    if (!self)
+        return NULL;
+
     self->node.type = OV_ICE_SERVER_MAGIC_BYTES;
     self->loop = loop;
 
@@ -183,7 +204,11 @@ void *ov_ice_server_free(void *self) {
         server->timer.keepalive = OV_TIMER_INVALID;
     }
 
+    // no TURN password left in freed memory
+    ov_arch_explicit_bzero(&server->auth, sizeof(server->auth));
+
     server = ov_data_pointer_free(server);
+    return NULL;
 error:
     return self;
 }

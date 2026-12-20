@@ -1,0 +1,6 @@
+5{"event":"register","uuid":"1","parameter":{"type":"vocs","name":"host1"}}
+5{"event":"db_changed","uuid":"2","parameter":{"changes":[{"path":["localhost","loops","new"],"value":{"id":"new"}},{"path":["localhost","projects","project@localhost","users","user3"]}]}}
+t
+s
+6{"event":"db_changed","uuid":"3","parameter":{"changes":[{"path":["localhost","roles","admin"]},{"path":["second"],"value":{"id":"second","users":{"u":{"id":"u"}}}}]}}
+t

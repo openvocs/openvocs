@@ -1,0 +1,3 @@
+# Files of the web client checked in with CRLF line endings: the CR is no
+# trailing whitespace for git diff --check (scripts/hooks/pre-commit)
+src/HTML/** whitespace=cr-at-eol

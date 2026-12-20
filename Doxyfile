@@ -1,0 +1,42 @@
+# Documentation of the public API of the libraries: the headers in
+# src/lib/<lib>/include. scripts/ci.sh doc builds it to build/doc/html and
+# checks the warnings against scripts/ci_doc_known.txt.
+#
+# Only what differs from the defaults of doxygen is set here.
+
+PROJECT_NAME           = openvocs
+PROJECT_BRIEF          = "Libraries of openvocs"
+PROJECT_LOGO           = resources/logo/logo_doxygen.png
+OUTPUT_DIRECTORY       = build/doc
+
+INPUT                  = README.md docs/doxygen_groups.dox src/lib src/tools/ov_source_file
+FILE_PATTERNS          = *.h *.dox
+RECURSIVE              = YES
+EXCLUDE_PATTERNS       = */src/lib/*/src/* */resources/* */src/lib/ov_test/* */src/lib/ov_vocs_old/*
+USE_MDFILE_AS_MAINPAGE = README.md
+FILTER_PATTERNS        = *.h=scripts/doxygen_filter.sh \
+                         *.md=scripts/doxygen_filter.sh
+
+OPTIMIZE_OUTPUT_FOR_C  = YES
+EXTRACT_STATIC         = YES
+TYPEDEF_HIDES_STRUCT   = YES
+FULL_PATH_NAMES        = YES
+STRIP_FROM_PATH        = src/lib src/tools
+STRIP_FROM_INC_PATH    = src/lib src/tools
+
+ENABLE_PREPROCESSING   = YES
+MACRO_EXPANSION        = YES
+PREDEFINED             = __attribute__(x)=
+
+QUIET                  = YES
+WARNINGS               = YES
+WARN_IF_UNDOCUMENTED   = YES
+WARN_IF_DOC_ERROR      = YES
+WARN_NO_PARAMDOC       = NO
+WARN_FORMAT            = "$file:$line: $text"
+WARN_LOGFILE           = build/doc/warnings.log
+
+GENERATE_HTML          = YES
+GENERATE_LATEX         = NO
+HAVE_DOT               = NO
+SEARCHENGINE           = YES

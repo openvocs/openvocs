@@ -32,33 +32,43 @@
 
 #include <stdbool.h>
 
-#include <ov_base/ov_event_loop.h>
-#include <ov_core/ov_event_io.h>
+#include <ov_net/ov_event_loop.h>
+#include <ov_io/ov_io.h>
 
 #include "ov_ice_proxy_vocs.h"
 
 /*----------------------------------------------------------------------------*/
 
+/** Opaque VOCS ICE proxy application connecting an ov_ice_proxy_vocs to signaling/manager control. */
 typedef struct ov_ice_proxy_vocs_app ov_ice_proxy_vocs_app;
 
 /*----------------------------------------------------------------------------*/
 
+/** Configuration for creating an ov_ice_proxy_vocs_app instance. */
 typedef struct ov_ice_proxy_vocs_app_config {
 
-    ov_event_loop *loop;
+    ov_event_loop *loop; /**< Event loop driving application and proxy I/O. */
+    ov_io *io;           /**< Shared ov_io layer for control connections. */
 
-    ov_ice_proxy_vocs_config proxy;
+    ov_ice_proxy_vocs_config proxy; /**< Underlying VOCS ICE proxy configuration. */
+    ov_io_socket_config cc;         /**< Command-and-control socket configuration (replaces manager when set). */
 
+    /**
+     *  Socket configuration for connecting to the ICE proxy manager.
+     *  The timeouts and reconnect interval are inherited from io (ov_io_config_from_value).
+     */
     ov_socket_configuration manager;
 
+    /** Config "plaintext": a login over TCP at a host other than a loopback
+     * address is accepted (see ov_peer_login_socket_allowed). */
+    bool plaintext;
+
+    /** Login password file configuration required by the manager ("login" : { "path" : ... }). */
     struct {
 
-        uint64_t io_timeout_usec;
-        uint64_t accept_to_io_timeout_usec;
-        uint64_t reconnect_interval_usec;
-        uint64_t client_connect_sec;
+        char path[PATH_MAX]; /**< Filesystem path to the manager login password file. */
 
-    } timer;
+    } login; /**< Login password file configuration for manager authentication. */
 
 } ov_ice_proxy_vocs_app_config;
 
@@ -70,19 +80,18 @@ typedef struct ov_ice_proxy_vocs_app_config {
  *      ------------------------------------------------------------------------
  */
 
+/** Create a VOCS ICE proxy application instance. */
 ov_ice_proxy_vocs_app *
 ov_ice_proxy_vocs_app_create(ov_ice_proxy_vocs_app_config config);
+/** Free a VOCS ICE proxy application instance and close its connections. */
 ov_ice_proxy_vocs_app *ov_ice_proxy_vocs_app_free(ov_ice_proxy_vocs_app *self);
+/** Safely cast an opaque pointer to ov_ice_proxy_vocs_app. */
 ov_ice_proxy_vocs_app *ov_ice_proxy_vocs_app_cast(const void *userdata);
 
 /*----------------------------------------------------------------------------*/
 
+/** Parse an ov_ice_proxy_vocs_app_config from an ov_value configuration object. */
 ov_ice_proxy_vocs_app_config
-ov_ice_proxy_vocs_app_config_from_json(const ov_json_value *v);
-
-/*----------------------------------------------------------------------------*/
-
-ov_event_io_config
-ov_ice_proxy_vocs_app_io_uri_config(ov_ice_proxy_vocs_app *self);
+ov_ice_proxy_vocs_app_config_from_value(const ov_value *v);
 
 #endif /* ov_ice_proxy_vocs_app_h */

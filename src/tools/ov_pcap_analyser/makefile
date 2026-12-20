@@ -26,6 +26,9 @@
 
 include $(OPENVOCS_ROOT)/makefiles/makefile_const.mk
 
+L_TEST_SOURCES       = $(wildcard src/*_test.c)
+OV_SRC               = $(filter-out $(L_TEST_SOURCES), $(wildcard src/*.c))
+
 OV_EXECUTABLE        = $(OV_BINDIR)/$(OV_DIRNAME)
 OV_TARGET            = $(OV_EXECUTABLE)
 
@@ -40,9 +43,13 @@ OV_LIBS       += `pkg-config --libs opus`
 OV_LIBS       += -pthread
 OV_LIBS       += -l ov_arch$(OV_EDITION)
 OV_LIBS       += -l ov_log$(OV_EDITION)
+OV_LIBS       += -l ov_rtp$(OV_EDITION)
+OV_LIBS       += -l ov_net$(OV_EDITION)
+OV_LIBS       += -l ov_value$(OV_EDITION)
 OV_LIBS       += -l ov_base$(OV_EDITION)
 OV_LIBS       += -l ov_format$(OV_EDITION)
 OV_LIBS       += -l ov_codec$(OV_EDITION)
+OV_TEST_LIBS  += -l ov_test$(OV_EDITION)
 
 #-----------------------------------------------------------------------------
 include $(OPENVOCS_ROOT)/makefiles/makefile_targets.mk

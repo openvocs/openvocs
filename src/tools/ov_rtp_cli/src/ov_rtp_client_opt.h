@@ -37,13 +37,11 @@ This file is part of the openvocs project. http://openvocs.org
 
 #define OPT_INPUTFILE 'a'
 #define OPT_CODEC 'c'
-#define OPT_PULSEOUT 'd'
 #define OPT_LISTENIF 'f'
 #define OPT_HELP 'h'
 #define OPT_RHOST 'H'
 #define OPT_INTERVAL 'i'
 #define OPT_JITTER 'j'
-#define OPT_PULSEIN 'm'
 #define OPT_OUTPUTFILE 'o'
 #define OPT_RPORT 'p'
 #define OPT_LPORT 'q'
@@ -71,16 +69,14 @@ extern const struct ov_rtp_client_opt_entry OV_RTP_CLIENT_OPTIONS[];
 #define OV_RTP_CLIENT_HELP                                                     \
     "Generates / receives RTP streams\n\n"                                     \
     "Supported reception modes are\n\n"                                        \
-    "* Playback to Pulseaudio (activate with switch '-d')\n"                   \
     "* PCM to file (activate with switch '-o')\n\n"                            \
     "\n\nSupported send modes are\n\n"                                         \
     "* PCM generation (default)\n"                                             \
-    "* PCM from file (activate with switch '-a')\n"                            \
-    "* Record from Pulseaudio (activate with switch '-m')\n\n"
+    "* PCM from file (activate with switch '-a')\n\n"
 
 /*----------------------------------------------------------------------------*/
 
-size_t ov_rtp_client_opt_size();
+size_t ov_rtp_client_opt_size(void);
 
 void ov_rtp_client_print_help(FILE *f);
 

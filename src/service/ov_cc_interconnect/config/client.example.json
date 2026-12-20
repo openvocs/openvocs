@@ -1,0 +1,74 @@
+{
+  "interconnect": {
+    "name": "OP client",
+    "peers": {
+      "OP server": {
+        "password": {
+          "path": "/etc/openvocs/services/interconnect_peer_password"
+        },
+        "loops": [
+          "loop1",
+          "loop2",
+          "loop3"
+        ]
+      }
+    },
+    "socket": {
+      "client": true,
+      "signaling": {
+        "host": "127.0.0.1",
+        "type": "TLS",
+        "port": 11606
+      },
+      "media": {
+        "host": "127.0.0.1",
+        "type": "UDP",
+        "port": 11610
+      },
+      "internal": {
+        "host": "127.0.0.1",
+        "type": "UDP",
+        "port": 11611
+      },
+      "mixer": {
+        "host": "127.0.0.1",
+        "type": "TCP",
+        "port": 11612
+      }
+    },
+    "tls": {
+      "domains": "./src/service/ov_cc_interconnect/config/domains",
+      "client": {
+        "domain": "localhost",
+        "CA file": "resources/certificate/openvocs.test.crt"
+      },
+      "dtls": {
+        "certificate": "resources/certificate/openvocs.test.crt",
+        "key": "resources/certificate/openvocs.test.key",
+        "CA file": "resources/certificate/openvocs.test.crt"
+      }
+    },
+    "limits": {
+      "keepalive (sec)": 300
+    },
+    "loops": {
+      "loop1": {
+        "host": "225.0.0.1",
+        "port": 12345
+      },
+      "loop2": {
+        "host": "225.0.0.2",
+        "port": 12345
+      },
+      "loop3": {
+        "host": "225.0.0.3",
+        "port": 12345
+      }
+    },
+    "mixer_process": {
+      "password": {
+        "path": "/etc/openvocs/services/password_media"
+      }
+    }
+  }
+}

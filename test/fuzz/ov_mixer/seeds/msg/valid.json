@@ -1,0 +1,1 @@
+{"event":"join","uuid":"u1","parameter":{"name":"user1","loop":"loop1","host":"224.0.0.1","port":5000,"type":"UDP","volume":80,"ssrc":42,"payload_type":100}}

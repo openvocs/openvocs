@@ -34,9 +34,9 @@ This file is part of the openvocs project. https://openvocs.org
 
 #include "../../include/ov_list_test_interface.h"
 #include "ov_linked_list.c"
-#include "ov_teardown.h"
+#include "../../include/ov_teardown.h"
 
-int expand_list_to_position_test() {
+int expand_list_to_position_test(void) {
 
     testrun(0 == expand_list_to_position(0, 0));
     testrun(0 == expand_list_to_position(0, 1));
@@ -96,7 +96,7 @@ int expand_list_to_position_test() {
 
 /*---------------------------------------------------------------------------*/
 
-int get_entity_at_position_test() {
+int get_entity_at_position_test(void) {
 
     char *teststring = strdup("aaa");
     char *teststring2 = strdup("bbb");
@@ -150,7 +150,7 @@ int get_entity_at_position_test() {
 
 /*---------------------------------------------------------------------------*/
 
-int test_ov_linked_list_create() {
+int test_ov_linked_list_create(void) {
 
     ov_list_default_implementations default_implementations =
         ov_list_get_default_implementations();
@@ -196,7 +196,7 @@ int test_ov_linked_list_create() {
 
 /*---------------------------------------------------------------------------*/
 
-int check_insert() {
+int check_insert(void) {
 
     ov_list *list = ov_linked_list_create((ov_list_config){0});
 
@@ -242,10 +242,10 @@ int check_insert() {
     testrun(ov_list_insert(list, 1, eins));
     testrun(ov_list_insert(list, 2, zwei));
 
-    item = ov_list_pop(list);
-    while (item) {
-        free(item);
+    // the list has an empty position: pop until the list is empty
+    while (!ov_list_is_empty(list)) {
         item = ov_list_pop(list);
+        if (item) free(item);
     }
     
     list = ov_list_free(list);
@@ -254,7 +254,7 @@ int check_insert() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_linked_list_enable_caching() {
+int test_ov_linked_list_enable_caching(void) {
 
     /* Idea: hard to test, best we can do is perform as many list operations
      * as possible with caching enabled  and check for success */
@@ -276,6 +276,26 @@ int test_ov_linked_list_enable_caching() {
 
     OV_LIST_PERFORM_INTERFACE_TESTS(ov_linked_list_create);
 
+    /* The entities of the lists have a cache of their own, which was
+     * never registered: each push allocated, each pop freed. */
+
+    testrun(0 != g_list_entity_cache);
+
+    ListEntity *entity = acquire_list_entity();
+    testrun(entity);
+    release_list_entity(entity);
+    // taken by the cache, and handed out again
+    ListEntity *again = acquire_list_entity();
+    testrun(again == entity);
+    release_list_entity(again);
+
+    int value = 1;
+    ov_list *list = ov_linked_list_create((ov_list_config){0});
+    testrun(list);
+    testrun(list->push(list, &value));
+    testrun(&value == list->pop(list));
+    testrun(NULL == list->free(list));
+
     ov_registered_cache_free_all();
 
     return testrun_log_success();
@@ -283,7 +303,80 @@ int test_ov_linked_list_enable_caching() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_linked_list_disable_caching() {
+struct check_remove_data {
+    ov_list *list;
+    void *remove;
+    size_t calls;
+};
+
+static bool check_remove_current(void *item, void *data) {
+
+    struct check_remove_data *d = data;
+    d->calls++;
+
+    if (item == d->remove) {
+
+        size_t pos = d->list->get_pos(d->list, item);
+        if (item != d->list->remove(d->list, pos))
+            return false;
+    }
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+int check_linked_for_each_remove_and_set(void) {
+
+    /* for_each read the successor of an item after the callback, which
+     * MAY have removed (and so freed) the entity of the item. */
+
+    char *items[] = {"a", "b", "c", "d"};
+
+    for (size_t remove = 0; remove < 4; remove++) {
+
+        ov_list *list = ov_linked_list_create((ov_list_config){0});
+        testrun(list);
+
+        for (size_t i = 0; i < 4; i++)
+            testrun(list->push(list, items[i]));
+
+        struct check_remove_data data = {.list = list,
+                                         .remove = items[remove]};
+
+        testrun(list->for_each(list, &data, check_remove_current));
+        testrun(4 == data.calls);
+        testrun(3 == list->count(list));
+        testrun(0 == list->get_pos(list, items[remove]));
+
+        testrun(NULL == list->free(list));
+    }
+
+    /* set writes *old, also behind the end. */
+
+    ov_list *list = ov_linked_list_create((ov_list_config){0});
+    testrun(list);
+
+    void *old = items[3];
+    testrun(list->set(list, 1, items[0], &old));
+    testrun(NULL == old);
+
+    old = items[3];
+    testrun(list->set(list, 4, items[1], &old));
+    testrun(NULL == old);
+    testrun(items[1] == list->get(list, 4));
+
+    testrun(list->set(list, 4, items[2], &old));
+    testrun(items[1] == old);
+
+    testrun(NULL == list->free(list));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_ov_linked_list_disable_caching(void) {
 
     // Nothing to test ...
 
@@ -297,7 +390,151 @@ int test_ov_linked_list_disable_caching() {
  *      ------------------------------------------------------------------------
  */
 
-int all_tests() {
+/*----------------------------------------------------------------------------*/
+
+static bool count_linked_items(void *item, void *data) {
+
+    (void)item;
+    size_t *counter = data;
+    *counter += 1;
+    return true;
+}
+
+int check_linked_foreign_list(void) {
+
+    ov_list *list = ov_linked_list_create((ov_list_config){0});
+    testrun(list);
+    LinkedList *ll = AS_LINKED_LIST(list);
+    testrun(ll);
+
+    int a = 1;
+    int b = 2;
+    int c = 3;
+    void *old = &c;
+    void *element = &c;
+    size_t counter = 0;
+
+    testrun(list->push(list, &a));
+    testrun(list->push(list, &b));
+
+    // position of an item: 0 for no item and for an unknown item
+    testrun(1 == list->get_pos(list, &a));
+    testrun(2 == list->get_pos(list, &b));
+    testrun(0 == list->get_pos(list, NULL));
+    testrun(0 == list->get_pos(list, &c));
+
+    // iteration: ends behind the last item, no iterator - no element
+    void *iter = list->iter(list);
+    testrun(iter);
+    iter = list->next(list, iter, &element);
+    testrun(&a == element);
+    testrun(iter);
+    testrun(NULL == list->next(list, iter, &element));
+    testrun(&b == element);
+    testrun(NULL == list->next(list, iter, NULL));
+    testrun(NULL == list->next(list, NULL, &element));
+    testrun(NULL == element);
+    testrun(NULL == list->next(list, NULL, NULL));
+
+    /* A list of another implementation (other type) is refused by every
+     * function of the linked list, and left alone. */
+
+    list->type = 0x1111;
+
+    testrun(!impl_linked_list_is_empty(list));
+    testrun(!impl_linked_list_clear(list));
+    testrun(list == impl_linked_list_free(list));
+    testrun(0 == impl_linked_list_get_pos(list, &a));
+    testrun(NULL == impl_linked_list_get(list, 1));
+    testrun(!impl_linked_list_set(list, 1, &c, &old));
+    testrun(&c == old);
+    testrun(!impl_linked_list_insert(list, 1, &c));
+    testrun(NULL == impl_linked_list_remove(list, 1));
+    testrun(!impl_linked_list_push(list, &c));
+    testrun(NULL == impl_linked_list_pop(list));
+    testrun(0 == impl_linked_list_count(list));
+    testrun(!impl_linked_list_for_each(list, &counter, count_linked_items));
+    testrun(0 == counter);
+    testrun(NULL == impl_linked_list_iter(list));
+    testrun(NULL == impl_linked_list_next(list, ll->head.next, NULL));
+    testrun(NULL == get_entity_at_position(list, 1));
+    testrun(NULL == expand_list_to_position(list, 1));
+
+    list->type = LINKED_LIST_TYPE;
+
+    // nothing was changed meanwhile
+    testrun(2 == list->count(list));
+    testrun(&a == list->get(list, 1));
+    testrun(&b == list->get(list, 2));
+
+    testrun(!impl_linked_list_for_each(list, &counter, NULL));
+    testrun(impl_linked_list_for_each(list, &counter, count_linked_items));
+    testrun(2 == counter);
+
+    // positions: 0 is no position, behind the end there is nothing
+    testrun(NULL == list->get(list, 0));
+    testrun(NULL == list->get(list, 3));
+    testrun(NULL == list->remove(list, 0));
+    testrun(NULL == list->remove(list, 3));
+    testrun(!list->insert(list, 0, &c));
+    testrun(!list->set(list, 0, &c, NULL));
+    testrun(NULL == get_entity_at_position(list, 0));
+    testrun(NULL == get_entity_at_position(list, 3));
+    testrun(2 == list->count(list));
+
+    // set replaces and hands out the item replaced
+    testrun(list->set(list, 2, &c, &old));
+    testrun(&b == old);
+    testrun(&c == list->get(list, 2));
+    // set behind the end: the gap is filled with items not set
+    old = &a;
+    testrun(list->set(list, 4, &b, &old));
+    testrun(NULL == old);
+    testrun(4 == list->count(list));
+    testrun(NULL == list->get(list, 3));
+    testrun(&b == list->get(list, 4));
+    // insert behind the end does the same
+    testrun(list->insert(list, 6, &a));
+    testrun(6 == list->count(list));
+    testrun(NULL == list->get(list, 5));
+    testrun(&a == list->get(list, 6));
+    // the first of two equal items
+    testrun(1 == list->get_pos(list, &a));
+
+    // remove: first, middle, last
+    testrun(&a == list->remove(list, 1));
+    testrun(&c == list->get(list, 1));
+    testrun(NULL == list->remove(list, 2));
+    testrun(&b == list->get(list, 2));
+    testrun(&a == list->remove(list, 4));
+    testrun(3 == list->count(list));
+    testrun(NULL == list->pop(list));
+    testrun(&b == list->pop(list));
+    testrun(&c == list->pop(list));
+    testrun(NULL == list->pop(list));
+    testrun(list->is_empty(list));
+    testrun(NULL == list->iter(list));
+
+    testrun(NULL == list->free(list));
+
+    // helpers of the caches
+    testrun(NULL == free_list_entity(NULL));
+    release_list_entity(NULL);
+    ListEntity *entity = acquire_list_entity();
+    testrun(entity);
+    testrun(NULL == entity->content);
+    testrun(NULL == entity->next);
+    testrun(NULL == entity->last);
+    release_list_entity(entity);
+
+    char not_a_list[sizeof(LinkedList)] = {0};
+    testrun(NULL == linked_list_free(NULL));
+    testrun(NULL == linked_list_free(not_a_list));
+
+    return testrun_log_success();
+}
+
+int all_tests(void) {
 
     testrun_init();
 
@@ -307,10 +544,12 @@ int all_tests() {
     testrun_test(get_entity_at_position_test);
 
     testrun_test(check_insert);
+    testrun_test(check_linked_foreign_list);
 
     OV_LIST_PERFORM_INTERFACE_TESTS(ov_linked_list_create);
 
     testrun_test(test_ov_linked_list_enable_caching);
+    testrun_test(check_linked_for_each_remove_and_set);
 
     ov_teardown();
 

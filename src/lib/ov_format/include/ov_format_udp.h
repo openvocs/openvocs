@@ -19,9 +19,20 @@
 
         ------------------------------------------------------------------------
 *//**
+        @file           ov_format_udp.h
 
         @author Michael J. Beer, DLR/GSOC
         @copyright (c) 2020 German Aerospace Center DLR e.V. (GSOC)
+
+        UDP (RFC 768).
+
+        Above an ipv4 or ipv6 format (or an ethernet_ip / linux_sll_ip
+        dispatcher) only packets with IP protocol / next header 17 are taken.
+
+        Checksums are not checked when reading (with checksum offload, the
+        capture of a datagram sent has none), see ov_format_udp_checksum_valid.
+
+        The format is read only: writing fails.
 
         ------------------------------------------------------------------------
 */
@@ -32,19 +43,27 @@
 #include "ov_format.h"
 #include "ov_format_registry.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** Format type identifier string for the UDP format. */
+extern char const *OV_FORMAT_UDP_TYPE_STRING;
+
 /*----------------------------------------------------------------------------*/
 
 /*****************************************************************************
                                    Data types
  ****************************************************************************/
 
+/** Parsed UDP datagram header fields (RFC 768). */
 typedef struct {
 
-    uint16_t source_port;
-    uint16_t destination_port;
+    uint16_t source_port;      /**< Source UDP port in host byte order. */
+    uint16_t destination_port; /**< Destination UDP port in host byte order. */
 
-    uint16_t length_octets;
-    uint16_t checksum;
+    uint16_t length_octets; /**< Total UDP header + payload length in octets. */
+    uint16_t checksum;      /**< UDP checksum field from the datagram header. */
 
 } ov_format_udp_header;
 
@@ -52,11 +71,32 @@ typedef struct {
                     INSTALL function for the format registry
  ****************************************************************************/
 
+/** Register the UDP format handler in the given registry (or global if NULL). */
 bool ov_format_udp_install(ov_format_registry *registry);
 
 /*----------------------------------------------------------------------------*/
 
+/**
+ * Header of the datagram read last.
+ * @return false if f is no udp format, or the last read of f failed /
+ * nothing was read yet
+ */
 bool ov_format_udp_get_header(ov_format const *f, ov_format_udp_header *ext);
 
 /*----------------------------------------------------------------------------*/
+
+/**
+ * Checks the checksum of the datagram read last, with the pseudo header of
+ * the IPv4 / IPv6 packet it came in.
+ * Over IPv4 a checksum of 0 means "none" and is valid, over IPv6 it is not.
+ * @return true if it is right, false if not, no datagram was read or the
+ * layer below is no IP
+ */
+bool ov_format_udp_checksum_valid(ov_format const *f);
+
+/*----------------------------------------------------------------------------*/
+#ifdef __cplusplus
+}
+#endif
+
 #endif

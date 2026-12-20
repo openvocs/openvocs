@@ -28,19 +28,30 @@
         ------------------------------------------------------------------------
 */
 #include "../include/ov_ice_stream.h"
+#include "ov_ice_session_internal.h"
 
+#include <arpa/inet.h>
+#include <openssl/crypto.h>
+
+#include <ov_arch/ov_arch_memory.h>
 #include <ov_base/ov_linked_list.h>
 #include <ov_base/ov_random.h>
+#include <ov_base/ov_utils.h>
+#include <ov_encryption/ov_dtls_cookie.h>
 
 /*----------------------------------------------------------------------------*/
 
-static uint32_t create_ssrc() {
+static uint32_t create_ssrc(void) {
 
-    uint32_t ssrc = ov_random_uint32();
+    uint32_t ssrc = 0;
 
-    while (ssrc <= OV_MAX_ANALOG_SSRC) {
-
+    for (size_t attempt = 0; (ssrc <= OV_MAX_ANALOG_SSRC) && (attempt < 16);
+         ++attempt) {
         ssrc = ov_random_uint32();
+    }
+
+    if (ssrc <= OV_MAX_ANALOG_SSRC) {
+        ssrc = (uint32_t)OV_MAX_ANALOG_SSRC + 1;
     }
 
     return ssrc;
@@ -74,7 +85,7 @@ ov_ice_stream *ov_ice_stream_create(ov_ice_session *session, int index) {
     if (!stream->valid || !stream->trigger)
         goto error;
 
-    if (!ov_ice_string_fill_random(stream->local.pass, OV_ICE_STUN_PASS_MIN))
+    if (!ov_ice_string_fill_random(stream->local.pass, OV_ICE_STUN_PASS_LOCAL))
         goto error;
 
     if (!ov_ice_gather_candidates(session->ice, stream))
@@ -92,13 +103,11 @@ error:
 ov_ice_stream *ov_ice_stream_cast(const void *data) {
 
     if (!data)
-        goto error;
+        return NULL;
 
-    ov_node *node = (ov_node *)data;
-
-    if (node->type == OV_ICE_STREAM_MAGIC_BYTES)
+    if (ov_magic_u16(data) == OV_ICE_STREAM_MAGIC_BYTES)
         return (ov_ice_stream *)data;
-error:
+
     return NULL;
 }
 
@@ -115,7 +124,7 @@ void *ov_ice_stream_free(void *self) {
         ov_node_remove_if_included((void **)&stream->session->streams, stream);
     }
 
-    if (OV_TIMER_INVALID != stream->timer.nominate) {
+    if (stream->session && (OV_TIMER_INVALID != stream->timer.nominate)) {
 
         ov_event_loop_timer_unset(ov_ice_get_event_loop(stream->session->ice),
                                   stream->timer.nominate, NULL);
@@ -123,16 +132,16 @@ void *ov_ice_stream_free(void *self) {
         stream->timer.nominate = OV_TIMER_INVALID;
     }
 
-    stream->valid = ov_list_free(stream->valid);
-    stream->trigger = ov_list_free(stream->trigger);
+    if (stream->session && (OV_TIMER_INVALID != stream->follow.timer)) {
 
-    ov_ice_base *base = NULL;
+        ov_event_loop_timer_unset(ov_ice_get_event_loop(stream->session->ice),
+                                  stream->follow.timer, NULL);
 
-    while (stream->bases) {
-
-        base = ov_node_pop((void **)&stream->bases);
-        base = ov_ice_base_free(base);
+        stream->follow.timer = OV_TIMER_INVALID;
     }
+
+    /* The pairs first: they point to the candidates, and the candidates to
+     * the bases */
 
     ov_ice_pair *pair = NULL;
 
@@ -141,6 +150,19 @@ void *ov_ice_stream_free(void *self) {
         pair = ov_node_pop((void **)&stream->pairs);
         pair = ov_ice_pair_free(pair);
     }
+
+    stream->valid = ov_list_free(stream->valid);
+    stream->trigger = ov_list_free(stream->trigger);
+
+    // a base removes itself from the list
+    while (stream->bases)
+        ov_ice_base_free(stream->bases);
+
+    ov_ice_srtp_probe_free(&stream->remote.ssrc_probe);
+    OPENSSL_cleanse(stream->local.key, sizeof(stream->local.key));
+    OPENSSL_cleanse(stream->remote.key, sizeof(stream->remote.key));
+    ov_arch_explicit_bzero(stream->local.pass, sizeof(stream->local.pass));
+    ov_arch_explicit_bzero(stream->remote.pass, sizeof(stream->remote.pass));
 
     ov_ice_candidate *candidate = NULL;
 
@@ -156,6 +178,7 @@ void *ov_ice_stream_free(void *self) {
         candidate = ov_ice_candidate_free(candidate);
     }
 
+    stream->node.type = 0;
     stream = ov_data_pointer_free(stream);
     return NULL;
 }
@@ -238,7 +261,10 @@ ov_sdp_connection ov_ice_stream_get_connection(ov_ice_stream *stream,
 
     ov_ice_candidate *candidate =
         ov_ice_stream_select_default_candidate(stream);
-    OV_ASSERT(candidate);
+
+    // a stream without an interface has none
+    if (!candidate || !candidate->base)
+        goto error;
 
     switch (candidate->base->local.data.sa.ss_family) {
 
@@ -265,7 +291,211 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+/* true if the DTLS association of the pair shows the peer at the address of
+ * the pair: we started it (active), its handshake is done, or the peer
+ * returned our cookie (it received at the address). A passive association
+ * of a DTLS 1.3 ClientHello without cookie is started by anybody, with any
+ * source address, and kept until its deadline: one per address of a
+ * captured Binding request sent again kept all of them for good. */
+static bool dtls_shows_peer(const ov_ice_pair *pair) {
+
+    if (!pair->dtls.ssl)
+        return false;
+
+    return (OV_ICE_DTLS_ACTIVE == pair->dtls.type) || pair->dtls.verified ||
+           ov_dtls_cookie_is_returned(pair->dtls.ssl);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Peer reflexive candidates whose check was not answered, protected by a
+ * returned cookie only: at most this many per stream, and per host */
+#define COOKIE_PROTECTED_MAX 4
+#define COOKIE_PROTECTED_PER_HOST_MAX 2
+
+/* What protects a peer reflexive candidate from being dropped */
+typedef enum {
+
+    PROTECTION_NONE = 0,
+    PROTECTION_COOKIE, // only an unfinished association with our cookie
+    PROTECTION_PEER    // answered, selected, or an association of the peer
+
+} Protection;
+
+/* The protection of a peer reflexive candidate by its pairs: one answered,
+ * the selected one, or a DTLS association which shows the peer (the peer
+ * may start its handshake before the check of the pair was answered; an
+ * unfinished one has a deadline of its own). An association which shows
+ * our cookie returned and nothing else is told apart: whoever receives at
+ * the address returns the cookie (a captured Binding request sent again
+ * from many ports of its own host). */
+static Protection candidate_protection(const ov_ice_stream *stream,
+                                       const ov_ice_candidate *candidate) {
+
+    Protection protection = PROTECTION_NONE;
+
+    for (const ov_ice_pair *pair = stream->pairs; pair;
+         pair = ov_node_next((void *)pair)) {
+
+        if (pair->remote != candidate)
+            continue;
+
+        if ((pair == stream->selected) || (0 != pair->success_count) ||
+            pair->srtp.ready)
+            return PROTECTION_PEER;
+
+        if (!dtls_shows_peer(pair))
+            continue;
+
+        if ((OV_ICE_DTLS_ACTIVE == pair->dtls.type) || pair->dtls.verified)
+            return PROTECTION_PEER;
+
+        protection = PROTECTION_COOKIE;
+    }
+
+    return protection;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* true if the remote candidate is a peer reflexive one which may go: not
+ * protected (candidate_protection), or protected by a returned cookie only
+ * beyond the bounds: in the order the candidates came in, such a candidate
+ * keeps its protection if fewer than COOKIE_PROTECTED_MAX older ones kept
+ * theirs, and fewer than COOKIE_PROTECTED_PER_HOST_MAX of its host. The
+ * older ones keep it: a handshake of the peer under way is not taken from
+ * it by a flood which comes later, and a flood of one host holds two
+ * candidates at most. */
+static bool candidate_may_make_room(const ov_ice_stream *stream,
+                                    const ov_ice_candidate *candidate) {
+
+    if (OV_ICE_PEER_REFLEXIVE != candidate->type)
+        return false;
+
+    switch (candidate_protection(stream, candidate)) {
+
+    case PROTECTION_NONE:
+        return true;
+
+    case PROTECTION_COOKIE:
+        break;
+
+    default:
+        return false;
+    }
+
+    const ov_ice_candidate *kept[COOKIE_PROTECTED_MAX] = {0};
+    size_t count = 0;
+
+    for (const ov_ice_candidate *c = stream->candidates.remote; c;
+         c = ov_node_next((void *)c)) {
+
+        if ((OV_ICE_PEER_REFLEXIVE != c->type) ||
+            (PROTECTION_COOKIE != candidate_protection(stream, c)))
+            continue;
+
+        size_t host = 0;
+
+        for (size_t i = 0; i < count; i++) {
+            if (0 == strncmp(kept[i]->addr, c->addr, sizeof(c->addr)))
+                host++;
+        }
+
+        bool keeps =
+            (count < COOKIE_PROTECTED_MAX) &&
+            (host < COOKIE_PROTECTED_PER_HOST_MAX);
+
+        if (c == candidate)
+            return !keeps;
+
+        if (keeps)
+            kept[count++] = c;
+    }
+
+    // (not in the candidates of the stream)
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_ice_stream_drop_unanswered_candidate(ov_ice_stream *stream) {
+
+    /* A Binding request is not protected against being sent again: a
+     * captured one, sent from other addresses, made a peer reflexive
+     * candidate for each of them, up to the maximum, and the stream took
+     * none any more for as long as it lived. The candidates are in the
+     * order they came in: the first one which may go is the oldest. */
+
+    if (!stream)
+        return false;
+
+    for (ov_ice_candidate *c = stream->candidates.remote; c;
+         c = ov_node_next(c)) {
+
+        if (!candidate_may_make_room(stream, c))
+            continue;
+
+        ov_log_debug("ICE stream %s dropped the unanswered peer reflexive "
+                     "candidate %s:%i",
+                     stream->uuid, c->addr, c->port);
+
+        // frees its pairs as well
+        ov_ice_candidate_free(c);
+        return true;
+    }
+
+    /* A completed stream which followed the peer to as many addresses as
+     * there are candidates: each of them was answered once. The ones left
+     * behind go, the one without request of the peer for the longest time
+     * first. (An association which is not done keeps its pair.) */
+
+    if (!stream->selected || (OV_ICE_COMPLETED != stream->state))
+        return false;
+
+    ov_ice_candidate *drop = NULL;
+    uint32_t drop_asked = 0;
+
+    for (ov_ice_candidate *c = stream->candidates.remote; c;
+         c = ov_node_next(c)) {
+
+        bool keep = false;
+        uint32_t asked = 0;
+
+        for (const ov_ice_pair *pair = stream->pairs; pair;
+             pair = ov_node_next((void *)pair)) {
+
+            if (pair->remote != c)
+                continue;
+
+            if ((pair == stream->selected) || pair->dtls.ssl ||
+                pair->nominated)
+                keep = true;
+
+            if (pair->follow.asked > asked)
+                asked = pair->follow.asked;
+        }
+
+        if (keep)
+            continue;
+
+        if (!drop || (asked < drop_asked)) {
+            drop = c;
+            drop_asked = asked;
+        }
+    }
+
+    if (!drop)
+        return false;
+
+    ov_ice_candidate_free(drop);
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
 bool ov_ice_stream_candidate(ov_ice_stream *stream, const ov_ice_candidate *c) {
+
+    ov_ice_candidate *candidate = NULL;
 
     if (!stream || !c)
         goto error;
@@ -286,6 +516,10 @@ bool ov_ice_stream_candidate(ov_ice_stream *stream, const ov_ice_candidate *c) {
     if (0 == c->addr[0])
         goto error;
 
+    // nothing can be sent to port 0
+    if (0 == c->port)
+        goto error;
+
     if (0 == c->foundation[0])
         goto error;
 
@@ -295,9 +529,26 @@ bool ov_ice_stream_candidate(ov_ice_stream *stream, const ov_ice_candidate *c) {
     if (0 == c->component_id)
         goto error;
 
+    /* Candidates with something else than an IP address (names, mDNS
+     * names of browsers) are ignored: to resolve a name of a peer blocks
+     * the loop, and lets the peer choose what is resolved. */
+
+    if (AF_UNSPEC == ov_ice_candidate_address_family(c))
+        goto done;
+
+    bool deny_private = false;
+    if (stream->session && stream->session->ice)
+        deny_private =
+            ov_ice_get_config(stream->session->ice).limits.deny_private_candidates;
+
+    if (!ov_ice_candidate_ip_is_allowed(c->addr, deny_private))
+        goto done;
+
     /*
      *      Finaly check of the candidate is already included.
      */
+
+    size_t count = 0;
 
     ov_ice_candidate *next = stream->candidates.remote;
     ov_ice_candidate *test = NULL;
@@ -305,6 +556,7 @@ bool ov_ice_stream_candidate(ov_ice_stream *stream, const ov_ice_candidate *c) {
 
         test = next;
         next = ov_node_next(next);
+        count++;
 
         if (test == c)
             return true;
@@ -328,14 +580,24 @@ bool ov_ice_stream_candidate(ov_ice_stream *stream, const ov_ice_candidate *c) {
         return true;
     }
 
-    ov_ice_candidate *candidate = ov_ice_candidate_create(stream);
-    *candidate = *c;
+    /* A peer may send candidates as long as the session lives */
 
-    candidate->node.type = OV_ICE_CANDIDATE_MAGIC_BYTES;
-    candidate->node.next = NULL;
-    candidate->node.prev = NULL;
+    if ((count >= OV_ICE_REMOTE_CANDIDATES_MAX) &&
+        ov_ice_stream_drop_unanswered_candidate(stream))
+        count--;
 
-    ov_node_push((void **)&stream->candidates.remote, candidate);
+    if (count >= OV_ICE_REMOTE_CANDIDATES_MAX)
+        goto error;
+
+    /* The candidate of the stream is a copy of its own: `c` and what it
+     * owns is freed by the caller. */
+
+    candidate = ov_ice_candidate_copy(c, stream);
+    if (!candidate)
+        goto error;
+
+    if (!ov_node_push((void **)&stream->candidates.remote, candidate))
+        goto error;
 
     /*
      *      The new remote candidate MUST be paired with the local
@@ -347,7 +609,11 @@ bool ov_ice_stream_candidate(ov_ice_stream *stream, const ov_ice_candidate *c) {
 
     while (local) {
 
-        if (local->component_id != candidate->component_id) {
+        /* Candidates which wait for their server have no address yet:
+         * they are paired once they have */
+
+        if ((local->component_id != candidate->component_id) ||
+            (OV_ICE_GATHERING_SUCCESS != local->gathering)) {
             local = ov_node_next(local);
             continue;
         }
@@ -374,25 +640,23 @@ bool ov_ice_stream_candidate(ov_ice_stream *stream, const ov_ice_candidate *c) {
 
         if (!ov_ice_session_set_state_on_foundation(stream->session, pair)) {
             pair = ov_ice_pair_free(pair);
-            goto error;
+            return false;
         }
 
         local = ov_node_next(local);
     }
 
     if (!ov_ice_stream_order(stream))
-        goto error;
+        return false;
 
     if (!ov_ice_stream_prune(stream))
-        goto error;
-
-    /*
-     *      We do not limit the amount of pairs here.
-     */
+        return false;
 
 done:
     return true;
 error:
+    // frees the pairs of the candidate as well
+    ov_ice_candidate_free(candidate);
     return false;
 }
 
@@ -420,12 +684,42 @@ uint32_t ov_ice_stream_get_stream_ssrc(ov_ice_stream *stream) {
 ssize_t ov_ice_stream_send_stream(ov_ice_stream *stream, const uint8_t *buffer,
                                   size_t size) {
 
-    if (!stream || !buffer || !size)
+    /* RTP in, SRTP out: with the keys of the DTLS association and the SSRC
+     * announced for the stream. Nothing leaves before the keys are there -
+     * the RTP had been sent as it came, in clear. */
+
+    uint8_t out[OV_UDP_PAYLOAD_OCTETS + SRTP_MAX_TRAILER_LEN] = {0};
+
+    if (!stream || !buffer)
         goto error;
+
+    // RTP header, and room for the authentication tag
+    if ((size < 12) || (size > OV_UDP_PAYLOAD_OCTETS))
+        goto error;
+
     if (!stream->selected)
         goto error;
 
-    return ov_ice_pair_send(stream->selected, buffer, size);
+    if ((OV_ICE_COMPLETED != stream->srtp) || !stream->session->srtp.session)
+        goto error;
+
+    memcpy(out, buffer, size);
+
+    uint32_t ssrc = htonl(stream->local.ssrc);
+    memcpy(out + 8, &ssrc, 4);
+
+    int length = (int)size;
+
+    srtp_err_status_t r =
+        srtp_protect(stream->session->srtp.session, out, &length);
+
+    if (srtp_err_status_ok != r) {
+        ov_log_error("ICE %s|%i SRTP protect error %i", stream->session->uuid,
+                     stream->index, r);
+        goto error;
+    }
+
+    return ov_ice_pair_send(stream->selected, out, (size_t)length);
 error:
     return -1;
 }
@@ -437,11 +731,369 @@ bool ov_ice_stream_set_active(ov_ice_stream *stream, const char *fingerprint) {
     if (!stream || !fingerprint)
         return false;
 
-    memcpy(stream->remote.fingerprint, fingerprint,
-           OV_ICE_DTLS_FINGERPRINT_MAX);
+    size_t len = strlen(fingerprint);
+    if (len >= sizeof(stream->remote.fingerprint))
+        return false;
+
+    memset(stream->remote.fingerprint, 0, sizeof(stream->remote.fingerprint));
+    memcpy(stream->remote.fingerprint, fingerprint, len + 1);
 
     stream->type = OV_ICE_DTLS_ACTIVE;
     return true;
+}
+
+/*
+ *      #FOLLOW the peer to another address, see ov_ice_stream_follow_peer
+ */
+
+#define OV_ICE_FOLLOW_TICK_USECS 250000
+/* without answer of the pair selected for this long, the stream moves */
+#define OV_ICE_FOLLOW_DEAD_TICKS 8
+/* without any pair selected by then, it is given up until the next request */
+#define OV_ICE_FOLLOW_MAX_TICKS 40
+/* time between two attempts, if this side is the controlling one */
+#define OV_ICE_FOLLOW_HOLD_TICKS 8
+/* pairs checked per tick, besides the one selected */
+#define OV_ICE_FOLLOW_PAIRS 4
+
+static bool follow_tick(uint32_t timer, void *data);
+
+/*----------------------------------------------------------------------------*/
+
+static void follow_set_timer(ov_ice_stream *stream, uint32_t ticks) {
+
+    stream->follow.timer = ov_event_loop_timer_set(
+        ov_ice_get_event_loop(stream->session->ice),
+        (uint64_t)ticks * OV_ICE_FOLLOW_TICK_USECS, stream, follow_tick);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A late answer of a pair nominated before does not select it any more */
+static void follow_drop_nominations(ov_ice_stream *stream, uint64_t before) {
+
+    for (ov_ice_pair *pair = stream->pairs; pair; pair = ov_node_next(pair)) {
+
+        if ((pair != stream->selected) && (pair->follow.nomination < before))
+            pair->nominated = false;
+    }
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Ends the attempt, with whatever pair is selected now */
+static void follow_end(ov_ice_stream *stream) {
+
+    if (OV_TIMER_INVALID != stream->follow.timer)
+        ov_event_loop_timer_unset(ov_ice_get_event_loop(stream->session->ice),
+                                  stream->follow.timer, NULL);
+
+    stream->follow.hold = true;
+    follow_set_timer(stream, stream->session->controlling
+                                 ? OV_ICE_FOLLOW_HOLD_TICKS
+                                 : 1);
+}
+
+/*----------------------------------------------------------------------------*/
+
+void ov_ice_stream_nominated_by_peer(ov_ice_stream *stream, ov_ice_pair *pair) {
+
+    if (!stream || !pair)
+        return;
+
+    pair->nominated = true;
+    pair->follow.nomination = ++stream->follow.nominations;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The peer asks for the pair: with a request from its address, or, if the
+ * peer is the one to nominate, with USE-CANDIDATE */
+static bool follow_is_wanted(const ov_ice_stream *stream,
+                             const ov_ice_pair *pair) {
+
+    if (pair == stream->selected)
+        return false;
+
+    return stream->session->controlling ? (0 != pair->follow.asked)
+                                        : pair->nominated;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static void follow_check(ov_ice_stream *stream, ov_ice_pair *pair) {
+
+    pair->follow.checks++;
+    pair->follow.last = stream->follow.tick;
+    ov_ice_pair_send_stun_binding_request(pair);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static void follow_start(ov_ice_stream *stream) {
+
+    stream->follow.tick = 0;
+    stream->follow.hold = false;
+
+    for (ov_ice_pair *pair = stream->pairs; pair; pair = ov_node_next(pair)) {
+        pair->follow.checks = 0;
+        pair->follow.last = 0;
+        pair->follow.answered = false;
+        pair->progress_count = 0;
+    }
+
+    follow_tick(OV_TIMER_INVALID, stream);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The pair selected does not answer: nominate the one the peer used last,
+ * of those which did */
+static void follow_nominate(ov_ice_stream *stream) {
+
+    ov_ice_pair *best = NULL;
+
+    for (ov_ice_pair *pair = stream->pairs; pair; pair = ov_node_next(pair)) {
+
+        if (!follow_is_wanted(stream, pair) || !pair->follow.answered)
+            continue;
+
+        // one at a time: its answer is under way
+        if (pair->nominated)
+            return;
+
+        if (!best || (pair->follow.asked > best->follow.asked))
+            best = pair;
+    }
+
+    if (!best)
+        return;
+
+    for (ov_ice_pair *pair = stream->pairs; pair; pair = ov_node_next(pair))
+        pair->nominated = false;
+
+    /* Selected with the answer to a request which had USE-CANDIDATE: the
+     * ones without are not waited for any more */
+    ov_ice_transaction_drop(stream->session->ice, best);
+    best->nominated = true;
+
+    // a permission request under way was dropped as well
+    if (best->local && (OV_ICE_RELAYED == best->local->type))
+        ov_ice_pair_create_turn_permission(best);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool follow_tick(uint32_t timer, void *data) {
+
+    UNUSED(timer);
+
+    ov_ice_stream *stream = ov_ice_stream_cast(data);
+    if (!stream)
+        return false;
+
+    stream->follow.timer = OV_TIMER_INVALID;
+
+    bool controlling = stream->session->controlling;
+
+    if (stream->follow.hold) {
+
+        stream->follow.hold = false;
+
+        if (controlling)
+            return true;
+
+        // nominated by the peer meanwhile
+        for (ov_ice_pair *pair = stream->pairs; pair;
+             pair = ov_node_next(pair)) {
+
+            if (follow_is_wanted(stream, pair)) {
+                follow_start(stream);
+                break;
+            }
+        }
+
+        return true;
+    }
+
+    if (OV_ICE_COMPLETED != stream->state)
+        return true;
+
+    stream->follow.tick++;
+
+    if ((stream->follow.tick > OV_ICE_FOLLOW_MAX_TICKS) ||
+        (controlling && stream->selected &&
+         stream->selected->follow.answered)) {
+
+        follow_drop_nominations(stream, UINT64_MAX);
+        follow_end(stream);
+        return true;
+    }
+
+    if (controlling) {
+
+        if (stream->follow.tick > OV_ICE_FOLLOW_DEAD_TICKS)
+            follow_nominate(stream);
+
+        if (stream->selected)
+            follow_check(stream, stream->selected);
+    }
+
+    /* The ones with the fewest checks first: all of them have their turn,
+     * however many addresses a captured request is sent from */
+
+    for (size_t i = 0; i < OV_ICE_FOLLOW_PAIRS; i++) {
+
+        ov_ice_pair *next = NULL;
+
+        for (ov_ice_pair *pair = stream->pairs; pair;
+             pair = ov_node_next(pair)) {
+
+            if (!follow_is_wanted(stream, pair) ||
+                (pair->follow.last == stream->follow.tick))
+                continue;
+
+            if (!next || (pair->nominated && !next->nominated) ||
+                ((pair->nominated == next->nominated) &&
+                 (pair->follow.checks < next->follow.checks)))
+                next = pair;
+        }
+
+        if (!next)
+            break;
+
+        follow_check(stream, next);
+    }
+
+    follow_set_timer(stream, 1);
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+void ov_ice_stream_follow_peer(ov_ice_stream *stream, ov_ice_pair *pair,
+                               bool nominated) {
+
+    if (!stream || !pair || (pair->stream != stream) ||
+        (pair == stream->selected) || (OV_ICE_COMPLETED != stream->state))
+        return;
+
+    if (!stream->session->controlling) {
+
+        if (nominated)
+            ov_ice_stream_nominated_by_peer(stream, pair);
+
+        if (!pair->nominated)
+            return;
+    }
+
+    bool running = (OV_TIMER_INVALID != stream->follow.timer);
+
+    if (running && stream->follow.hold)
+        return;
+
+    if (!running) {
+
+        for (ov_ice_pair *other = stream->pairs; other;
+             other = ov_node_next(other))
+            other->follow.asked = 0;
+
+        pair->follow.asked = 1;
+        follow_start(stream);
+        return;
+    }
+
+    pair->follow.asked = stream->follow.tick + 1;
+
+    if (0 == pair->follow.checks)
+        follow_check(stream, pair);
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_ice_stream_select_pair(ov_ice_stream *stream, ov_ice_pair *pair) {
+
+    if (!stream || !pair || (pair->stream != stream))
+        goto error;
+
+    if (stream->selected == pair)
+        return true;
+
+    bool follow = (OV_ICE_COMPLETED == stream->state);
+
+    stream->selected = pair;
+    stream->stun = OV_ICE_COMPLETED;
+
+    follow_drop_nominations(stream, stream->session->controlling
+                                        ? UINT64_MAX
+                                        : pair->follow.nomination);
+    if (follow)
+        follow_end(stream);
+
+    if (ov_ice_debug_stun(stream->session->ice))
+        ov_log_debug("ICE session %s|%i selected pair %s:%i - %s:%i",
+                     stream->session->uuid, stream->index, pair->local->addr,
+                     pair->local->port, pair->remote->addr, pair->remote->port);
+
+    /* The DTLS association of the peer is used over the selected pair. An
+     * association of another pair is taken over if it is
+     *
+     *  - verified: the handshake is done with the certificate of the SDP,
+     *  - our own handshake as client, or
+     *  - started from the address of the selected pair (over another local
+     *    candidate).
+     *
+     * A handshake as server which somebody started from another address,
+     * and which is not done, stays where it is. It may be the one of
+     * whoever got a pair for its address (a captured Binding request sent
+     * again from there): taken over, the ClientHello of the peer was given
+     * to it and never answered. The peer starts its own at the selected
+     * pair, or completes the one it started elsewhere, which moves then
+     * (handshake_done in ov_ice_pair.c). */
+
+    if (!pair->dtls.ssl || !pair->dtls.verified) {
+
+        ov_ice_pair *holder = NULL;
+
+        for (ov_ice_pair *p = stream->pairs; p; p = ov_node_next(p)) {
+
+            if ((p == pair) || !p->dtls.ssl)
+                continue;
+
+            if (p->dtls.verified) {
+                holder = p;
+                break;
+            }
+
+            if (holder || pair->dtls.ssl)
+                continue;
+
+            if ((OV_ICE_DTLS_ACTIVE == p->dtls.type) ||
+                (p->remote && pair->remote &&
+                 (p->remote->port == pair->remote->port) &&
+                 (0 == strncmp(p->remote->addr, pair->remote->addr,
+                               OV_HOST_NAME_MAX))))
+                holder = p;
+        }
+
+        if (holder) {
+
+            ov_ice_pair_adopt_dtls(pair, holder);
+
+        } else if ((OV_ICE_DTLS_ACTIVE == stream->type) && !pair->dtls.ssl) {
+
+            ov_ice_pair_handshake_active(pair);
+        }
+    }
+
+    if (pair->dtls.verified && pair->srtp.ready)
+        ov_ice_stream_cb_selected_srtp_ready(stream);
+
+    ov_ice_pair_keepalive_start(pair);
+
+    return true;
+error:
+    return false;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -629,6 +1281,12 @@ bool ov_ice_stream_trickle_candidates(ov_ice_stream *stream) {
 
         stream->local.gathered = true;
 
+        // told once
+        if (stream->local.ended)
+            goto done;
+
+        stream->local.ended = true;
+
         ov_ice_trickle_end_of_candidates(ice, stream->session->uuid,
                                          stream->index);
     }
@@ -669,26 +1327,26 @@ static bool pair_new_remote_gathered(ov_ice_stream *stream,
         case OV_ICE_SERVER_REFLEXIVE:
             break;
 
-        case OV_ICE_TURN_SERVER:
+        case OV_ICE_RELAYED:
 
-            if (!ov_ice_pair_create_turn_permission(pair))
-                goto error;
-
+            // the permission is requested when the pair is created
             break;
 
         default:
-            OV_ASSERT(1 == 0);
+            pair = ov_ice_pair_free(pair);
             goto error;
         };
 
         pair->state = OV_ICE_PAIR_WAITING;
 
         if (!ov_ice_session_set_state_on_foundation(stream->session, pair)) {
-            pair = ov_ice_pair_free(pair);
-        }
 
-        if (0 == ov_list_get_pos(stream->trigger, pair))
+            pair = ov_ice_pair_free(pair);
+
+        } else if (0 == ov_list_get_pos(stream->trigger, pair)) {
+
             ov_list_push(stream->trigger, pair);
+        }
 
         remote = ov_node_next(remote);
     }
@@ -718,7 +1376,6 @@ bool ov_ice_stream_process_remote_gathered(ov_ice_stream *stream,
     case OV_ICE_RELAYED:
         break;
     default:
-        OV_ASSERT(1 == 0);
         goto error;
     };
 
@@ -748,8 +1405,12 @@ bool ov_ice_stream_update(ov_ice_stream *stream) {
         ov_ice_stream_trickle_candidates(stream);
         return true;
 
-    } else if (stream->remote.gathered) {
+    } else if (stream->remote.gathered && stream->pairs &&
+               !ov_ice_session_i_has_gathering(stream, OV_ICE_GATHERING)) {
 
+        /* (Without any pair the peer is waited for, until the timeout of
+         * the session, RFC 8863: its candidates may be names (mDNS) only,
+         * which are ignored, and its checks tell its address) */
         bool all_pairs_failed = true;
 
         ov_ice_pair *pair = stream->pairs;
@@ -771,8 +1432,11 @@ bool ov_ice_stream_update(ov_ice_stream *stream) {
 
     ov_ice_pair *pair = NULL;
     ov_ice_pair *valid = NULL;
-    ov_ice_pair *trash = NULL;
     ov_ice_pair *selected = NULL;
+
+    /* Once a pair is nominated no other one is (RFC 8445 8.1.1): the
+     * nomination is not repeated with another pair of the valid list. */
+    bool nominated = false;
 
     void *next = stream->valid->iter(stream->valid);
     while (next) {
@@ -781,21 +1445,30 @@ bool ov_ice_stream_update(ov_ice_stream *stream) {
 
         if (valid->nominated) {
 
+            nominated = true;
+
             /*
              *      Remove all frozen and waiting
-             *      pairs for the same component.
+             *      pairs for the same component from the checks.
+             *
+             *      They are not freed here: whoever called may work on
+             *      them, and so may the list which is iterated. The pairs
+             *      which are not selected are freed once the session is
+             *      completed.
              */
 
             pair = stream->pairs;
             while (pair) {
 
-                trash = NULL;
-
                 switch (pair->state) {
 
                 case OV_ICE_PAIR_FROZEN:
                 case OV_ICE_PAIR_WAITING:
-                    trash = pair;
+
+                    if ((pair != valid) && (pair != stream->selected)) {
+                        pair->state = OV_ICE_PAIR_FAILED;
+                        ov_list_remove_if_included(stream->trigger, pair);
+                    }
                     break;
 
                 default:
@@ -803,7 +1476,6 @@ bool ov_ice_stream_update(ov_ice_stream *stream) {
                 }
 
                 pair = ov_node_next(pair);
-                trash = ov_ice_pair_free(trash);
             }
 
         } else if (stream->session->controlling &&
@@ -812,11 +1484,6 @@ bool ov_ice_stream_update(ov_ice_stream *stream) {
             /*
              *  We nominate a pair after some successfull exchanges.
              */
-
-            if (valid->nominated) {
-                selected = NULL;
-                break;
-            }
 
             if (valid->success_count >= 5) {
 
@@ -832,7 +1499,7 @@ bool ov_ice_stream_update(ov_ice_stream *stream) {
         }
     }
 
-    if (selected) {
+    if (selected && !nominated) {
 
         if (0 == ov_list_get_pos(stream->trigger, selected))
             if (!ov_list_queue_push(stream->trigger, selected))
@@ -911,160 +1578,365 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+bool ov_ice_srtp_policy_from_profile(const char *profile,
+                                     srtp_crypto_policy_t *rtp,
+                                     srtp_crypto_policy_t *rtcp) {
+
+    if (!profile || !rtp || !rtcp)
+        return false;
+
+    if (0 == ov_string_compare("SRTP_AEAD_AES_256_GCM", profile)) {
+
+        srtp_crypto_policy_set_aes_gcm_256_16_auth(rtp);
+        srtp_crypto_policy_set_aes_gcm_256_16_auth(rtcp);
+
+    } else if (0 == ov_string_compare("SRTP_AEAD_AES_128_GCM", profile)) {
+
+        srtp_crypto_policy_set_aes_gcm_128_16_auth(rtp);
+        srtp_crypto_policy_set_aes_gcm_128_16_auth(rtcp);
+
+    } else if (0 == ov_string_compare("SRTP_AES128_CM_SHA1_80", profile)) {
+
+        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(rtp);
+        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(rtcp);
+
+    } else {
+
+        return false;
+    }
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool crypto_policy_is_same(const srtp_crypto_policy_t *a,
+                                  const srtp_crypto_policy_t *b) {
+
+    return (a->cipher_type == b->cipher_type) &&
+           (a->cipher_key_len == b->cipher_key_len) &&
+           (a->auth_type == b->auth_type) &&
+           (a->auth_key_len == b->auth_key_len) &&
+           (a->auth_tag_len == b->auth_tag_len) && (a->sec_serv == b->sec_serv);
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_ice_srtp_policy_is_same(const srtp_policy_t *a,
+                                const srtp_policy_t *b) {
+
+    if (!a || !b || !a->key || !b->key)
+        return false;
+
+    if ((a->ssrc.type != b->ssrc.type) || (a->ssrc.value != b->ssrc.value))
+        return false;
+
+    if (!crypto_policy_is_same(&a->rtp, &b->rtp) ||
+        !crypto_policy_is_same(&a->rtcp, &b->rtcp))
+        return false;
+
+    return 0 == CRYPTO_memcmp(a->key, b->key, (size_t)a->rtp.cipher_key_len);
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_ice_srtp_policies_from_dtls(
+    const char *profile, bool active, uint32_t key_len, uint32_t salt_len,
+    const uint8_t *client_key, const uint8_t *client_salt,
+    const uint8_t *server_key, const uint8_t *server_salt, srtp_policy_t *in,
+    uint8_t *in_key, srtp_policy_t *out, uint8_t *out_key, size_t key_size) {
+
+    if (!profile || !client_key || !client_salt || !server_key ||
+        !server_salt || !in || !in_key || !out || !out_key)
+        return false;
+
+    if (((size_t)key_len + (size_t)salt_len > key_size) ||
+        (key_len > OV_ICE_SRTP_KEY_MAX) || (salt_len > OV_ICE_SRTP_SALT_MAX))
+        return false;
+
+    if (!ov_ice_srtp_policy_from_profile(profile, &in->rtp, &in->rtcp) ||
+        !ov_ice_srtp_policy_from_profile(profile, &out->rtp, &out->rtcp))
+        return false;
+
+    /* Each side sends with the keys of its role: the client with the
+     * client write keys, the server with the server write keys */
+
+    const uint8_t *peer_key = active ? server_key : client_key;
+    const uint8_t *peer_salt = active ? server_salt : client_salt;
+    const uint8_t *own_key = active ? client_key : server_key;
+    const uint8_t *own_salt = active ? client_salt : server_salt;
+
+    memset(in_key, 0, key_size);
+    memset(out_key, 0, key_size);
+
+    memcpy(in_key, peer_key, key_len);
+    memcpy(out_key, own_key, key_len);
+
+    srtp_append_salt_to_key(in_key, key_len, (uint8_t *)peer_salt, salt_len);
+    srtp_append_salt_to_key(out_key, key_len, (uint8_t *)own_salt, salt_len);
+
+    in->key = in_key;
+    out->key = out_key;
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_ice_srtp_probe(srtp_t *probe, const srtp_policy_t *policy,
+                       const uint8_t *buffer, size_t size) {
+
+    uint8_t copy[OV_UDP_PAYLOAD_OCTETS + SRTP_MAX_TRAILER_LEN];
+
+    if (!probe || !policy || !policy->key || !buffer)
+        return false;
+
+    if ((size < 12) || (size > OV_UDP_PAYLOAD_OCTETS))
+        return false;
+
+    /* The keys are derived once, for an SRTP session of its own whose
+     * keys are taken for any SSRC (a template within libsrtp). libsrtp
+     * checks the authentication tag with the template, and keeps nothing
+     * of a packet which fails: no stream is added or removed for it. So
+     * each packet costs what one of a known SSRC costs, and none is
+     * skipped - a peer's first packet is never crowded out by garbage of
+     * a spoofed address. */
+
+    if (!*probe) {
+
+        srtp_policy_t any = *policy;
+        any.ssrc.type = ssrc_any_inbound;
+        any.ssrc.value = 0;
+        any.next = NULL;
+
+        if (srtp_err_status_ok != srtp_create(probe, &any)) {
+            *probe = NULL;
+            return false;
+        }
+    }
+
+    // unprotected in place: a copy keeps the packet for the caller
+    memcpy(copy, buffer, size);
+    int l = (int)size;
+
+    bool ok = (srtp_err_status_ok == srtp_unprotect(*probe, copy, &l));
+
+    OPENSSL_cleanse(copy, size);
+    return ok;
+}
+
+/*----------------------------------------------------------------------------*/
+
+void ov_ice_srtp_probe_free(srtp_t *probe) {
+
+    if (!probe || !*probe)
+        return;
+
+    srtp_dealloc(*probe);
+    *probe = NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_ice_srtp_learn(srtp_t session, srtp_t *probe,
+                       const srtp_policy_t *policy, uint8_t *buffer,
+                       int *size) {
+
+    if (!session || !probe || !policy || !buffer || !size || (*size < 12))
+        return false;
+
+    // the probe adds nothing to libsrtp for a packet which fails
+    if (!ov_ice_srtp_probe(probe, policy, buffer, (size_t)*size))
+        return false;
+
+    uint32_t ssrc = 0;
+    memcpy(&ssrc, buffer + 8, sizeof(ssrc));
+
+    srtp_policy_t learned = *policy;
+    learned.ssrc.type = ssrc_specific;
+    learned.ssrc.value = ntohl(ssrc);
+    learned.next = NULL;
+
+    if (srtp_err_status_ok != srtp_add_stream(session, &learned))
+        return false;
+
+    int l = *size;
+
+    /* The probe passed, but the packet may fail here still: e.g. as a
+     * replay within the window of the session. Its keys go with it. */
+    if (srtp_err_status_ok != srtp_unprotect(session, buffer, &l)) {
+        srtp_remove_stream(session, ssrc);
+        return false;
+    }
+
+    *size = l;
+    ov_ice_srtp_probe_free(probe);
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
 bool ov_ice_stream_cb_selected_srtp_ready(ov_ice_stream *stream) {
 
-    int r = 0;
-    if (!stream)
+    /* local is for what the peer sends, remote for what is sent to the
+     * peer: both are of the profile negotiated. */
+
+    srtp_policy_t local = {0};
+    srtp_policy_t remote = {0};
+    uint8_t local_key[OV_ICE_SRTP_KEY_MAX] = {0};
+    uint8_t remote_key[OV_ICE_SRTP_KEY_MAX] = {0};
+
+    // keys of the stream within libsrtp, to be removed on error
+    bool in_use = false;
+
+    if (!stream || !stream->selected)
+        goto error;
+
+    in_use = (OV_ICE_COMPLETED == stream->srtp);
+
+    const ov_ice_pair *pair = stream->selected;
+
+    if (!pair->srtp.ready || !pair->dtls.verified)
+        goto error;
+
+    if (pair->srtp.key_len + pair->srtp.salt_len > OV_ICE_SRTP_KEY_MAX)
         goto error;
 
     srtp_t srtp_session = stream->session->srtp.session;
     if (!srtp_session)
         goto error;
 
-    stream->srtp = OV_ICE_INIT;
+    /* Step 1 - prepare policies and keys */
 
-    /* Step 1 - prepare policy */
+    if ((OV_ICE_DTLS_ACTIVE != pair->dtls.type) &&
+        (OV_ICE_DTLS_PASSIVE != pair->dtls.type))
+        goto error;
 
-    srtp_crypto_policy_set_rtp_default(&stream->local.policy.rtp);
-    srtp_crypto_policy_set_rtcp_default(&stream->local.policy.rtcp);
+    if (!ov_ice_srtp_policies_from_dtls(
+            pair->srtp.profile, OV_ICE_DTLS_ACTIVE == pair->dtls.type,
+            pair->srtp.key_len, pair->srtp.salt_len, pair->srtp.client.key,
+            pair->srtp.client.salt, pair->srtp.server.key,
+            pair->srtp.server.salt, &local, local_key, &remote, remote_key,
+            sizeof(local_key)))
+        goto error;
 
-    srtp_crypto_policy_set_rtp_default(&stream->remote.policy.rtp);
-    srtp_crypto_policy_set_rtcp_default(&stream->remote.policy.rtcp);
+    if (0 != stream->remote.ssrc) {
 
-    if (0 == ov_string_compare("SRTP_AES128_CM_SHA1_80",
-                               stream->selected->srtp.profile)) {
-
-        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(
-            &stream->local.policy.rtp);
-        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(
-            &stream->local.policy.rtcp);
-
-        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(
-            &stream->remote.policy.rtp);
-        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(
-            &stream->remote.policy.rtcp);
-
-    } else if (0 == ov_string_compare("SRTP_AES128_CM_SHA1_32",
-                                      stream->selected->srtp.profile)) {
-
-        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_32(
-            &stream->local.policy.rtp);
-        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_32(
-            &stream->local.policy.rtcp);
-
-        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(
-            &stream->remote.policy.rtp);
-        srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(
-            &stream->remote.policy.rtcp);
+        local.ssrc.type = ssrc_specific;
+        local.ssrc.value = stream->remote.ssrc;
 
     } else {
 
-        goto error;
+        /* The peer did not announce its SSRC: the policy is kept here,
+         * and added for the SSRC of the first packet it authenticates
+         * (io_external_rtp). It is not added as "any SSRC": libsrtp has
+         * one such entry for an SRTP session, which is shared by the
+         * streams of the ICE session, and it cannot be removed again -
+         * the second stream without SSRC failed, and so did new keys. */
+        local.ssrc.type = ssrc_any_inbound;
+        local.ssrc.value = 0;
     }
 
-    /* Step 2 - prepare keys */
+    remote.ssrc.type = ssrc_specific;
+    remote.ssrc.value = stream->local.ssrc;
 
-    memset(stream->local.key, 0, OV_ICE_SRTP_KEY_MAX);
-    memset(stream->remote.key, 0, OV_ICE_SRTP_KEY_MAX);
+    /* Step 3 prepare streams
+     *
+     * A stream of libsrtp whose keys and SSRC stay the same is left as it
+     * is, e.g. if another pair is selected with the same DTLS association.
+     * It holds the rollover counter and the replay window: added anew, the
+     * media of both sides fails after the first wrap of the sequence
+     * number, packets are encrypted twice with the same key stream, and
+     * old ones are accepted again. */
 
-    switch (stream->selected->dtls.type) {
+    bool keep_in =
+        in_use && ov_ice_srtp_policy_is_same(&stream->local.policy, &local);
+    bool keep_out =
+        in_use && ov_ice_srtp_policy_is_same(&stream->remote.policy, &remote);
 
-    case OV_ICE_DTLS_ACTIVE:
+    if (in_use && !keep_in) {
 
-        /* Local policy is client policy,
-         * incoming streams will use the server key. */
+        /* Keys of a new DTLS association replace the ones in use: of the
+         * SSRC the peer announced, or of the one it was seen with */
 
-        memcpy(stream->local.key, stream->selected->srtp.server.key,
-               stream->selected->srtp.key_len);
+        if (0 != stream->remote.ssrc)
+            srtp_remove_stream(srtp_session, htonl(stream->remote.ssrc));
 
-        memcpy(stream->remote.key, stream->selected->srtp.client.key,
-               stream->selected->srtp.key_len);
-
-        srtp_append_salt_to_key(stream->local.key,
-                                stream->selected->srtp.key_len,
-                                stream->selected->srtp.server.salt,
-                                stream->selected->srtp.salt_len);
-
-        srtp_append_salt_to_key(stream->remote.key,
-                                stream->selected->srtp.key_len,
-                                stream->selected->srtp.client.salt,
-                                stream->selected->srtp.salt_len);
-
-        break;
-
-    case OV_ICE_DTLS_PASSIVE:
-
-        /* Local policy is server policy,
-         * incoming streams will use the client key. */
-
-        memcpy(stream->local.key, stream->selected->srtp.client.key,
-               stream->selected->srtp.key_len);
-
-        memcpy(stream->remote.key, stream->selected->srtp.server.key,
-               stream->selected->srtp.key_len);
-
-        srtp_append_salt_to_key(stream->local.key,
-                                stream->selected->srtp.key_len,
-                                stream->selected->srtp.client.salt,
-                                stream->selected->srtp.salt_len);
-
-        srtp_append_salt_to_key(stream->remote.key,
-                                stream->selected->srtp.key_len,
-                                stream->selected->srtp.server.salt,
-                                stream->selected->srtp.salt_len);
-
-        break;
-
-        break;
-    default:
-        goto error;
+        if (stream->remote.ssrc_is_seen) {
+            srtp_remove_stream(srtp_session, htonl(stream->remote.ssrc_seen));
+            stream->remote.ssrc_seen = 0;
+            stream->remote.ssrc_is_seen = false;
+        }
     }
 
-    /* Step 3 prepare streams */
+    if (!keep_in)
+        ov_ice_srtp_probe_free(&stream->remote.ssrc_probe);
 
-    stream->local.policy.ssrc.type = ssrc_specific;
-    stream->local.policy.ssrc.value = stream->remote.ssrc;
+    if (in_use && !keep_out)
+        srtp_remove_stream(srtp_session, htonl(stream->local.ssrc));
+
+    stream->srtp = OV_ICE_INIT;
+
+    stream->local.policy = local;
+    stream->remote.policy = remote;
+    memcpy(stream->local.key, local_key, sizeof(stream->local.key));
+    memcpy(stream->remote.key, remote_key, sizeof(stream->remote.key));
     stream->local.policy.key = stream->local.key;
-    stream->local.policy.next = NULL;
-
-    stream->remote.policy.ssrc.type = ssrc_specific;
-    stream->remote.policy.ssrc.value = stream->local.ssrc;
     stream->remote.policy.key = stream->remote.key;
-    stream->remote.policy.next = NULL;
 
-    r = srtp_add_stream(srtp_session, &stream->remote.policy);
-
-    switch (r) {
-
-    case srtp_err_status_ok:
-        break;
-
-    default:
+    if (!keep_out && (srtp_err_status_ok !=
+                      srtp_add_stream(srtp_session, &stream->remote.policy)))
         goto error;
-        break;
+
+    if (!keep_in && (ssrc_specific == stream->local.policy.ssrc.type) &&
+        (srtp_err_status_ok !=
+         srtp_add_stream(srtp_session, &stream->local.policy))) {
+
+        srtp_remove_stream(srtp_session, htonl(stream->local.ssrc));
+        goto error;
     }
 
-    r = srtp_add_stream(srtp_session, &stream->local.policy);
-
-    switch (r) {
-
-    case srtp_err_status_ok:
-        break;
-
-    default:
-        goto error;
-        break;
-    }
+    OPENSSL_cleanse(local_key, sizeof(local_key));
+    OPENSSL_cleanse(remote_key, sizeof(remote_key));
 
     stream->srtp = OV_ICE_COMPLETED;
 
     ov_log_info("ICE %s|%i completed srtp.", stream->session->uuid,
                 stream->index);
 
+    if ((OV_ICE_COMPLETED == stream->stun) &&
+        (OV_ICE_COMPLETED == stream->dtls))
+        stream->state = OV_ICE_COMPLETED;
+
     return true;
 error:
-    if (stream)
+    OPENSSL_cleanse(local_key, sizeof(local_key));
+    OPENSSL_cleanse(remote_key, sizeof(remote_key));
+
+    if (stream) {
+
+        /* Nothing of keys which were in use is left behind, kept ones
+         * included (in_use: the state is INIT while keys are added). An
+         * SSRC without keys is not found by libsrtp. */
+        if (in_use && stream->session && stream->session->srtp.session) {
+
+            srtp_t srtp = stream->session->srtp.session;
+
+            if (0 != stream->remote.ssrc)
+                srtp_remove_stream(srtp, htonl(stream->remote.ssrc));
+
+            if (stream->remote.ssrc_is_seen)
+                srtp_remove_stream(srtp, htonl(stream->remote.ssrc_seen));
+
+            srtp_remove_stream(srtp, htonl(stream->local.ssrc));
+
+            stream->remote.ssrc_seen = 0;
+            stream->remote.ssrc_is_seen = false;
+        }
+
+        ov_ice_srtp_probe_free(&stream->remote.ssrc_probe);
         stream->srtp = OV_ICE_FAILED;
+    }
     return false;
 }
 

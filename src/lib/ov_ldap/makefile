@@ -26,8 +26,8 @@
 
 
 L_TEST_SOURCES = $(wildcard **/**/*_test.c **/*_test.c *_test.c)
-L_TEST_IF_SRC  = $(wildcard **/**/*_test_interface.c **/*_test_test_interface.c)
-L_HEADERS      = $(wildcard **/**/*.h **/*.h *.h)
+L_TEST_IF_SRC  = $(wildcard **/**/*_test_interface.c **/*_test_interface.c)
+L_HEADERS      = $(wildcard include/*.h)
 L_SOURCES_C    = $(wildcard **/**/*.c **/*.c *.c)
 L_SOURCES      = $(filter-out $(L_TEST_SOURCES), $(L_SOURCES_C))
 
@@ -37,20 +37,19 @@ include $(OPENVOCS_ROOT)/makefiles/makefile_const.mk
 
 #-----------------------------------------------------------------------------
 
-OV_FLAGS       += `pkg-config --cflags ldap`
+OV_FLAGS       += $(OV_LDAP_CFLAGS)
 
 #-----------------------------------------------------------------------------
 
 OV_LIBS        = -L$(OV_LIBDIR)
 OV_LIBS       += -l ov_arch$(OV_EDITION)
 OV_LIBS       += -l ov_log$(OV_EDITION)
+OV_LIBS       += -l ov_net$(OV_EDITION)
+OV_LIBS       += -l ov_value$(OV_EDITION)
 OV_LIBS       += -l ov_base$(OV_EDITION)
-OV_LIBS       += -l ov_core$(OV_EDITION)
-
-OV_LIBS       += `pkg-config --libs ldap`
+OV_LIBS       += $(OV_LDAP_LIBS)
 
 OV_LIBS       += -pthread
-OV_LIBS       +=-lldap
 
 #-----------------------------------------------------------------------------
 

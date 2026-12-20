@@ -1,0 +1,23 @@
+# openSUSE Leap 15
+ov_basic_packages:
+  - openssl
+
+ov_test_packages:
+
+ov_dev_packages:
+  - git
+  - make
+  - gcc
+  - gcc13
+  - pkg-config
+  - systemd-devel
+  - libopenssl-devel
+  - libopus-devel
+  - libsrtp2-devel
+  - openldap2-devel
+
+  - rpmlint
+  - rpmdevtools
+  - rpm-build
+
+ov_dev_helper_packages:

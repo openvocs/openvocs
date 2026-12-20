@@ -56,3 +56,19 @@ build
 
 .cache
 compile_commands.json
+
+# written by ov_mfa when it runs from the repository
+src/service/ov_mfa/config/state.json
+
+# written by ov_cc when it runs from the repository
+src/service/ov_cc/config/state.json
+
+# modules of the page of ov_cc, copied there by their repositories
+src/service/ov_cc/HTML/modules/
+
+reports/
+research_notes/
+scripts/__pycache__/
+
+.claude
+.DS_Store

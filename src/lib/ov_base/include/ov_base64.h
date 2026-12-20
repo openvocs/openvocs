@@ -72,10 +72,39 @@ bool ov_base64_encode(const uint8_t *source, size_t src_length,
 
 /**
         URL encode a source buffer of length to a destination buffer.
-        For @mode and @param @see ov_base64_encode
+        For mode and parameters @see ov_base64_encode
 */
 bool ov_base64_url_encode(const uint8_t *buffer, size_t length,
                           uint8_t **result, size_t *result_length);
+
+/*----------------------------------------------------------------------------*/
+
+/**
+        Strip trailing '=' padding characters from a Base64URL buffer in place.
+
+        @param buffer   Base64URL-encoded buffer to strip
+        @param length   pointer to buffer length, updated on success
+
+        @returns true on success
+*/
+bool ov_base64_url_strip_equals(uint8_t *buffer, size_t *length);
+
+/*----------------------------------------------------------------------------*/
+
+/**
+        Add trailing '=' padding characters to a Base64URL buffer.
+
+        @param buffer           Base64URL without padding
+        @param length           length of buffer
+        @param result           set to a new buffer, which is always allocated
+                                (whatever it was set to before) and to be freed
+                                by the caller
+        @param result_length    set to the length of it
+
+        @returns false if length is no length of some Base64URL
+*/
+bool ov_base64_url_add_equals(const uint8_t *buffer, size_t length,
+        uint8_t **result, size_t *result_length);
 
 /*
  *      ------------------------------------------------------------------------
@@ -88,7 +117,7 @@ bool ov_base64_url_encode(const uint8_t *buffer, size_t length,
 
 /**
         Decode a source buffer of length to a destination buffer.
-        For @mode and @param @see ov_base64_encode
+        For mode and parameters @see ov_base64_encode
 */
 bool ov_base64_decode(const uint8_t *buffer, size_t length, uint8_t **result,
                       size_t *result_length);
@@ -97,7 +126,7 @@ bool ov_base64_decode(const uint8_t *buffer, size_t length, uint8_t **result,
 
 /**
         URL decode a source buffer of length to a destination buffer.
-        For @mode and @param @see ov_base64_encode
+        For mode and parameters @see ov_base64_encode
 */
 bool ov_base64_url_decode(const uint8_t *buffer, size_t length,
                           uint8_t **result, size_t *result_length);

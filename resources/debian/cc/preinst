@@ -1,0 +1,29 @@
+#!/bin/sh
+set -e
+
+# Former builds of 4.5.0 had the example DB of ov_cc as conffiles, see the
+# preinst of openvocs-config: renamed, the postinst renames it back.
+if [ "$1" = "upgrade" ] && [ -d /etc/openvocs ] && [ ! -L /etc/openvocs ]; then
+    top_real=$(cd -P -- /etc/openvocs && pwd -P)
+    for f in /etc/openvocs/ov_cc/auth/localhost/config.json \
+        /etc/openvocs/ov_cc/auth/localhost/project@localhost/config.json; do
+        if dpkg-query -W -f='${Conffiles}\n' openvocs-cc 2>/dev/null |
+            grep -qF " $f "; then
+            dir=$(dirname -- "$f")
+            base=$(basename -- "$f")
+            expected="$top_real${dir#/etc/openvocs}"
+            (
+                cd -P -- "$dir" 2>/dev/null || exit 0
+                if [ "$(pwd -P)" != "$expected" ]; then
+                    echo "openvocs: $dir is not $expected (a link?), skipped" >&2
+                    exit 0
+                fi
+                if [ -f "./$base" ] && [ ! -L "./$base" ] &&
+                    [ ! -L "./$base.openvocs-update" ] &&
+                    [ ! -d "./$base.openvocs-update" ]; then
+                    mv -f -T "./$base" "./$base.openvocs-update"
+                fi
+            )
+        fi
+    done
+fi

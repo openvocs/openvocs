@@ -1,1 +1,60 @@
-ov_ice implementation of ICE basic functionalities. This implementation may be used to implement an ICE layer within some other code. 
+ov_ice is the full ICE stack of openvocs (RFC 8445, RFC 8839), with STUN
+(RFC 8489, RFC 5389), TURN client (RFC 8656) and DTLS-SRTP (RFC 5764):
+
+ov_ice                the ICE engine: sessions with streams, offer and
+                      answer by SDP (ov_sdp), trickled candidates, callbacks
+                      for state, media and candidates
+ov_ice_session        a session of one peer, its streams and checklists
+ov_ice_stream         a stream: the DTLS handshake and SRTP of its media
+ov_ice_pair           candidate pairs and their connectivity checks
+ov_ice_base           the local sockets (bases), host, server reflexive and
+                      relayed (TURN) candidates
+ov_ice_candidate      candidates to and from a=candidate and JSON
+ov_ice_server         configuration of STUN and TURN servers
+ov_ice_dtls_*         DTLS context, cookies and the filter of DTLS packets
+ov_stun_*, ov_turn_*  encoding, decoding and checks of STUN and TURN messages
+                      and attributes (message integrity, fingerprint)
+
+Which ICE stack to use:
+
+- ov_ice: a service which is an ICE agent itself and needs the full stack,
+  with a port for each session, gathering via STUN and TURN servers: e.g.
+  the WebRTC side of the PBX module, the STUN tools (src/tools) and the TURN
+  server module (which uses the STUN and TURN message functions). The ICE
+  proxy uses it in its dynamic mode (ov_ice_proxy_dynamic).
+- ov_ice_proxy: the media proxy of vocs (ov_cc_ice_proxy) between the
+  browsers and the internal RTP of the mixers. See ov_ice_proxy/README.
+
+Two stacks: the multiplexing mode of ov_ice_proxy (the default) has its own
+ICE, STUN checks and DTLS-SRTP logic. It uses the STUN message functions of
+ov_ice, but not its sessions, checks or DTLS. A security fix of ICE, STUN or
+DTLS logic MUST be checked in both stacks:
+
+    ov_ice                           ov_ice_proxy (multiplexing)
+    src/ov_ice_base_stun.c           src/ov_ice_proxy_mux_stun.c
+    src/ov_ice_pair.c                src/ov_ice_proxy_mux_stun.c
+    src/ov_ice_stream.c              src/ov_ice_proxy_mux_dtls.c
+    src/ov_ice_dtls_filter.c         src/ov_ice_proxy_mux_dtls.c
+    src/ov_ice_dtls_config.c         src/ov_ice_proxy_generic_dtls_config.c
+    src/ov_ice_dtls_cookie.c         src/ov_ice_proxy_generic_dtls_cookie.c
+    src/ov_ice_session*.c, ov_ice.c  src/ov_ice_proxy_multiplexing.c,
+                                     src/ov_ice_proxy_mux_sdp.c
+
+Fixes of the STUN or TURN message functions (src/ov_stun_*.c,
+src/ov_turn_*.c) apply to both, as the proxy uses them.
+
+SSRC of the peer (SRTP), in both stacks: the SRTP session of the peer is
+shared by the streams of a session, and libsrtp keeps one set of keys for
+an SSRC. An SSRC in use within the session (one a stream sends with, or
+the one of the peer of another stream, announced or seen) is not taken for
+a stream: an a=ssrc of the answer with it is ignored with a warning, and
+the stream is one without an SSRC announced. Without one the first packet
+authenticated with the keys of the stream gives its SSRC
+(ov_ice_srtp_learn, ov_ice_stream.h). What is recorded of it differs:
+
+    ov_ice                           ov_ice_proxy (multiplexing)
+    remote.ssrc 0 is "none"          remote.ssrc_known, 0 is an SSRC too
+    SSRC learned: remote.ssrc_seen   remote.ssrc_seen, and local.policy
+    local.policy for any SSRC until  local.policy.ssrc is the entry
+    an answer announces one          within libsrtp, removed by
+    (stream_set_remote_ssrc)         stream_update_remote_ssrc

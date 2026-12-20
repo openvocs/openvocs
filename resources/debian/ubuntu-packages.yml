@@ -1,14 +1,12 @@
 ov_basic_packages:
-  - libssl-dev
-  - libopus0
+  - openssl
   - openssh-server
 
 ov_dev_packages:
+  - libssl-dev
   - libopus-dev
   - libsystemd-dev
-  - libpulse-dev
   - libldap2-dev
-  - libsasl2-dev
   - libsrtp2-dev
   - git
   - gcc
@@ -16,10 +14,8 @@ ov_dev_packages:
   - pkg-config
   - valgrind
   - vim
-  - libpipewire-0.3-dev
-  - libwireplumber-0.4-dev
-  - libasound2-dev
   - dpkg-dev
+  - lsb-release
 
 ov_dev_helper_packages:
   - clang

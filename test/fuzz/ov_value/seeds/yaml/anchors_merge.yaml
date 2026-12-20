@@ -1,0 +1,8 @@
+defaults: &def
+  host: 127.0.0.1
+  port: 8443
+  tls: true
+service:
+  <<: *def
+  name: vocs
+  tags: [a, b, 3]

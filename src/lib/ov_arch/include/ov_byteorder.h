@@ -19,6 +19,7 @@
 
         ------------------------------------------------------------------------
 *//**
+        @file           ov_byteorder.h
         @author         Michael Beer
 
         @date           2020-05-21
@@ -124,9 +125,7 @@
         Runs over an array of 16 bit words. Swaps the 2 bytes of each single
         16 bit word. Operates directly on the array given as argument.
 
-        NOTE on error, content of the array might have become corrupted.
-
-        @return true on success, false else.
+        @return true on success, false if array is NULL.
  */
 bool ov_byteorder_swap_bytes_16_bit(int16_t *array, size_t number_16_bit_words);
 
@@ -136,9 +135,7 @@ bool ov_byteorder_swap_bytes_16_bit(int16_t *array, size_t number_16_bit_words);
         Converts an array of 16 bit words from little endian to
         machine byte order. Operates directly on the array.
 
-        NOTE on error, content of the array might have become corrupted.
-
-        @return true on success, false else.
+        @return true on success, false if array is NULL.
  */
 bool ov_byteorder_from_little_endian_16_bit(int16_t *array,
                                             size_t number_16_bit_words);
@@ -146,12 +143,10 @@ bool ov_byteorder_from_little_endian_16_bit(int16_t *array,
 /*---------------------------------------------------------------------------*/
 
 /**
-        Converts an array of 16 bit wordsfrom big endian to machine byte order.
+        Converts an array of 16 bit words from big endian to machine byte order.
         Operates directly on the array.
 
-        NOTE on error, content of the array might have become corrupted.
-
-        @return true on success, false else.
+        @return true on success, false if array is NULL.
  */
 bool ov_byteorder_from_big_endian_16_bit(int16_t *array,
                                          size_t number_16_bit_words);
@@ -162,9 +157,7 @@ bool ov_byteorder_from_big_endian_16_bit(int16_t *array,
         Converts an array of 16 bit words from machine byte order to
         little endian. Operates directly on the array.
 
-        NOTE on error, content of the array might have become corrupted.
-
-        @return true on success, false else.
+        @return true on success, false if array is NULL.
  */
 bool ov_byteorder_to_little_endian_16_bit(int16_t *array,
                                           size_t number_16_bit_words);
@@ -175,9 +168,7 @@ bool ov_byteorder_to_little_endian_16_bit(int16_t *array,
         Converts an array of 16 bit words from machine byte order to big endian.
         Operates directly on the array.
 
-        NOTE on error, content of the array might have become corrupted.
-
-        @return true on success, false else.
+        @return true on success, false if array is NULL.
  */
 bool ov_byteorder_to_big_endian_16_bit(int16_t *array,
                                        size_t number_16_bit_words);
@@ -191,38 +182,62 @@ bool ov_byteorder_to_big_endian_16_bit(int16_t *array,
 
 #if OV_BYTE_ORDER == OV_BIG_ENDIAN
 
+/** Internal 16-bit big-endian to host conversion. */
 #define __OV_BE16TOH(x) (x)
+/** Internal 32-bit big-endian to host conversion. */
 #define __OV_BE32TOH(x) (x)
+/** Internal 64-bit big-endian to host conversion. */
 #define __OV_BE64TOH(x) (x)
 
+/** Internal 16-bit little-endian to host conversion. */
 #define __OV_LE16TOH(x) __OV_SWAP_16(x)
+/** Internal 32-bit little-endian to host conversion. */
 #define __OV_LE32TOH(x) __OV_SWAP_32(x)
+/** Internal 64-bit little-endian to host conversion. */
 #define __OV_LE64TOH(x) __OV_SWAP_64(x)
 
+/** Internal 16-bit host to big-endian conversion. */
 #define __OV_H16TOBE(x) (x)
+/** Internal 32-bit host to big-endian conversion. */
 #define __OV_H32TOBE(x) (x)
+/** Internal 64-bit host to big-endian conversion. */
 #define __OV_H64TOBE(x) (x)
 
+/** Internal 16-bit host to little-endian conversion. */
 #define __OV_H16TOLE(x) __OV_SWAP_16(x)
+/** Internal 32-bit host to little-endian conversion. */
 #define __OV_H32TOLE(x) __OV_SWAP_32(x)
+/** Internal 64-bit host to little-endian conversion. */
 #define __OV_H64TOLE(x) __OV_SWAP_64(x)
 
 #else
 
+/** Internal 16-bit big-endian to host conversion. */
 #define __OV_BE16TOH(x) __OV_SWAP_16(x)
+/** Internal 32-bit big-endian to host conversion. */
 #define __OV_BE32TOH(x) __OV_SWAP_32(x)
+/** Internal 64-bit big-endian to host conversion. */
 #define __OV_BE64TOH(x) __OV_SWAP_64(x)
 
+/** Internal 16-bit little-endian to host conversion. */
 #define __OV_LE16TOH(x) (x)
+/** Internal 32-bit little-endian to host conversion. */
 #define __OV_LE32TOH(x) (x)
+/** Internal 64-bit little-endian to host conversion. */
 #define __OV_LE64TOH(x) (x)
 
+/** Internal 16-bit host to big-endian conversion. */
 #define __OV_H16TOBE(x) __OV_SWAP_16(x)
+/** Internal 32-bit host to big-endian conversion. */
 #define __OV_H32TOBE(x) __OV_SWAP_32(x)
+/** Internal 64-bit host to big-endian conversion. */
 #define __OV_H64TOBE(x) __OV_SWAP_64(x)
 
+/** Internal 16-bit host to little-endian conversion. */
 #define __OV_H16TOLE(x) (x)
+/** Internal 32-bit host to little-endian conversion. */
 #define __OV_H32TOLE(x) (x)
+/** Internal 64-bit host to little-endian conversion. */
 #define __OV_H64TOLE(x) (x)
 
 #endif
@@ -247,7 +262,7 @@ bool ov_byteorder_to_big_endian_16_bit(int16_t *array,
 
 #else
 
-#error("Unsupported architecture");
+#error "Unsupported architecture"
 
 #endif
 

@@ -43,7 +43,6 @@
 OV_DIRECTORIES   = src/lib
 OV_DIRECTORIES  += src/service
 OV_DIRECTORIES  += src/tools
-OV_DIRECTORIES  += src/samples
 
 ifeq ($(OV_PLUGINS_PRESENT), 1)
     OV_DIRECTORIES  += $(OV_PLUGINS_DIR)
@@ -78,6 +77,24 @@ test                : target_test $(OV_TEST_RESOURCE) $(OV_LOCAL_TEST_RESOURCE)
 #.............................................................................
 build_info          : target_build_info
 #.............................................................................
+documentation       : target_documentation
+#.............................................................................
+
+# API documentation (doxygen, configured by ./Doxyfile) to build/doc/html,
+# warnings to build/doc/warnings.log
+.PHONY: documentation target_documentation
+target_documentation:
+	@command -v doxygen > /dev/null 2>&1 || \
+		{ echo "doxygen not installed"; exit 1; }
+	@rm -rf $(CURDIR)/build/doc && mkdir -p $(CURDIR)/build/doc
+	@cd $(CURDIR) && doxygen Doxyfile
+	@echo "documentation: $(CURDIR)/build/doc/html/index.html"
+	@echo "warnings:      $(CURDIR)/build/doc/warnings.log"
+
+# SBOM (CycloneDX) of what is built: build/openvocs-<version>-<distribution>-<arch>.cdx.json
+.PHONY: sbom
+sbom:
+	$(OV_QUIET)python3 $(OPENVOCS_ROOT)/scripts/sbom.py $(OV_VERSION)
 
 target_depend:
 	@echo "[DEPEND ] scanning dependencies"
@@ -148,6 +165,12 @@ target_build_id_file: $(OV_VERSION_BUILD_ID_FILE)
 
 $(OV_BUILDDIR): target_prepare
 
+# Objects of another mode (compiler, sanitizer, coverage, debug) are not
+# mixed with the ones of this build: the link failed with missing symbols
+# of the sanitizer, or worse, linked. scripts/ci.sh cleans the build then.
+OV_BUILD_KIND      := CC=$(CC) DEBUG=$(DEBUG) OV_BUILD_MODE=$(OV_BUILD_MODE) OV_SANITIZE=$(OV_SANITIZE) OV_COVERAGE=$(OV_COVERAGE)
+OV_BUILD_KIND_FILE := $(OV_BUILDDIR)/.ov_build_kind
+
 target_prepare:
 # check if OPENVOCS_ROOT environment variable is set
 ifndef OPENVOCS_ROOT
@@ -166,6 +189,14 @@ else
 	$(OV_QUIET)$(OV_MKDIR) $(OV_BINDIR) $(OV_NUL_STDERR)
 	$(OV_QUIET)$(OV_MKDIR) $(OV_TESTDIR) $(OV_NUL_STDERR)
 endif
+	$(OV_QUIET)if [ -f $(OV_BUILD_KIND_FILE) ] && \
+		[ "$$(cat $(OV_BUILD_KIND_FILE))" != "$(OV_BUILD_KIND)" ]; then \
+		echo "[PREPARE] $(OV_BUILDDIR) holds a build of" \
+			"$$(cat $(OV_BUILD_KIND_FILE)), this one is $(OV_BUILD_KIND):" \
+			"make clean first"; \
+		exit 1; \
+	fi
+	$(OV_QUIET)echo "$(OV_BUILD_KIND)" > $(OV_BUILD_KIND_FILE)
 
 #-----------------------------------------------------------------------------
 
@@ -184,7 +215,7 @@ print-%  : ; @echo $* = $($*)
 
 #-----------------------------------------------------------------------------
 
-.phony: tarball
+.PHONY: tarball
 
 tarball: $(OV_BUILDDIR) $(OV_RELEASE_ARCHIVE)
 

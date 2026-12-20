@@ -27,10 +27,11 @@
 
 #include "../include/testrun.h"
 #include "ov_arch_math.c"
+#include <limits.h>
 
 /*----------------------------------------------------------------------------*/
 
-static int test_OV_MIN() {
+static int test_OV_MIN(void) {
 
     testrun(3 == OV_MIN(3, 4));
     testrun(3 == OV_MIN(4, 3));
@@ -75,12 +76,38 @@ static int test_OV_MIN() {
     /* Result should be x_st incremented ONCE */
     testrun(++x_saved == OV_MIN(y, ++x));
 
+    float f1 = -2.25f;
+    float f2 = 1.5f;
+    testrun(f1 == OV_MIN(f1, f2));
+    testrun(f1 == OV_MIN(f2, f1));
+    testrun(f2 == OV_MIN(f2, f2));
+
+    double d1 = -4.75;
+    double d2 = 3.5;
+    testrun(d1 == OV_MIN(d1, d2));
+    testrun(d1 == OV_MIN(d2, d1));
+
+    long l1 = LONG_MIN;
+    long l2 = LONG_MAX;
+    testrun(l1 == OV_MIN(l1, l2));
+    testrun(l1 == OV_MIN(l2, l1));
+
+    unsigned u1 = 0u;
+    unsigned u2 = UINT_MAX;
+    testrun(u1 == OV_MIN(u1, u2));
+    testrun(u1 == OV_MIN(u2, u1));
+
+    unsigned long ul1 = 42ul;
+    unsigned long ul2 = ULONG_MAX;
+    testrun(ul1 == OV_MIN(ul1, ul2));
+    testrun(ul1 == OV_MIN(ul2, ul1));
+
     return testrun_log_success();
 }
 
 /*----------------------------------------------------------------------------*/
 
-static int test_OV_MAX() {
+static int test_OV_MAX(void) {
 
     testrun(4 == OV_MAX(3, 4));
     testrun(4 == OV_MAX(4, 3));
@@ -130,6 +157,32 @@ static int test_OV_MAX() {
     signed char sc2 = 2;
 
     testrun(sc2 == OV_MAX(sc1, sc2));
+
+    float f1 = -2.25f;
+    float f2 = 1.5f;
+    testrun(f2 == OV_MAX(f1, f2));
+    testrun(f2 == OV_MAX(f2, f1));
+    testrun(f1 == OV_MAX(f1, f1));
+
+    double d1 = -4.75;
+    double d2 = 3.5;
+    testrun(d2 == OV_MAX(d1, d2));
+    testrun(d2 == OV_MAX(d2, d1));
+
+    long l1 = LONG_MIN;
+    long l2 = LONG_MAX;
+    testrun(l2 == OV_MAX(l1, l2));
+    testrun(l2 == OV_MAX(l2, l1));
+
+    unsigned u1 = 0u;
+    unsigned u2 = UINT_MAX;
+    testrun(u2 == OV_MAX(u1, u2));
+    testrun(u2 == OV_MAX(u2, u1));
+
+    unsigned long ul1 = 42ul;
+    unsigned long ul2 = ULONG_MAX;
+    testrun(ul2 == OV_MAX(ul1, ul2));
+    testrun(ul2 == OV_MAX(ul2, ul1));
 
     return testrun_log_success();
 }

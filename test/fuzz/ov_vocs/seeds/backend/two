@@ -1,0 +1,17 @@
+1{"event":"broker_login","uuid":"1","parameter":{"password":"secret"}}
+2{"event":"broker_login","uuid":"1","parameter":{"password":"secret"}}
+1{"event":"register","uuid":"1","parameter":{"uuid":"11111111-1111-1111-1111-111111111111","type":"audio"}}
+2{"event":"register","uuid":"1","parameter":{"uuid":"11111111-1111-1111-1111-111111111112","type":"audio"}}
+aA
+aB
+1{"event":"acquire","uuid":"$","response":{}}
+2{"event":"acquire","uuid":"$","response":{}}
+fA
+rB
+2{"event":"release","uuid":"$","response":{}}
+aC
+c2
+t
+3{"event":"broker_login","uuid":"1","parameter":{"password":"secret"}}
+3{"event":"register","uuid":"1","parameter":{"uuid":"11111111-1111-1111-1111-111111111111","type":"audio"}}
+t

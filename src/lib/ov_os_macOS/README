@@ -1,1 +1,8 @@
-This module contains all openvocs components linking against MacOSX specific resources
+This module contains macOS/BSD-specific openvocs OS components:
+
+- `ov_event_loop_kqueue`: kqueue-based `ov_event_loop` implementation using
+  `EVFILT_READ`/`EVFILT_WRITE`, `EVFILT_USER` wakeups, and an indexed min-heap
+  for timers.
+- `ov_os_macos`: macOS process-spawning hooks (`FD_CLOEXEC` pipes,
+  `PROC_PIDLISTFDS` child FD closing, parent-death handling).
+

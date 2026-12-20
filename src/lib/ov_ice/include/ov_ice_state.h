@@ -32,25 +32,27 @@
 
 /*----------------------------------------------------------------------------*/
 
+/** State of an ICE session, stream, or sub-layer (STUN, DTLS, SRTP). */
 typedef enum {
 
-    OV_ICE_ERROR = -1,
-    OV_ICE_INIT = 0,
-    OV_ICE_RUNNING = 1,
-    OV_ICE_COMPLETED = 2,
-    OV_ICE_FAILED = 3
+    OV_ICE_ERROR = -1,    /**< Error state. */
+    OV_ICE_INIT = 0,      /**< Initialized, not yet started. */
+    OV_ICE_RUNNING = 1,   /**< Actively performing checks or handshakes. */
+    OV_ICE_COMPLETED = 2, /**< Completed successfully. */
+    OV_ICE_FAILED = 3     /**< Failed to establish connectivity. */
 
 } ov_ice_state;
 
 /*----------------------------------------------------------------------------*/
 
+/** Connectivity check state of an ICE candidate pair (RFC 8445). */
 typedef enum {
 
-    OV_ICE_PAIR_FROZEN = 0,
-    OV_ICE_PAIR_WAITING = 1,
-    OV_ICE_PAIR_PROGRESS = 2,
-    OV_ICE_PAIR_SUCCESS = 4,
-    OV_ICE_PAIR_FAILED = 8
+    OV_ICE_PAIR_FROZEN = 0,   /**< Pair is frozen awaiting unfreeze. */
+    OV_ICE_PAIR_WAITING = 1,  /**< Pair is waiting to be checked. */
+    OV_ICE_PAIR_PROGRESS = 2, /**< Connectivity check is in progress. */
+    OV_ICE_PAIR_SUCCESS = 4,  /**< Connectivity check succeeded. */
+    OV_ICE_PAIR_FAILED = 8    /**< Connectivity check failed. */
 
 } ov_ice_pair_state;
 
@@ -62,7 +64,9 @@ typedef enum {
  *      ------------------------------------------------------------------------
  */
 
+/** Convert an ov_ice_state value to its string representation. */
 const char *ov_ice_state_to_string(ov_ice_state state);
+/** Parse an ov_ice_state value from a string. */
 ov_ice_state ov_ice_state_from_string(const char *state);
 
 #endif /* ov_ice_state_h */

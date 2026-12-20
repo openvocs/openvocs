@@ -1,0 +1,49 @@
+#       ------------------------------------------------------------------------
+#
+#       Copyright 2026 German Aerospace Center DLR e.V. (GSOC)
+#
+#       Licensed under the Apache License, Version 2.0 (the "License");
+#       you may not use this file except in compliance with the License.
+#       You may obtain a copy of the License at
+#
+#               http://www.apache.org/licenses/LICENSE-2.0
+#
+#       Unless required by applicable law or agreed to in writing, software
+#       distributed under the License is distributed on an "AS IS" BASIS,
+#       WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#       See the License for the specific language governing permissions and
+#       limitations under the License.
+#
+#       This file is part of the openvocs project. https://openvocs.org
+#
+#       ------------------------------------------------------------------------
+#
+#       Image with all packages installed, for GitLab CI (.gitlab-ci.yml) and for
+#       scripts/ci_docker.sh.
+#
+#       Build & push once to your container registry, then set CI_IMAGE in
+#       GitLab CI/CD variables to skip apt-get in every job:
+#
+#           docker build -f resources/docker/Dockerfile.ci \
+#               -t registry.example.org/openvocs/ci:ubuntu-24.04 .
+#           docker push registry.example.org/openvocs/ci:ubuntu-24.04
+#
+#       BASE            the distribution, see scripts/ci_packages.sh
+#       PACKAGES        build: for the steps plain and smoke, and the package
+#                       all: for all steps (not for SUSE)
+#
+#       ------------------------------------------------------------------------
+
+# pinned by digest, as in .gitlab-ci.yml
+ARG BASE=ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
+FROM $BASE
+
+ARG PACKAGES=all
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    OV_CI_PREBAKED=1
+
+COPY scripts/ci_packages.sh /tmp/ci_packages.sh
+
+RUN bash /tmp/ci_packages.sh $PACKAGES \
+    && rm -rf /var/lib/apt/lists/* /var/cache/zypp/packages/*

@@ -34,15 +34,48 @@ fi
 NAME=openvocs.test
 CONF=openssl.cnf
 DAYS=365
-RSA=4096
+KEY_TYPE="rsa"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --key-type)
+            KEY_TYPE="$2"
+            shift 2
+            ;;
+        --key-type=*)
+            KEY_TYPE="${1#*=}"
+            shift
+            ;;
+        *)
+            echo "Usage: $0 [--key-type rsa|ecdsa|mldsa65]"
+            exit 1
+            ;;
+    esac
+done
+
+case "$KEY_TYPE" in
+    rsa)
+        NEWKEY_ARGS=(-newkey rsa:4096)
+        ;;
+    ecdsa)
+        NEWKEY_ARGS=(-newkey ec -pkeyopt ec_paramgen_curve:P-384)
+        ;;
+    mldsa65)
+        NEWKEY_ARGS=(-newkey ML-DSA-65)
+        ;;
+    *)
+        echo "Unsupported --key-type: $KEY_TYPE (expected rsa, ecdsa, or mldsa65)"
+        exit 1
+        ;;
+esac
 
 #       ------------------------------------------------------------------------
 #       CREATE SELF SIGNED CERTIFICATE
 #       ------------------------------------------------------------------------
 
-openssl req -x509 -newkey $RSA -nodes -keyout $NAME.key -days $DAYS -out $NAME.crt -extensions req_ext -config $CONF
-openssl req -x509 -newkey $RSA -nodes -keyout one.key -days $DAYS -out one.crt -extensions req_ext -config one.cnf
-openssl req -x509 -newkey $RSA -nodes -keyout two.key -days $DAYS -out two.crt -extensions req_ext -config two.cnf
+openssl req -x509 "${NEWKEY_ARGS[@]}" -nodes -keyout $NAME.key -days $DAYS -out $NAME.crt -extensions req_ext -config $CONF
+openssl req -x509 "${NEWKEY_ARGS[@]}" -nodes -keyout one.key -days $DAYS -out one.crt -extensions req_ext -config one.cnf
+openssl req -x509 "${NEWKEY_ARGS[@]}" -nodes -keyout two.key -days $DAYS -out two.crt -extensions req_ext -config two.cnf
 
 #       ------------------------------------------------------------------------
 #       CHANGE MODESET FOR TESTS

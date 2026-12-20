@@ -1,0 +1,4 @@
+usr/bin/ov_cc_vocs
+usr/lib/systemd/system/ov_cc_vocs.service
+etc/openvocs/ov_cc_vocs
+srv/openvocs/HTML

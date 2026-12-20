@@ -1,0 +1,28 @@
+ov_rtp holds RTP (RFC 3550) and RTCP, the media transport of openvocs:
+
+ov_rtp_frame          an RTP packet: decode from bytes (CSRCs, header
+                      extension, padding), encode from its fields
+ov_rtp_frame_buffer   frames of several streams (by SSRC), sorted by sequence
+                      number, for the mixer: find, pop, the current frames
+ov_rtp_stream_buffer  the frames of one stream in a sliding window, sequence
+                      numbers modulo 2^16 (a wrap from 65535 to 0 goes on)
+ov_rtp_buffering_io   one UDP socket: received RTP is parsed and sorted into
+                      buffers, sent RTP is written at once
+ov_rtp_app            a socket for RTP of an application on an event loop,
+                      and sending a frame to an address
+ov_rtp_frame_message  an RTP frame as an ov_thread_message, to hand it over
+                      to another thread
+ov_rtcp               RTCP: decode compound packets (SR, RR, SDES, BYE),
+                      encode SDES. Messages may be cached
+                      (ov_rtcp_enable_caching). Free a message once: a
+                      second free is refused only while the message is
+                      still in the cache; once it is handed out again, or
+                      released, it frees another user's message or freed
+                      memory (undefined).
+
+RTP here is plain: SRTP (encryption) is done by ov_encryption (ov_sdes_srtp)
+and the ICE stacks (DTLS-SRTP) before frames reach these functions.
+
+Frames come from the network: every length and count of a frame is checked
+before it is used. A sender chooses its SSRC freely: users which keep state
+per SSRC (ov_mixer, ov_vad) limit how many SSRCs a sender gets.

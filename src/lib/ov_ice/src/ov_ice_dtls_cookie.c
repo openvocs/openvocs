@@ -19,7 +19,7 @@
 
         ------------------------------------------------------------------------
 *//**
-        @file           ov_ice_core_dtls_cookie.c
+        @file           ov_ice_dtls_cookie.c
         @author         Markus
 
         @date           2024-09-11
@@ -28,63 +28,36 @@
         ------------------------------------------------------------------------
 */
 #include "../include/ov_ice_dtls_cookie.h"
+#include "../include/ov_ice.h"
 
 #include <ov_base/ov_data_function.h>
-#include <ov_base/ov_node.h>
-#include <ov_base/ov_random.h>
-#include <ov_base/ov_string.h>
-#include <ov_base/ov_thread_lock.h>
-#include <ov_base/ov_utf8.h>
-#include <ov_encryption/ov_hash.h>
-
-/*----------------------------------------------------------------------------*/
-
-static ov_ice_dtls_cookie_store *global_dtls_ice_cookie_store;
-
-/*----------------------------------------------------------------------------*/
+#include <ov_encryption/ov_dtls_cookie.h>
 
 #define OV_ICE_DTLS_COOKIE_STORE_MAGIC_BYTES 0xcc00
-#define OV_ICE_DTLS_COOKIE_STORE_THREAD_LOCK_TIMEOUT_USEC 100000
-
-/*----------------------------------------------------------------------------*/
-
-typedef struct ov_ice_dtls_cookie {
-
-    ov_node node;
-    char secret[DTLS1_COOKIE_LENGTH];
-
-} ov_ice_dtls_cookie;
-
-/*----------------------------------------------------------------------------*/
 
 struct ov_ice_dtls_cookie_store {
 
     uint16_t magic_bytes;
-    ov_thread_lock lock;
-
-    int cookie_counter;
-    ov_ice_dtls_cookie *cookie;
+    ov_dtls_cookie_store *store;
 };
 
 /*----------------------------------------------------------------------------*/
 
-ov_ice_dtls_cookie_store *ov_ice_dtls_cookie_store_create() {
+ov_ice_dtls_cookie_store *ov_ice_dtls_cookie_store_create(void) {
 
-    ov_ice_dtls_cookie_store *store =
+    ov_ice_dtls_cookie_store *self =
         calloc(1, sizeof(ov_ice_dtls_cookie_store));
+    if (!self)
+        return NULL;
 
-    if (!store)
-        goto error;
-    store->magic_bytes = OV_ICE_DTLS_COOKIE_STORE_MAGIC_BYTES;
-    global_dtls_ice_cookie_store = store;
+    self->magic_bytes = OV_ICE_DTLS_COOKIE_STORE_MAGIC_BYTES;
+    self->store = ov_dtls_cookie_store_create();
+    if (!self->store) {
+        free(self);
+        return NULL;
+    }
 
-    if (!ov_thread_lock_init(&global_dtls_ice_cookie_store->lock,
-                             OV_ICE_DTLS_COOKIE_STORE_THREAD_LOCK_TIMEOUT_USEC))
-        goto error;
-
-    return store;
-error:
-    return NULL;
+    return self;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -92,57 +65,12 @@ error:
 ov_ice_dtls_cookie_store *
 ov_ice_dtls_cookie_store_free(ov_ice_dtls_cookie_store *self) {
 
-    if (!self)
-        goto error;
+    if (!self || (OV_ICE_DTLS_COOKIE_STORE_MAGIC_BYTES != self->magic_bytes))
+        return self;
 
-    /* Delete all cookies */
-    ov_ice_dtls_cookie *cookie = NULL;
-
-    while (global_dtls_ice_cookie_store->cookie) {
-
-        cookie = ov_node_pop((void **)&global_dtls_ice_cookie_store->cookie);
-        cookie = ov_data_pointer_free(cookie);
-    }
-
-    ov_thread_lock_clear(&global_dtls_ice_cookie_store->lock);
-
-    global_dtls_ice_cookie_store = NULL;
+    self->store = ov_dtls_cookie_store_free(self->store);
     self = ov_data_pointer_free(self);
     return NULL;
-error:
-    return self;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool create_cookie(size_t length) {
-
-    ov_ice_dtls_cookie *cookie = NULL;
-
-    if (NULL == global_dtls_ice_cookie_store)
-        goto error;
-
-    if (length >= DTLS1_COOKIE_LENGTH)
-        length = DTLS1_COOKIE_LENGTH - 1;
-
-    cookie = calloc(1, sizeof(ov_ice_dtls_cookie));
-    if (!cookie)
-        goto error;
-
-    char *ptr = cookie->secret;
-    if (!ov_random_string((char **)&ptr, length, NULL))
-        goto error;
-
-    bool result =
-        ov_node_push((void **)&global_dtls_ice_cookie_store->cookie, cookie);
-
-    if (!result)
-        goto error;
-
-    return true;
-error:
-    ov_data_pointer_free(cookie);
-    return false;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -150,37 +78,44 @@ error:
 bool ov_ice_dtls_cookie_store_initialize(ov_ice_dtls_cookie_store *self,
                                          size_t quantity, size_t length) {
 
-    if (!self || quantity < 1 || length < 2)
-        goto error;
+    if (!self || (OV_ICE_DTLS_COOKIE_STORE_MAGIC_BYTES != self->magic_bytes))
+        return false;
 
-    if (NULL == global_dtls_ice_cookie_store)
-        goto error;
+    return ov_dtls_cookie_store_rotate(self->store, quantity, length);
+}
 
-    /* Delete all cookies */
-    ov_ice_dtls_cookie *cookie = NULL;
+/*----------------------------------------------------------------------------*/
 
-    if (!ov_thread_lock_try_lock(&global_dtls_ice_cookie_store->lock))
-        goto error;
+static ov_ice_pair *pair_of_ssl(SSL *ssl) {
 
-    while (global_dtls_ice_cookie_store->cookie) {
+    if (!ssl)
+        return NULL;
 
-        cookie = ov_node_pop((void **)&global_dtls_ice_cookie_store->cookie);
-        cookie = ov_data_pointer_free(cookie);
-    }
+    BIO *bio = SSL_get_wbio(ssl);
+    if (!bio)
+        return NULL;
 
-    for (uint8_t i = 0; i < quantity; i++) {
+    ov_ice_pair *pair = ov_ice_pair_cast(BIO_get_data(bio));
 
-        if (!create_cookie(length))
-            goto error;
-    }
+    if (!pair || !pair->remote || !pair->stream || !pair->stream->session)
+        return NULL;
 
-    self->cookie_counter = ov_node_count(self->cookie);
+    return pair;
+}
 
-    ov_thread_lock_unlock(&global_dtls_ice_cookie_store->lock);
+/*----------------------------------------------------------------------------*/
 
-    return true;
-error:
-    return false;
+bool ov_ice_dtls_cookie_store_verify(ov_ice_dtls_cookie_store *self,
+                                     const char *host, uint16_t port,
+                                     const uint8_t *cookie, size_t cookie_len) {
+
+    if (!self || (OV_ICE_DTLS_COOKIE_STORE_MAGIC_BYTES != self->magic_bytes) ||
+        !host || !cookie || (0 == cookie_len) ||
+        (cookie_len > DTLS1_COOKIE_LENGTH))
+        return false;
+
+    return ov_dtls_cookie_store_verify_for_peer(self->store, host, port, cookie,
+                                                (unsigned int)cookie_len);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -188,30 +123,59 @@ error:
 int ov_ice_dtls_cookie_verify(SSL *ssl, const unsigned char *cookie,
                               unsigned int cookie_len) {
 
-    if (!ssl || !cookie || !cookie_len)
-        goto error;
+    ov_ice_pair *pair = pair_of_ssl(ssl);
+    if (!pair || !cookie)
+        return 0;
 
-    if (!global_dtls_ice_cookie_store)
-        goto error;
+    ov_ice_dtls_cookie_store *self =
+        ov_ice_get_dtls_cookies(pair->stream->session->ice);
+    if (!self || (OV_ICE_DTLS_COOKIE_STORE_MAGIC_BYTES != self->magic_bytes))
+        return 0;
 
-    if (!ov_thread_lock_try_lock(&global_dtls_ice_cookie_store->lock))
-        goto error;
+    /* An SSL a cookie was returned to is marked: the peer showed to receive
+     * at the address (ov_ice_stream_drop_unanswered_candidate) */
 
-    ov_ice_dtls_cookie *ice_cookie = global_dtls_ice_cookie_store->cookie;
-    while (ice_cookie) {
+    if (ov_dtls_cookie_store_verify_for_peer(self->store, pair->remote->addr,
+                                             (uint16_t)pair->remote->port,
+                                             cookie, cookie_len))
+        return ov_dtls_cookie_mark_returned(ssl) ? 1 : 0;
 
-        if (0 == memcmp(ice_cookie->secret, cookie, cookie_len)) {
+    /* The selected pair takes the cookie of the address of another pair of
+     * its stream as well: the peer got its HelloVerifyRequest there, the
+     * pair of another of its addresses was selected then, and the peer
+     * returns the cookie from there (RFC 6347 4.2.1 lets a client go on
+     * with the cookie it has). A second HelloVerifyRequest is ignored by
+     * the client (OpenSSL): the peer was never answered. The address of
+     * the selected pair is checked by ICE, and so is the other address: a
+     * check of it succeeded. A peer reflexive candidate which was not
+     * checked may be of anybody who sent a captured Binding request again;
+     * a signaled one which was not checked may be of anybody who has that
+     * address (a private address of the peer, in the LAN of a stranger):
+     * whoever got a cookie there returned it from the address of the
+     * selected pair (spoofed), and its handshake was the one of the
+     * selected pair until its deadline - the peer was not answered. */
 
-            ov_thread_lock_unlock(&global_dtls_ice_cookie_store->lock);
-            return 1;
-        }
+    ov_ice_stream *stream = pair->stream;
 
-        ice_cookie = ov_node_next(ice_cookie);
+    if (!stream || (pair != stream->selected))
+        return 0;
+
+    for (ov_ice_pair *other = stream->pairs; other;
+         other = ov_node_next(other)) {
+
+        if ((other == pair) || !other->remote)
+            continue;
+
+        if ((OV_ICE_PAIR_SUCCESS != other->state) &&
+            (0 == other->success_count))
+            continue;
+
+        if (ov_dtls_cookie_store_verify_for_peer(
+                self->store, other->remote->addr, (uint16_t)other->remote->port,
+                cookie, cookie_len))
+            return ov_dtls_cookie_mark_returned(ssl) ? 1 : 0;
     }
 
-    ov_thread_lock_unlock(&global_dtls_ice_cookie_store->lock);
-
-error:
     return 0;
 }
 
@@ -220,33 +184,18 @@ error:
 int ov_ice_dtls_cookie_generate(SSL *ssl, unsigned char *cookie,
                                 unsigned int *cookie_len) {
 
-    if (!ssl || !cookie || !cookie_len)
-        goto error;
+    ov_ice_pair *pair = pair_of_ssl(ssl);
+    if (!pair || !cookie || !cookie_len)
+        return 0;
 
-    if (!global_dtls_ice_cookie_store)
-        goto error;
+    ov_ice_dtls_cookie_store *self =
+        ov_ice_get_dtls_cookies(pair->stream->session->ice);
+    if (!self || (OV_ICE_DTLS_COOKIE_STORE_MAGIC_BYTES != self->magic_bytes))
+        return 0;
 
-    if (!ov_thread_lock_try_lock(&global_dtls_ice_cookie_store->lock))
-        goto error;
-
-    uint64_t number =
-        ov_random_range(1, global_dtls_ice_cookie_store->cookie_counter);
-
-    ov_ice_dtls_cookie *selected =
-        ov_node_get(global_dtls_ice_cookie_store->cookie, number);
-
-    OV_ASSERT(selected);
-
-    if (!selected)
-        goto done;
-
-    memcpy(cookie, selected->secret, strlen((char *)selected->secret));
-    *cookie_len = strlen((char *)selected->secret);
-
-done:
-    ov_thread_lock_unlock(&global_dtls_ice_cookie_store->lock);
-
-    return 1;
-error:
-    return 0;
+    return ov_dtls_cookie_store_generate_for_peer(
+               self->store, pair->remote->addr, (uint16_t)pair->remote->port,
+               cookie, cookie_len)
+               ? 1
+               : 0;
 }

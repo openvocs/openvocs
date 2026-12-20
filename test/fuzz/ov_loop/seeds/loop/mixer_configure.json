@@ -1,0 +1,1 @@
+{"event":"configure","parameter":{"vad":{"enabled":true,"drop":false,"zero_crossings_rate_hertz":5000,"powerlevel_density_dbfs":-40},"agc":{"enabled":true,"target_level_dbfs":-18,"min_gain_db":-12,"max_gain_db":24,"noise_gate_dbfs":-55,"attack_ms":10,"release_ms":250},"sample_rate_hz":48000}}

@@ -28,6 +28,8 @@
 
 #include <ov_test/ov_test.h>
 
+#include <pthread.h>
+
 #include "../include/ov_format_ipv6.h"
 #include "../include/ov_format_linux_sll.h"
 #include "../include/ov_format_pcap.h"
@@ -116,7 +118,7 @@ static void print_header(FILE *out, ov_format *fmt) {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_format_ipv6_install() {
+static int test_ov_format_ipv6_install(void) {
 
     ov_format *fmt = ov_format_from_memory(
         ref_ipv6_frame_payload, sizeof(ref_ipv6_frame_payload), OV_READ);
@@ -141,7 +143,7 @@ static int test_ov_format_ipv6_install() {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_impl_next_chunk() {
+static int test_impl_next_chunk(void) {
 
     testrun(0 == ov_format_as(0, "ipv6", 0, 0));
 
@@ -262,7 +264,7 @@ static int test_impl_next_chunk() {
 
 /*----------------------------------------------------------------------------*/
 
-static int test_ov_format_ipv6_get_header() {
+static int test_ov_format_ipv6_get_header(void) {
 
     ov_format_ipv6_header hdr;
 
@@ -276,5 +278,212 @@ static int test_ov_format_ipv6_get_header() {
 
 /*----------------------------------------------------------------------------*/
 
-OV_TEST_RUN("ov_format_ipv6", test_ov_format_ipv6_install, test_impl_next_chunk,
+/* A copy with exactly as many octets as the frame has: what is read behind
+ * it is seen by the address sanitizer */
+static uint8_t *exact_copy(uint8_t const *frame, size_t length) {
+
+    uint8_t *copy = malloc(length);
+    memcpy(copy, frame, length);
+    return copy;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The payload length of the header of the last packet read */
+static uint32_t last_payload_length = 0;
+
+static ov_buffer ipv6_payload_of(uint8_t const *packet, size_t length,
+                                 uint8_t *next_header) {
+
+    last_payload_length = 0;
+
+    uint8_t *copy = exact_copy(packet, length);
+
+    ov_format *mem = ov_format_from_memory(copy, length, OV_READ);
+    ov_format *ipv6 = ov_format_as(mem, "ipv6", 0, 0);
+
+    ov_buffer payload = ov_format_payload_read_chunk_nocopy(ipv6, 0);
+
+    if (0 != payload.start) {
+        payload.capacity = (size_t)(payload.start - copy);
+    }
+
+    ov_format_ipv6_header hdr = {0};
+
+    if (ov_format_ipv6_get_header(ipv6, &hdr)) {
+        last_payload_length = hdr.payload_length;
+        if (0 != next_header) {
+            *next_header = hdr.next_header;
+        }
+    }
+
+    ov_format_close(ipv6);
+    free(copy);
+
+    return payload;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_extension_headers(void) {
+
+    testrun(ov_format_ipv6_install(0));
+
+    /* 40 octets of header, a hop-by-hop header of 8 octets, 4 octets of
+     * UDP, 6 octets of padding. Each packet with an extension header was
+     * refused. */
+
+    uint8_t packet[40 + 8 + 4 + 6] = {0x60, 0, 0, 0, 0, 12, 0, 64};
+
+    packet[40] = 17; // next header: UDP
+    packet[41] = 0;  // 8 octets
+    memcpy(packet + 48, "abcd", 4);
+
+    uint8_t next_header = 0;
+
+    ov_buffer payload = ipv6_payload_of(packet, sizeof(packet), &next_header);
+    testrun(0 != payload.start);
+    testrun(4 == payload.length);
+    testrun(48 == payload.capacity);
+    testrun(17 == next_header);
+    // the length of the payload of next_header: without the extension
+    // header, which the field of the packet counts
+    testrun(4 == last_payload_length);
+
+    // less than the header states
+    payload = ipv6_payload_of(packet, 40 + 11, 0);
+    testrun(0 == payload.start);
+
+    // the extension header is longer than the packet
+    packet[41] = 1;
+    payload = ipv6_payload_of(packet, sizeof(packet), 0);
+    testrun(0 == payload.start);
+    packet[41] = 0;
+
+    // two extension headers: hop-by-hop, destination options
+    uint8_t two[40 + 8 + 16 + 3] = {0x60, 0, 0, 0, 0, 27, 0, 64};
+    two[40] = 60;
+    two[48] = 6; // TCP
+    two[49] = 1; // 16 octets
+    memcpy(two + 64, "xyz", 3);
+
+    payload = ipv6_payload_of(two, sizeof(two), &next_header);
+    testrun(3 == payload.length);
+    testrun(64 == payload.capacity);
+    testrun(6 == next_header);
+    testrun(3 == last_payload_length);
+
+    // a fragment
+    packet[6] = 44;
+    payload = ipv6_payload_of(packet, sizeof(packet), 0);
+    testrun(0 == payload.start);
+
+    /* The address as text: hex digits, no octet as a decimal number */
+
+    uint8_t ip[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0,    0,
+                      0,    0,    0,    0,    0, 1, 0x0a, 0xff};
+
+    char text[40] = {0};
+
+    testrun(text == ov_format_ipv6_ip_to_string(ip, text, sizeof(text)));
+    testrun(0 == strcmp(text, "2001:0db8:0000:0000:0000:0000:0001:0aff"));
+
+    ov_format_registry_clear(0);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_state_after_failed_read(void) {
+
+    testrun(ov_format_ipv6_install(0));
+
+    uint8_t packet[40 + 4] = {0x60, 0, 0, 0, 0, 4, 17, 64};
+    memcpy(packet + 40, "abcd", 4);
+
+    uint8_t version_4[40 + 4] = {0x40, 0, 0, 0, 0, 4, 17, 64};
+
+    ov_format *buffered = ov_format_buffered(packet, sizeof(packet));
+    ov_format *ipv6 = ov_format_as(buffered, "ipv6", 0, 0);
+    testrun(0 != ipv6);
+
+    ov_format_ipv6_header hdr = {0};
+
+    // nothing read yet
+    testrun(!ov_format_ipv6_get_header(ipv6, &hdr));
+
+    ov_buffer payload = ov_format_payload_read_chunk_nocopy(ipv6, 0);
+    testrun(4 == payload.length);
+    testrun(ov_format_ipv6_get_header(ipv6, &hdr));
+    testrun(17 == hdr.next_header);
+
+    /* The header of the packet before is not handed out after a packet
+     * which could not be read */
+
+    testrun(ov_format_buffered_update(buffered, version_4, sizeof(version_4)));
+
+    payload = ov_format_payload_read_chunk_nocopy(ipv6, 0);
+    testrun(0 == payload.start);
+
+    hdr = (ov_format_ipv6_header){0};
+    testrun(!ov_format_ipv6_get_header(ipv6, &hdr));
+    testrun(0 == hdr.next_header);
+
+    ipv6 = ov_format_close(ipv6);
+
+    ov_format_registry_clear(0);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static void *ip_string_of_thread(void *ip) {
+
+    return ov_format_ipv6_ip_to_string(ip, 0, 0);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_ip_to_string(void) {
+
+    uint8_t ip[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0,    0,
+                      0,    0,    0,    0,    0, 1, 0x0a, 0xff};
+
+    /* A buffer of 0 octets: refused, not handed back without a
+     * terminating 0 */
+
+    char guarded[2] = {'a', 'b'};
+    testrun(0 == ov_format_ipv6_ip_to_string(ip, guarded + 1, 0));
+    testrun('a' == guarded[0]);
+    testrun('b' == guarded[1]);
+
+    // cut off, but terminated
+    char text[40] = {0};
+    testrun(text == ov_format_ipv6_ip_to_string(ip, text, 5));
+    testrun(0 == strcmp("2001", text));
+
+    /* Without buffer one of the calling thread: all threads shared one */
+
+    char *own = ov_format_ipv6_ip_to_string(ip, 0, 0);
+    testrun(0 == strcmp("2001:0db8:0000:0000:0000:0000:0001:0aff", own));
+
+    pthread_t thread;
+    void *other = 0;
+
+    testrun(0 == pthread_create(&thread, 0, ip_string_of_thread, ip));
+    testrun(0 == pthread_join(thread, &other));
+
+    testrun(0 != other);
+    testrun(own != other);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+OV_TEST_RUN("ov_format_ipv6", check_extension_headers,
+            check_state_after_failed_read, check_ip_to_string,
+            test_ov_format_ipv6_install, test_impl_next_chunk,
             test_ov_format_ipv6_get_header);

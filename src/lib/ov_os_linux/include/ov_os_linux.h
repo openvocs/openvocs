@@ -19,8 +19,10 @@
 
         ------------------------------------------------------------------------
 *//**
-    @author Michael Beer
+    @file           ov_os_linux.h
+    @author         Michael Beer
 
+    Linux-specific process-spawning hooks used by ov_os_spawn().
 
         ------------------------------------------------------------------------
 */
@@ -28,24 +30,23 @@
 #define ov_os_linux_h
 
 #include <stdbool.h>
+#include <sys/types.h>
 
 /*
  *      ------------------------------------------------------------------------
  *
- *      GENERIC FUNCTIONS
+ *      LINUX SPAWN HOOKS
  *
  *      ------------------------------------------------------------------------
  */
 
-/**
- * Try to spawn a new procname
- * @return PID on success, negative value in case of error - notably
- *
- * - OV_ERROR_BAD_ARG : Arguments are invalid - most likely 0 pointers
- * - OV_ERROR_CODE_NOT_FOUND_ERROR : Binary not found
- * - OV_ERROR_CODE_UNKNOWN_ERROR : Unknown error occured
- */
-int ov_os_linux_spawn(char const *working_dir, char const *procname,
-                      char const *const *args, bool detach);
+/** Create a pipe with FD_CLOEXEC set atomically on both ends (pipe2). */
+bool ov_os_linux_pipe_cloexec(int fds[2]);
+
+/** Close all open file descriptors >= first (except keep if >= 0). */
+void ov_os_linux_child_close_fds(int first, int keep, long max_fd);
+
+/** Arrange for the calling child process to terminate if parent exits. */
+bool ov_os_linux_child_end_with_parent(pid_t parent);
 
 #endif /* ov_os_linux_h */

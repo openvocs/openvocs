@@ -1,0 +1,46 @@
+[Unit]
+Description=ov_cc
+PartOf=openvocs.target
+Wants=network-online.target
+After=network-online.target
+
+# skipped, not failed, where the program is not installed
+ConditionPathExists=/usr/bin/ov_cc
+
+[Service]
+User=openvocs
+Group=openvocs
+LimitNOFILE=10000
+ExecStart=/usr/bin/ov_cc -c /etc/openvocs/ov_cc/config.json
+Restart=on-failure
+# longer than 10 s / 5 starts: systemd gave up within a second if the address was
+# not there yet at boot
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+UMask=0027
+CapabilityBoundingSet=
+# (its configuration is read only, the DB is in /var/lib/openvocs/ov_cc/db)
+ReadWritePaths=/var/lib/openvocs /var/log/openvocs
+# (not the state of ov_cc_vocs, nor the sessions of its clients)
+InaccessiblePaths=-/var/lib/openvocs/ov_cc_vocs -/var/lib/openvocs/sessions -/var/lib/openvocs-config
+
+[Install]
+WantedBy=multi-user.target

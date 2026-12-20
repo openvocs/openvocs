@@ -31,7 +31,7 @@
 #include <stdbool.h>
 #include <sys/types.h>
 
-int ov_test_get_random_port();
+int ov_test_get_random_port(void);
 
 /**
  * Disable Nagl's algorithm on fd - only for fds referring to TCP sockets
@@ -42,18 +42,22 @@ int ov_test_tcp_disable_nagls_alg(int fd);
  * Read an integer from an fd.
  * Checks for errors, EOF etc.
  * @return Number of read octets. 0 indicates EOF (TCP connection closed at
- * least partially)
+ * least partially) - the fd stays open, an int read in part is lost.
  */
 int ov_test_tcp_read_int(int fd, int *target);
 
 /*----------------------------------------------------------------------------*/
 
+/**
+ * Sends all of `msg`.
+ */
 bool ov_test_tcp_send(int fd, char *msg);
 
 /*----------------------------------------------------------------------------*/
 
 /**
- * Returns true if `msg` can be read from `fd`.
+ * Returns true if `msg` can be read from `fd` - within 100 seconds, before
+ * the peer closes the connection.
  */
 bool ov_test_tcp_received(int fd, char const *msg);
 
@@ -70,7 +74,7 @@ typedef struct {
 /**
  * Callback for incoming connections.
  * Sends back everything it receives.
- * If it receives "quit", it terminates the connection.
+ * If it receives "quit" or the client closes, it terminates the connection.
  */
 void ov_test_tcp_server_loopback(int fd, void *userdata);
 
@@ -90,12 +94,21 @@ void ov_test_tcp_server_loopback(int fd, void *userdata);
  *
  * in the config.
  *
+ * @return false if no socket could be bound or the process not be spawned
  */
 bool ov_test_tcp_server(pid_t *server_pid, int *server_port,
                         ov_test_tcp_server_config cfg);
 
 /*----------------------------------------------------------------------------*/
 
+/**
+ * Terminates the child process `pid` (SIGTERM, SIGKILL after 2 seconds)
+ * and reaps it. The log file of a server started with ov_test_tcp_server
+ * (/tmp/test_tcp-<pid>.log) is removed; for any other process no file is
+ * touched.
+ * @return false for pid <= 0 - which would signal more than one process -
+ * and for a process which is not a child of the caller (not signalled).
+ */
 bool ov_test_tcp_stop_process(pid_t pid);
 
 /*----------------------------------------------------------------------------*/

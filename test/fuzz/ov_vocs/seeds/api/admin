@@ -1,0 +1,9 @@
+1{"event":"authorize","uuid":"1","parameter":{"role":"admin"}}
+1{"event":"broadcast","uuid":"1","parameter":{"message":"x"}}
+1{"event":"monitor_state_mixer","uuid":"1"}
+1{"event":"monitor_state_session","uuid":"1","parameter":{"user":"user1"}}
++
+1{"event":"db_get_clients","uuid":"1"}
+2{"event":"db_set_layout","uuid":"1","parameter":{"role":"role1","layout":{"loop1":1}}}
+2{"event":"db_get_layout","uuid":"1","parameter":{"role":"role1"}}
+0{"event":"is_ldap_enabled","uuid":"1"}

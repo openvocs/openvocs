@@ -2,6 +2,7 @@
         ------------------------------------------------------------------------
 
         Copyright (c) 2019 German Aerospace Center DLR e.V. (GSOC)
+        Copyright (c) 2026 Spacecomms GmbH
 
         Licensed under the Apache License, Version 2.0 (the "License");
         you may not use this file except in compliance with the License.
@@ -64,7 +65,7 @@
                  return ((const char*)key)[0];
              }
 
-             // There is a wrapper for this: ov_hashtable_create_c_string
+             // ov_hashtable_create_c_string does this with a keyed hash
              ov_hashtable str_table = ov_hashtable_create(
                          NUMBER_OF_BUCKETS_I_WANT,
                          (ov_hashtable_funcs) {
@@ -102,12 +103,12 @@
         before performing an or ov_hashtable_free() like so in the example
         above:
 
-             bool free_value(void* arg, const void* key, void* value) {
+             bool free_value(const void *key, const void *value, void *arg) {
 
                  UNUSED(arg);
                  UNUSED(key);
 
-                 free(value);
+                 free((void *)value);
 
                  return true;
              }
@@ -138,14 +139,16 @@
 #include "ov_hash_functions.h"
 
 struct ov_hashtable_struct;
+/** Opaque handle for a hash table. */
 typedef struct ov_hashtable_struct ov_hashtable;
 
+/** Key management and hashing callbacks for an ov_hashtable. */
 typedef struct {
 
-    void (*key_free)(void *key);
-    void *(*key_copy)(const void *key);
-    int (*key_cmp)(const void *key, const void *value);
-    uint64_t (*hash)(const void *);
+    void (*key_free)(void *key);                    /**< Free a stored key. */
+    void *(*key_copy)(const void *key);             /**< Duplicate a key for storage. */
+    int (*key_cmp)(const void *key, const void *value); /**< Compare two keys (0 on match). */
+    uint64_t (*hash)(const void *);                 /**< Compute hash value for a key. */
 
 } ov_hashtable_funcs;
 
@@ -159,6 +162,7 @@ typedef struct {
         mem addresses, which MIGHT NOT BE what you want since e.g.
         "a" and strdup("a") are treated as different keys!
 
+        @param num_buckets number of hash buckets to allocate
         @param funcs functions that enable the hash table to
         copy/free/hash various kinds of keys.
 
@@ -167,6 +171,7 @@ ov_hashtable *ov_hashtable_create(size_t num_buckets, ov_hashtable_funcs funcs);
 
 /*----------------------------------------------------------------------------*/
 
+/** Return true if table contains an entry for key. */
 bool ov_hashtable_contains(const ov_hashtable *table, const void *key);
 
 /*---------------------------------------------------------------------------*/
@@ -190,9 +195,26 @@ void *ov_hashtable_set(ov_hashtable *table, const void *key, void *value);
 /*---------------------------------------------------------------------------*/
 
 /**
+        Stores a value for a dedicated key in hashtable, explicitly reporting
+        whether the operation succeeded (distinguishing OOM or invalid inputs
+        from inserting a previously absent key).
+
+        @param table      hash table
+        @param key        key to insert or update
+        @param value      value to store (not owned by the table)
+        @param old_value  optional out-parameter receiving the prior value (or
+                          NULL if the key was newly inserted)
+        @return true on success, false on invalid arguments or allocation failure
+ */
+bool ov_hashtable_set_checked(ov_hashtable *table, const void *key, void *value,
+                              void **old_value);
+
+/*---------------------------------------------------------------------------*/
+
+/**
         Removes an entry from hashtable.
-        You will receive the original void pointer stored as key thus that
-        you can free / reuse it ...
+        You will receive the original void pointer stored as value (not the
+        one of the key) thus that you can free / reuse it ...
         @return void pointer that was stored as value in hashtable
  */
 void *ov_hashtable_remove(ov_hashtable *table, const void *key);
@@ -202,6 +224,13 @@ void *ov_hashtable_remove(ov_hashtable *table, const void *key);
 /**
         Iterates over all entries in hash and calls process() on them.
         keys/values are precisely those stored in the hashtable.
+
+        process() may remove any entry (ov_hashtable_remove): an entry
+        removed is not processed afterwards. An entry set within process()
+        may or may not be processed. ov_hashtable_free within process() is
+        refused.
+
+        Iterating stops as soon as process() returns false.
         @return number of processed entries.
  */
 size_t ov_hashtable_for_each(const ov_hashtable *table,
@@ -214,6 +243,8 @@ size_t ov_hashtable_for_each(const ov_hashtable *table,
 /**
         Removes all entries from hashtable.
         Does not free the values.
+        Refused (the table is returned) within a callback of
+        ov_hashtable_for_each.
         If you need to free values beforehand,
         use ov_hashtable_for_each() to free them.
  */
@@ -221,13 +252,34 @@ ov_hashtable *ov_hashtable_free(ov_hashtable *table);
 
 /*----------------------------------------------------------------------------*/
 
+/** Enable internal caching of hashtable instances up to capacity. */
 void ov_hashtable_enable_caching(size_t capacity);
 
 /******************************************************************************
  *              example: create HASH TABLE for C-STRINGS as keys
  ******************************************************************************/
 
+/**
+        Create a hash table configured for NUL-terminated C-string keys.
+
+        The hash is ov_hash_c_string_64 (SipHash-2-4 with a random key per
+        process), the same as of ov_hashtable_create_c_string_sized. Keys
+        from untrusted input (network, users) are fine.
+
+        @param num_buckets number of hash buckets (> 0)
+        @return new hash table, or NULL on error
+ */
 ov_hashtable *ov_hashtable_create_c_string(uint8_t num_buckets);
+
+/**
+        Create a hash table configured for NUL-terminated C-string keys with
+        an arbitrary bucket count and keyed 64-bit hashing
+        (ov_hash_c_string_64).
+
+        @param num_buckets number of hash buckets (> 0)
+        @return new hash table, or NULL on error
+ */
+ov_hashtable *ov_hashtable_create_c_string_sized(size_t num_buckets);
 
 /*---------------------------------------------------------------------------*/
 

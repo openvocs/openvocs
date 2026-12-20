@@ -1,2 +1,2 @@
 // Auto-Generated - DO NOT MODIFY
-VERSION_NUMBER = "3.0.1";
+VERSION_NUMBER = "4.5.7";

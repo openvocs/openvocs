@@ -47,16 +47,24 @@ bool ov_result_set(ov_result *result, int error_code, char const *message) {
         goto error;
     }
 
+    char *copy = 0;
+
+    if (0 != message) {
+
+        /* An error is an error code and its message: without memory for
+         * the message the result is not set to an error without one. */
+        copy = strdup(message);
+
+        if (0 == copy)
+            goto error;
+    }
+
     if (result->message) {
         free(result->message);
     }
 
-    result->error_code = error_code;
-    result->message = 0;
-
-    if (0 != message) {
-        result->message = strdup(message);
-    }
+    result->error_code = (uint64_t)error_code;
+    result->message = copy;
 
     return true;
 

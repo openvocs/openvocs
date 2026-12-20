@@ -6,9 +6,7 @@ ov_dev_packages:
   - libssl-dev
   - libsrtp2-dev
   - libldap2-dev
-  - libsasl2-dev
-  - libasound2-dev
-  - libpulse-dev
   - dpkg-dev
+  - lsb-release
 
 ov_dev_helper_packages:

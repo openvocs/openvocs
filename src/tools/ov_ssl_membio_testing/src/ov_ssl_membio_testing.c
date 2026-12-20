@@ -30,21 +30,44 @@
 
 #include <openssl/bio.h>
 #include <stdio.h>
+#include <stdlib.h>
 
-int main() {
+int main(void) {
     BIO *b = NULL;
     int len = 0;
     char *out = NULL;
+    int retval = EXIT_FAILURE;
 
     b = BIO_new(BIO_s_mem());
-    len = BIO_write(b, "openssl", 4);
-    len = BIO_printf(b, "%s", "zcp");
+    if (!b)
+        goto error;
+
+    if ((4 != BIO_write(b, "openssl", 4)) || (3 != BIO_printf(b, "%s", "zcp")))
+        goto error;
+
     len = BIO_ctrl_pending(b);
     printf("len:%d\n", len);
-    out = (char *)OPENSSL_malloc(len);
+
+    if (len < 1)
+        goto error;
+
+    /* The content was printed as string without terminator: read beyond
+     * the buffer allocated. */
+    out = (char *)OPENSSL_zalloc(len + 1);
+    if (!out)
+        goto error;
+
     len = BIO_read(b, out, len);
+    if (len < 1)
+        goto error;
+
+    out[len] = 0;
     printf("out:%s\n", out);
+
+    retval = EXIT_SUCCESS;
+
+error:
     OPENSSL_free(out);
     BIO_free(b);
-    return 0;
+    return retval;
 }

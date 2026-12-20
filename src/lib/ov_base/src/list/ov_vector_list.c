@@ -2,6 +2,7 @@
         ------------------------------------------------------------------------
 
         Copyright (c) 2018 German Aerospace Center DLR e.V. (GSOC)
+        Copyright (c) 2026 Spacecomms GmbH
 
         Licensed under the Apache License, Version 2.0 (the "License");
         you may not use this file except in compliance with the License.
@@ -37,7 +38,7 @@
  *                          INTERNAL DATA STRUCTURES
  ******************************************************************************/
 
-const uint16_t IMPL_VECTOR_LIST_TYPE = 0x4c4d;
+static const uint16_t IMPL_VECTOR_LIST_TYPE = 0x4c4d;
 
 typedef struct {
 
@@ -46,6 +47,7 @@ typedef struct {
     struct config {
 
         bool shrink;
+        bool explicit_rate;
         size_t rate;
 
     } config;
@@ -97,6 +99,8 @@ ov_list *ov_vector_list_create(ov_list_config config) {
         ov_list_get_default_implementations();
 
     VectorList *list = calloc(1, sizeof(VectorList));
+    if (!list)
+        return NULL;
 
     *list = (VectorList){
         .public =
@@ -122,13 +126,20 @@ ov_list *ov_vector_list_create(ov_list_config config) {
             },
 
         .config.shrink = false,
+        .config.explicit_rate = false,
         .config.rate = VECTOR_DEFAULT_SIZE,
         .last = 0,
         .size = VECTOR_DEFAULT_SIZE,
 
-        .items = calloc(VECTOR_DEFAULT_SIZE, sizeof(void *)),
+        // slot 0 is unused, items live at 1..size (see vector_resize)
+        .items = calloc(VECTOR_DEFAULT_SIZE + 1, sizeof(void *)),
 
     };
+
+    if (!list->items) {
+        free(list);
+        return NULL;
+    }
 
     return ov_list_set_magic_bytes((ov_list *)list);
 }
@@ -156,6 +167,7 @@ bool ov_vector_list_set_rate(ov_list *self, size_t rate) {
         goto error;
 
     list->config.rate = rate;
+    list->config.explicit_rate = true;
     return true;
 error:
     return false;
@@ -167,6 +179,9 @@ error:
 
 static bool vector_resize(VectorList *vector, size_t slots) {
 
+    /* Invariant: items holds size + 1 slots. Slot 0 is unused, list items
+     * are stored at 1..last with last <= size. */
+
     if (!vector || !vector->items)
         goto error;
 
@@ -175,6 +190,10 @@ static bool vector_resize(VectorList *vector, size_t slots) {
 
     if (vector->size == slots - 1)
         return true;
+
+    // slots * sizeof(void *) MUST NOT wrap: the block became too small
+    if (slots > SIZE_MAX / sizeof(void *))
+        goto error;
 
     size_t old_max = vector->size;
     void *newPtr = realloc(vector->items, slots * sizeof(void *));
@@ -196,6 +215,36 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+/* By how many items a full vector grows, 0 if it cannot grow.
+ *
+ * Without a rate set by ov_vector_list_set_rate the size is doubled, so n
+ * pushes copy about 2 n pointers at all, not n * n / (2 * rate). push and
+ * insert grow by this step, not only the adjust behind pop and remove. */
+static size_t vector_grow_step(const VectorList *self) {
+
+    if (!self)
+        return 0;
+
+    // size + grow + 1 slots are counted (vector_resize)
+    if (self->size >= SIZE_MAX - 1)
+        return 0;
+
+    const size_t limit = SIZE_MAX - 1 - self->size;
+
+    size_t grow = self->config.rate;
+
+    if (!self->config.explicit_rate && (self->size > grow) &&
+        (self->size <= limit))
+        grow = self->size;
+
+    if (grow > limit)
+        return 0;
+
+    return grow;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool vector_auto_adjust(VectorList *self) {
 
     if (!self || !self->items)
@@ -205,15 +254,23 @@ static bool vector_auto_adjust(VectorList *self) {
         return false;
 
     /* grow if the vector is used by 100 % */
-    if (self->last == self->size - 1)
-        return vector_resize(self, (self->size + self->config.rate + 1));
+    if (self->last == self->size - 1) {
+        const size_t grow = vector_grow_step(self);
+        if (0 == grow)
+            return false;
+        return vector_resize(self, (self->size + grow + 1));
+    }
 
     if (self->config.shrink == false)
         return true;
 
     /* shrink if the use of the vector is smaller than the rate */
-    if ((self->size - self->last) > self->config.rate)
+    if ((self->size - self->last) > self->config.rate) {
+        if ((self->config.rate >= SIZE_MAX - self->last) ||
+            (self->last + self->config.rate > SIZE_MAX - 1))
+            return false;
         return vector_resize(self, (self->last + self->config.rate + 1));
+    }
 
     return true;
 }
@@ -256,7 +313,7 @@ static bool impl_vector_list_clear(ov_list *self) {
     if (!list)
         goto error;
 
-    for (size_t i = 0; i < list->size; i++) {
+    for (size_t i = 1; i <= list->last; i++) {
 
         /* Use configured item free by default. */
 
@@ -336,6 +393,9 @@ static bool impl_vector_list_set(ov_list *self, size_t pos, void *item,
     if (!list || (pos == 0))
         goto error;
 
+    if (pos > SIZE_MAX - 2)
+        goto error;
+
     if (pos >= list->size)
         if (!vector_resize(list, pos + 2))
             goto error;
@@ -364,12 +424,17 @@ static bool impl_vector_list_insert(ov_list *self, size_t pos, void *item) {
     if (pos > list->last)
         return self->set(self, pos, item, NULL);
 
-    if (list->last == list->size - 1)
-        if (!vector_resize(list, list->size + list->config.rate))
+    // grow before the list is full
+    if (list->last + 1 >= list->size) {
+        const size_t grow = vector_grow_step(list);
+        if (0 == grow)
             goto error;
+        if (!vector_resize(list, list->size + grow + 1))
+            goto error;
+    }
 
     list->last = list->last + 1;
-    for (size_t i = list->last + 1; i > pos; i--) {
+    for (size_t i = list->last; i > pos; i--) {
 
         list->items[i] = list->items[i - 1];
     }
@@ -393,7 +458,7 @@ static void *impl_vector_list_remove(ov_list *self, size_t pos) {
 
     void *item = list->items[pos];
 
-    for (size_t i = pos; i <= list->last; i++) {
+    for (size_t i = pos; i < list->last; i++) {
 
         list->items[i] = list->items[i + 1];
     }
@@ -414,9 +479,14 @@ static bool impl_vector_list_push(ov_list *self, void *item) {
     if (!list)
         goto error;
 
-    if (list->last == list->size - 1)
-        if (!vector_resize(list, list->size + list->config.rate))
+    // grow before the list is full
+    if (list->last + 1 >= list->size) {
+        const size_t grow = vector_grow_step(list);
+        if (0 == grow)
             goto error;
+        if (!vector_resize(list, list->size + grow + 1))
+            goto error;
+    }
 
     list->last = list->last + 1;
     list->items[list->last] = item;
@@ -501,7 +571,7 @@ void *impl_vector_list_iter(ov_list *self) {
     if (impl_vector_list_is_empty(self))
         return NULL;
 
-    return *list->items + 1;
+    return (void *)(uintptr_t)1;
 error:
 
     return 0;
@@ -515,14 +585,9 @@ void *impl_vector_list_next(ov_list *self, void *iter, void **element) {
     if (!list || !list->items)
         goto error;
 
-    if (0 == iter)
+    uintptr_t pos = (uintptr_t)iter;
+    if ((0 == pos) || (pos > list->last))
         goto error;
-
-    // check if iter is part of the list
-    if (iter - *list->items > (int64_t)list->last)
-        goto error;
-
-    size_t pos = (iter - *list->items);
 
     // walk list->items, which is a pointer array of pointers
     if (element)
@@ -531,7 +596,7 @@ void *impl_vector_list_next(ov_list *self, void *iter, void **element) {
     if (pos == list->last)
         return NULL;
 
-    return *list->items + pos + 1;
+    return (void *)(pos + 1);
 
 error:
 

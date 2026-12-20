@@ -26,6 +26,7 @@
 */
 
 #include <stdio.h>
+#include <stdlib.h>
 
 #include <ov_base/ov_utils.h>
 
@@ -34,11 +35,8 @@ int main(int argc, char const **argv) {
     UNUSED(argc);
     UNUSED(argv);
 
-    int a[1] = {0};
-
-    for (int i = 0; 1; ++i) {
-        fprintf(stderr, "Try to read content of %i: %i\n", i, a[i]);
-    }
-
-    return 1;
+    /* Not by reading beyond an array, until it crashes: the compiler may do
+     * anything then, it ran forever with clang -O2 */
+    fprintf(stderr, "Aborting to create a core dump\n");
+    abort();
 }

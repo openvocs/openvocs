@@ -30,6 +30,8 @@
 #include "../include/ov_ice_proxy_dynamic.h"
 #include "../include/ov_ice_config_from_generic.h"
 
+#include <ov_value/ov_value_api.h>
+#include <ov_arch/ov_arch_memory.h>
 #include <ov_ice/ov_ice.h>
 
 #define OV_ICE_PROXY_DYNAMIC_MAGIC_BYTES 0x1ced
@@ -112,10 +114,8 @@ static bool proxy_stream_candidate_in(ov_ice_proxy_generic *self,
     if (!proxy || !session_id || !candidate)
         return false;
 
-    ov_ice_candidate *c = calloc(1, sizeof(ov_ice_candidate));
-    *c = *candidate;
-
-    return ov_ice_add_candidate(proxy->core, session_id, stream_id, c);
+    // the core copies what it keeps
+    return ov_ice_add_candidate(proxy->core, session_id, (int)stream_id, candidate);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -128,7 +128,7 @@ static bool proxy_stream_end_of_candidates_in(ov_ice_proxy_generic *self,
     if (!proxy || !session_id)
         return false;
 
-    return ov_ice_add_end_of_candidates(proxy->core, session_id, stream_id);
+    return ov_ice_add_end_of_candidates(proxy->core, session_id, (int)stream_id);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -137,11 +137,12 @@ static uint32_t proxy_stream_get_ssrc(ov_ice_proxy_generic *self,
                                       const char *session_id,
                                       uint32_t stream_id) {
 
+    // 0: no SSRC (as ov_ice_get_stream_ssrc)
     ov_ice_proxy_dynamic *proxy = as_ice_proxy_dynamic(self);
     if (!proxy || !session_id)
-        return false;
+        return 0;
 
-    return ov_ice_get_stream_ssrc(proxy->core, session_id, stream_id);
+    return ov_ice_get_stream_ssrc(proxy->core, session_id, (int)stream_id);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -154,7 +155,7 @@ static ssize_t proxy_stream_send(ov_ice_proxy_generic *self,
     if (!proxy || !session_id || !buffer || !size)
         return -1;
 
-    return ov_ice_stream_send(proxy->core, session_id, stream_id, buffer, size);
+    return ov_ice_stream_send(proxy->core, session_id, (int)stream_id, buffer, size);
 }
 
 /*
@@ -218,6 +219,70 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+static ov_value *candidate_json_info(const ov_ice_candidate *candidate,
+                                     const char *session_uuid,
+                                     const char *ufrag, int stream_id) {
+
+    char string[OV_UDP_PAYLOAD_OCTETS] = {0};
+    char *allocated = NULL;
+    ov_value *out = NULL;
+    ov_value *val = NULL;
+
+    if (!candidate || !session_uuid)
+        goto error;
+
+    out = ov_value_api_message_create(OV_KEY_CANDIDATE, NULL, 0);
+    if (!out)
+        goto error;
+
+    ov_value *par = ov_value_api_set_parameter(out);
+    if (!par)
+        goto error;
+
+    const char *cstr = candidate->string;
+    if (!cstr) {
+        allocated = ov_ice_candidate_to_string((ov_ice_candidate *)candidate);
+        cstr = allocated;
+    }
+    if (!cstr)
+        goto error;
+
+    int len = snprintf(string, sizeof(string), "candidate:%s", cstr);
+    if ((len < 0) || ((size_t)len >= sizeof(string)))
+        goto error;
+
+    val = ov_value_string(string);
+    if (!ov_value_object_set(par, OV_KEY_CANDIDATE, val))
+        goto error;
+
+    val = ov_value_string(session_uuid);
+    if (!ov_value_object_set(par, OV_KEY_SESSION, val))
+        goto error;
+
+    val = ov_value_string(ufrag);
+    if (!ov_value_object_set(par, OV_ICE_STRING_UFRAG, val))
+        goto error;
+
+    val = ov_value_number(stream_id);
+    if (!ov_value_object_set(par, OV_ICE_STRING_SDP_MLINEINDEX, val))
+        goto error;
+
+    val = ov_value_number(stream_id);
+    if (!ov_value_object_set(par, OV_ICE_STRING_SDP_MID, val))
+        goto error;
+
+    free(allocated);
+    return out;
+
+error:
+    free(allocated);
+    ov_value_free(val);
+    ov_value_free(out);
+    return NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool core_cb_candidates_new(void *userdata, const char *session_uuid,
                                    const char *ufrag, int stream_id,
                                    ov_ice_candidate candidate) {
@@ -226,14 +291,16 @@ static bool core_cb_candidates_new(void *userdata, const char *session_uuid,
     if (!proxy || !session_uuid)
         goto error;
 
-    ov_json_value *info =
-        ov_ice_candidate_json_info(&candidate, session_uuid, ufrag, stream_id);
+    ov_value *info =
+        candidate_json_info(&candidate, session_uuid, ufrag, stream_id);
+    if (!info)
+        goto error;
 
     if (proxy->public.config.callbacks.candidate.send) {
         proxy->public.config.callbacks.candidate.send(
             proxy->public.config.callbacks.userdata, info);
     } else {
-        info = ov_json_value_free(info);
+        info = ov_value_free(info);
     }
 
 error:
@@ -260,12 +327,18 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-ov_ice_proxy_dynamic *ov_ice_proxy_dynamic_free(ov_ice_proxy_dynamic *self) {
+static ov_ice_proxy_dynamic *ov_ice_proxy_dynamic_free(ov_ice_proxy_dynamic *self) {
 
     if (!self)
         return NULL;
 
     self->core = ov_ice_free(self->core);
+    self->public.magic_bytes = 0;
+
+    // no TURN password left in freed memory
+    ov_arch_explicit_bzero(self->public.config.dynamic.turn.password,
+                           sizeof(self->public.config.dynamic.turn.password));
+
     self = ov_data_pointer_free(self);
     return NULL;
 }
@@ -328,15 +401,21 @@ ov_ice_proxy_dynamic_create(ov_ice_proxy_generic_config config) {
     if (!ov_ice_set_debug_stun(self->core, false))
         goto error;
 
-    if (!ov_ice_set_debug_ice(self->core, true))
+    if (!ov_ice_set_debug_ice(self->core, false))
         goto error;
 
-    if (!ov_ice_set_debug_dtls(self->core, true))
+    if (!ov_ice_set_debug_dtls(self->core, false))
         goto error;
 
-    if (0 != config.dynamic.ports.min || 0 != config.dynamic.ports.max)
-        ov_ice_set_port_range(self->core, config.dynamic.ports.min,
-                              config.dynamic.ports.max);
+    /* A port range which is none is an error of the configuration: it is
+     * not replaced silently with "any port" */
+
+    if (0 != config.dynamic.ports.min || 0 != config.dynamic.ports.max) {
+
+        if (!ov_ice_set_port_range(self->core, config.dynamic.ports.min,
+                                   config.dynamic.ports.max))
+            goto error;
+    }
 
     if (0 != config.dynamic.stun.server.host[0]) {
 
@@ -355,12 +434,21 @@ ov_ice_proxy_dynamic_create(ov_ice_proxy_generic_config config) {
         ov_ice_server turn_config = (ov_ice_server){
             .type = OV_ICE_TURN_SERVER, .socket = config.dynamic.turn.server};
 
-        memcpy(turn_config.auth.user, config.dynamic.turn.username,
-               OV_ICE_STUN_USER_MAX);
-        memcpy(turn_config.auth.pass, config.dynamic.turn.password,
-               OV_ICE_STUN_PASS_MAX);
+        /* 513 bytes were copied from the 255 of the config */
 
-        if (!ov_ice_add_server(self->core, turn_config)) {
+        memcpy(turn_config.auth.user, config.dynamic.turn.username,
+               strnlen(config.dynamic.turn.username,
+                       sizeof(config.dynamic.turn.username)));
+        memcpy(turn_config.auth.pass, config.dynamic.turn.password,
+               strnlen(config.dynamic.turn.password,
+                       sizeof(config.dynamic.turn.password)));
+
+        bool added = ov_ice_add_server(self->core, turn_config);
+
+        // ov_ice keeps a copy of its own
+        ov_arch_explicit_bzero(&turn_config.auth, sizeof(turn_config.auth));
+
+        if (!added) {
 
             ov_log_error("Failed to add TURN server.");
             goto error;
@@ -373,8 +461,14 @@ ov_ice_proxy_dynamic_create(ov_ice_proxy_generic_config config) {
         goto error;
     }
 
+    // the copy of the caller's config, self keeps one
+    ov_arch_explicit_bzero(config.dynamic.turn.password,
+                           sizeof(config.dynamic.turn.password));
+
     return ov_ice_proxy_generic_cast(self);
 error:
+    ov_arch_explicit_bzero(config.dynamic.turn.password,
+                           sizeof(config.dynamic.turn.password));
     ov_ice_proxy_dynamic_free(self);
     return NULL;
 }

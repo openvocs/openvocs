@@ -1,0 +1,8 @@
+Package: openvocs-cc
+Version: @OV_VERSION@-@OV_BUILD_ID@
+Architecture: @OV_DEB_ARCH@
+Maintainer: Internal Pointers <info@openvocs.org>
+Description: ov_cc of openvocs: users, roles, loops, and the configuration of the services.
+Depends: openvocs-common (= @OV_VERSION@-@OV_BUILD_ID@)
+Replaces: openvocs (<< @OV_VERSION@-@OV_BUILD_ID@), openvocs-services (<< @OV_VERSION@-@OV_BUILD_ID@), openvocs-config (<< @OV_VERSION@-@OV_BUILD_ID@)
+Breaks: openvocs (<< @OV_VERSION@-@OV_BUILD_ID@), openvocs-services (<< @OV_VERSION@-@OV_BUILD_ID@), openvocs-config (<< @OV_VERSION@-@OV_BUILD_ID@)

@@ -19,140 +19,87 @@
 
         ------------------------------------------------------------------------
 *//**
-
+        @file           ov_os_linux.c
         @author         Michael J. Beer
+
+        Linux-specific process-spawning hooks consumed by ov_os_spawn().
 
         ------------------------------------------------------------------------
 */
-#include "../include/ov_os_linux.h"
-#include <ov_base/ov_error_codes.h>
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 
-#include <libgen.h>
+#include "../include/ov_os_linux.h"
+
+#include <fcntl.h>
 #include <signal.h>
-#include <stdbool.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
-/******************************************************************************/
+/*----------------------------------------------------------------------------*/
 
-bool executable(char const *path) { return (0 == access(path, F_OK || X_OK)); }
+bool ov_os_linux_pipe_cloexec(int fds[2]) {
 
-/******************************************************************************/
+    if (!fds)
+        return false;
 
-bool change_working_dir(char const *working_dir) {
-    if ((0 != working_dir) && (0 != chdir(working_dir))) {
-        fprintf(stderr, "Could not change to working dir %s", working_dir);
-        exit(1);
+    if (0 != pipe2(fds, O_CLOEXEC)) {
+        fds[0] = -1;
+        fds[1] = -1;
+        return false;
     }
 
     return true;
 }
 
-/******************************************************************************/
+/*----------------------------------------------------------------------------*/
 
-bool detach() {
+void ov_os_linux_child_close_fds(int first, int keep, long max_fd) {
 
-    if (setsid() < 0) {
-        fprintf(stderr, "Could not detach new process");
-        exit(1);
-    }
+    if (first < 0)
+        first = 0;
 
-    close(STDIN_FILENO);
-    close(STDOUT_FILENO);
-    close(STDERR_FILENO);
-
-    return true;
-}
-
-/******************************************************************************/
-
-bool set_die_on_parents_death() {
-
-    if (prctl(PR_SET_PDEATHSIG, SIGKILL) == -1)
-        _exit(1);
-
-    if (getppid() == 1)
-        _exit(1);
-
-    return true;
-}
-
-/******************************************************************************/
-
-char const **prepend(char const *const *array, const char *str) {
-
-    size_t array_size = 0;
-
-    char const *const *ptr = array;
-
-    while (ptr[++array_size] != 0) {
-    };
-
-    char const **new_array = calloc(array_size + 1, sizeof(char const *));
-
-    new_array[0] = str;
-
-    for (size_t i = 0; array[i] != 0; ++i) {
-        new_array[i + 1] = array[i];
-    }
-
-    new_array[array_size + 1] = 0;
-
-    return new_array;
-}
-
-/******************************************************************************/
-
-_Noreturn void spawn(char const *binary, char const *const *arguments) {
-
-    if ((0 == binary) || (0 == arguments)) {
-        exit(1);
-    }
-
-    // Linux expects the first arg to be the binary name
-    execv(binary, (char **)prepend(arguments, basename(strdup(binary))));
-
-    exit(1);
-}
-
-/******************************************************************************/
-
-int ov_os_linux_spawn(char const *workdir, char const *binary,
-                      char const *const *arguments, bool detach_process) {
-
-    if ((0 == workdir) || (0 == binary) || (0 == arguments)) {
-        fprintf(stderr, "ov_os_linux_spawn: Invalid argument\n");
-        return -OV_ERROR_BAD_ARG;
-    }
-
-    if (!executable(binary)) {
-        fprintf(stderr, "ov_os_linux_spawn: %s not found\n", binary);
-        return -OV_ERROR_CODE_NOT_FOUND_ERROR;
-    }
-
-    int proc_pid = fork();
-
-    if (0 == proc_pid) {
-
-        chdir(workdir);
-
-        if (detach_process) {
-            detach();
-        } else {
-            set_die_on_parents_death();
+#ifdef SYS_close_range
+    if (keep < first) {
+        if (0 == syscall(SYS_close_range, (unsigned)first, ~0U, 0U))
+            return;
+    } else {
+        bool ok = true;
+        if (keep > first) {
+            if (0 != syscall(SYS_close_range, (unsigned)first,
+                             (unsigned)(keep - 1), 0U))
+                ok = false;
         }
-
-        spawn(binary, arguments);
+        if (ok && ((unsigned)keep < ~0U)) {
+            if (0 != syscall(SYS_close_range, (unsigned)keep + 1U, ~0U, 0U))
+                ok = false;
+        }
+        if (ok)
+            return;
     }
+#endif
 
-    if (0 > proc_pid) {
-        return -OV_ERROR_CODE_UNKNOWN;
+    long limit = (max_fd > 0) ? max_fd : 65536;
+    if (limit > 1048576)
+        limit = 1048576;
+
+    for (long fd = first; fd < limit; fd++) {
+        if (fd == keep)
+            continue;
+        close((int)fd);
     }
+}
 
-    return proc_pid;
+/*----------------------------------------------------------------------------*/
+
+bool ov_os_linux_child_end_with_parent(pid_t parent) {
+
+    if (-1 == prctl(PR_SET_PDEATHSIG, SIGKILL))
+        return false;
+
+    return getppid() == parent;
 }
 
 /******************************************************************************/

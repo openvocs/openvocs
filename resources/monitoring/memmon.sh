@@ -3,7 +3,7 @@
 PROCESS_NAME=$1
 
 if [ "X$1" == "X" ]; then
-    PROCESS_NAME="ov_mc_vocs"
+    PROCESS_NAME="ov_cc_vocs"
 fi
 
 # Log-Datei

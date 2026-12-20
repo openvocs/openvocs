@@ -33,6 +33,8 @@
 
 static bool create_test_db(ov_vocs_db *db) {
 
+    ov_value *out = NULL;
+
     if (!db)
         goto error;
 
@@ -113,90 +115,92 @@ static bool create_test_db(ov_vocs_db *db) {
     if (!ov_vocs_db_set_password(db, "user3", "user3"))
         goto error;
 
-    ov_json_value *out = ov_json_object();
+    out = ov_value_object();
+    if (!out)
+        goto error;
 
-    ov_json_object_set(out, "user1", ov_json_null());
-    ov_json_object_set(out, "user2", ov_json_null());
-    ov_json_object_set(out, "user3", ov_json_null());
+    ov_value_object_set(out, "user1", ov_value_null());
+    ov_value_object_set(out, "user2", ov_value_null());
+    ov_value_object_set(out, "user3", ov_value_null());
 
     if (!ov_vocs_db_update_entity_key(db, OV_VOCS_DB_ROLE, "role1",
                                       OV_KEY_USERS, out))
         goto error;
 
-    out = ov_json_value_free(out);
-    out = ov_json_object();
+    out = ov_value_free(out);
+    out = ov_value_object();
 
-    ov_json_object_set(out, "user1", ov_json_null());
-    ov_json_object_set(out, "user2", ov_json_null());
+    ov_value_object_set(out, "user1", ov_value_null());
+    ov_value_object_set(out, "user2", ov_value_null());
 
     if (!ov_vocs_db_update_entity_key(db, OV_VOCS_DB_ROLE, "role2",
                                       OV_KEY_USERS, out))
         goto error;
 
-    out = ov_json_value_free(out);
-    out = ov_json_object();
+    out = ov_value_free(out);
+    out = ov_value_object();
 
-    ov_json_object_set(out, "user1", ov_json_null());
-    ov_json_object_set(out, "user3", ov_json_null());
+    ov_value_object_set(out, "user1", ov_value_null());
+    ov_value_object_set(out, "user3", ov_value_null());
 
     if (!ov_vocs_db_update_entity_key(db, OV_VOCS_DB_ROLE, "role3",
                                       OV_KEY_USERS, out))
         goto error;
 
-    out = ov_json_value_free(out);
-    out = ov_json_object();
+    out = ov_value_free(out);
+    out = ov_value_object();
 
-    ov_json_object_set(out, "role1", ov_json_true());
-    ov_json_object_set(out, "role2", ov_json_true());
-    ov_json_object_set(out, "role3", ov_json_true());
+    ov_value_object_set(out, "role1", ov_value_true());
+    ov_value_object_set(out, "role2", ov_value_true());
+    ov_value_object_set(out, "role3", ov_value_true());
 
     if (!ov_vocs_db_update_entity_key(db, OV_VOCS_DB_LOOP, "loop1",
                                       OV_KEY_ROLES, out))
         goto error;
 
-    out = ov_json_value_free(out);
-    out = ov_json_object();
+    out = ov_value_free(out);
+    out = ov_value_object();
 
-    ov_json_object_set(out, "role1", ov_json_true());
-    ov_json_object_set(out, "role2", ov_json_true());
-    ov_json_object_set(out, "role3", ov_json_false());
+    ov_value_object_set(out, "role1", ov_value_true());
+    ov_value_object_set(out, "role2", ov_value_true());
+    ov_value_object_set(out, "role3", ov_value_false());
 
     if (!ov_vocs_db_update_entity_key(db, OV_VOCS_DB_LOOP, "loop2",
                                       OV_KEY_ROLES, out))
         goto error;
 
-    out = ov_json_value_free(out);
-    out = ov_json_object();
+    out = ov_value_free(out);
+    out = ov_value_object();
 
-    ov_json_object_set(out, "role1", ov_json_true());
-    ov_json_object_set(out, "role2", ov_json_false());
-    ov_json_object_set(out, "role3", ov_json_true());
+    ov_value_object_set(out, "role1", ov_value_true());
+    ov_value_object_set(out, "role2", ov_value_false());
+    ov_value_object_set(out, "role3", ov_value_true());
 
     if (!ov_vocs_db_update_entity_key(db, OV_VOCS_DB_LOOP, "loop3",
                                       OV_KEY_ROLES, out))
         goto error;
 
-    out = ov_json_value_free(out);
-    out = ov_json_object();
+    out = ov_value_free(out);
+    out = ov_value_object();
 
-    ov_json_object_set(out, "role1", ov_json_true());
-    ov_json_object_set(out, "role2", ov_json_true());
+    ov_value_object_set(out, "role1", ov_value_true());
+    ov_value_object_set(out, "role2", ov_value_true());
 
     if (!ov_vocs_db_update_entity_key(db, OV_VOCS_DB_LOOP, "loop4",
                                       OV_KEY_ROLES, out))
         goto error;
 
-    out = ov_json_value_free(out);
-    out = ov_json_object();
+    out = ov_value_free(out);
+    out = ov_value_object();
 
-    ov_json_object_set(out, "role2", ov_json_true());
-    ov_json_object_set(out, "role3", ov_json_true());
+    ov_value_object_set(out, "role2", ov_value_true());
+    ov_value_object_set(out, "role3", ov_value_true());
 
     if (!ov_vocs_db_update_entity_key(db, OV_VOCS_DB_LOOP, "loop5",
                                       OV_KEY_ROLES, out))
         goto error;
 
-    out = ov_json_value_free(out);
+    out = ov_value_free(out);
 
     if (!ov_vocs_db_add_domain_admin(db, "localhost", "user1"))
         goto error;
@@ -206,12 +210,13 @@ static bool create_test_db(ov_vocs_db *db) {
 
     return true;
 error:
+    ov_value_free(out);
     return false;
 }
 
 /*----------------------------------------------------------------------------*/
 
-ov_vocs_db *ov_vocs_test_db_create() {
+ov_vocs_db *ov_vocs_test_db_create(void) {
 
     ov_vocs_db *db = ov_vocs_db_create((ov_vocs_db_config){0});
 

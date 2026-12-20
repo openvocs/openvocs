@@ -42,10 +42,12 @@
 
             await ov_Websockets.setup_connections(ov_Websocket);
             let session = ov_Websockets.prime_websocket.session;
-            if (session)
-                await ov_Auth.login(session.user, session.session);
-            else
-                await ov_Auth.login("admin", "admin");
+            // a session of the admin login only, there are no default credentials
+            if (!session) {
+                window.location.replace("/app/vocs/");
+                return;
+            }
+            await ov_Auth.login(session.user, session.session);
 
             await Recorder_Config.init(view_container);
 

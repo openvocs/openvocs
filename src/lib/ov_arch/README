@@ -1,1 +1,4 @@
-This module contains all openvocs components linking against platform specific resources e.g. systemd
+ov_arch is the lowest-level platform and compiler abstraction module for openvocs (no internal openvocs dependencies).
+
+It provides OS, endianness, and compiler detection (ov_arch.h), compiler diagnostics, backtrace and thread-safe strerror_r helpers (ov_arch_compile.h), byte-order conversion (ov_byteorder.h), type-generic OV_MIN/OV_MAX macros (ov_arch_math.h), secure memory erasure (ov_arch_memory.h), a portable pthread_mutex_timedlock surrogate (ov_arch_pthread.h), close-on-exec socket helpers (ov_arch_socket.h), getopt state reset (ov_getopt.h), and lightweight test runner macros (testrun.h).
+

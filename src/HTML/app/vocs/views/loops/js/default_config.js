@@ -31,17 +31,22 @@
 */
 
 // audio connection -----------------------------------------------------------
-ICE_SERVERS = [
-    {
-      urls: "stun:openvocs.net:33333",
-      username: "openvocs",
-      credential: "2simple!"
-    }
-];
+// Used only if the vocs hands out no TURN credentials of its own ("turn" of
+// the config of ov_cc_vocs, event get_ice_servers): anything here, a password
+// included, can be read by everybody who can open this page.
+// None by default: a STUN server of a third party learns the public address
+// of each console and when it is used. A site which needs one sets it here
+// (config_vocs.js), e.g.
+//   ICE_SERVERS = [{ urls: "stun:stun.example.org:3478" }];
+ICE_SERVERS = [];
 
 SHARED_MULTICAST_ADDRESSES = true;
 
 PERS_ERROR_TIMEOUT = 5000;
+
+// ms an ICE connection may stay "disconnected" (another WLAN access point)
+// before the session is closed and logged in again; "failed" closes at once
+ICE_DISCONNECTED_GRACE_MS = 10000;
 
 // extensions
 SIP = false;

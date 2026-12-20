@@ -1,0 +1,20 @@
+# Minimum coverage of scripts/ci.sh coverage, in percent of the lines and of
+# the branches of src/ which the tests run (without the tests themselves).
+#
+#       <lines|branches> <percent>
+#
+# Raise it when the coverage rises, never lower it: new code comes with its
+# tests. Measured 2026-12-09 with clang on macOS: lines 77.5, branches 59.6
+# (gcc counts branches a little differently).
+#
+# Since 2026-12-10 the helpers of the tests and the branches of assertions
+# are not counted any more, and the coverage step also runs the tests with
+# failing allocations and system calls (scripts/fault_inject.py), calls the
+# public functions with zeros (scripts/null_args.py) and runs the inputs of
+# the fuzzers (scripts/fuzz_coverage.py). Measured with clang on macOS:
+# the tests alone lines 83.5, branches 73.1; with all of it lines 89.4,
+# branches 81.6. The minimum is the one of the tests alone, as the fault
+# injection was not run on Linux yet: raise it after the first run there.
+
+lines 80
+branches 70

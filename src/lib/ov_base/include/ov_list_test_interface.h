@@ -76,21 +76,21 @@ extern ov_list *(*list_creator)(ov_list_config);
                                      TESTS
  ******************************************************************************/
 
-int test_impl_list_is_empty();
-int test_impl_list_clear();
-int test_impl_list_free();
-int test_impl_list_copy();
-int test_impl_list_set();
-int test_impl_list_get();
-int test_impl_list_get_pos();
-int test_impl_list_insert();
-int test_impl_list_remove();
-int test_impl_list_push();
-int test_impl_list_pop();
-int test_impl_list_count();
-int test_impl_list_for_each();
-int test_impl_list_iter();
-int test_impl_list_next();
+int test_impl_list_is_empty(void);
+int test_impl_list_clear(void);
+int test_impl_list_free(void);
+int test_impl_list_copy(void);
+int test_impl_list_set(void);
+int test_impl_list_get(void);
+int test_impl_list_get_pos(void);
+int test_impl_list_insert(void);
+int test_impl_list_remove(void);
+int test_impl_list_push(void);
+int test_impl_list_pop(void);
+int test_impl_list_count(void);
+int test_impl_list_for_each(void);
+int test_impl_list_iter(void);
+int test_impl_list_next(void);
 
 /*---------------------------------------------------------------------------*/
 #endif

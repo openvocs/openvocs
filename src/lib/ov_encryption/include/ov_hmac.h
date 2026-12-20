@@ -42,6 +42,20 @@
 
 /*----------------------------------------------------------------------------*/
 
+/**
+        HMAC of a buffer.
+
+        @param type         hash function to use
+        @param buffer       data to authenticate
+        @param size         size of buffer
+        @param key          key (any bytes)
+        @param key_len      length of key
+        @param result       buffer for the HMAC
+        @param result_len   IN: size of result, OUT: length of the HMAC
+
+        @returns false if the HMAC does not fit in result (nothing is
+        written then), or on any other error.
+*/
 bool ov_hmac(ov_hash_function type, const uint8_t *buffer, size_t size,
              const void *key, size_t key_len, uint8_t *result,
              size_t *result_len);

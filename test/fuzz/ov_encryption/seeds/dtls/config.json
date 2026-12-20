@@ -1,0 +1,1 @@
+{"dtls":{"keys":{"quantity":4,"length":20,"lifetime_usec":60000000}},"srtp":{"profile":"SRTP_AEAD_AES_256_GCM"}}

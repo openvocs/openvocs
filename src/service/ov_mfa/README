@@ -1,0 +1,97 @@
+ov_mfa
+======
+
+Login with two factors: the password of a user of the openvocs DB, then an
+authenticator (WebAuthn - a security key, Touch ID, Windows Hello).
+The service serves a page (HTML/) and takes the login over a websocket on
+the same port.
+
+It is built and tested with the repository, but not part of the packages.
+
+Start
+-----
+
+    ov_mfa                  the default config of the repository
+    ov_mfa -c <config>      another config
+    ov_mfa -v               the version, exit code 0
+
+Unknown options are refused (exit code 1). The service does not start
+without a domain in "mfa", or if the DB cannot be loaded from its path.
+Relative paths are taken from the working directory - start it in the root
+of the repository for the default config.
+
+Config
+------
+
+    "mfa"       : { "domain" : "localhost" }     domain of the websocket
+    "io"        : { "domain" : { "path" : <dir of the domain configs> } }
+    "db"        : { "path" : <dir of the DB> , ... }   as for ov_cc_vocs
+    "webauthn"  : { "rp_name" : "openvocs",
+                    "challenge_timeout_secs" : 60,
+                    "max_challenges" : 10000 }       all optional
+    "webserver" : { "socket" : { "host" : "127.0.0.1", "port" : 1444,
+                                 "type" : "TCP" } }
+
+The default config listens on 127.0.0.1:1444 (ov_cc_vocs uses 1443) with the
+test certificate of the repository. Set host 0.0.0.0 and a real certificate
+(in the domain config) to use it from other machines.
+
+The DB keeps the authenticators of the users in state.json of its path,
+written each 60 s. state.json of the repository config is ignored by git.
+
+Events
+------
+
+Each request is {"event": ..., "uuid": ..., "parameter": {...}}. Each one is
+answered, with "response" or with "error" {"code", "description"}.
+
+    login           {user, password}
+                    -> {session, mfa_registration_required: true}
+                       if the user has no authenticator yet, else
+                    -> {session, mfa: <options of navigator.credentials.get>}
+
+    mfa_login       {session, <the assertion of the authenticator>}
+                    -> {user, authenticated: true}
+
+    register        {session}
+                    -> {challenge: <options of navigator.credentials.create>}
+
+    mfa_register    {session, <the credential of the authenticator>}
+                    -> {}
+
+A session is the token returned by login. It is valid on the connection of
+the login only, for 5 min, and ends with the connection. A new login on a
+connection ends its session before. A user has at most 5 sessions, the
+oldest goes.
+
+register and mfa_register need a session after the password if the user has
+no authenticator yet, else a session after both factors.
+
+Error codes
+
+    1   parameter error         6   no login challenge, the session ended
+    2   wrong password or user  7   second factor failed, the session ended
+    3   processing error        8   too many attempts, try again later
+    4   not authenticated       9   unknown event
+    5   registration failed
+
+Limits
+------
+
+After 5 failed logins of a user name in a row (wrong password or second
+factor), the name is refused for 5 s, each further failure doubles that, up
+to 5 min - whether the user exists or not. The right password resets it;
+the count is forgotten 1 h after the last failure. Refused, the password is
+not checked at all.
+
+A connection is refused after 10 failed logins, whatever the user names,
+until it is closed.
+
+Open
+----
+
+* A login with both factors gives nothing other services accept: the
+  session is known to ov_mfa only.
+
+* The first authenticator of a user is registered with the password only:
+  whoever knows it first registers theirs.

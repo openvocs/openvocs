@@ -1,0 +1,1 @@
+{"control": {"path": "/tmp/x", "socket": {"host": "127.0.0.1", "port": 10020, "type": "TLS"}, "certificate": {"certificate": "a", "key": "b", "ca": {"file": "c", "client_ca": "d"}}, "limits": {"threads": 2, "response_usec": 5}, "ldap": {"enabled": true, "host": "h", "domain": "d", "user": "u", "password": "p", "update_time": "03:00:00", "user_dn_tree": "x"}}}

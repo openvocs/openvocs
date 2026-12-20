@@ -31,23 +31,14 @@ OV_TARGET            = $(OV_EXECUTABLE)
 
 #-----------------------------------------------------------------------------
 
-OV_FLAGS       = `pkg-config --cflags libpulse`
+OV_FLAGS       =
 
 #-----------------------------------------------------------------------------
 
 OV_LIBS        = -L$(OV_LIBDIR)
 OV_LIBS       += -pthread
-OV_LIBS       += -l ov_arch$(OV_EDITION)
-OV_LIBS       += -l ov_log$(OV_EDITION)
-OV_LIBS       += -l ov_test$(OV_EDITION)
-OV_LIBS       += -l ov_base$(OV_EDITION)
-OV_LIBS       += -l ov_test$(OV_EDITION)
-OV_LIBS       += -l ov_os$(OV_EDITION)
-OV_LIBS       += -l ov_pcm16s$(OV_EDITION)
-OV_LIBS       += -l ov_pcm_gen$(OV_EDITION)
-OV_LIBS       += -l ov_codec$(OV_EDITION)
-OV_LIBS       += -l ov_backend$(OV_EDITION)
-OV_LIBS       += -l ov_vocs$(OV_EDITION)
+OV_LIBS       += -l ov_net$(OV_EDITION)
+OV_TEST_LIBS  += -l ov_test$(OV_EDITION)
 
 #-----------------------------------------------------------------------------
 include $(OPENVOCS_ROOT)/makefiles/makefile_targets.mk

@@ -36,6 +36,7 @@
 #ifndef OV_DISABLE_CACHING
 
 #include <pthread.h>
+#include <sched.h>
 
 /*
  *      ------------------------------------------------------------------------
@@ -45,23 +46,22 @@
  *      ------------------------------------------------------------------------
  */
 
+/* Deterministic concurrent stress count per worker thread (no nanosleep). */
+#define CACHE_WORKER_ITERATIONS 10000
+
 /* To be used to concurrently modify a cache */
 void *cache_worker(void *arg) {
 
-    OV_ASSERT(0 == pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, 0));
-    OV_ASSERT(0 == pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, 0));
-
     ov_cache *cache = arg;
 
-    struct timespec time_to_wait = {.tv_sec = 0, .tv_nsec = 1000};
-
-    while (true) {
+    for (size_t i = 0; i < CACHE_WORKER_ITERATIONS; ++i) {
 
         size_t *value = ov_cache_get(cache);
         if (0 != value)
             ov_cache_put(cache, value);
 
-        nanosleep(&time_to_wait, 0);
+        if (0 == (i & 63))
+            sched_yield();
     }
 
     return 0;
@@ -77,7 +77,7 @@ void *cache_worker(void *arg) {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_cache_extend() {
+int test_ov_cache_extend(void) {
 
     /* Should create a cache with default cache size */
     ov_cache *cache = ov_cache_extend(0, 0);
@@ -134,6 +134,7 @@ int test_ov_cache_extend() {
     }
 
     cache = ov_cache_extend(cache, 12);
+    testrun(0 != cache);
 
     for (size_t i = 0; i < num_testvals; ++i) {
         testrun(0 != ov_cache_get(cache));
@@ -159,20 +160,23 @@ static void *dummy_free(void *item) {
 
 /*---------------------------------------------------------------------------*/
 
-int test_ov_cache_free() {
+int test_ov_cache_free(void) {
 
     testrun(0 == ov_cache_free(0, 0, NULL));
 
     ov_cache *cache = ov_cache_extend(0, 0);
+    testrun(0 != cache);
     cache = ov_cache_free(cache, 0, NULL);
     testrun(0 == cache);
 
     cache = ov_cache_extend(0, 11);
+    testrun(0 != cache);
 
     cache = ov_cache_free(cache, 0, NULL);
     testrun(0 == cache);
 
     cache = ov_cache_extend(0, 0);
+    testrun(0 != cache);
 
     /* Forcibly mark the cache as in use */
 
@@ -190,12 +194,14 @@ int test_ov_cache_free() {
     // use item free
 
     cache = ov_cache_extend(0, 11);
+    testrun(0 != cache);
 
     char *item = NULL;
 
     for (size_t i = 0; i < 10; i++) {
 
         item = calloc(10, sizeof(char));
+        testrun(item);
         testrun(NULL == ov_cache_put(cache, item));
     }
 
@@ -207,7 +213,7 @@ int test_ov_cache_free() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_cache_get() {
+int test_ov_cache_get(void) {
 
     /* Content does not matter - all we want is addresses */
     size_t testvalues[10] = {0};
@@ -217,6 +223,7 @@ int test_ov_cache_get() {
     testrun(0 == ov_cache_get(0));
 
     ov_cache *cache = ov_cache_extend(0, 0);
+    testrun(0 != cache);
 
     testrun(0 == ov_cache_get(cache));
 
@@ -245,6 +252,7 @@ int test_ov_cache_get() {
      **********************************************************************/
 
     cache = ov_cache_extend(0, num_testvalues - 1);
+    testrun(0 != cache);
 
     testrun(0 == ov_cache_get(cache));
 
@@ -278,15 +286,36 @@ int test_ov_cache_get() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_cache_put() {
+bool is_23(void *element);
 
-    /* Tests done by test_ov_cache_get */
+int test_ov_cache_put(void) {
+
+    /* Further tests done by test_ov_cache_get */
+
+    int object = 0;
+
+    ov_cache *cache = ov_cache_extend(0, 1);
+    testrun(0 != cache);
+
+    // NULL takes no slot
+    testrun(0 == ov_cache_put(cache, 0));
+    testrun(0 == ov_cache_put(cache, &object));
+    testrun(&object + 1 == ov_cache_put(cache, &object + 1));
+    testrun(&object == ov_cache_get(cache));
+    testrun(0 == ov_cache_get(cache));
+
+    // not handed to the checker either
+    ov_cache_set_element_checker(cache, is_23);
+    testrun(0 == ov_cache_put(cache, 0));
+
+    testrun(0 == ov_cache_free(cache, 0, NULL));
+
     return testrun_log_success();
 }
 
 /*----------------------------------------------------------------------------*/
 
-int check_concurrent_access() {
+int check_concurrent_access(void) {
 
     /* Content does not matter - all we want is addresses */
     size_t testvalues[10] = {0};
@@ -296,6 +325,7 @@ int check_concurrent_access() {
     testrun(0 == ov_cache_get(0));
 
     ov_cache *cache = ov_cache_extend(0, 0);
+    testrun(0 != cache);
 
     for (size_t i = 0; num_testvalues > i; ++i) {
 
@@ -308,17 +338,6 @@ int check_concurrent_access() {
 
     for (size_t i = 0; num_threads > i; ++i) {
         testrun(0 == pthread_create(threads + i, 0, cache_worker, cache));
-    }
-
-    struct timespec time_to_wait = {
-        .tv_sec = 1,
-    };
-
-    testrun(0 == nanosleep(&time_to_wait, 0));
-
-    for (size_t i = 0; num_threads > i; ++i) {
-
-        testrun(0 == pthread_cancel(threads[i]));
     }
 
     void *thread_retval;
@@ -349,7 +368,7 @@ bool is_23(void *element) {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_cache_set_element_checker() {
+int test_ov_cache_set_element_checker(void) {
 
     ov_cache *cache = ov_cache_extend(0, 0);
     testrun(0 != cache);
@@ -380,11 +399,51 @@ int test_ov_cache_set_element_checker() {
     return testrun_log_success();
 }
 
+/*----------------------------------------------------------------------------*/
+
+int check_put_twice_and_flag(void) {
+
+    /* The same object put twice is cached once: one get returns it. */
+
+    ov_cache *cache = ov_cache_extend(0, 4);
+    testrun(cache);
+
+    int a = 1;
+    int b = 2;
+
+    testrun(0 == ov_cache_put(cache, &a));
+    testrun(0 == ov_cache_put(cache, &a));
+    testrun(0 == ov_cache_put(cache, &b));
+    testrun(0 == ov_cache_put(cache, &a));
+
+    testrun(&b == ov_cache_get(cache));
+    testrun(&a == ov_cache_get(cache));
+    testrun(0 == ov_cache_get(cache));
+
+    /* Without elements get and put left the cache marked as in use,
+     * free waited for it without end. */
+
+    free(cache->elements);
+    cache->elements = 0;
+
+    testrun(0 == ov_cache_get(cache));
+    testrun(!atomic_flag_test_and_set(&cache->in_use));
+    atomic_flag_clear(&cache->in_use);
+
+    testrun(&a == ov_cache_put(cache, &a));
+    testrun(!atomic_flag_test_and_set(&cache->in_use));
+    atomic_flag_clear(&cache->in_use);
+
+    testrun(0 == ov_cache_free(cache, 1000 * 1000, 0));
+
+    return testrun_log_success();
+}
+
 #endif
 
 /*----------------------------------------------------------------------------*/
 
-int check_cache_disabled() {
+int check_cache_disabled(void) {
 
     ov_cache cache = {0};
 
@@ -406,7 +465,7 @@ int check_cache_disabled() {
  *      ------------------------------------------------------------------------
  */
 
-int all_tests() {
+int all_tests(void) {
 
     testrun_init();
 
@@ -419,6 +478,7 @@ int all_tests() {
     testrun_test(test_ov_cache_set_element_checker);
 
     testrun_test(check_concurrent_access);
+    testrun_test(check_put_twice_and_flag);
 
 #else
     testrun_test(check_cache_disabled);

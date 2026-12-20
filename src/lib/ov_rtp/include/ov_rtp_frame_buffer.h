@@ -1,0 +1,168 @@
+/***
+
+Copyright   2018        German Aerospace Center DLR e.V.,
+                        German Space Operations Center (GSOC)
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+
+    This file is part of the openvocs project. http://openvocs.org
+
+***/ /**
+
+     @file           ov_rtp_frame_buffer.h
+     @author         Michael Beer
+
+     The framebuffer keeps RTP frames.
+
+     Whenever a frame is added, it is checked whether for the SSID of the
+     frame there are already frames.
+     If there are frames belonging to the particular SSID,
+     they are stored ordered oldest first.
+     The max number of frames stored is configurable.
+     Other frames are silently dropped.
+
+     The buffer can be asked to return a list of oldest frames, one frame
+     per SSID.
+
+ **/
+
+#ifndef ov_rtp_frame_buffer_h
+#define ov_rtp_frame_buffer_h
+
+/*----------------------------------------------------------------------------*/
+
+#include "ov_rtp_frame.h"
+#include <stdbool.h>
+#include <stddef.h>
+
+#include <ov_base/ov_list.h>
+
+/******************************************************************************
+ *                                  TYPEDEFS
+ ******************************************************************************/
+
+/**
+ * Base handle for an RTP frame jitter buffer organized per SSRC.
+ */
+typedef struct {
+
+    uint32_t magic_number; /**< Magic identifier for runtime type verification. */
+    void *(*free)(void *); /**< Destructor callback freeing the buffer implementation. */
+
+} ov_rtp_frame_buffer;
+
+/**
+ * Configuration parameters for creating an ov_rtp_frame_buffer.
+ */
+typedef struct {
+
+    size_t num_frames_to_buffer_per_stream; /**< Maximum frames buffered per SSRC stream. */
+
+    /** Gaps of up to this many frames keep their time: the frame behind is
+     * handed out once as many calls as frames are missing got none of the
+     * stream, so the caller may conceal them. 0: handed out at once, the
+     * stream skips the gap. */
+    size_t hold_gaps;
+
+    /** The first frame of a stream, and the one after a pause, waits for this
+     * many calls or until as many more frames are buffered: without, a second
+     * frame a little late is a gap at once. 0: handed out at once. */
+    size_t prebuffer;
+
+} ov_rtp_frame_buffer_config;
+
+/******************************************************************************
+ *                                 FUNCTIONS
+ ******************************************************************************/
+
+/**
+ * Create a new RTP frame buffer with the given configuration.
+ */
+ov_rtp_frame_buffer *
+ov_rtp_frame_buffer_create(ov_rtp_frame_buffer_config config);
+
+/*----------------------------------------------------------------------------*/
+
+/**
+ * Free an RTP frame buffer and all buffered frames, returning NULL.
+ */
+ov_rtp_frame_buffer *ov_rtp_frame_buffer_free(ov_rtp_frame_buffer *self);
+
+/*----------------------------------------------------------------------------*/
+
+/**
+ * tries to add a frame to the frame buffer.
+ * If another frame had to be replaced or this frame could not be inserted,
+ * returns a pointer to the frame not (any more) in buffer. Otherwise 0.
+ *
+ * A frame which is not younger than the last one handed out of its SSRC
+ * (ov_rtp_frame_buffer_get_current_frames) came too late and is not
+ * inserted. A stream which starts again is accepted: at once if its sequence
+ * numbers are more than 100 behind, otherwise with the 5th frame in order.
+ */
+ov_rtp_frame *ov_rtp_frame_buffer_add(ov_rtp_frame_buffer *restrict self,
+                                      ov_rtp_frame *frame);
+
+/*----------------------------------------------------------------------------*/
+
+/**
+ * @returns the buffered frame of this SSRC with this sequence number, NULL if
+ * there is none. It is owned by the buffer.
+ */
+ov_rtp_frame *ov_rtp_frame_buffer_find(ov_rtp_frame_buffer *self, uint32_t ssrc,
+                                       uint16_t sequence_number);
+
+/*----------------------------------------------------------------------------*/
+
+/**
+ * Pop and return a list of the oldest buffered RTP frames, one per active SSRC.
+ * Frames which have to wait (hold_gaps, prebuffer) stay in the buffer.
+ *
+ * To be called once per frame interval. If each of 500 calls in a row left
+ * a frame of a stream in the buffer, the stream is delayed more than it has
+ * to be: its next frame is dropped, its delay is one frame less from then
+ * on.
+ */
+ov_list *
+ov_rtp_frame_buffer_get_current_frames(ov_rtp_frame_buffer *restrict self);
+
+/*----------------------------------------------------------------------------*/
+
+/**
+ * Pop and return the oldest buffered frame of one stream, to be freed by the
+ * caller. For streams of frames shorter than the interval of
+ * ov_rtp_frame_buffer_get_current_frames (e.g. 10 ms frames, taken each
+ * 20 ms): the caller takes the rest of the interval with this. The stream
+ * counts as played up to the frame returned.
+ *
+ * @returns NULL if no frame of ssrc is buffered
+ */
+ov_rtp_frame *ov_rtp_frame_buffer_pop_frame(ov_rtp_frame_buffer *self,
+                                            uint32_t ssrc);
+
+/*----------------------------------------------------------------------------*/
+
+/**
+ * Print frame buffer to a stream.
+ */
+void ov_rtp_frame_buffer_print(FILE *stream, ov_rtp_frame_buffer const *buffer);
+
+/*----------------------------------------------------------------------------*/
+
+/**
+ * Remove and free all frames currently stored in the buffer. What was handed
+ * out before is forgotten, frames of any sequence number are accepted.
+ */
+bool ov_rtp_frame_buffer_clear(ov_rtp_frame_buffer *self);
+
+#endif /* ov_rtp_frame_buffer_h */

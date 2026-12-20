@@ -30,14 +30,18 @@
 #ifndef ov_vocs_env_h
 #define ov_vocs_env_h
 
+#include <ov_value/ov_value.h>
+#include <stdbool.h>
+
 /*----------------------------------------------------------------------------*/
 
+/** Callback environment providing socket close and send operations for VOCS handlers. */
 typedef struct ov_vocs_env {
 
-    void *userdata;
+    void *userdata; /**< Opaque userdata pointer passed to close and send callbacks */
 
-    bool (*close)(void *userdata, int socket);
-    bool (*send)(void *userdata, int socket, const ov_json_value *msg);
+    bool (*close)(void *userdata, int socket);                     /**< Close the connection associated with socket */
+    bool (*send)(void *userdata, int socket, const ov_value *msg); /**< Send a JSON/value message over socket */
 
 } ov_vocs_env;
 

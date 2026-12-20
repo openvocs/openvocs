@@ -72,7 +72,8 @@ ov_participation_state ov_participation_state_from_string(char const *state) {
 
     } else if (ov_string_equal(state, OV_KEY_RECV)) {
 
-        return OV_PARTICIPATION_STATE_RECV_OFF;
+        // recv, not RECV_OFF
+        return OV_PARTICIPATION_STATE_RECV;
 
     } else if (ov_string_equal(state, OV_KEY_RECV "_OFF")) {
 

@@ -26,29 +26,26 @@
 
 include $(OPENVOCS_ROOT)/makefiles/makefile_const.mk
 
-OV_SERVICE_DIRS   += ov_mc_mixer
-OV_SERVICE_DIRS   += ov_mc_ice_proxy
-OV_SERVICE_DIRS   += ov_mc_vocs
-OV_SERVICE_DIRS   += ov_mc_interconnect
-OV_SERVICE_DIRS   += ov_mc_vad
-
-ifeq ($(OV_UNAME), Linux)
-	OV_SERVICE_DIRS   += ov_alsa_gateway
-endif
-
+OV_SERVICE_DIRS   += ov_cc_mixer
+OV_SERVICE_DIRS   += ov_cc_ice_proxy
+OV_SERVICE_DIRS   += ov_cc_interconnect
+OV_SERVICE_DIRS   += ov_cc_vad
+OV_SERVICE_DIRS   += ov_mfa
+OV_SERVICE_DIRS   += ov_cc
+OV_SERVICE_DIRS   += ov_cc_vocs
 
 all    : target_build_all
 depend : target_depend
 
 #-----------------------------------------------------------------------------
 target_depend:
-	@echo "[DEPEND ] src/lib: scanning dependencies"
+	@echo "[DEPEND ] src/service: scanning dependencies"
 	@for dir in $(OV_SERVICE_DIRS); do \
 		echo "[DEPEND ] entering $$dir ..."; \
 		$(MAKE) depend -C $$dir || exit 1; \
 		echo "[DEPEND ] leaving $$dir ."; \
 	done
-	@echo "[DEPEND ] src/lib: dependencies done"
+	@echo "[DEPEND ] src/service: dependencies done"
 #-----------------------------------------------------------------------------
 target_build_all:
 	@for dir in $(OV_SERVICE_DIRS); do \

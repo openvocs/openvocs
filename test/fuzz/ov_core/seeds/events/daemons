@@ -1,0 +1,8 @@
+5{"event":"register","uuid":"1","parameter":{"type":"vocs","name":"host1"}}
+5{"event":"get_configuration","uuid":"1"}
+2{"event":"get_daemons","uuid":"1"}
+2{"event":"set_configuration","uuid":"1","parameter":{"type":"vocs","name":"host1","configuration":{"a":1}}}
+2{"event":"get_configurations","uuid":"1"}
+2{"event":"reset_mfa","uuid":"1"}
+c5
+t

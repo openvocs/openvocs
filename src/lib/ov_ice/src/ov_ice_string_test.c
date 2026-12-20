@@ -55,7 +55,7 @@
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_is_ice_char() {
+int test_ov_ice_string_is_ice_char(void) {
 
     char buffer[200] = {0};
     strcat(buffer, "abcdefghijklmnopqrstuvwxyz");
@@ -94,7 +94,7 @@ int test_ov_ice_string_is_ice_char() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_is_foundation() {
+int test_ov_ice_string_is_foundation(void) {
 
     char buffer1[200] = {0};
     char buffer2[200] = {0};
@@ -150,7 +150,7 @@ int test_ov_ice_string_is_foundation() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_is_component_id() {
+int test_ov_ice_string_is_component_id(void) {
 
     char *string = "12345";
 
@@ -186,7 +186,7 @@ int test_ov_ice_string_is_component_id() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_is_transport() {
+int test_ov_ice_string_is_transport(void) {
 
     char *string = "UDP";
 
@@ -211,7 +211,7 @@ int test_ov_ice_string_is_transport() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_is_transport_extension() {
+int test_ov_ice_string_is_transport_extension(void) {
 
     char *string = "somevalidtoken";
 
@@ -232,7 +232,7 @@ int test_ov_ice_string_is_transport_extension() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_is_priority() {
+int test_ov_ice_string_is_priority(void) {
 
     char *string = "1234567890";
 
@@ -292,7 +292,7 @@ int test_ov_ice_string_is_priority() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_is_candidate_type() {
+int test_ov_ice_string_is_candidate_type(void) {
 
     char *string = "typ host";
 
@@ -343,7 +343,7 @@ int test_ov_ice_string_is_candidate_type() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_is_host() {
+int test_ov_ice_string_is_host(void) {
 
     char *string = "host";
 
@@ -367,7 +367,7 @@ int test_ov_ice_string_is_host() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_is_srflx() {
+int test_ov_ice_string_is_srflx(void) {
 
     char *string = "srflx";
 
@@ -391,7 +391,7 @@ int test_ov_ice_string_is_srflx() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_is_prflx() {
+int test_ov_ice_string_is_prflx(void) {
 
     char *string = "prflx";
 
@@ -415,7 +415,7 @@ int test_ov_ice_string_is_prflx() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_is_relay() {
+int test_ov_ice_string_is_relay(void) {
 
     char *string = "relay";
 
@@ -439,7 +439,7 @@ int test_ov_ice_string_is_relay() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_is_token() {
+int test_ov_ice_string_is_token(void) {
 
     char *string = "token";
 
@@ -461,7 +461,7 @@ int test_ov_ice_string_is_token() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_is_connection_address() {
+int test_ov_ice_string_is_connection_address(void) {
 
     char *string = "localhost\r\n";
 
@@ -486,7 +486,7 @@ int test_ov_ice_string_is_connection_address() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_is_connection_port() {
+int test_ov_ice_string_is_connection_port(void) {
 
     char *string = "12345";
 
@@ -508,12 +508,31 @@ int test_ov_ice_string_is_connection_port() {
     string = "1";
     testrun(ov_ice_string_is_connection_port(string, strlen(string)));
 
+    // digits only
+    testrun(!ov_ice_string_is_connection_port("+123", 4));
+    testrun(!ov_ice_string_is_connection_port("-123", 4));
+    testrun(!ov_ice_string_is_connection_port(" 123", 4));
+    testrun(!ov_ice_string_is_connection_port("12a", 3));
+    testrun(!ov_ice_string_is_connection_port("0x1f", 4));
+
+    // of the length given: what follows is not part of the port
+    testrun(ov_ice_string_is_connection_port("123456", 3));
+    testrun(ov_ice_string_is_connection_port("123 typ", 3));
+
+    /* A port at the end of a buffer which is not terminated */
+
+    char *buffer = malloc(4);
+    testrun(buffer);
+    memcpy(buffer, "5000", 4);
+    testrun(ov_ice_string_is_connection_port(buffer, 4));
+    free(buffer);
+
     return testrun_log_success();
 }
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_is_related_address() {
+int test_ov_ice_string_is_related_address(void) {
 
     char *string = "raddr 192.168.1.1";
 
@@ -543,7 +562,7 @@ int test_ov_ice_string_is_related_address() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_is_related_port() {
+int test_ov_ice_string_is_related_port(void) {
 
     char *string = "rport 123";
 
@@ -573,7 +592,7 @@ int test_ov_ice_string_is_related_port() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_is_extension_name() {
+int test_ov_ice_string_is_extension_name(void) {
 
     char *string = "byte 123 +-*/ string";
 
@@ -595,7 +614,7 @@ int test_ov_ice_string_is_extension_name() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_is_extension_value() {
+int test_ov_ice_string_is_extension_value(void) {
 
     char *string = "byte 123 +-*/ string";
 
@@ -617,7 +636,7 @@ int test_ov_ice_string_is_extension_value() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_is_ice_lite_key() {
+int test_ov_ice_string_is_ice_lite_key(void) {
 
     char *string = "ice-lite";
 
@@ -639,7 +658,7 @@ int test_ov_ice_string_is_ice_lite_key() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_is_ice_mismatch_key() {
+int test_ov_ice_string_is_ice_mismatch_key(void) {
 
     char *string = "ice-mismatch";
 
@@ -661,7 +680,7 @@ int test_ov_ice_string_is_ice_mismatch_key() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_is_ice_pwd_key() {
+int test_ov_ice_string_is_ice_pwd_key(void) {
 
     char *string = "ice-pwd";
 
@@ -683,7 +702,7 @@ int test_ov_ice_string_is_ice_pwd_key() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_is_ice_ufrag_key() {
+int test_ov_ice_string_is_ice_ufrag_key(void) {
 
     char *string = "ice-ufrag";
 
@@ -705,7 +724,7 @@ int test_ov_ice_string_is_ice_ufrag_key() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_is_ice_options_key() {
+int test_ov_ice_string_is_ice_options_key(void) {
 
     char *string = "ice-options";
 
@@ -727,7 +746,24 @@ int test_ov_ice_string_is_ice_options_key() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_is_ice_pwd() {
+int test_ov_ice_string_has_option(void) {
+
+    testrun(ov_ice_string_has_option("trickle", "trickle"));
+    testrun(ov_ice_string_has_option("ice2 trickle", "trickle"));
+    testrun(ov_ice_string_has_option(" trickle  renomination ", "trickle"));
+    testrun(!ov_ice_string_has_option("trickles notrickle", "trickle"));
+    testrun(!ov_ice_string_has_option("", "trickle"));
+    testrun(!ov_ice_string_has_option("ice2 ", "trickle"));
+    testrun(!ov_ice_string_has_option("ice2", ""));
+    testrun(!ov_ice_string_has_option(NULL, "trickle"));
+    testrun(!ov_ice_string_has_option("trickle", NULL));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_ov_ice_string_is_ice_pwd(void) {
 
     char buf[300] = {0};
     char *string = buf;
@@ -764,7 +800,7 @@ int test_ov_ice_string_is_ice_pwd() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_is_ice_ufrag() {
+int test_ov_ice_string_is_ice_ufrag(void) {
 
     char buf[300] = {0};
     char *string = buf;
@@ -801,7 +837,7 @@ int test_ov_ice_string_is_ice_ufrag() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_is_ice_option_tag() {
+int test_ov_ice_string_is_ice_option_tag(void) {
 
     char buf[300] = {0};
     char *string = buf;
@@ -831,7 +867,70 @@ int test_ov_ice_string_is_ice_option_tag() {
 
 /*----------------------------------------------------------------------------*/
 
-int test_ov_ice_string_fill_random() {
+static int compare_ice_strings(const void *a, const void *b) {
+
+    return memcmp(a, b, 24);
+}
+
+/*----------------------------------------------------------------------------*/
+
+int check_random_strings_filled_back_to_back(void) {
+
+    /* The generator reseeded random() with the current time in microseconds
+     * on every call, so strings filled within the same microsecond were
+     * identical. Fill many strings without any delay in between. */
+
+    const size_t strings = 20000;
+    const size_t length = 24;
+
+    testrun(!ov_ice_string_fill_random(NULL, length));
+
+    char *buffer = calloc(strings, length);
+    testrun(buffer);
+
+    /* The strings MUST NOT come from random() seeded with the time: the
+     * sequence of random() is the same with and without filling a string
+     * in between. */
+
+    srandom(1);
+    long expect = random();
+
+    srandom(1);
+    testrun(ov_ice_string_fill_random(buffer, length));
+    testrun(expect == random());
+
+    for (size_t i = 0; i < strings; i++) {
+        testrun(ov_ice_string_fill_random(buffer + i * length, length));
+        testrun(ov_ice_string_is_ice_char(buffer + i * length, length));
+    }
+
+    // all 64 ice-chars are used
+    bool seen[256] = {0};
+    size_t different = 0;
+
+    for (size_t i = 0; i < strings * length; i++) {
+        if (!seen[(uint8_t)buffer[i]]) {
+            seen[(uint8_t)buffer[i]] = true;
+            different++;
+        }
+    }
+
+    testrun(64 == different);
+
+    qsort(buffer, strings, length, compare_ice_strings);
+
+    for (size_t i = 1; i < strings; i++)
+        testrun(0 !=
+                memcmp(buffer + (i - 1) * length, buffer + i * length, length));
+
+    free(buffer);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_ov_ice_string_fill_random(void) {
 
     size_t size = 100;
     char buffer[size];
@@ -896,7 +995,7 @@ int test_ov_ice_string_fill_random() {
  *      ------------------------------------------------------------------------
  */
 
-int all_tests() {
+int all_tests(void) {
 
     testrun_init();
     testrun_test(test_ov_ice_string_is_ice_char);
@@ -926,12 +1025,14 @@ int all_tests() {
     testrun_test(test_ov_ice_string_is_ice_pwd_key);
     testrun_test(test_ov_ice_string_is_ice_ufrag_key);
     testrun_test(test_ov_ice_string_is_ice_options_key);
+    testrun_test(test_ov_ice_string_has_option);
 
     testrun_test(test_ov_ice_string_is_ice_pwd);
     testrun_test(test_ov_ice_string_is_ice_ufrag);
     testrun_test(test_ov_ice_string_is_ice_option_tag);
 
     testrun_test(test_ov_ice_string_fill_random);
+    testrun_test(check_random_strings_filled_back_to_back);
 
     return testrun_counter;
 }

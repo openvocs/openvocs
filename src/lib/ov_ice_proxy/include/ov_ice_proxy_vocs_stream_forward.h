@@ -31,15 +31,15 @@
 #define ov_ice_proxy_vocs_stream_forward_h
 
 #include <ov_base/ov_config_keys.h>
-#include <ov_base/ov_json.h>
-#include <ov_base/ov_json_value.h>
-#include <ov_base/ov_socket.h>
+#include <ov_value/ov_value.h>
+#include <ov_net/ov_socket.h>
 
+/** Stream forwarding target describing stream ID, SSRC, and destination socket. */
 typedef struct {
 
-    uint16_t id;
-    uint32_t ssrc;
-    ov_socket_configuration socket;
+    uint16_t id;                    /**< Media stream identifier within the session. */
+    uint32_t ssrc;                  /**< RTP SSRC for the forwarded stream. */
+    ov_socket_configuration socket; /**< Destination socket configuration for forwarded packets. */
 
 } ov_ice_proxy_vocs_stream_forward_data;
 
@@ -64,20 +64,23 @@ typedef struct {
 */
 ov_ice_proxy_vocs_stream_forward_data
 ov_ice_proxy_vocs_stream_forward_data_from_resmgr_response(
-    const ov_json_value *response);
+    const ov_value *response);
 
 /*----------------------------------------------------------------------------*/
 
+/** Parse ov_ice_proxy_vocs_stream_forward_data from an ov_value object. */
 ov_ice_proxy_vocs_stream_forward_data
-ov_ice_proxy_vocs_stream_forward_data_from_json(const ov_json_value *input);
+ov_ice_proxy_vocs_stream_forward_data_from_value(const ov_value *input);
 
 /*----------------------------------------------------------------------------*/
 
-ov_json_value *ov_ice_proxy_vocs_stream_forward_data_to_json(
+/** Serialize ov_ice_proxy_vocs_stream_forward_data to an ov_value object. */
+ov_value *ov_ice_proxy_vocs_stream_forward_data_to_value(
     ov_ice_proxy_vocs_stream_forward_data data);
 
 /*----------------------------------------------------------------------------*/
 
+/** Return true if data contains a valid stream ID, SSRC, and socket configuration. */
 bool ov_ice_proxy_vocs_stream_forward_data_check_valid(
     const ov_ice_proxy_vocs_stream_forward_data *data);
 

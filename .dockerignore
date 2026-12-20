@@ -1,0 +1,3 @@
+# resources/docker/Dockerfile.ci needs nothing else
+*
+!scripts/ci_packages.sh

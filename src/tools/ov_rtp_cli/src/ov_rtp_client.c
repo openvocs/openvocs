@@ -24,25 +24,26 @@ This file is part of the openvocs project. http://openvocs.org
  */
 /*----------------------------------------------------------------------------*/
 
+#include <errno.h>
 #include <netdb.h>
 #include <ov_base/ov_utils.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 
-#include <ov_base/ov_rtp_frame.h>
+#include <ov_rtp/ov_rtp_frame.h>
 
 #include <ov_os/ov_os_event_loop.h>
 
 #include <ov_codec/ov_codec_factory.h>
 #include <ov_codec/ov_codec_pcm16_signed.h>
 
-#include "ov_base/ov_rtcp.h"
+#include <ov_rtp/ov_rtcp.h>
 #include "ov_rtp_client.h"
 #include "ov_rtp_client_receive.h"
 #include "ov_rtp_client_send.h"
 #include <arpa/inet.h>
-#include <ov_base/ov_rtcp.h>
+#include <ov_rtp/ov_rtcp.h>
 #include <sys/ioctl.h>
 
 /******************************************************************************
@@ -53,27 +54,24 @@ ov_event_loop *g_event = 0;
 
 static void exit_handler(int s) {
 
-    UNUSED(s);
+    /* Only async-signal-safe calls in here. A second signal terminates,
+     * should the shutdown hang. */
+
+    signal(s, SIG_DFL);
 
     if (0 == g_event) {
-
-        fprintf(stderr, "event loop not set\n");
-        goto error;
+        return;
     }
 
     /* Exit event loop */
 
-    fprintf(stdout, "Stopping...\n");
+    static const char msg[] = "Stopping...\n";
+    ssize_t written = write(STDOUT_FILENO, msg, sizeof(msg) - 1);
+    UNUSED(written);
 
     g_event->stop(g_event);
 
     g_event = 0;
-
-    /* Pulse will be disconnected when the loop ended ...*/
-
-error:
-
-    NOP;
 }
 
 /******************************************************************************
@@ -249,8 +247,11 @@ static bool enable_multicast_loopback(int fd) {
         setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
 
     if (0 != retval) {
+        /* Copied: a second strerror call may overwrite the first text */
+        char errno_text[128] = {0};
+        snprintf(errno_text, sizeof(errno_text), "%s", strerror(errno));
         fprintf(stderr, "Could not enable mutlicast loopback: %i (%s / %s)\n",
-                retval, strerror(errno), strerror(retval));
+                retval, errno_text, strerror(retval));
 
     } else {
         fprintf(stdout, "Enabled multicast loopback\n");
@@ -270,8 +271,11 @@ static bool join_multicast_group(int fd, struct ip_mreq command,
         fprintf(stdout, "Joined multicast group %s\n", group);
 
     } else {
+        /* Copied: a second strerror call may overwrite the first text */
+        char errno_text[128] = {0};
+        snprintf(errno_text, sizeof(errno_text), "%s", strerror(errno));
         fprintf(stderr, "Could not join multicast group %s: %i (%s / %s)\n",
-                group, retval, strerror(retval), strerror(errno));
+                group, retval, strerror(retval), errno_text);
     }
 
     return 0 == retval;
@@ -296,11 +300,14 @@ static bool setup_multicast(int fd, char const *mc_group) {
 /*----------------------------------------------------------------------------*/
 
 static bool connect_udp(ov_rtp_client *client, ov_rtp_client_parameters *cp) {
+    int rtcp_fd = -1;
+    struct addrinfo *result = 0;
+    struct addrinfo *rtcp_remote = 0;
+
     int sfd =
         try_bind_to(cp->local_if, cp->local_port, (0 != cp->multicast_group));
 
     ov_socket_data local = {0};
-    ov_socket_get_data(sfd, &local, 0);
 
     if (0 > sfd) {
         fprintf(stderr, "Could not bind to %s:%" PRIu16 "\n", cp->local_if,
@@ -308,43 +315,53 @@ static bool connect_udp(ov_rtp_client *client, ov_rtp_client_parameters *cp) {
 
         return false;
 
+    } else if (!ov_socket_get_data(sfd, &local, 0)) {
+        fprintf(stderr, "Could not get the local address of the socket\n");
+        goto error;
+
     } else if (!ov_socket_ensure_nonblocking(sfd)) {
         fprintf(stderr, "could not ensure a non-blocking socket.\n");
-        close(sfd);
-        return false;
+        goto error;
 
     } else if (!setup_multicast(sfd, cp->multicast_group)) {
-        fprintf(stderr, "Multicast group could not be joined");
-        return false;
+        fprintf(stderr, "Multicast group could not be joined\n");
+        goto error;
+    }
+
+    if (UINT16_MAX == local.port) {
+        fprintf(stderr, "No port for RTCP above %" PRIu16 "\n", local.port);
+        goto error;
     }
 
     ov_socket_data rtcp_socket = local;
     ++rtcp_socket.port;
-    int rtcp_fd = open_rtcp_socket(rtcp_socket);
+    rtcp_fd = open_rtcp_socket(rtcp_socket);
 
     if (0 > rtcp_fd) {
         fprintf(stderr, "Could not open RTCP port at %s:%" PRIu16 " :%s\n",
                 rtcp_socket.host, rtcp_socket.port, strerror(errno));
-        close(sfd);
-        return false;
+        goto error;
     }
 
     fprintf(stderr, "Bound to %s:%" PRIu16 " - RTCP at %s:%" PRIu16 "\n",
             local.host, local.port, rtcp_socket.host, rtcp_socket.port);
     fflush(stderr);
 
+    if ((0 == cp->remote_if) || (0 == cp->remote_port) ||
+        (UINT16_MAX == cp->remote_port)) {
+        fprintf(stderr, "Invalid remote host or port\n");
+        goto error;
+    }
+
     char port[6] = {0};
 
     snprintf(port, 6, "%i", cp->remote_port);
     port[5] = 0;
 
-    struct addrinfo *result;
-    struct addrinfo *rtcp_remote;
     struct addrinfo hints = {0};
 
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_DGRAM;
-    hints.ai_flags = AI_PASSIVE;
 
     int s = getaddrinfo(cp->remote_if, port, &hints, &result);
     if (s != 0) {
@@ -364,12 +381,19 @@ static bool connect_udp(ov_rtp_client *client, ov_rtp_client_parameters *cp) {
     if (SEND == client->mode) {
         client->send.dest_sockaddr_len = result->ai_addrlen;
         client->send.dest_sockaddr = calloc(1, client->send.dest_sockaddr_len);
-        memcpy(client->send.dest_sockaddr, result->ai_addr,
-               client->send.dest_sockaddr_len);
 
         client->send.rtcp_dest_sockaddr_len = rtcp_remote->ai_addrlen;
         client->send.rtcp_dest_sockaddr =
-            calloc(1, client->send.dest_sockaddr_len);
+            calloc(1, client->send.rtcp_dest_sockaddr_len);
+
+        if ((0 == client->send.dest_sockaddr) ||
+            (0 == client->send.rtcp_dest_sockaddr)) {
+            fprintf(stderr, "Out of memory\n");
+            goto error;
+        }
+
+        memcpy(client->send.dest_sockaddr, result->ai_addr,
+               client->send.dest_sockaddr_len);
         memcpy(client->send.rtcp_dest_sockaddr, rtcp_remote->ai_addr,
                client->send.rtcp_dest_sockaddr_len);
     }
@@ -388,8 +412,17 @@ static bool connect_udp(ov_rtp_client *client, ov_rtp_client_parameters *cp) {
 
 error:
 
-    if (sfd)
+    if (0 != result)
+        freeaddrinfo(result);
+
+    if (0 != rtcp_remote)
+        freeaddrinfo(rtcp_remote);
+
+    if (-1 < sfd)
         close(sfd);
+
+    if (-1 < rtcp_fd)
+        close(rtcp_fd);
 
     return false;
 }
@@ -405,18 +438,25 @@ static bool set_codec(ov_rtp_client *client, ov_rtp_client_parameters *cp,
     if (0 == ap)
         goto error;
 
-    ov_json_value *codec_parameters = ov_json_object();
-    ov_codec_parameters_set_sample_rate_hertz(
-        codec_parameters, ap->general_config.sample_rate_hertz);
+    ov_value *codec_parameters = ov_value_object();
+
+    if ((0 == codec_parameters) ||
+        (!ov_codec_parameters_set_sample_rate_hertz(
+            codec_parameters, ap->general_config.sample_rate_hertz))) {
+        fprintf(stderr, "Could not create codec parameters\n");
+        codec_parameters = ov_value_free(codec_parameters);
+        goto error;
+    }
 
     if (0 == ap->codec_name) {
         ap->codec_name = ov_codec_pcm16_signed_id();
     }
 
-    client->codec = ov_codec_factory_get_codec(
-        0, ap->codec_name, client->send.ssrc_id, codec_parameters);
+    /* client->send is not set yet - and in a union with receive */
+    client->codec = ov_codec_factory_get_codec(0, ap->codec_name, cp->ssrc_id,
+                                               codec_parameters);
 
-    codec_parameters = ov_json_value_free(codec_parameters);
+    codec_parameters = ov_value_free(codec_parameters);
 
     if (0 == client->codec) {
         fprintf(stderr, "Could not find codec for %s\n", ap->codec_name);
@@ -459,12 +499,16 @@ static void describe_rtcp(FILE *out, ov_rtcp_message const *msg) {
 
     fprintf(out, "RTCP received: %s ", ov_rtcp_type_to_string(type));
 
+    char const *cname = 0;
+
     switch (type) {
     case OV_RTCP_SOURCE_DESC:
 
+        /* An SDES without chunk or CNAME has none */
+        cname = ov_rtcp_message_sdes_cname(msg, 0);
+
         fprintf(out, "SSRC: %" PRIu32 " CNAME: %s",
-                ov_rtcp_message_sdes_ssrc(msg, 0),
-                ov_rtcp_message_sdes_cname(msg, 0));
+                ov_rtcp_message_sdes_ssrc(msg, 0), cname ? cname : "(none)");
         break;
 
     default:
@@ -479,55 +523,61 @@ static void describe_rtcp(FILE *out, ov_rtcp_message const *msg) {
 static bool receive_rtcp_handler(int fd, uint8_t events, void *userdata) {
     UNUSED(events);
 
-    ov_buffer *buffer = 0;
-
     ov_rtp_client *client = userdata;
 
     OV_ASSERT(0 != client);
+    UNUSED(client);
 
-    int sz = 0;
+    /* Any datagram is read, an empty one as well: one left in the socket
+     * was signalled again, forever */
+    static uint8_t buffer[UINT16_MAX + 1];
 
-    if ((ioctl(fd, FIONREAD, &sz) < 0) || (0 >= sz)) {
-        return false;
-    }
-
-    buffer = ov_buffer_create(sz);
-
-    OV_ASSERT(0 != buffer);
-
-    ssize_t received = recv(fd, buffer->start, sz, 0);
+    ssize_t received = recv(fd, buffer, sizeof(buffer), 0);
 
     if (0 > received) {
-        fprintf(stderr, "Failed during reading from socket: %s",
-                strerror(errno));
-        buffer = ov_buffer_free(buffer);
-        return false;
+        if ((EAGAIN != errno) && (EWOULDBLOCK != errno) && (EINTR != errno)) {
+            fprintf(stderr, "Failed during reading from socket: %s\n",
+                    strerror(errno));
+        }
+        return true;
     }
 
-    buffer->length = (size_t)received;
+    uint8_t const *data = buffer;
+    size_t len = (size_t)received;
 
-    uint8_t const *data = buffer->start;
-    size_t len = buffer->length;
+    /* A packet which is skipped (its content is broken, its framing is
+     * not) does not end the compound packet: the ones behind it are
+     * decoded still */
+    ov_rtcp_message *msg = 0;
 
-    while (0 != len) {
-        ov_rtcp_message *msg = ov_rtcp_message_decode(&data, &len);
+    while (ov_rtcp_message_decode_next(&data, &len, &msg)) {
+
+        if (0 == msg) {
+            fprintf(stderr, "Skipped invalid RTCP packet\n");
+            continue;
+        }
+
         describe_rtcp(stdout, msg);
         msg = ov_rtcp_message_free(msg);
-    };
+    }
 
-    buffer = ov_buffer_free(buffer);
+    if (0 != len)
+        fprintf(stderr, "Received invalid RTCP (%zu octets left)\n", len);
 
     return true;
 }
 
 /*----------------------------------------------------------------------------*/
 
-static void install_rtcp_handler(ov_rtp_client *client) {
-    if (0 != client) {
-        client->event->callback.set(client->event, client->rtcp_socket,
-                                    OV_EVENT_IO_IN, client,
-                                    receive_rtcp_handler);
+static bool install_rtcp_handler(ov_rtp_client *client) {
+    if ((0 == client) || (!client->event->callback.set(
+                             client->event, client->rtcp_socket, OV_EVENT_IO_IN,
+                             client, receive_rtcp_handler))) {
+        fprintf(stderr, "Could not listen for RTCP\n");
+        return false;
     }
+
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -535,15 +585,13 @@ static void install_rtcp_handler(ov_rtp_client *client) {
 static bool setup_transmission(ov_rtp_client *client,
                                ov_rtp_client_parameters *client_params,
                                ov_rtp_client_audio_parameters *audio_params) {
-    if (0 == client) {
+    if ((0 == client) || (!install_rtcp_handler(client))) {
         return false;
 
     } else if (SEND == client->mode) {
-        install_rtcp_handler(client);
         return setup_sending_client(client, client_params, audio_params);
 
     } else {
-        install_rtcp_handler(client);
         return setup_receiving_client(client, client_params, audio_params);
     }
 }
@@ -568,9 +616,27 @@ static bool adapt_config_on_multicast(ov_rtp_client_parameters *client_params) {
 ov_rtp_client *
 ov_rtp_client_create(ov_rtp_client_parameters *client_params,
                      ov_rtp_client_audio_parameters *audio_params) {
+    if ((0 == client_params) || (0 == audio_params)) {
+        return 0;
+    }
+
     ov_rtp_client *client = calloc(1, sizeof(ov_rtp_client));
+
+    if (0 == client) {
+        return 0;
+    }
+
+    /* 0 is a file descriptor - stdin, closed if anything failed */
+    client->udp_socket = -1;
+    client->rtcp_socket = -1;
+
     client->mode = client_params->mode;
     client->debug = client_params->debug;
+
+    if (RECEIVE == client->mode) {
+        /* In a union with client->send */
+        client->receive.file.fd = -1;
+    }
 
     client->audio = *audio_params;
 
@@ -603,12 +669,30 @@ ov_rtp_client *ov_rtp_client_free(ov_rtp_client *client) {
     if (0 == client)
         goto error;
 
-    if (0 != client->codec) {
-        client->codec = ov_codec_free(client->codec);
+    /* No signal handler uses the loop once freed */
+    if (g_event == client->event) {
+        g_event = 0;
     }
 
     if (0 != client->event) {
+
+        /* The loop closes the sockets registered with it - they were closed
+         * again in shutdown_io, then maybe used by another thread */
+
+        if (-1 < client->udp_socket) {
+            client->event->callback.unset(client->event, client->udp_socket, 0);
+        }
+
+        if (-1 < client->rtcp_socket) {
+            client->event->callback.unset(client->event, client->rtcp_socket,
+                                          0);
+        }
+
         client->event = client->event->free(client->event);
+    }
+
+    if (0 != client->codec) {
+        client->codec = ov_codec_free(client->codec);
     }
 
     switch (client->mode) {
@@ -714,7 +798,7 @@ void ov_rtp_client_audio_parameters_print(
 
     fprintf(out, "%*.sCodec: %s     Codec parameters: %s\n", indent, " ",
             codec_name, "");
-    ov_pcm_gen_config_print(stdout, &params->general_config, indentation_level);
+    ov_pcm_gen_config_print(out, &params->general_config, indentation_level);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -762,20 +846,21 @@ void ov_rtp_client_print(FILE *out, ov_rtp_client const *client,
             ov_operation_mode_to_string(client->mode));
 
     if (0 != client->codec) {
-        ov_json_value *params = ov_codec_get_parameters(client->codec);
-        char *params_string = "NONE";
+        ov_value *params = ov_codec_get_parameters(client->codec);
+
+        /* Only an encoded string is freed, never the literal "NONE" */
+        char *params_string = 0;
 
         if (0 != params) {
-            params_string = ov_json_value_to_string(params);
+            params_string = ov_value_json_encode(params);
         }
 
         fprintf(out, "%*.sCodec: %s    Codec parameters: %s\n", indent, "",
-                ov_codec_type_id(client->codec), params_string);
+                ov_codec_type_id(client->codec),
+                (0 != params_string) ? params_string : "NONE");
 
-        if (0 != params) {
-            params = params->free(params);
-            free(params_string);
-        }
+        params = ov_value_free(params);
+        free(params_string);
     }
 
     if (SEND == client->mode) {

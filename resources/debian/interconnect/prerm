@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "remove" ] || [ "$1" = "deconfigure" ]; then
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl stop ov_cc_interconnect.target ov_cc_interconnect_mixer.target >/dev/null 2>&1 || true
+    fi
+fi
