@@ -30,6 +30,10 @@
 #ifndef ov_interconnect_loop_h
 #define ov_interconnect_loop_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Opaque handle representing a local interconnect audio loop. */
 typedef struct ov_interconnect_loop ov_interconnect_loop;
 
@@ -48,6 +52,9 @@ typedef struct ov_interconnect_loop_config {
     ov_socket_configuration multicast; /**< Multicast destination group. */
     ov_socket_configuration internal;  /**< Local interface for mixer RTP. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
+
 } ov_interconnect_loop_config;
 
 /*
@@ -60,8 +67,10 @@ typedef struct ov_interconnect_loop_config {
 
 /**
  * Create a loop: a UDP socket at config.internal.host (any port), which
- * receives the RTP of the mixer of the loop and sends what the remote
- * interconnects sent to the multicast group of the loop.
+ * receives the RTP of the mixer of the loop. What the remote interconnects
+ * sent is not sent by this socket, but by one for all IPv4 multicast groups, on
+ * the interface of ov_mc_socket_set_interface. If none is set it is the one of
+ * internal.host, or of the routing table if this is a loopback address.
  *
  * @param config    loop, name, internal.host, multicast.host and
  *                  multicast.port are required. base MUST outlive the
@@ -117,7 +126,8 @@ ov_interconnect_loop_get_loop_data(const ov_interconnect_loop *self);
 
 /**
  * Send a RTP frame to the multicast group of the loop, and to the loops
- * it is duplicated to, if any (ov_interconnect_loop_duplicate).
+ * it is duplicated to, if any (ov_interconnect_loop_duplicate). A frame which
+ * was not sent is logged, at most every 10 seconds for all loops.
  *
  * @returns true if the frame was sent to the multicast group of the loop
  */
@@ -132,5 +142,10 @@ bool ov_interconnect_loop_send(ov_interconnect_loop *self,
  * are too many of them (16). The other ones are kept. */
 bool ov_interconnect_loop_duplicate(ov_interconnect_loop *self,
                                ov_mc_loop_data dest, bool on);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_interconnect_loop_h */

@@ -136,6 +136,18 @@ struct internal_sinusoids {
         double wobble_phase;
     } state;
 
+    /* The phase step of frequency_hertz, reduced modulo 2 pi once: the
+     * phase is wrapped with each sample, and fmod of a huge step (a huge
+     * frequency at a low rate) is slow - some microseconds for each sample,
+     * seconds for a long frame */
+    double base_step;
+    /* The phase step of frequency_disp_hertz (of the wobble), not reduced:
+     * it is scaled by the sine of the wobble phase for each sample */
+    double disp_step;
+    /* The step of the wobble phase, reduced modulo 2 pi once as well (a
+     * tiny period gives a huge one) */
+    double wobble_step;
+
     bool wobble;
 };
 
@@ -152,6 +164,21 @@ create_internal_sinusoids(ov_pcm_gen_sinusoids const *params,
         return 0;
     }
 
+    /* The step of the wobble (disp_step) is not reduced modulo 2 pi, it is
+     * scaled for each sample: each sample wrapped a step of up to 1e297
+     * (fmod is slow on that). Frequencies of more than a bound of rates are
+     * refused, they are aliases of lower ones anyway. */
+    const double max_hertz =
+        OV_PCM_GEN_FREQUENCY_MAX_RATES * fabs(sample_rate_hertz);
+
+    if ((!is_finite(max_hertz)) ||
+        (fabs(params->frequency_hertz) > max_hertz) ||
+        (fabs(params->wobble.frequency_disp_hertz) > max_hertz)) {
+        ov_log_error("Sinusoid frequency beyond %g times the sample rate",
+                     OV_PCM_GEN_FREQUENCY_MAX_RATES);
+        return 0;
+    }
+
     const double phase_per_hertz = 2.0 * M_PI / sample_rate_hertz;
     const double max_freq =
         fabs(params->frequency_hertz) + fabs(params->wobble.frequency_disp_hertz);
@@ -165,8 +192,10 @@ create_internal_sinusoids(ov_pcm_gen_sinusoids const *params,
     bool wobble = (0 != params->wobble.period_secs) &&
                   (0 != params->wobble.frequency_disp_hertz);
 
+    double wobble_step = 0;
+
     if (wobble) {
-        const double wobble_step =
+        wobble_step =
             2.0 * M_PI / (sample_rate_hertz * params->wobble.period_secs);
         if (!is_finite(wobble_step)) {
             ov_log_error("Sinusoid wobble period overflows double");
@@ -182,32 +211,32 @@ create_internal_sinusoids(ov_pcm_gen_sinusoids const *params,
 
     internal->parameters = *params;
     internal->wobble = wobble;
+    internal->base_step = wrap_phase(phase_per_hertz * params->frequency_hertz);
+    internal->disp_step = phase_per_hertz * params->wobble.frequency_disp_hertz;
+    internal->wobble_step = wrap_phase(wobble_step);
 
     return internal;
 }
 
 /*----------------------------------------------------------------------------*/
 
-static double next_frequency(internal_pcm_gen *self) {
+/* The step of the phase to the next sample (modulo 2 pi, not wrapped) */
+static double next_phase_step(internal_pcm_gen *self) {
 
     internal_sinusoids *sinusoids = self->sinusoids;
-    ov_pcm_gen_sinusoids const *params = &sinusoids->parameters;
 
     if (!sinusoids->wobble) {
-        return params->frequency_hertz;
+        return sinusoids->base_step;
     }
 
     /* The frequency swings around frequency_hertz by up to
      * frequency_disp_hertz, once every period_secs */
 
-    double step = 2.0 * M_PI;
-    step /= self->config.sample_rate_hertz * params->wobble.period_secs;
-
     sinusoids->state.wobble_phase =
-        wrap_phase(sinusoids->state.wobble_phase + step);
+        wrap_phase(sinusoids->state.wobble_phase + sinusoids->wobble_step);
 
-    return params->frequency_hertz + params->wobble.frequency_disp_hertz *
-                                         sin(sinusoids->state.wobble_phase);
+    return sinusoids->base_step +
+           sinusoids->disp_step * sin(sinusoids->state.wobble_phase);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -230,15 +259,12 @@ static ov_buffer *impl_generate_sinusoids(ov_pcm_gen *self) {
 
     int16_t *output = (int16_t *)buffer->start;
 
-    const double phase_per_hertz =
-        2.0 * M_PI / pcm_gen->config.sample_rate_hertz;
-
     double phase = internal->state.phase;
 
     for (size_t i = 0; i < pcm_gen->num_samples; i++) {
 
         /* Wrapped modulo 2 pi - whatever the step is */
-        phase = wrap_phase(phase + phase_per_hertz * next_frequency(pcm_gen));
+        phase = wrap_phase(phase + next_phase_step(pcm_gen));
         output[i] = (int16_t)lround(sin(phase) * INT16_MAX);
     }
 
@@ -769,9 +795,12 @@ static ov_value *codec_config_for_file(file_format format,
 
     } else if (FILE_AMR_WB == format) {
 
+        ov_value *align = ov_value_true();
+
         if (!ov_value_copy((void **)&config, codec_config) ||
             !ov_value_object_set(config, OV_CODEC_AMR_WB_KEY_OCTET_ALIGN,
-                                 ov_value_true())) {
+                                 align)) {
+            ov_value_free(align);
             return ov_value_free(config);
         }
     }

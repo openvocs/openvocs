@@ -74,10 +74,28 @@ typedef struct Env {
 
 } Env;
 
+/* A port which is free, and none of the last ones: they may not be in use yet,
+ * and the listeners of one test got the same one now and then */
 static ov_socket_configuration any_port(void) {
 
-    return ov_socket_load_dynamic_port(
-        (ov_socket_configuration){.type = TCP, .host = "127.0.0.1"});
+    static uint16_t last[8] = {0};
+    static size_t pos = 0;
+
+    ov_socket_configuration out = {0};
+    bool again = true;
+
+    while (again) {
+
+        out = ov_socket_load_dynamic_port(
+            (ov_socket_configuration){.type = TCP, .host = "127.0.0.1"});
+
+        again = false;
+        for (size_t i = 0; (0 != out.port) && (i < 8); i++)
+            again = again || (out.port == last[i]);
+    }
+
+    last[pos++ % 8] = out.port;
+    return out;
 }
 
 static bool write_password(void) {
@@ -191,6 +209,7 @@ typedef struct Peer {
     bool proxy;
     int socket;
 
+    int answered;       // registrations accepted, see peer_registered
     const char *refuse; // event to refuse
     const char *hold;   // event not to answer, see peer_answer
     ov_value *held;
@@ -258,12 +277,32 @@ static bool peer_go_on(Peer *peer, bool ok) {
     return sent;
 }
 
+/* The API counts a proxy once it is registered, but uses it only after it told
+ * so: that is the end of the same event, and a session asked for in between was
+ * refused. The events of a connection are processed one after the other, so
+ * the proxy registers again (which changes nothing) until the second answer. */
+static void peer_registered(Peer *peer, int socket, const ov_value *input) {
+
+    if (!peer->proxy || (2 <= peer->answered) ||
+        !ov_value_api_event_is(input, OV_KEY_REGISTER)) return;
+
+    if ((0 == ov_value_api_get_error_code(input)) && (2 == ++peer->answered))
+        return;
+
+    ov_value *msg = ov_ice_proxy_vocs_msg_register(peer->id);
+    ov_app_send(peer->app, socket, msg);
+    ov_value_free(msg);
+}
+
 static void peer_event(void *userdata, const char *name, int socket,
                        const ov_value *input) {
 
     Peer *peer = userdata;
 
-    if (ov_value_api_get_response(input)) return; // of register
+    if (ov_value_api_get_response(input)) {
+        peer_registered(peer, socket, input);
+        return;
+    }
 
     peer_log(peer, name, ov_value_api_get_parameter(input));
 
@@ -449,7 +488,8 @@ static void client_close(Client *client) {
 static bool client_send(Client *client, const char *event,
                         const char *parameter) {
 
-    char buffer[4000] = {0};
+    // (a broadcast larger than OV_CORE_ADMIN_MESSAGE_MAX is sent as well)
+    char buffer[4 * OV_CORE_ADMIN_MESSAGE_MAX] = {0};
     snprintf(buffer, sizeof(buffer),
              "{'event':'%s','uuid':'%i','client':'%s','parameter':%s}", event,
              ++client->uuid, client->id, parameter ? parameter : "{}");
@@ -507,6 +547,17 @@ static int64_t ask(Env *env, Client *client, const char *event,
                    const char *parameter) {
 
     return code_of(request(env, client, event, parameter));
+}
+
+/* The window of the broadcasts of user begins right now: the test does not
+ * have to get here within its 10 s */
+static bool broadcasts_begin(Env *env, const char *user) {
+
+    ov_vocs_api_i_lock(env->api);
+    BroadcastWindow *window = ov_dict_get(env->api->broadcasts, user);
+    if (window) window->start = ov_time_get_current_time_usecs();
+    ov_vocs_api_i_unlock(env->api);
+    return NULL != window;
 }
 
 /* Number of messages which are no answers, with all the strings (path, value)
@@ -593,6 +644,19 @@ static bool media(Env *env, Client *client, Peer *proxy) {
 #define STATE(loop, state) "{'loop':'" loop "','state':'" state "'}"
 #define SWITCH "client_switch_loop_state"
 #define VOLUME "client_switch_loop_volume"
+#define TALK "client_talking"
+
+/* Something of the last message like that, not an answer */
+static const ov_value *last_of(const Client *client, const char *event,
+                               const char *path) {
+
+    for (size_t i = client->count; i > 0; i--)
+        if (ov_value_api_event_is(client->msg[i - 1], event) &&
+            !ov_value_api_get_response(client->msg[i - 1]))
+            return ov_value_pointer_get(client->msg[i - 1], path);
+
+    return NULL;
+}
 
 /*
  *      ------------------------------------------------------------------------
@@ -606,6 +670,7 @@ int test_ov_vocs_api_config_from_value(void) {
 
     ov_vocs_api_config config = ov_vocs_api_config_from_value(NULL);
     testrun(!config.mfa);
+    testrun(!config.webauthn.require_user_verification);
     testrun(!config.ldap.enabled);
     testrun(0 == config.session.path[0]);
 
@@ -615,6 +680,7 @@ int test_ov_vocs_api_config_from_value(void) {
         "\"backend\":{\"socket\":{\"host\":\"127.0.0.1\","
         "\"port\":2,\"type\":\"TCP\"}},"
         "\"session\":{\"path\":\"/some/path\"},\"mfa\":true,"
+        "\"webauthn\":{\"require_user_verification\":true},"
         "\"ldap\":{\"enabled\":true,\"host\":\"ldap\",\"roles\":true},"
         "\"limits\":{\"threads\":3,\"media_per_user\":2},"
         "\"turn\":{\"secret\":{\"path\":\"/some/secret\"},\"ttl\":600,"
@@ -626,6 +692,7 @@ int test_ov_vocs_api_config_from_value(void) {
     testrun(2 == config.backend.listener.socket.port);
     testrun(0 == strcmp("/some/path", config.session.path));
     testrun(config.mfa);
+    testrun(config.webauthn.require_user_verification);
     testrun(config.ldap.enabled);
     testrun(config.ldap.config.roles);
     testrun(0 == strcmp("ldap", config.ldap.config.host));
@@ -1059,7 +1126,8 @@ int test_media(void) {
 
     Peer proxy = {0};
     testrun(peer_open(&proxy, &env, true));
-    WAIT(&env, 1 == ov_vocs_api_count_proxies(env.api));
+    WAIT(&env, (2 == proxy.answered) &&
+                   (1 == ov_vocs_api_count_proxies(env.api)));
 
     // no mixer: the session is dropped, and the connection kept
     ov_value *msg = request(&env, &c, "media", "{'type':'request'}");
@@ -1191,7 +1259,8 @@ int test_media_lost(void) {
         Client c = {0};
         testrun(peer_open(&proxy, &env, true));
         testrun(peer_open(&mixer, &env, false));
-        WAIT(&env, 1 == ov_vocs_api_count_proxies(env.api));
+        WAIT(&env, (2 == proxy.answered) &&
+                   (1 == ov_vocs_api_count_proxies(env.api)));
         WAIT(&env, 1 == ov_vocs_api_count_mixers(env.api).mixers);
         testrun(login_as(&env, &c, "c1", "user1", "role1"));
 
@@ -1245,7 +1314,9 @@ static bool get_socket(const void *key, void *value, void *data) {
         testrun(peer_open(&proxy, env, true));                                 \
         for (size_t i = 0; i < n; i++)                                         \
             testrun(peer_open(&mixer[i], env, false));                         \
-        WAIT(env, 1 == ov_vocs_frontend_count_proxies((env)->api->frontend));  \
+        WAIT(env, (2 == proxy.answered) &&                                     \
+                      (1 == ov_vocs_frontend_count_proxies(                    \
+                                (env)->api->frontend)));                       \
         WAIT(env, n ==                                                         \
                       ov_vocs_backend_count_mixers((env)->api->backend)        \
                           .mixers);                                            \
@@ -1413,6 +1484,162 @@ static bool get_user1(const void *key, void *value, void *data) {
     return true;
 }
 
+/* No request of the loop is open: nobody changes it until the next one */
+static bool loop_rests(Env *env, const Loop *loop) {
+
+    ov_vocs_api_i_lock(env->api);
+    const bool rests = !loop->busy;
+    ov_vocs_api_i_unlock(env->api);
+    return rests;
+}
+
+/* Whether a message with this text was logged since the last call */
+static bool logged(const char *text) {
+
+    bool found = false;
+    ov_log_entry *list = ov_log_forward_take(10000, 100 * 1000 * 1000);
+
+    for (const ov_log_entry *e = list; e; e = e->next)
+        if (strstr(e->message, text)) found = true;
+
+    ov_log_entry_free(list);
+    return found;
+}
+
+/* Who talks, as the clients are told: also to who comes later on, and once it
+ * is over without a word of the one who talked */
+int test_activity(void) {
+
+    Env env = {0};
+    testrun(env_open(&env, 0));
+    Peer proxy = {0};
+    Peer mixer[3] = {0};
+    OPEN_PEERS(&env, proxy, mixer, 3);
+
+    Client a = {0};
+    Client b = {0};
+    testrun(login_as(&env, &a, "a", "user1", "role1"));
+    testrun(login_as(&env, &b, "b", "user2", "role1"));
+    testrun(0 == ask(&env, &a, "db_get_role_loops", NULL));
+    testrun(media(&env, &a, &proxy));
+    testrun(media(&env, &b, &proxy));
+    testrun(0 == ask(&env, &a, SWITCH, STATE("loop1", "send")));
+    testrun(0 == ask(&env, &a, TALK, "{'loop':'loop1','state':true}"));
+    ov_vocs_api_i_cb_vad(env.api, "loop1", true);
+
+    // joined while somebody talks
+    testrun(0 == ask(&env, &b, SWITCH, STATE("loop1", "recv")));
+    WAIT(&env, 1 == told(&b, TALK, "/type", "loop_broadcast",
+                         "/parameter/loop", "loop1", "/parameter/client", "a",
+                         "/parameter/user", "user1", "/parameter/role",
+                         "role1", NULL));
+    testrun(ov_value_is_true(last_of(&b, TALK, "/parameter/state")));
+    WAIT(&env, 1 == told(&b, "vad", "/type", "loop_broadcast",
+                         "/parameter/loop", "loop1", NULL));
+    testrun(ov_value_is_true(last_of(&b, "vad", "/parameter/on")));
+
+    // the group changed: told as what it is again, the last step included
+    client_clear(&a);
+    client_clear(&b);
+    testrun(set_group(env.db, "loop1", "224.0.0.102"));
+    ov_vocs_api_update_rights(env.api);
+    WAIT(&env, 1 == told(&a, SWITCH, "/type", "user_broadcast",
+                         "/parameter/loop", "loop1", "/parameter/state",
+                         "send", NULL));
+    // (nobody asked for it: without a client)
+    testrun(0 == told(&a, SWITCH, "/type", "user_broadcast",
+                      "/parameter/client", "a", NULL));
+    WAIT(&env, 1 == told(&b, TALK, "/parameter/client", "a", NULL));
+    testrun(ov_value_is_false(last_of(&b, TALK, "/parameter/state")));
+
+    // the client tells it again
+    testrun(0 == ask(&env, &a, TALK, "{'loop':'loop1','state':true}"));
+    client_clear(&b);
+
+    // not to talk any more, while it does
+    ov_value *roles = ov_value_json_decode("{\"role1\":false}");
+    testrun(ov_vocs_db_update_entity_key(env.db, OV_VOCS_DB_LOOP, "loop1",
+                                         OV_KEY_ROLES, roles));
+    ov_value_free(roles);
+    ov_vocs_api_update_rights(env.api);
+    WAIT(&env, 1 == told(&b, TALK, "/parameter/client", "a",
+                         "/parameter/loop", "loop1", NULL));
+    testrun(ov_value_is_false(last_of(&b, TALK, "/parameter/state")));
+
+    // the client may tell the end once as well, which is over already
+    testrun(0 == ask(&env, &a, TALK, "{'loop':'loop1','state':false}"));
+    testrun(OV_ERROR_CODE_AUTH_PERMISSION ==
+            ask(&env, &a, TALK, "{'loop':'loop1','state':false}"));
+
+    // nobody talks: told as well, it may have missed the end
+    ov_vocs_api_i_cb_vad(env.api, "loop1", false);
+    testrun(0 == ask(&env, &b, SWITCH, STATE("loop1", "none")));
+    env_run(&env, 50000);
+    client_clear(&b);
+    testrun(0 == ask(&env, &b, SWITCH, STATE("loop1", "recv")));
+    WAIT(&env, 1 == told(&b, "vad", NULL));
+    testrun(ov_value_is_false(last_of(&b, "vad", "/parameter/on")));
+    testrun(0 == told(&b, TALK, NULL));
+
+    // not within the loop, and it does not come: nothing
+    testrun(0 == ask(&env, &b, SWITCH, STATE("loop1", "none")));
+    env_run(&env, 2 * CHECK_USEC);
+    client_clear(&b);
+    testrun(0 == ask(&env, &b, SWITCH, STATE("loop1", "none")));
+    env_run(&env, 2 * CHECK_USEC);
+    testrun(0 == told(&b, "vad", NULL));
+
+    // halfway: the proxy refuses to talk, it listens
+    ov_vocs_api_i_cb_vad(env.api, "loop3", true);
+    proxy.refuse = OV_KEY_TALK;
+    testrun(0 != ask(&env, &b, SWITCH, STATE("loop3", "send")));
+    proxy.refuse = NULL;
+    WAIT(&env, 1 == told(&b, "vad", "/parameter/loop", "loop3", NULL));
+    testrun(0 == ask(&env, &b, SWITCH, STATE("loop3", "none")));
+
+    // the former connection of a client is no one else who talks
+    testrun(0 == ask(&env, &a, SWITCH, STATE("loop3", "send")));
+    testrun(0 == ask(&env, &a, TALK, "{'loop':'loop3','state':true}"));
+    Client again = {0};
+    testrun(login_as(&env, &again, "a", "user1", "role1"));
+    testrun(media(&env, &again, &proxy));
+    testrun(0 == ask(&env, &again, SWITCH, STATE("loop3", "recv")));
+    WAIT(&env, 1 == told(&again, "vad", NULL));
+    testrun(0 == told(&again, TALK, NULL));
+
+    // which is there still when the other one is gone, but does not talk
+    client_clear(&again);
+    client_close(&a);
+    WAIT(&env, 1 == told(&again, TALK, "/parameter/loop", "loop3",
+                         "/parameter/client", "a", NULL));
+    testrun(ov_value_is_false(last_of(&again, TALK, "/parameter/state")));
+    WAIT(&env, 1 == told(&again, SWITCH, "/type", "loop_broadcast",
+                         "/parameter/loop", "loop3", "/parameter/state",
+                         "none", "/parameter/client", "a",
+                         "/parameter/participants/0/client", "a", NULL));
+
+    // it talks with the one it has by now: not told as ended
+    Client third = {0};
+    testrun(0 == ask(&env, &again, SWITCH, STATE("loop3", "send")));
+    testrun(0 == ask(&env, &again, TALK, "{'loop':'loop3','state':true}"));
+    testrun(login_as(&env, &third, "a", "user1", "role1"));
+    testrun(media(&env, &third, &proxy));
+    testrun(0 == ask(&env, &third, SWITCH, STATE("loop3", "send")));
+    testrun(0 == ask(&env, &third, TALK, "{'loop':'loop3','state':true}"));
+    client_clear(&third);
+    client_close(&again);
+    WAIT(&env, 1 == told(&third, SWITCH, "/parameter/state", "none", NULL));
+    testrun(0 == told(&third, TALK, NULL));
+    client_close(&third);
+    client_close(&b);
+    peer_close(&proxy);
+    for (size_t i = 0; i < 3; i++) peer_close(&mixer[i]);
+    testrun(env_close(&env));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_rights(void) {
 
     Env env = {0};
@@ -1474,6 +1701,27 @@ int test_rights(void) {
             ov_vocs_db_get_state(env.db, "user1", "role1", "loop1"));
     testrun(0 == strcmp("talk:loop1:on ", proxy.log + strlen(proxy.log) -
                                               strlen("talk:loop1:on ")));
+
+    /* The mixer refuses to leave: nobody asked, so nobody gets an answer. It
+     * is logged, and tried again with the next update. */
+    testrun(ov_log_forward_start("app"));
+    mix->log[0] = 0;
+    mix->refuse = OV_KEY_LEAVE;
+    testrun(set_group(env.db, "loop3", "224.0.0.103"));
+    ov_vocs_api_update_rights(env.api);
+    WAIT(&env, 0 == strcmp("leave:loop3 ", mix->log));
+    WAIT(&env, loop_rests(&env, listening));
+    testrun(OV_VOCS_RECV == listening->state);
+    testrun(logged("stays in the former group of loop loop3"));
+    mix->refuse = OV_KEY_JOIN;
+    ov_vocs_api_update_rights(env.api);
+    WAIT(&env, 0 == strcmp("leave:loop3 leave:loop3 join:loop3 ", mix->log));
+    WAIT(&env, loop_rests(&env, listening));
+    testrun(OV_VOCS_NONE == listening->state);
+    testrun(logged("failed to join again the loop loop3"));
+    ov_log_forward_stop();
+    mix->refuse = NULL;
+    testrun(0 == ask(&env, &a, SWITCH, STATE("loop3", "recv")));
 
     mix->log[0] = 0;
     snprintf(proxy.log, sizeof(proxy.log), "talk:loop1:on ");
@@ -1673,6 +1921,140 @@ int test_right_taken_meanwhile(void) {
     peer_close(&proxy);
     peer_close(&mixer[0]);
     testrun(env_close(&env));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The group of a loop changes, and the server joins it again for a user in talk.
+ * The client or the mixer is lost meanwhile: the DB has what the user wanted, and
+ * not the step the server had reached. */
+int test_joined_again_interrupted(void) {
+
+    Env env = {0};
+    testrun(env_open(&env, 0));
+
+    Peer proxy = {0};
+    Peer mixer[2] = {0};
+    OPEN_PEERS(&env, proxy, mixer, 2);
+
+    for (int lost = 0; lost < 2; lost++) {
+
+        for (int m = 0; m < 2; m++)
+            mixer[m].hold = NULL;
+
+        Client a = {0};
+        testrun(login_as(&env, &a, "a", "user1", "role1"));
+        testrun(media(&env, &a, &proxy));
+        testrun(0 == ask(&env, &a, SWITCH, STATE("loop1", "send")));
+        testrun(OV_VOCS_SEND ==
+                ov_vocs_db_get_state(env.db, "user1", "role1", "loop1"));
+
+        // left, and the mixer does not answer that it joined
+        for (int m = 0; m < 2; m++)
+            mixer[m].hold = OV_KEY_JOIN;
+
+        testrun(set_group(env.db, "loop1",
+                          (0 == lost) ? "224.0.0.121" : "224.0.0.122"));
+        ov_vocs_api_update_rights(env.api);
+        WAIT(&env, mixer[0].held || mixer[1].held);
+
+        if (0 == lost) {
+            client_close(&a);
+        } else {
+            Peer *used = mixer[0].held ? &mixer[0] : &mixer[1];
+            peer_close(used);
+            WAIT(&env, 1 == a.closed);
+            used->held = NULL;
+        }
+
+        WAIT(&env, 0 == count(&env, false));
+        testrun(OV_VOCS_SEND ==
+                ov_vocs_db_get_state(env.db, "user1", "role1", "loop1"));
+
+        for (int m = 0; m < 2; m++) {
+            if (!mixer[m].held)
+                continue;
+            mixer[m].hold = NULL;
+            testrun(peer_go_on(&mixer[m], true));
+        }
+
+        if (0 == lost) {
+            WAIT(&env, 0 == count(&env, true));
+            WAIT(&env, 0 == ov_vocs_api_count_mixers(env.api).used);
+        }
+        client_close(&a);
+    }
+
+    for (int m = 0; m < 2; m++)
+        peer_close(&mixer[m]);
+    peer_close(&proxy);
+    testrun(env_close(&env));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The server joins a loop again, and something else is wanted meanwhile: what it
+ * ends with is stored, else the user talked there after the next login */
+static int check_joined_again_changed(const char *roles, const char *hold,
+                                      bool leave, ov_vocs_permission last) {
+
+    Env env = {0};
+    testrun(env_open(&env, 0));
+
+    Peer proxy = {0};
+    Peer mixer[1] = {0};
+    OPEN_PEERS(&env, proxy, mixer, 1);
+
+    Client a = {0};
+    testrun(login_as(&env, &a, "a", "user1", "role1"));
+    testrun(media(&env, &a, &proxy));
+    testrun(0 == ask(&env, &a, SWITCH, STATE("loop1", "send")));
+
+    mixer[0].hold = hold;
+    testrun(set_group(env.db, "loop1", "224.0.0.121"));
+    ov_vocs_api_update_rights(env.api);
+    WAIT(&env, mixer[0].held);
+
+    if (roles) {
+        ov_value *val = ov_value_json_decode(roles);
+        testrun(ov_vocs_db_update_entity_key(env.db, OV_VOCS_DB_LOOP, "loop1",
+                                             OV_KEY_ROLES, val));
+        ov_value_free(val);
+        ov_vocs_api_update_rights(env.api);
+    }
+
+    if (leave) testrun(client_send(&a, SWITCH, STATE("loop1", "none")));
+
+    // (with the client: the join to the new group fails)
+    env_run(&env, 50000);
+    mixer[0].hold = NULL;
+    testrun(peer_go_on(&mixer[0], !leave));
+    if (leave) WAIT(&env, answer_of(&a, a.uuid));
+
+    WAIT(&env, last == ov_vocs_db_get_state(env.db, "user1", "role1", "loop1"));
+    env_run(&env, 50000);
+    testrun(last == ov_vocs_db_get_state(env.db, "user1", "role1", "loop1"));
+
+    client_close(&a);
+    peer_close(&proxy);
+    peer_close(&mixer[0]);
+    testrun(env_close(&env));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_joined_again_changed(void) {
+
+    // to listen only, no right any more, left by the client
+    testrun(0 <= check_joined_again_changed("{\"role1\":false}", OV_KEY_JOIN,
+                                            false, OV_VOCS_RECV));
+    testrun(0 <= check_joined_again_changed("{\"role3\":true}", OV_KEY_LEAVE,
+                                            false, OV_VOCS_NONE));
+    testrun(0 <= check_joined_again_changed(NULL, OV_KEY_JOIN, true,
+                                            OV_VOCS_NONE));
     return testrun_log_success();
 }
 
@@ -1947,6 +2329,7 @@ int test_admin(void) {
     testrun(0 == ask(&env, &foreign, "broadcast", "{'message':'other'}"));
     WAIT(&env, 1 == told(&foreign, "broadcast", "/parameter/message", "other",
                          NULL));
+    testrun(broadcasts_begin(&env, "user1"));
     testrun(0 == ask(&env, &admin, "broadcast", "{'message':'again'}"));
     WAIT(&env, 1 == told(&c, "broadcast", "/parameter/message", "again",
                          NULL));
@@ -1958,6 +2341,98 @@ int test_admin(void) {
     msg = request(&env, &admin, "db_get_clients", NULL);
     testrun(2 == ov_value_object_count(
                      ov_value_pointer_get(msg, "/response/result")));
+    testrun(ov_value_is_false(ov_value_pointer_get(msg, "/response/truncated")));
+
+    /* A broadcast is an object as large as one of the control at most,
+     * and an admin sends OV_VOCS_API_BROADCAST_MAX within the window */
+    testrun(OV_ERROR_CODE_PARAMETER_ERROR ==
+            ask(&env, &admin, "broadcast", "'text'"));
+    testrun(OV_ERROR_CODE_PARAMETER_ERROR ==
+            ask(&env, &admin, "broadcast", "[1,2]"));
+
+    char *big = calloc(1, OV_CORE_ADMIN_MESSAGE_MAX + 100);
+    testrun(big);
+    memcpy(big, "{'message':'", 12);
+    memset(big + 12, 'x', OV_CORE_ADMIN_MESSAGE_MAX);
+    memcpy(big + 12 + OV_CORE_ADMIN_MESSAGE_MAX, "'}", 3);
+    testrun(OV_ERROR_CODE_PARAMETER_ERROR ==
+            ask(&env, &admin, "broadcast", big));
+    free(big);
+
+    // hello and again were sent by the admin before
+    for (size_t i = 2; i < OV_VOCS_API_BROADCAST_MAX; i++) {
+        testrun(broadcasts_begin(&env, "user1"));
+        testrun(0 == ask(&env, &admin, "broadcast", "{'message':'more'}"));
+    }
+    testrun(broadcasts_begin(&env, "user1"));
+    testrun(OV_ERROR_CODE_MAX_ERROR ==
+            ask(&env, &admin, "broadcast", "{'message':'too many'}"));
+
+    // of the user: the other admin is not limited by it
+    testrun(0 == ask(&env, &foreign, "broadcast", "{'message':'mine'}"));
+
+    // nor does a new connection of the same admin get more
+    Client again = {0};
+    testrun(login_as(&env, &again, "again", "user1", "role1"));
+    testrun(broadcasts_begin(&env, "user1"));
+    testrun(OV_ERROR_CODE_MAX_ERROR ==
+            ask(&env, &again, "broadcast", "{'message':'reconnected'}"));
+    client_close(&again);
+
+    // the window is over
+    BroadcastWindow *window = ov_dict_get(env.api->broadcasts, "user1");
+    testrun(window);
+    testrun(OV_VOCS_API_BROADCAST_MAX == window->count);
+    window->start -= OV_VOCS_API_BROADCAST_WINDOW_USEC;
+    msg = request(&env, &admin, "broadcast", "{'message':'later'}");
+    testrun(0 == code_of(msg));
+    // the clients it reached: c (registered)
+    testrun(1 == ov_value_get_number(
+                     ov_value_pointer_get(msg, "/response/reached")));
+
+    /* a client which cannot be sent to does not make it an error for the
+     * others (here a connection whose socket is gone) */
+    Conn *gone = calloc(1, sizeof(Conn));
+    testrun(gone);
+    gone->socket = 65000;
+    gone->user = ov_string_dup("user3");
+    gone->system = true;
+    testrun(ov_dict_set(env.api->conns, (void *)(intptr_t)65000, gone, NULL));
+    msg = request(&env, &admin, "broadcast", "{'message':'partly'}");
+    testrun(0 == code_of(msg));
+    testrun(1 == ov_value_get_number(
+                     ov_value_pointer_get(msg, "/response/reached")));
+    WAIT(&env, 1 == told(&c, "broadcast", "/parameter/message", "partly",
+                         NULL));
+
+    // none reached: an error
+    testrun(0 == ask(&env, &c, "register", NULL));
+    /* each registered connection but the gone one unregistered (by the
+     * connections of the api: the numbers of their sockets are in no order
+     * of the clients) */
+    Conn *unregistered[64] = {0};
+    size_t unregistered_count = 0;
+    for (int fd = 0; fd < 65000; fd++) {
+        Conn *conn = ov_dict_get(env.api->conns, (void *)(intptr_t)fd);
+        if (!conn || !conn->system) continue;
+        testrun(unregistered_count < 64);
+        conn->system = false;
+        unregistered[unregistered_count++] = conn;
+    }
+    testrun(0 < unregistered_count);
+    testrun(OV_ERROR_CODE_PROCESSING_ERROR ==
+            ask(&env, &admin, "broadcast", "{'message':'nobody'}"));
+    for (size_t i = 0; i < unregistered_count; i++)
+        unregistered[i]->system = true;
+    testrun(ov_dict_del(env.api->conns, (void *)(intptr_t)65000));
+
+    /* windows over are forgotten once there are many users */
+    window = ov_dict_get(env.api->broadcasts, "user4");
+    testrun(window);
+    window->start -= OV_VOCS_API_BROADCAST_WINDOW_USEC;
+    ov_vocs_api_i_broadcasts_forget(env.api, ov_time_get_current_time_usecs());
+    testrun(!ov_dict_get(env.api->broadcasts, "user4"));
+    testrun(ov_dict_get(env.api->broadcasts, "user1"));
 
     client_close(&foreign);
     client_close(&admin);
@@ -2203,7 +2678,8 @@ int test_db(void) {
     Peer mixer = {0};
     testrun(peer_open(&proxy, &env, true));
     testrun(peer_open(&mixer, &env, false));
-    WAIT(&env, 1 == ov_vocs_api_count_proxies(env.api));
+    WAIT(&env, (2 == proxy.answered) &&
+                   (1 == ov_vocs_api_count_proxies(env.api)));
     WAIT(&env, 1 == ov_vocs_api_count_mixers(env.api).mixers);
     testrun(media(&env, &a, &proxy));
     testrun(0 == ask(&env, &a, SWITCH, STATE("loop1", "send")));
@@ -2348,6 +2824,18 @@ static size_t count_logs(const char *user) {
 #define HOST "\"host\":\"desk\","
 #define PID "\"pid\":12,"
 
+/* The window of the limits of conn begins right now: the test does not have to
+ * get here within its 10 s */
+static int64_t ask_log_now(Env *env, Client *client, Conn *conn, size_t count,
+                           size_t length) {
+
+    ov_vocs_api_i_lock(env->api);
+    conn->log.start = ov_time_get_current_time_usecs();
+    ov_vocs_api_i_unlock(env->api);
+
+    return ask_log(env, client, count, HOST, PID, length);
+}
+
 int test_log(void) {
 
     Env env = {0};
@@ -2391,32 +2879,69 @@ int test_log(void) {
             ask_log(&env, &c, 101, HOST, PID, 1));
     testrun(0 == count_logs("user3"));
 
-    // 2 of 1000 were sent
-    testrun(0 == ask_log(&env, &c, 1, HOST, PID, MAX_LOG_TEXT));
-    for (size_t i = 0; i < 9; i++)
-        testrun(0 == ask_log(&env, &c, 100, HOST, PID, 1));
-    testrun(OV_ERROR_CODE_MAX_ERROR == ask_log(&env, &c, 100, HOST, PID, 1));
-    testrun(0 == ask_log(&env, &c, 97, HOST, PID, 1));
-    testrun(OV_ERROR_CODE_MAX_ERROR == ask_log(&env, &c, 1, HOST, PID, 1));
-    testrun(998 == count_logs("user3"));
-
-    // later on
     Conn *conn = ov_dict_get(env.api->conns, ov_dict_count(env.api->conns)
                                                  ? first_key(env.api->conns)
                                                  : NULL);
     testrun(conn);
+
+    // 2 of 1000 were sent (within this window, also if it took longer)
+    conn->log.count = 2;
+    testrun(0 == ask_log_now(&env, &c, conn, 1, MAX_LOG_TEXT));
+    for (size_t i = 0; i < 9; i++)
+        testrun(0 == ask_log_now(&env, &c, conn, 100, 1));
+    testrun(OV_ERROR_CODE_MAX_ERROR == ask_log_now(&env, &c, conn, 100, 1));
+    testrun(0 == ask_log_now(&env, &c, conn, 97, 1));
+    testrun(OV_ERROR_CODE_MAX_ERROR == ask_log_now(&env, &c, conn, 1, 1));
+    testrun(998 == count_logs("user3"));
+
+    // later on
     conn->log.start -= 11 * 1000 * 1000;
     testrun(0 == ask_log(&env, &c, 1, HOST, PID, 1));
     testrun(1 == count_logs("user3"));
 
     // not more than 1 MB as well
     conn->log.start -= 11 * 1000 * 1000;
-    for (size_t i = 0; i < 2; i++)
-        testrun(0 == ask_log(&env, &c, 60, HOST, PID, MAX_LOG_TEXT));
+    testrun(0 == ask_log(&env, &c, 60, HOST, PID, MAX_LOG_TEXT));
+    testrun(0 == ask_log_now(&env, &c, conn, 60, MAX_LOG_TEXT));
     testrun(OV_ERROR_CODE_MAX_ERROR ==
-            ask_log(&env, &c, 60, HOST, PID, MAX_LOG_TEXT));
-    testrun(0 == ask_log(&env, &c, 1, HOST, PID, 1));
+            ask_log_now(&env, &c, conn, 60, MAX_LOG_TEXT));
+    testrun(0 == ask_log_now(&env, &c, conn, 1, 1));
     testrun(121 == count_logs("user3"));
+
+    // all connections of a user together: another connection, or this one again
+    LogWindow *user = ov_dict_get(env.api->logs, "user3");
+    testrun(user);
+    conn->log.start -= 11 * 1000 * 1000;
+    user->start = ov_time_get_current_time_usecs();
+    user->count = 4 * 1000 - 10;
+    user->bytes = 0;
+    testrun(0 == ask_log(&env, &c, 10, HOST, PID, 1));
+    conn->log.start -= 11 * 1000 * 1000;
+    user->start = ov_time_get_current_time_usecs();
+    testrun(OV_ERROR_CODE_MAX_ERROR == ask_log(&env, &c, 1, HOST, PID, 1));
+    user->start -= 11 * 1000 * 1000;
+    testrun(0 == ask_log(&env, &c, 1, HOST, PID, 1));
+    testrun(1 == user->count);
+
+    // not more users at once than there may be, until the window of one is over
+    testrun(ov_dict_del(env.api->logs, "user3"));
+    LogWindow *other = NULL;
+    for (size_t i = 0; ov_dict_count(env.api->logs) < 1024; i++) {
+        char name[20] = {0};
+        snprintf(name, sizeof(name), "other%zu", i);
+        other = calloc(1, sizeof(LogWindow));
+        testrun(other);
+        // (ahead: not over, however long this test takes)
+        other->start = ov_time_get_current_time_usecs();
+        testrun(ov_vocs_api_i_set_by_string(env.api->logs, name, other));
+    }
+    conn->log.start -= 11 * 1000 * 1000;
+    testrun(OV_ERROR_CODE_MAX_ERROR == ask_log(&env, &c, 1, HOST, PID, 1));
+    testrun(1024 == ov_dict_count(env.api->logs));
+    other->start -= 11 * 1000 * 1000;
+    testrun(0 == ask_log(&env, &c, 1, HOST, PID, 1));
+    testrun(ov_dict_get(env.api->logs, "user3"));
+    testrun(1024 >= ov_dict_count(env.api->logs));
 
     ov_log_forward_stop();
     client_close(&c);
@@ -2473,6 +2998,199 @@ int test_vad(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Some ov_cc_merge, which registers and counts what it is told */
+typedef struct {
+
+    ov_app *app;
+    int socket;
+    _Atomic size_t merges;
+
+} Merger;
+
+static void merger_connected(void *userdata, int socket) {
+
+    Merger *merger = userdata;
+    merger->socket = socket;
+    ov_value *msg = ov_value_api_message_create("register", NULL, 0);
+    ov_app_send(merger->app, socket, msg);
+    ov_value_free(msg);
+}
+
+static void merger_merges(void *userdata, const char *name, int socket,
+                          const ov_value *input) {
+
+    UNUSED(name);
+    UNUSED(socket);
+    UNUSED(input);
+    ((Merger *)userdata)->merges++;
+}
+
+static bool merger_open(Env *env, Merger *merger,
+                        ov_socket_configuration socket) {
+
+    merger->app = ov_app_create(
+        (ov_app_config){.loop = env->loop,
+                        .io = env->io,
+                        .events_in_loop = true,
+                        .peer.login_path = PASSWORD_FILE,
+                        .callbacks.userdata = merger,
+                        .callbacks.connected = merger_connected});
+
+    if (!merger->app ||
+        !ov_app_register(merger->app, "merges", merger, merger_merges))
+        return false;
+
+    ov_app_open_connection(
+        merger->app,
+        (ov_io_socket_config){.socket = socket, .auto_reconnect = true});
+    return true;
+}
+
+/* The last thing the client was told: there is no merge */
+static bool no_merges(const Client *client) {
+
+    for (size_t i = client->count; i > 0; i--) {
+
+        const ov_value *msg = client->msg[i - 1];
+        if (!ov_value_api_event_is(msg, "loop_merges")) continue;
+
+        const ov_value *merges = ov_value_pointer_get(msg, "/parameter/merges");
+        return ov_value_is_array(merges) && (0 == ov_value_array_count(merges));
+    }
+
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Merges of loops: who may do what, and who is told */
+int test_merges(void) {
+
+    Env env = {0};
+    testrun(env_open(&env, 0));
+
+    Client a = {0};
+    Client b = {0};
+    Client c = {0};
+    testrun(login_as(&env, &a, "a", "user1", "role1"));
+    testrun(login_as(&env, &b, "b", "user2", "role2"));
+    testrun(login_as(&env, &c, "c", "user3", "role3"));
+
+    // whatever is merged, the DB (the one of ov_cc) is not changed by it
+    ov_value *before = ov_vocs_db_get_all_loops(env.db);
+    testrun(before);
+
+    // not configured
+    testrun(!env.api->merge);
+    testrun(0 == ask(&env, &a, "loop_merges", NULL));
+    testrun(ov_value_is_false(
+        ov_value_pointer_get(a.msg[a.count - 1], "/response/enabled")));
+    testrun(OV_ERROR_CODE_NOT_ENABLED_ERROR ==
+            ask(&env, &a, "merge_loops", "{'loops':['loop1','loop2']}"));
+
+    const ov_socket_configuration socket = any_port();
+    ov_vocs_merge *merge = ov_vocs_merge_create((ov_vocs_merge_config){
+        .loop = env.loop,
+        .io = env.io,
+        .db = env.db,
+        .listener.socket = socket,
+        .password.path = PASSWORD_FILE,
+        .callback.userdata = env.api,
+        .callback.changed = ov_vocs_api_i_cb_merges});
+    testrun(merge);
+    env.api->merge = merge;
+
+    // no service yet
+    testrun(OV_ERROR_CODE_NOT_ENABLED_ERROR ==
+            ask(&env, &a, "merge_loops", "{'loops':['loop1','loop2']}"));
+
+    Merger merger = {.socket = -1};
+    testrun(merger_open(&env, &merger, socket));
+    WAIT(&env, ov_vocs_merge_is_connected(merge));
+    WAIT(&env, 1 <= told(&a, "loop_merges", "/type", "system_broadcast", NULL));
+
+    // role1 of a talks in loop1 to loop4, role2 of b listens only in loop3
+    testrun(OV_ERROR_CODE_PARAMETER_ERROR ==
+            ask(&env, &a, "merge_loops", NULL));
+    testrun(OV_ERROR_CODE_PARAMETER_ERROR ==
+            ask(&env, &a, "merge_loops", "{'loops':['loop1']}"));
+    testrun(OV_ERROR_CODE_PARAMETER_ERROR ==
+            ask(&env, &a, "merge_loops", "{'loops':['loop1','loop1']}"));
+    testrun(OV_ERROR_CODE_PARAMETER_ERROR ==
+            ask(&env, &a, "merge_loops", "{'loops':['loop1',1]}"));
+    testrun(OV_ERROR_CODE_AUTH_PERMISSION ==
+            ask(&env, &a, "merge_loops", "{'loops':['loop1','unknown']}"));
+    testrun(OV_ERROR_CODE_AUTH_PERMISSION ==
+            ask(&env, &b, "merge_loops", "{'loops':['loop1','loop3']}"));
+    testrun(OV_ERROR_CODE_AUTH_PERMISSION ==
+            ask(&env, &c, "merge_loops", "{'loops':['loop2','loop3']}"));
+
+    // c wants to know, b did not ask
+    testrun(0 == ask(&env, &c, "loop_merges", NULL));
+    testrun(0 == ask(&env, &a, "merge_loops", "{'loops':['loop1','loop4']}"));
+    char id[100] = {0};
+    snprintf(id, sizeof(id), "%s",
+             ov_value_get_string(ov_value_pointer_get(a.msg[a.count - 1],
+                                                      "/response/id")));
+    testrun(ov_id_valid(id));
+
+    WAIT(&env, 1 == told(&a, "loop_merges", "/parameter/merges/0/id", id,
+                         "/parameter/merges/0/user", "user1", NULL));
+
+    /* role3 has loop1, but not loop4: told nevertheless, as every client */
+    WAIT(&env, 1 == told(&c, "loop_merges", "/parameter/merges/0/id", id,
+                         "/parameter/merges/0/loops/1/id", "loop4", NULL));
+    testrun(0 == told(&b, "loop_merges", NULL));
+
+    // the service gets it by itself
+    WAIT(&env, 1 == merger.merges);
+
+    testrun(OV_ERROR_CODE_ALREADY_SET ==
+            ask(&env, &a, "merge_loops", "{'loops':['loop4','loop2']}"));
+
+    // anybody lifts it, also without the permission to talk in the loops
+    testrun(OV_ERROR_CODE_NOT_FOUND ==
+            ask(&env, &c, "unmerge_loops", "{'id':'unknown'}"));
+    testrun(OV_ERROR_CODE_PARAMETER_ERROR ==
+            ask(&env, &c, "unmerge_loops", NULL));
+    char parameter[200] = {0};
+    snprintf(parameter, sizeof(parameter), "{'id':'%s'}", id);
+    testrun(0 == ask(&env, &c, "unmerge_loops", parameter));
+    WAIT(&env, 2 == merger.merges);
+    WAIT(&env, no_merges(&a));
+    WAIT(&env, no_merges(&c));
+
+    // a client without a role neither sees nor changes anything
+    Client d = {0};
+    testrun(client_open(&d, &env, "d"));
+    testrun(0 == login(&env, &d, "user1"));
+    testrun(OV_ERROR_CODE_AUTH == ask(&env, &d, "loop_merges", NULL));
+    testrun(OV_ERROR_CODE_AUTH ==
+            ask(&env, &d, "merge_loops", "{'loops':['loop1','loop2']}"));
+    testrun(OV_ERROR_CODE_AUTH == ask(&env, &d, "unmerge_loops", parameter));
+
+    // a loop which is deleted by the control ends its merge
+    ov_value *after = ov_vocs_db_get_all_loops(env.db);
+    testrun(ov_value_equals(before, after));
+    ov_value_free(before);
+    ov_value_free(after);
+
+    testrun(0 == ask(&env, &a, "merge_loops", "{'loops':['loop1','loop2']}"));
+    testrun(ov_vocs_db_delete_entity(env.db, OV_VOCS_DB_LOOP, "loop2"));
+    ov_vocs_api_update_rights(env.api);
+    WAIT(&env, no_merges(&c));
+
+    merger.app = ov_app_free(merger.app);
+    client_close(&a);
+    client_close(&b);
+    client_close(&c);
+    client_close(&d);
+    testrun(env_close(&env));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 /* Proxy and mixer of the services */
 int test_services(void) {
 
@@ -2503,7 +3221,13 @@ int test_services(void) {
 
     Client c = {0};
     testrun(login_as(&env, &c, "c", "user1", "role1"));
-    ov_value *msg = request(&env, &c, "media", "{'type':'request'}");
+
+    // refused until the proxy counted above is used, see peer_registered
+    ov_value *msg = NULL;
+    const uint64_t end = ov_time_get_abs_timeout_usec(10 * 1000 * 1000);
+    do {
+        msg = request(&env, &c, "media", "{'type':'request'}");
+    } while ((0 != code_of(msg)) && (ov_time_get_abs_timeout_usec(0) < end));
     testrun(0 == code_of(msg));
     testrun(strstr(string_of(msg, "/response/sdp"), "a=fingerprint"));
 
@@ -2661,9 +3385,12 @@ int all_tests(void) {
     testrun_test(test_media);
     testrun_test(test_media_lost);
     testrun_test(test_loops);
+    testrun_test(test_activity);
     testrun_test(test_rights);
     testrun_test(test_right_not_taken);
     testrun_test(test_right_taken_meanwhile);
+    testrun_test(test_joined_again_interrupted);
+    testrun_test(test_joined_again_changed);
     testrun_test(test_loop_order);
     testrun_test(test_volume);
     testrun_test(test_admin);
@@ -2671,6 +3398,7 @@ int all_tests(void) {
     testrun_test(test_db);
     testrun_test(test_log);
     testrun_test(test_vad);
+    testrun_test(test_merges);
     testrun_test(test_services);
     testrun_test(test_stress);
 

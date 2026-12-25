@@ -914,16 +914,16 @@ int test_new_talker_rate(void) {
 
     for (uint32_t i = 0; i < MAX_TALKERS_PER_LOOP; ++i) {
         struct sockaddr_storage host = host_v4(0x0a000001 + i);
-        testrun(new_talker_allowed(&probe, &host, t0));
+        testrun(new_talker_allowed(&probe, &host, t0, true));
     }
 
     struct sockaddr_storage other = host_v4(0x0b000001);
 
-    testrun(!new_talker_allowed(&probe, &other, t0));
+    testrun(!new_talker_allowed(&probe, &other, t0, true));
     testrun(!new_talker_allowed(&probe, &other,
-                                t0 + NEW_TALKERS_WINDOW_USECS - 1));
-    testrun(new_talker_allowed(&probe, &other, t0 + NEW_TALKERS_WINDOW_USECS));
-    testrun(new_talker_allowed(&probe, &other, 50));
+                                t0 + NEW_TALKERS_WINDOW_USECS - 1, true));
+    testrun(new_talker_allowed(&probe, &other, t0 + NEW_TALKERS_WINDOW_USECS, true));
+    testrun(new_talker_allowed(&probe, &other, 50, true));
 
     testrun(0 == ov_vad_core_free(core));
 
@@ -931,6 +931,43 @@ int test_new_talker_rate(void) {
 }
 
 /*----------------------------------------------------------------------------*/
+
+int check_failed_talker_costs_no_budget(void) {
+
+    struct callbacks cb = {0};
+
+    ov_vad_core *core = core_create(&cb);
+    testrun(0 != core);
+
+    vad_loop *loop = loop_without_socket(core, "loop1");
+    testrun(0 != loop);
+
+    struct sockaddr_storage sender = host_v4(0x0a000003);
+    uint64_t now = 1000000;
+
+    // no codec: no talker, and nothing of the budget is used
+    g_test_codec_fails = true;
+    for (uint32_t i = 0; i < 2 * MAX_NEW_TALKERS_PER_SENDER; ++i)
+        testrun(0 == talker_get(loop, 100 + i, &sender, now));
+    g_test_codec_fails = false;
+
+    testrun(0 == loop->new_talkers);
+    testrun(0 == loop->num_talkers);
+
+    // the sender gets its new talkers all the same
+    for (uint32_t i = 0; i < MAX_NEW_TALKERS_PER_SENDER; ++i)
+        testrun(0 != talker_get(loop, 1000 + i, &sender, now));
+
+    testrun(MAX_NEW_TALKERS_PER_SENDER == loop->new_talkers);
+    testrun(0 == talker_get(loop, 5000, &sender, now));
+
+    core = ov_vad_core_free(core);
+    testrun(0 == core);
+
+    return testrun_log_success();
+}
+
+/*---------------------------------------------------------------------------*/
 
 int test_new_talker_flood_of_one_sender(void) {
 
@@ -1010,11 +1047,11 @@ int test_new_talker_flood_of_one_sender(void) {
     const uint64_t t0 = 5 * NEW_TALKERS_WINDOW_USECS;
 
     for (size_t i = 0; i < MAX_NEW_TALKERS_PER_SENDER; ++i) {
-        testrun(new_talker_allowed(&probe, &flooder, t0));
+        testrun(new_talker_allowed(&probe, &flooder, t0, true));
     }
 
-    testrun(!new_talker_allowed(&probe, &flooder, t0));
-    testrun(!new_talker_allowed(&probe, &flooder_other_port, t0));
+    testrun(!new_talker_allowed(&probe, &flooder, t0, true));
+    testrun(!new_talker_allowed(&probe, &flooder_other_port, t0, true));
     testrun(1 == probe.num_senders);
     testrun(MAX_NEW_TALKERS_PER_SENDER == probe.new_talkers);
 
@@ -1022,18 +1059,36 @@ int test_new_talker_flood_of_one_sender(void) {
     struct sockaddr_storage no_ip = {0};
 
     for (size_t i = 0; i < MAX_NEW_TALKERS_PER_SENDER / 2; ++i) {
-        testrun(new_talker_allowed(&probe, 0, t0));
-        testrun(new_talker_allowed(&probe, &no_ip, t0));
+        testrun(new_talker_allowed(&probe, 0, t0, true));
+        testrun(new_talker_allowed(&probe, &no_ip, t0, true));
     }
 
-    testrun(!new_talker_allowed(&probe, 0, t0));
-    testrun(!new_talker_allowed(&probe, &no_ip, t0));
+    testrun(!new_talker_allowed(&probe, 0, t0, true));
+    testrun(!new_talker_allowed(&probe, &no_ip, t0, true));
     testrun(2 == probe.num_senders);
+
+    // One sender takes a quarter of a window at most: two flooders leave
+    // half of it to the others
+    testrun(MAX_NEW_TALKERS_PER_SENDER == MAX_TALKERS_PER_LOOP / 4);
+    testrun(MAX_TALKERS_PER_LOOP / 2 == probe.new_talkers);
+
+    // others take the rest, each its share
+    uint32_t other = 0x0b000000;
+    while (probe.new_talkers < MAX_TALKERS_PER_LOOP) {
+        struct sockaddr_storage sender = host_v4(other++);
+        for (size_t i = 0; i < MAX_NEW_TALKERS_PER_SENDER; ++i) {
+            testrun(new_talker_allowed(&probe, &sender, t0, true));
+        }
+        testrun(!new_talker_allowed(&probe, &sender, t0, true));
+    }
+
+    const size_t senders = MAX_TALKERS_PER_LOOP / MAX_NEW_TALKERS_PER_SENDER;
+    testrun(senders == probe.num_senders);
 
     // The loop is full for this window, for whomever
     testrun(MAX_TALKERS_PER_LOOP == probe.new_talkers);
-    testrun(!new_talker_allowed(&probe, &real, t0));
-    testrun(2 == probe.num_senders);
+    testrun(!new_talker_allowed(&probe, &real, t0, true));
+    testrun(senders == probe.num_senders);
 
     // IPv6, and the next window
     struct sockaddr_storage v6 = {0};
@@ -1047,12 +1102,12 @@ int test_new_talker_flood_of_one_sender(void) {
     const uint64_t t1 = t0 + NEW_TALKERS_WINDOW_USECS;
 
     for (size_t i = 0; i < MAX_NEW_TALKERS_PER_SENDER; ++i) {
-        testrun(new_talker_allowed(&probe, &v6, t1));
+        testrun(new_talker_allowed(&probe, &v6, t1, true));
     }
 
-    testrun(!new_talker_allowed(&probe, &v6, t1));
-    testrun(new_talker_allowed(&probe, &v6_other, t1));
-    testrun(new_talker_allowed(&probe, &flooder, t1));
+    testrun(!new_talker_allowed(&probe, &v6, t1, true));
+    testrun(new_talker_allowed(&probe, &v6_other, t1, true));
+    testrun(new_talker_allowed(&probe, &flooder, t1, true));
     testrun(3 == probe.num_senders);
 
     testrun(0 == ov_vad_core_free(core));
@@ -1107,6 +1162,23 @@ int test_talker_of_other_sender(void) {
                       DEFAULT_FRAMES_ACTIVATE, &now));
     testrun(1 == cb.on);
     testrun(t->active);
+
+    /* Silent for a moment, the other address gets it: he talked in a loop
+     * which is merged with this one (heard from the merge service), and
+     * talks here himself now */
+    now += TALKER_SILENT_USECS + 1;
+    testrun(talk_from(core, loop, &other, ssrc, VOICE,
+                      DEFAULT_FRAMES_ACTIVATE, &now));
+    t = talker_find(loop, ssrc);
+    testrun(0 != t);
+    testrun(t->active);
+    testrun(!sender_id_equal(&first_id, &t->sender));
+    testrun(1 == loop->num_talkers);
+
+    // which is the only one from now on
+    last = t->last_frame_usecs;
+    testrun(talk_from(core, loop, &first, ssrc, VOICE, 1, &now));
+    testrun(last == talker_find(loop, ssrc)->last_frame_usecs);
 
     testrun(0 == ov_vad_core_free(core));
 
@@ -1534,6 +1606,26 @@ int test_socket_lost(void) {
 
     testrun(talk(core, loop, 1, VOICE, 10, &now));
     testrun(3 == cb.on);
+
+    // The membership is gone (as with an interface which is created again),
+    // the socket tells nothing: seen by the check, each 5 s
+    testrun(ov_mc_socket_drop_membership(loop->socket));
+    due = loop->member_usecs + REOPEN_INTERVAL_USECS - 1;
+    testrun(check_idle("loop1", loop, &due));
+    testrun(due != loop->member_usecs);
+    due++;
+    testrun(check_idle("loop1", loop, &due));
+    testrun(due == loop->member_usecs);
+    if (0 > loop->socket) {
+        due = loop->reopen_usecs;
+        testrun(check_idle("loop1", loop, &due));
+    }
+    testrun(0 <= loop->socket);
+    testrun(!ov_mc_socket_membership_lost(loop->socket));
+    testrun(!loop->on);
+
+    testrun(talk(core, loop, 1, VOICE, 10, &now));
+    testrun(loop->on);
 
     // Not our socket: Nothing happens
     int fd = loop->socket;
@@ -1984,8 +2076,9 @@ int test_voice_over_multicast(void) {
     };
 
     // 10 frames, more if some are lost (macOS may lose the first multicast
-    // messages of a process)
-    for (size_t i = 0; (i < 10) || ((i < 200) && (0 == cb.on)); ++i) {
+    // messages of a process), or off again: a host which stands still between
+    // two of them is silent
+    for (size_t i = 0; (i < 10) || ((i < 200) && (cb.on <= cb.off)); ++i) {
 
         uint8_t buffer[2000];
         size_t length = rtp_frame(buffer, sizeof(buffer), 17, VOICE);
@@ -1998,16 +2091,16 @@ int test_voice_over_multicast(void) {
         testrun(g_event_loop->run(g_event_loop, FRAME_USECS));
     }
 
-    testrun(1 == cb.on);
-    testrun(0 == cb.off);
+    testrun(cb.on == cb.off + 1);
     testrun(0 == strcmp("loop1", cb.last_loop));
+    const size_t on = (size_t)cb.on;
 
     // Nothing is sent any more: The timer notices
     testrun(g_event_loop->run(g_event_loop, TALKER_SILENT_USECS +
                                                 2 * IDLE_CHECK_INTERVAL_USECS));
 
-    testrun(1 == cb.on);
-    testrun(1 == cb.off);
+    testrun(on == (size_t)cb.on);
+    testrun(on == (size_t)cb.off);
 
     close(sender);
 
@@ -2323,6 +2416,28 @@ int test_callback_io_loop_receives(void) {
     testrun(0 == loop->num_talkers);
     testrun(0 == cb.on);
 
+    /* Voice in datagrams larger than the buffer: dropped, not taken cut */
+    int sndbuf = 65536;
+    setsockopt(sender, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+
+    for (size_t i = 0; i < DEFAULT_FRAMES_ACTIVATE + 2; ++i) {
+
+        uint8_t big[sizeof(core->rx_buf) + 100];
+        memset(big, 0, sizeof(big));
+        size_t length = rtp_frame(big, sizeof(big), 4712, VOICE);
+        testrun(0 < length);
+
+        testrun((ssize_t)sizeof(big) == sendto(sender, big, sizeof(big), 0,
+                                               (struct sockaddr *)&address,
+                                               sizeof(address)));
+        testrun(readable(fd));
+        testrun(callback_io_loop(fd, OV_EVENT_IO_IN, loop));
+    }
+
+    testrun(0 == loop->num_talkers);
+    testrun(0 == talker_find(loop, 4712));
+    testrun(0 == cb.on);
+
     // Voice: One frame per datagram, each one is read by one call
     for (size_t i = 0; i < DEFAULT_FRAMES_ACTIVATE; ++i) {
 
@@ -2515,6 +2630,7 @@ int all_tests(void) {
     testrun_test(test_garbage_collection);
     testrun_test(test_talker_limit);
     testrun_test(test_new_talker_rate);
+    testrun_test(check_failed_talker_costs_no_budget);
     testrun_test(test_new_talker_flood_of_one_sender);
     testrun_test(test_talker_of_other_sender);
     testrun_test(test_talkers_per_sender);

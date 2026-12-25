@@ -58,6 +58,7 @@ static bool fake_send(ov_sip_transport *transport, const ov_sip_message *msg,
 #define IMPL_TRANSPORT_SEND fake_send
 
 #include "ov_sip_ua.c"
+#include <inttypes.h>
 #include <ov_test/testrun.h>
 
 #include <arpa/inet.h>
@@ -178,10 +179,19 @@ static void fake_reset(void) {
     memset(&fake, 0, sizeof(fake));
 }
 
-#define FAST_T1_USEC (20 * 1000)
-#define FAST_T2_USEC (80 * 1000)
-#define FAST_T4_USEC (100 * 1000)
-#define FAST_D_USEC (100 * 1000)
+/* Timers of the flows which test no timer. A transaction ends 64 * T1 after
+ * its request (timers B, F, H), whatever is waited for below: 16 s are more
+ * than the deadline of a flow. With a T1 of 20 ms it was 1.28 s, a machine
+ * which stood still for that long had a 408 instead of the response. */
+#define FLOW_T1_USEC (250 * 1000)
+#define FLOW_T2_USEC (500 * 1000)
+#define FLOW_T4_USEC (100 * 1000)
+#define FLOW_D_USEC (100 * 1000)
+
+/* Of a flow of a few messages (a call set up, a registration refused, ...):
+ * at most, run_until ends with the condition. 1.5 s was not enough on a
+ * machine under load. */
+#define FLOW_DEADLINE_MS 10000
 
 /*----------------------------------------------------------------------------*/
 
@@ -453,10 +463,19 @@ static void run_until(ov_event_loop *loop, bool (*cond)(void *), void *ctx,
         loop->run(loop, 5 * 1000);
 }
 
+#define WAIT_WHILE(loop, condition)                                            \
+    for (uint64_t wait_start = now_usec();                                     \
+         (condition) &&                                                        \
+         ((now_usec() - wait_start) < FLOW_DEADLINE_MS * 1000ULL);)            \
+    (loop)->run((loop), 5 * 1000)
+
+/* At least as many rounds as the time has: what happened while the machine
+ * stood still is to be handled as well */
 static void run_ms(ov_event_loop *loop, uint64_t ms) {
 
     uint64_t start = now_usec();
-    while ((now_usec() - start) < ms * 1000ULL)
+    for (uint64_t i = 0; (i <= ms / 5) || ((now_usec() - start) < ms * 1000ULL);
+         i++)
         loop->run(loop, 5 * 1000);
 }
 
@@ -466,10 +485,10 @@ static ov_sip_ua *create_udp_ua(ov_event_loop *loop, const char *user,
     ov_sip_ua_config cfg = {
         .loop = loop,
         .transport = {.udp = {.host = "127.0.0.1", .port = 0, .type = UDP}},
-        .timer = {.t1_usec = FAST_T1_USEC,
-                  .t2_usec = FAST_T2_USEC,
-                  .t4_usec = FAST_T4_USEC,
-                  .d_usec = FAST_D_USEC},
+        .timer = {.t1_usec = FLOW_T1_USEC,
+                  .t2_usec = FLOW_T2_USEC,
+                  .t4_usec = FLOW_T4_USEC,
+                  .d_usec = FLOW_D_USEC},
     };
     strncpy(cfg.user, user, sizeof(cfg.user) - 1);
     strncpy(cfg.domain, "example.test", sizeof(cfg.domain) - 1);
@@ -584,7 +603,7 @@ static int test_ov_sip_ua_options(void) {
     uint64_t oid = ov_sip_ua_options(alice, uri);
     testrun(0 != oid);
 
-    run_until(loop, cond_options_done, &ra, 1000);
+    run_until(loop, cond_options_done, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.options_calls);
     testrun(oid == ra.options_id);
     testrun(200 == ra.options_code);
@@ -657,7 +676,7 @@ static int test_ov_sip_ua_call_lifecycle_and_reinvite(void) {
     testrun(0 != call_a);
     testrun(1 == ov_sip_ua_calls(alice));
 
-    run_until(loop, cond_incoming, &rb, 1000);
+    run_until(loop, cond_incoming, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.incoming_calls);
     testrun(0 == strcmp(rb.incoming_body, offer));
     uint64_t call_b = rb.incoming_id;
@@ -667,7 +686,7 @@ static int test_ov_sip_ua_call_lifecycle_and_reinvite(void) {
     testrun(!ov_sip_ua_call_ring(bob, call_b, 200));
     testrun(ov_sip_ua_call_ring(bob, call_b, 180));
 
-    run_until(loop, cond_progress, &ra, 1000);
+    run_until(loop, cond_progress, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.progress_calls);
     testrun(call_a == ra.progress_id);
     testrun(180 == ra.progress_code);
@@ -675,8 +694,8 @@ static int test_ov_sip_ua_call_lifecycle_and_reinvite(void) {
     /* Bob answers 200 OK with SDP answer */
     testrun(ov_sip_ua_call_answer(bob, call_b, "application/sdp", answer_p));
 
-    run_until(loop, cond_established, &ra, 1000);
-    run_until(loop, cond_established, &rb, 1000);
+    run_until(loop, cond_established, &ra, FLOW_DEADLINE_MS);
+    run_until(loop, cond_established, &rb, FLOW_DEADLINE_MS);
     testrun(1 == ra.established_calls);
     testrun(0 == strcmp(ra.established_body, answer));
     testrun(1 == rb.established_calls);
@@ -692,12 +711,12 @@ static int test_ov_sip_ua_call_lifecycle_and_reinvite(void) {
     testrun(!ov_sip_ua_call_reinvite(alice, call_a, "application/sdp",
                                      offer2_p));
 
-    run_until(loop, cond_reinvite, &rb, 1000);
+    run_until(loop, cond_reinvite, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.reinvite_calls);
     testrun(0 == strcmp(rb.reinvite_body, offer2));
     testrun(ov_sip_ua_call_answer(bob, call_b, "application/sdp", answer_p));
 
-    run_until(loop, cond_reinvite_res, &ra, 1000);
+    run_until(loop, cond_reinvite_res, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.reinvite_res_calls);
     testrun(200 == ra.reinvite_res_code);
     run_ms(loop, 30);
@@ -707,11 +726,11 @@ static int test_ov_sip_ua_call_lifecycle_and_reinvite(void) {
     rb.reinvite_calls = 0;
     testrun(ov_sip_ua_call_reinvite(alice, call_a, "application/sdp",
                                     offer2_p));
-    run_until(loop, cond_reinvite, &rb, 1000);
+    run_until(loop, cond_reinvite, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.reinvite_calls);
     testrun(ov_sip_ua_call_reject(bob, call_b, 488));
 
-    run_until(loop, cond_reinvite_res, &ra, 1000);
+    run_until(loop, cond_reinvite_res, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.reinvite_res_calls);
     testrun(488 == ra.reinvite_res_code);
     testrun(0 == ra.terminated_calls);
@@ -719,8 +738,8 @@ static int test_ov_sip_ua_call_lifecycle_and_reinvite(void) {
 
     /* Alice hangs up -> BYE -> Bob receives terminated(0), both reach 0 calls */
     testrun(ov_sip_ua_call_hangup(alice, call_a));
-    run_until(loop, cond_terminated, &rb, 1000);
-    run_until(loop, cond_no_calls, alice, 1000);
+    run_until(loop, cond_terminated, &rb, FLOW_DEADLINE_MS);
+    run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
 
     testrun(1 == rb.terminated_calls);
     testrun(call_b == rb.terminated_id);
@@ -757,10 +776,10 @@ static int test_ov_sip_ua_reject_cancel_and_hangup_states(void) {
     /* 1. Bob rejects incoming call with 486 Busy Here */
     uint64_t call_a = ov_sip_ua_call(alice, uri, NULL, (ov_memory_pointer){0});
     testrun(0 != call_a);
-    run_until(loop, cond_incoming, &rb, 1000);
+    run_until(loop, cond_incoming, &rb, FLOW_DEADLINE_MS);
     testrun(ov_sip_ua_call_reject(bob, rb.incoming_id, 486));
 
-    run_until(loop, cond_terminated, &ra, 1000);
+    run_until(loop, cond_terminated, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.terminated_calls);
     testrun(486 == ra.terminated_code);
     testrun(0 == ov_sip_ua_calls(alice));
@@ -771,13 +790,13 @@ static int test_ov_sip_ua_reject_cancel_and_hangup_states(void) {
     rb = (UaRecorder){0};
     call_a = ov_sip_ua_call(alice, uri, NULL, (ov_memory_pointer){0});
     testrun(0 != call_a);
-    run_until(loop, cond_incoming, &rb, 1000);
+    run_until(loop, cond_incoming, &rb, FLOW_DEADLINE_MS);
     testrun(ov_sip_ua_call_ring(bob, rb.incoming_id, 180));
-    run_until(loop, cond_progress, &ra, 1000);
+    run_until(loop, cond_progress, &ra, FLOW_DEADLINE_MS);
 
     testrun(ov_sip_ua_call_hangup(alice, call_a));
-    run_until(loop, cond_terminated, &rb, 1000);
-    run_until(loop, cond_no_calls, alice, 1000);
+    run_until(loop, cond_terminated, &rb, FLOW_DEADLINE_MS);
+    run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
 
     testrun(1 == rb.terminated_calls);
     testrun(487 == rb.terminated_code);
@@ -792,8 +811,8 @@ static int test_ov_sip_ua_reject_cancel_and_hangup_states(void) {
     testrun(0 != call_a);
     testrun(ov_sip_ua_call_hangup(alice, call_a));
 
-    run_until(loop, cond_terminated, &rb, 1000);
-    run_until(loop, cond_no_calls, alice, 1000);
+    run_until(loop, cond_terminated, &rb, FLOW_DEADLINE_MS);
+    run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
     testrun(1 == rb.terminated_calls);
     testrun(487 == rb.terminated_code);
     testrun(0 == ra.terminated_calls);
@@ -803,10 +822,10 @@ static int test_ov_sip_ua_reject_cancel_and_hangup_states(void) {
     rb = (UaRecorder){0};
     call_a = ov_sip_ua_call(alice, uri, NULL, (ov_memory_pointer){0});
     testrun(0 != call_a);
-    run_until(loop, cond_incoming, &rb, 1000);
+    run_until(loop, cond_incoming, &rb, FLOW_DEADLINE_MS);
     testrun(ov_sip_ua_call_hangup(bob, rb.incoming_id));
 
-    run_until(loop, cond_terminated, &ra, 1000);
+    run_until(loop, cond_terminated, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.terminated_calls);
     testrun(603 == ra.terminated_code);
 
@@ -841,7 +860,44 @@ typedef struct {
     bool sent_423;
     bool saw_unregister;
 
+    /* branch and CSeq of the last REGISTER: one with both again is a
+     * retransmission of the UA (Timer E, over UDP with a short T1 on a
+     * loaded host), answered by the transaction of a registrar, not a
+     * request again - counted as a replay of its credentials before */
+    char last_request[256];
+    size_t retransmissions;
+
 } MockRegistrar;
+
+/* true if msg is a retransmission of the last REGISTER, else remembered as
+ * the last one */
+static bool mock_registrar_retransmission(MockRegistrar *reg,
+                                          const ov_sip_message *msg) {
+
+    ov_sip_via via = {0};
+    ov_sip_cseq cseq = {0};
+
+    if (!ov_sip_message_get_via(msg, &via) ||
+        !ov_sip_message_get_cseq(msg, &cseq))
+        return false;
+
+    const ov_sip_param *branch = ov_sip_params_get(&via.params, "branch");
+    if (!branch || !branch->value.start)
+        return false;
+
+    char key[sizeof(reg->last_request)] = {0};
+    int bytes = snprintf(key, sizeof(key), "%.*s|%" PRIu32,
+                         (int)branch->value.length,
+                         (const char *)branch->value.start, cseq.number);
+    if ((bytes <= 0) || ((size_t)bytes >= sizeof(key)))
+        return false;
+
+    if (0 == strcmp(key, reg->last_request))
+        return true;
+
+    memcpy(reg->last_request, key, sizeof(key));
+    return false;
+}
 
 static void mock_registrar_msg(void *userdata, ov_sip_message *msg,
                                const ov_sip_peer *source) {
@@ -853,6 +909,13 @@ static void mock_registrar_msg(void *userdata, ov_sip_message *msg,
     }
 
     if (ov_sip_message_method_is(msg, OV_SIP_METHOD_REGISTER)) {
+
+        if (mock_registrar_retransmission(reg, msg)) {
+            reg->retransmissions++;
+            ov_sip_message_free(msg);
+            return;
+        }
+
         reg->register_count++;
 
         const ov_sip_header *auth_h =
@@ -988,10 +1051,10 @@ static int test_ov_sip_ua_register_auth_423_and_unregister(void) {
     ov_sip_ua_config cfg = {
         .loop = loop,
         .transport = {.udp = {.host = "127.0.0.1", .port = 0, .type = UDP}},
-        .timer = {.t1_usec = FAST_T1_USEC,
-                  .t2_usec = FAST_T2_USEC,
-                  .t4_usec = FAST_T4_USEC,
-                  .d_usec = FAST_D_USEC},
+        .timer = {.t1_usec = FLOW_T1_USEC,
+                  .t2_usec = FLOW_T2_USEC,
+                  .t4_usec = FLOW_T4_USEC,
+                  .d_usec = FLOW_D_USEC},
         .user = "alice",
         .domain = "example.test",
         .auth = {.user = "alice-auth", .password = "s3cr3t!"},
@@ -1008,7 +1071,10 @@ static int test_ov_sip_ua_register_auth_423_and_unregister(void) {
     uint64_t rid = ov_sip_ua_register(ua, registrar_uri, 30);
     testrun(0 != rid);
 
-    run_until(loop, cond_reg_called, &rec, 1500);
+    /* run_until returns once the registration is reported: the deadline
+     * is for a loaded host only (4 transactions in a row, ASan, tests in
+     * parallel), the timers of the transactions still fail them */
+    run_until(loop, cond_reg_called, &rec, FLOW_DEADLINE_MS);
     testrun(1 == rec.reg_calls);
     testrun(rid == rec.reg_id);
     testrun(200 == rec.reg_code);
@@ -1021,7 +1087,7 @@ static int test_ov_sip_ua_register_auth_423_and_unregister(void) {
     testrun(ov_sip_ua_unregister(ua, rid));
     testrun(!ov_sip_ua_unregister(ua, rid));
 
-    run_until(loop, cond_reg_called, &rec, 1500);
+    run_until(loop, cond_reg_called, &rec, FLOW_DEADLINE_MS);
     testrun(1 == rec.reg_calls);
     testrun(200 == rec.reg_code);
     testrun(0 == rec.reg_expires);
@@ -1049,6 +1115,8 @@ static int test_ov_sip_ua_register_auth_423_and_unregister(void) {
     ov_sip_peer from_ua = {.transport = OV_SIP_TRANSPORT_UDP,
                            .host = "127.0.0.1",
                            .port = 9};
+    // later than a retransmission: as a request again
+    reg.last_request[0] = 0;
     mock_registrar_msg(&reg, replayed, &from_ua);
 
     testrun(registers + 1 == reg.register_count);
@@ -1174,10 +1242,10 @@ static int test_ov_sip_ua_invite_proxy_auth_407(void) {
     ov_sip_ua_config cfg = {
         .loop = loop,
         .transport = {.udp = {.host = "127.0.0.1", .port = 0, .type = UDP}},
-        .timer = {.t1_usec = FAST_T1_USEC,
-                  .t2_usec = FAST_T2_USEC,
-                  .t4_usec = FAST_T4_USEC,
-                  .d_usec = FAST_D_USEC},
+        .timer = {.t1_usec = FLOW_T1_USEC,
+                  .t2_usec = FLOW_T2_USEC,
+                  .t4_usec = FLOW_T4_USEC,
+                  .d_usec = FLOW_D_USEC},
         .user = "alice",
         .domain = "example.test",
         .auth = {.user = "alice-proxy",
@@ -1196,14 +1264,14 @@ static int test_ov_sip_ua_invite_proxy_auth_407(void) {
     uint64_t cid = ov_sip_ua_call(alice, uri, NULL, (ov_memory_pointer){0});
     testrun(0 != cid);
 
-    run_until(loop, cond_proxy_ack, &proxy, 1500);
+    run_until(loop, cond_proxy_ack, &proxy, FLOW_DEADLINE_MS);
     testrun(proxy.saw_proxy_auth_invite);
     testrun(proxy.saw_proxy_auth_ack);
     testrun(1 == rec.established_calls);
 
     testrun(ov_sip_ua_call_hangup(alice, cid));
-    run_until(loop, cond_proxy_bye, &proxy, 1000);
-    run_until(loop, cond_no_calls, alice, 1000);
+    run_until(loop, cond_proxy_bye, &proxy, FLOW_DEADLINE_MS);
+    run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
     testrun(proxy.saw_bye);
 
     ov_sip_ua_free(alice);
@@ -1261,7 +1329,7 @@ static uint16_t send_raw_probe(ov_event_loop *loop, ov_sip_transport *probe_tr,
     ov_sip_transport_send(probe_tr, m, &dst);
     ov_sip_message_free(m);
 
-    run_until(loop, cond_probe_resp, probe, 1000);
+    run_until(loop, cond_probe_resp, probe, FLOW_DEADLINE_MS);
     return probe->last_code;
 }
 
@@ -1336,6 +1404,19 @@ static int test_ov_sip_ua_errors_and_glare_491(void) {
     testrun(420 == send_raw_probe(loop, probe_tr, &probe, &target, raw));
     testrun(probe.saw_unsupported);
 
+    /* A malformed Require is no Require skipped (no 420): refused */
+    snprintf(raw, sizeof(raw),
+             "OPTIONS sip:nocb@%s:%u SIP/2.0\r\n"
+             "Via: SIP/2.0/UDP %s:%u;branch=z9hG4bKm420b\r\n"
+             "From: <sip:probe@test>;tag=p3b\r\n"
+             "To: <sip:nocb@test>\r\n"
+             "Call-ID: cid-420b@test\r\n"
+             "CSeq: 1 OPTIONS\r\n"
+             "Require: foo>bar\r\n"
+             "Content-Length: 0\r\n\r\n",
+             host, port, phost, pport);
+    testrun(400 == send_raw_probe(loop, probe_tr, &probe, &target, raw));
+
     /* 481 BYE outside dialog */
     snprintf(raw, sizeof(raw),
              "BYE sip:nocb@%s:%u SIP/2.0\r\n"
@@ -1377,24 +1458,24 @@ static int test_ov_sip_ua_errors_and_glare_491(void) {
 
     uint64_t ca = ov_sip_ua_call(alice, uri, NULL, (ov_memory_pointer){0});
     testrun(0 != ca);
-    run_until(loop, cond_incoming, &rb, 1000);
+    run_until(loop, cond_incoming, &rb, FLOW_DEADLINE_MS);
     uint64_t cb = rb.incoming_id;
     testrun(ov_sip_ua_call_answer(bob, cb, NULL, (ov_memory_pointer){0}));
-    run_until(loop, cond_established, &ra, 1000);
-    run_until(loop, cond_established, &rb, 1000);
+    run_until(loop, cond_established, &ra, FLOW_DEADLINE_MS);
+    run_until(loop, cond_established, &rb, FLOW_DEADLINE_MS);
 
     /* Both send re-INVITE before either processes the other's */
     testrun(ov_sip_ua_call_reinvite(alice, ca, NULL, (ov_memory_pointer){0}));
     testrun(ov_sip_ua_call_reinvite(bob, cb, NULL, (ov_memory_pointer){0}));
 
-    run_until(loop, cond_reinvite_res, &ra, 1000);
-    run_until(loop, cond_reinvite_res, &rb, 1000);
+    run_until(loop, cond_reinvite_res, &ra, FLOW_DEADLINE_MS);
+    run_until(loop, cond_reinvite_res, &rb, FLOW_DEADLINE_MS);
     testrun(491 == ra.reinvite_res_code);
     testrun(491 == rb.reinvite_res_code);
 
     testrun(ov_sip_ua_call_hangup(alice, ca));
-    run_until(loop, cond_no_calls, alice, 1000);
-    run_until(loop, cond_no_calls, bob, 1000);
+    run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
+    run_until(loop, cond_no_calls, bob, FLOW_DEADLINE_MS);
 
     ov_sip_ua_free(bob);
     ov_sip_ua_free(alice);
@@ -1408,6 +1489,7 @@ typedef struct {
     ov_sip_transport *transport;
     size_t ok_count;
     bool saw_bye;
+    char to_tag[64]; // of the 200
 } SilentAckPeer;
 
 static void silent_ack_msg(void *userdata, ov_sip_message *msg,
@@ -1419,6 +1501,12 @@ static void silent_ack_msg(void *userdata, ov_sip_message *msg,
 
     if (ov_sip_message_is_response(msg) && (200 == msg->status.code)) {
         p->ok_count++;
+        ov_sip_address to = {0};
+        const ov_sip_param *tag = NULL;
+        if (ov_sip_message_get_to(msg, &to) &&
+            (tag = ov_sip_params_get(&to.params, "tag")))
+            snprintf(p->to_tag, sizeof(p->to_tag), "%.*s",
+                     (int)tag->value.length, (const char *)tag->value.start);
     } else if (!ov_sip_message_is_response(msg) &&
                ov_sip_message_method_is(msg, OV_SIP_METHOD_BYE)) {
         p->saw_bye = true;
@@ -1435,18 +1523,25 @@ static void silent_ack_msg(void *userdata, ov_sip_message *msg,
     ov_sip_message_free(msg);
 }
 
-static int test_ov_sip_ua_2xx_retransmit_and_ack_timeout(void) {
+static bool cond_ok_seen(void *ctx) {
+    return ((SilentAckPeer *)ctx)->ok_count > 0;
+}
+
+/* heard: the peer sends a request within the dialog, but no ACK */
+static int ok_without_ack(bool heard) {
 
     ov_event_loop *loop = ov_event_loop_default(ov_event_loop_config_default());
     testrun(NULL != loop);
 
-    /* Very short T1 so 64*T1 (ACK timeout) finishes quickly (~320 ms) */
+    /* Short T1 so 64*T1 (ACK timeout) finishes quickly (6.4 s), but not so
+     * short that it is over before the 200 was repeated if the machine stands
+     * still for a second or two */
     UaRecorder rb = {0};
     ov_sip_ua_config cfg = {
         .loop = loop,
         .transport = {.udp = {.host = "127.0.0.1", .port = 0, .type = UDP}},
-        .timer = {.t1_usec = 5 * 1000,
-                  .t2_usec = 20 * 1000,
+        .timer = {.t1_usec = 100 * 1000,
+                  .t2_usec = 200 * 1000,
                   .t4_usec = 40 * 1000,
                   .d_usec = 40 * 1000},
         .user = "bob",
@@ -1497,23 +1592,69 @@ static int test_ov_sip_ua_2xx_retransmit_and_ack_timeout(void) {
     testrun(ov_sip_transport_send(peer.transport, inv, &dst));
     ov_sip_message_free(inv);
 
-    run_until(loop, cond_incoming, &rb, 1000);
+    run_until(loop, cond_incoming, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.incoming_calls);
     testrun(ov_sip_ua_call_answer(bob, rb.incoming_id, NULL,
                                   (ov_memory_pointer){0}));
 
-    /* Peer never sends ACK: Bob retransmits 200 OK multiple times, then fires
-     * terminated(408) and sends BYE */
-    run_until(loop, cond_terminated, &rb, 2000);
+    if (heard) {
+
+        /* Something with the tag of the 200: the peer got it */
+
+        run_until(loop, cond_ok_seen, &peer, FLOW_DEADLINE_MS);
+        testrun(0 != peer.to_tag[0]);
+
+        snprintf(raw, sizeof(raw),
+                 "OPTIONS sip:bob@%s:%u SIP/2.0\r\n"
+                 "Via: SIP/2.0/UDP %s:%u;branch=z9hG4bKnoackopt\r\n"
+                 "From: <sip:ghost@test>;tag=gtag1\r\n"
+                 "To: <sip:bob@%s:%u>;tag=%s\r\n"
+                 "Call-ID: cid-noack@test\r\n"
+                 "CSeq: 2 OPTIONS\r\n"
+                 "Content-Length: 0\r\n\r\n",
+                 bhost, bport, phost, pport, bhost, bport, peer.to_tag);
+
+        inv = ov_sip_parse_datagram((const uint8_t *)raw, strlen(raw),
+                                    (ov_sip_message_config){0});
+        testrun(NULL != inv);
+        testrun(ov_sip_transport_send(peer.transport, inv, &dst));
+        ov_sip_message_free(inv);
+    }
+
+    run_until(loop, cond_terminated, &rb, 3 * FLOW_DEADLINE_MS);
     testrun(1 == rb.terminated_calls);
     testrun(408 == rb.terminated_code);
     testrun(peer.ok_count >= 3);
     run_ms(loop, 50);
-    testrun(peer.saw_bye);
+
+    if (heard) {
+
+        /* Retransmitted for 64*T1, then ended with BYE (13.3.1.4) */
+        testrun(peer.ok_count > 1 + IMPL_OK_UNANSWERED_MAX);
+        testrun(peer.saw_bye);
+
+    } else {
+
+        /* Nothing came back: the 200 is sent a few times only (the source
+         * of the INVITE may be somebody else's), the call is ended without
+         * BYE (the Contact is anybody's) */
+        testrun(peer.ok_count <= 1 + IMPL_OK_UNANSWERED_MAX);
+        testrun(!peer.saw_bye);
+    }
+
+    testrun(0 == ov_sip_ua_calls(bob));
 
     ov_sip_transport_free(peer.transport);
     ov_sip_ua_free(bob);
     ov_event_loop_free(loop);
+    return testrun_log_success();
+}
+
+static int test_ov_sip_ua_2xx_retransmit_and_ack_timeout(void) {
+
+    testrun(0 < ok_without_ack(false));
+    testrun(0 < ok_without_ack(true));
+
     return testrun_log_success();
 }
 
@@ -1536,10 +1677,10 @@ static int test_ov_sip_ua_tcp_and_large_body_fallback(void) {
         .transport =
             {.io = io,
              .tcp = {.host = "127.0.0.1", .port = 0, .type = TCP}},
-        .timer = {.t1_usec = FAST_T1_USEC,
-                  .t2_usec = FAST_T2_USEC,
-                  .t4_usec = FAST_T4_USEC,
-                  .d_usec = FAST_D_USEC},
+        .timer = {.t1_usec = FLOW_T1_USEC,
+                  .t2_usec = FLOW_T2_USEC,
+                  .t4_usec = FLOW_T4_USEC,
+                  .d_usec = FLOW_D_USEC},
         .user = "bob",
         .domain = "example.test",
         .callbacks = {.userdata = &rb,
@@ -1563,10 +1704,10 @@ static int test_ov_sip_ua_tcp_and_large_body_fallback(void) {
             {.io = io,
              .udp = {.host = "127.0.0.1", .port = 0, .type = UDP},
              .tcp = {.host = "127.0.0.1", .port = 0, .type = TCP}},
-        .timer = {.t1_usec = FAST_T1_USEC,
-                  .t2_usec = FAST_T2_USEC,
-                  .t4_usec = FAST_T4_USEC,
-                  .d_usec = FAST_D_USEC},
+        .timer = {.t1_usec = FLOW_T1_USEC,
+                  .t2_usec = FLOW_T2_USEC,
+                  .t4_usec = FLOW_T4_USEC,
+                  .d_usec = FLOW_D_USEC},
         .user = "alice",
         .domain = "example.test",
         .callbacks = {.userdata = &ra,
@@ -1587,21 +1728,21 @@ static int test_ov_sip_ua_tcp_and_large_body_fallback(void) {
     uint64_t ca = ov_sip_ua_call(alice, uri, "application/sdp", body);
     testrun(0 != ca);
 
-    run_until(loop, cond_incoming, &rb, 1500);
+    run_until(loop, cond_incoming, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.incoming_calls);
     testrun(0 == strcmp(rb.incoming_via_transport, "TCP"));
     testrun(rb.incoming_body_len == strlen(big_sdp));
 
     testrun(ov_sip_ua_call_answer(bob, rb.incoming_id, NULL,
                                   (ov_memory_pointer){0}));
-    run_until(loop, cond_established, &ra, 1500);
-    run_until(loop, cond_established, &rb, 1500);
+    run_until(loop, cond_established, &ra, FLOW_DEADLINE_MS);
+    run_until(loop, cond_established, &rb, FLOW_DEADLINE_MS);
     testrun(1 == ra.established_calls);
     testrun(1 == rb.established_calls);
 
     testrun(ov_sip_ua_call_hangup(alice, ca));
-    run_until(loop, cond_terminated, &rb, 1500);
-    run_until(loop, cond_no_calls, alice, 1500);
+    run_until(loop, cond_terminated, &rb, FLOW_DEADLINE_MS);
+    run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
     testrun(1 == rb.terminated_calls);
     testrun(0 == rb.terminated_code);
 
@@ -1690,10 +1831,10 @@ static int test_ov_sip_ua_hardening_regressions(void) {
     ov_sip_ua *responder = ov_sip_ua_create((ov_sip_ua_config){
         .loop = loop,
         .transport = {.udp = {.host = "127.0.0.1", .port = 0, .type = UDP}},
-        .timer = {.t1_usec = FAST_T1_USEC,
-                  .t2_usec = FAST_T2_USEC,
-                  .t4_usec = FAST_T4_USEC,
-                  .d_usec = FAST_D_USEC},
+        .timer = {.t1_usec = FLOW_T1_USEC,
+                  .t2_usec = FLOW_T2_USEC,
+                  .t4_usec = FLOW_T4_USEC,
+                  .d_usec = FLOW_D_USEC},
         .user = "bob",
         .domain = "example.test",
     });
@@ -1708,10 +1849,10 @@ static int test_ov_sip_ua_hardening_regressions(void) {
     reentrant_ua = ov_sip_ua_create((ov_sip_ua_config){
         .loop = loop,
         .transport = {.udp = {.host = "127.0.0.1", .port = 0, .type = UDP}},
-        .timer = {.t1_usec = FAST_T1_USEC,
-                  .t2_usec = FAST_T2_USEC,
-                  .t4_usec = FAST_T4_USEC,
-                  .d_usec = FAST_D_USEC},
+        .timer = {.t1_usec = FLOW_T1_USEC,
+                  .t2_usec = FLOW_T2_USEC,
+                  .t4_usec = FLOW_T4_USEC,
+                  .d_usec = FLOW_D_USEC},
         .user = "alice",
         .domain = "example.test",
         .callbacks = {.options = cb_options_free_ua},
@@ -1721,7 +1862,7 @@ static int test_ov_sip_ua_hardening_regressions(void) {
     char uri[128] = {0};
     snprintf(uri, sizeof(uri), "sip:bob@%s:%u", rhost, rport);
     testrun(0 != ov_sip_ua_options(reentrant_ua, uri));
-    run_until(loop, cond_reentrant_ua_freed, NULL, 1500);
+    run_until(loop, cond_reentrant_ua_freed, NULL, FLOW_DEADLINE_MS);
     testrun(reentrant_ua_freed && (NULL == reentrant_ua));
     ov_sip_ua_free(responder);
 
@@ -1746,10 +1887,10 @@ static int test_ov_sip_ua_hardening_regressions(void) {
     ov_sip_ua *ua = ov_sip_ua_create((ov_sip_ua_config){
         .loop = loop,
         .transport = {.udp = {.host = "127.0.0.1", .port = 0, .type = UDP}},
-        .timer = {.t1_usec = FAST_T1_USEC,
-                  .t2_usec = FAST_T2_USEC,
-                  .t4_usec = FAST_T4_USEC,
-                  .d_usec = FAST_D_USEC},
+        .timer = {.t1_usec = FLOW_T1_USEC,
+                  .t2_usec = FLOW_T2_USEC,
+                  .t4_usec = FLOW_T4_USEC,
+                  .d_usec = FLOW_D_USEC},
         .user = "alice",
         .domain = "example.test",
         .auth = {.user = "alice", .password = "pw", .allow_md5 = false},
@@ -1757,7 +1898,7 @@ static int test_ov_sip_ua_hardening_regressions(void) {
     });
     testrun(NULL != ua);
     testrun(0 != ov_sip_ua_register(ua, uri, 60));
-    run_until(loop, cond_reg_called, &rec, 1500);
+    run_until(loop, cond_reg_called, &rec, FLOW_DEADLINE_MS);
     testrun(1 == rec.reg_calls);
     testrun(401 == rec.reg_code);
     testrun(!reg.saw_auth);
@@ -1769,10 +1910,10 @@ static int test_ov_sip_ua_hardening_regressions(void) {
     ua = ov_sip_ua_create((ov_sip_ua_config){
         .loop = loop,
         .transport = {.udp = {.host = "127.0.0.1", .port = 0, .type = UDP}},
-        .timer = {.t1_usec = FAST_T1_USEC,
-                  .t2_usec = FAST_T2_USEC,
-                  .t4_usec = FAST_T4_USEC,
-                  .d_usec = FAST_D_USEC},
+        .timer = {.t1_usec = FLOW_T1_USEC,
+                  .t2_usec = FLOW_T2_USEC,
+                  .t4_usec = FLOW_T4_USEC,
+                  .d_usec = FLOW_D_USEC},
         .user = "alice",
         .domain = "example.test",
         .auth = {.user = "alice",
@@ -1783,7 +1924,7 @@ static int test_ov_sip_ua_hardening_regressions(void) {
     });
     testrun(NULL != ua);
     testrun(0 != ov_sip_ua_register(ua, uri, 60));
-    run_until(loop, cond_reg_called, &rec, 1500);
+    run_until(loop, cond_reg_called, &rec, FLOW_DEADLINE_MS);
     testrun(1 == rec.reg_calls);
     testrun(200 == rec.reg_code);
     testrun(reg.saw_auth);
@@ -1796,10 +1937,10 @@ static int test_ov_sip_ua_hardening_regressions(void) {
     ua = ov_sip_ua_create((ov_sip_ua_config){
         .loop = loop,
         .transport = {.udp = {.host = "127.0.0.1", .port = 0, .type = UDP}},
-        .timer = {.t1_usec = FAST_T1_USEC,
-                  .t2_usec = FAST_T2_USEC,
-                  .t4_usec = FAST_T4_USEC,
-                  .d_usec = FAST_D_USEC},
+        .timer = {.t1_usec = FLOW_T1_USEC,
+                  .t2_usec = FLOW_T2_USEC,
+                  .t4_usec = FLOW_T4_USEC,
+                  .d_usec = FLOW_D_USEC},
         .user = "alice",
         .domain = "example.test",
         .auth = {.user = "alice", .password = "pw", .realm = "other.test"},
@@ -1807,7 +1948,7 @@ static int test_ov_sip_ua_hardening_regressions(void) {
     });
     testrun(NULL != ua);
     testrun(0 != ov_sip_ua_register(ua, uri, 60));
-    run_until(loop, cond_reg_called, &rec, 1500);
+    run_until(loop, cond_reg_called, &rec, FLOW_DEADLINE_MS);
     testrun(1 == rec.reg_calls);
     testrun(401 == rec.reg_code);
     testrun(!reg.saw_auth);
@@ -1851,6 +1992,7 @@ typedef struct {
 
     ov_sip_message *responses[SCRIPT_MAX];
     size_t response_count;
+    size_t repeated; // responses which were there already
 
 } Script;
 
@@ -1940,6 +2082,7 @@ static void script_msg(void *userdata, ov_sip_message *msg,
             if ((s->responses[i]->status.code == msg->status.code) &&
                 script_header_equal(s->responses[i], msg, OV_SIP_VIA) &&
                 script_header_equal(s->responses[i], msg, OV_SIP_CSEQ)) {
+                s->repeated++;
                 ov_sip_message_free(msg);
                 return;
             }
@@ -2015,6 +2158,35 @@ static void script_free(Script *s) {
 
 /*----------------------------------------------------------------------------*/
 
+/* A script which is reached over TCP at its port too. The port was chosen for
+ * UDP, somebody else may have it for TCP: another one then. */
+static ov_sip_transport *script_create_tcp(ov_event_loop *loop, ov_io *io,
+                                           Script *s) {
+
+    for (int i = 0; i < 20; i++) {
+
+        if (!script_create(loop, s))
+            return NULL;
+
+        ov_sip_transport *tcp =
+            ov_sip_transport_create((ov_sip_transport_config){
+                .loop = loop,
+                .io = io,
+                .tcp = {.host = "127.0.0.1", .port = s->port, .type = TCP},
+                .callbacks = {.userdata = s, .message = script_msg},
+            });
+
+        if (tcp)
+            return tcp;
+
+        script_free(s);
+    }
+
+    return NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static size_t script_count(const Script *s, const char *method) {
 
     size_t count = 0;
@@ -2050,7 +2222,7 @@ static bool script_wait(ov_event_loop *loop, const Script *s,
     uint64_t start = now_usec();
 
     while ((script_count(s, method) < n) &&
-           ((now_usec() - start) < 1500 * 1000ULL))
+           ((now_usec() - start) < FLOW_DEADLINE_MS * 1000ULL))
         loop->run(loop, 5 * 1000);
 
     return script_count(s, method) >= n;
@@ -2202,7 +2374,7 @@ static const ov_sip_message *script_wait_response(ov_event_loop *loop,
     uint64_t start = now_usec();
 
     while (!script_response(s, branch, method, code) &&
-           ((now_usec() - start) < 1500 * 1000ULL))
+           ((now_usec() - start) < FLOW_DEADLINE_MS * 1000ULL))
         loop->run(loop, 5 * 1000);
 
     return script_response(s, branch, method, code);
@@ -2306,13 +2478,13 @@ static int test_ov_sip_ua_invite_final_responses(void) {
     testrun(CALL_EARLY == alice->calls->state);
 
     testrun(script_reply(&s, inv, 183, "t0", NULL));
-    run_until(loop, cond_progress, &ra, 1000);
+    run_until(loop, cond_progress, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.progress_calls);
     testrun(id == ra.progress_id);
     testrun(183 == ra.progress_code);
 
     testrun(script_reply(&s, inv, 200, "t0", NULL));
-    run_until(loop, cond_terminated, &ra, 1000);
+    run_until(loop, cond_terminated, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.terminated_calls);
     testrun(id == ra.terminated_id);
     testrun(503 == ra.terminated_code);
@@ -2323,7 +2495,7 @@ static int test_ov_sip_ua_invite_final_responses(void) {
                              "1 ACK"));
     testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_BYE), 200, NULL,
                          NULL));
-    run_until(loop, cond_no_calls, alice, 1000);
+    run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
     testrun(0 == ov_sip_ua_calls(alice));
     testrun(1 == ra.terminated_calls);
 
@@ -2358,7 +2530,7 @@ static int test_ov_sip_ua_invite_final_responses(void) {
     testrun(ov_sip_pointer_equals(bye->request.uri, s.uri));
 
     testrun(script_reply(&s, bye, 200, NULL, NULL));
-    run_until(loop, cond_no_calls, alice, 1000);
+    run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
     testrun(0 == ov_sip_ua_calls(alice));
     testrun(0 == ra.terminated_calls);
     testrun(0 == ra.established_calls);
@@ -2374,7 +2546,7 @@ static int test_ov_sip_ua_invite_final_responses(void) {
     inv = script_last(&s, OV_SIP_METHOD_INVITE);
 
     testrun(script_reply(&s, inv, 180, "t2", NULL));
-    run_until(loop, cond_progress, &ra, 1000);
+    run_until(loop, cond_progress, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.progress_calls);
 
     testrun(ov_sip_ua_call_hangup(alice, id));
@@ -2398,7 +2570,7 @@ static int test_ov_sip_ua_invite_final_responses(void) {
     size_t acks = script_count(&s, OV_SIP_METHOD_ACK);
     testrun(script_reply(&s, cancel, 200, "t2", NULL));
     testrun(script_reply(&s, inv, 487, "t2", NULL));
-    run_until(loop, cond_no_calls, alice, 1000);
+    run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
     testrun(0 == ov_sip_ua_calls(alice));
     testrun(0 == ra.terminated_calls);
     testrun(script_wait(loop, &s, OV_SIP_METHOD_ACK, acks + 1));
@@ -2448,8 +2620,60 @@ static int test_ov_sip_ua_invite_final_responses(void) {
     testrun(script_tag(bye, false, tag, sizeof(tag)));
     testrun(0 == strcmp(tag, "t3"));
     testrun(script_reply(&s, bye, 200, NULL, NULL));
-    run_until(loop, cond_no_calls, alice, 1000);
+    run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
     testrun(0 == ov_sip_ua_calls(alice));
+
+    /* The 2xx of a third branch, after the call ended: as the one before */
+
+    acks = script_count(&s, OV_SIP_METHOD_ACK);
+    byes = script_count(&s, OV_SIP_METHOD_BYE);
+    testrun(script_reply(&s, inv, 200, "t4b", OV_SIP_CONTACT, s.contact, NULL));
+    testrun(script_wait(loop, &s, OV_SIP_METHOD_ACK, acks + 1));
+    testrun(script_wait(loop, &s, OV_SIP_METHOD_BYE, byes + 1));
+    testrun(script_tag(script_last(&s, OV_SIP_METHOD_ACK), false, tag,
+                       sizeof(tag)));
+    testrun(0 == strcmp(tag, "t4b"));
+    bye = script_last(&s, OV_SIP_METHOD_BYE);
+    testrun(script_tag(bye, false, tag, sizeof(tag)));
+    testrun(0 == strcmp(tag, "t4b"));
+    testrun(script_reply(&s, bye, 200, NULL, NULL));
+    run_ms(loop, 30);
+    testrun(0 == ov_sip_ua_calls(alice));
+
+    /* ... again: the ACK was lost, it is no other dialog to end */
+
+    testrun(script_reply(&s, inv, 200, "t4b", OV_SIP_CONTACT, s.contact, NULL));
+    testrun(script_wait(loop, &s, OV_SIP_METHOD_ACK, acks + 2));
+    run_ms(loop, 30);
+    testrun(byes + 1 == script_count(&s, OV_SIP_METHOD_BYE));
+
+    /* ... and of any number of others: not more than some of them are ended,
+     * and there is room for requests of our own. t4 and t4b were before. */
+
+    for (size_t i = 0; i < 5 * IMPL_UNWANTED_MAX; i++) {
+        char other[20] = {0};
+        snprintf(other, sizeof(other), "flood%zu", i);
+        testrun(script_reply(&s, inv, 200, other, OV_SIP_CONTACT, s.contact,
+                             NULL));
+        run_ms(loop, 2);
+    }
+
+    run_ms(loop, 50);
+    size_t ended = 0;
+    const Ended *last_ended = &alice->ended[0];
+    for (size_t i = 0; i < IMPL_ENDED_MAX; i++)
+        if (alice->ended[i].until_usec > last_ended->until_usec)
+            last_ended = &alice->ended[i];
+    for (size_t i = 0; i < IMPL_ENDED_MAX; i++)
+        if (alice->ended[i].call == last_ended->call) ended++;
+    testrun(IMPL_UNWANTED_MAX == ended);
+    testrun(acks + IMPL_UNWANTED_MAX == script_count(&s, OV_SIP_METHOD_ACK));
+
+    // over after 32 s
+    for (size_t i = 0; i < IMPL_ENDED_MAX; i++) alice->ended[i].until_usec = 1;
+    acks = script_count(&s, OV_SIP_METHOD_ACK);
+    testrun(script_reply(&s, inv, 200, "late", OV_SIP_CONTACT, s.contact, NULL));
+    testrun(script_wait(loop, &s, OV_SIP_METHOD_ACK, acks + 1));
 
     /* 5. A challenge without credentials to answer it with is final */
 
@@ -2467,7 +2691,7 @@ static int test_ov_sip_ua_invite_final_responses(void) {
     testrun(script_wait(loop, &s, OV_SIP_METHOD_INVITE, invites));
     testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_INVITE), 401, "t5",
                          OV_SIP_WWW_AUTHENTICATE, challenge, NULL));
-    run_until(loop, cond_terminated, &ra, 1000);
+    run_until(loop, cond_terminated, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.terminated_calls);
     testrun(id == ra.terminated_id);
     testrun(401 == ra.terminated_code);
@@ -2546,7 +2770,7 @@ static int test_ov_sip_ua_invite_ok_without_contact(void) {
 
         /* The application: the call failed, once */
 
-        run_until(loop, cond_terminated, &ra, 1000);
+        run_until(loop, cond_terminated, &ra, FLOW_DEADLINE_MS);
         testrun(1 == ra.terminated_calls);
         testrun(id == ra.terminated_id);
         testrun(503 == ra.terminated_code);
@@ -2615,7 +2839,7 @@ static int test_ov_sip_ua_invite_ok_without_contact(void) {
         /* The BYE is answered: the dialog is gone */
 
         testrun(script_reply(&s, bye, 200, NULL, NULL));
-        run_until(loop, cond_no_calls, alice, 1000);
+        run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
         testrun(0 == ov_sip_ua_calls(alice));
         testrun(NULL == alice->calls);
         testrun(NULL == alice->pending);
@@ -2655,7 +2879,7 @@ static int test_ov_sip_ua_invite_ok_without_contact(void) {
     testrun(script_header_is(bye, OV_SIP_CSEQ, "2 BYE"));
 
     testrun(script_reply(&s, bye, 200, NULL, NULL));
-    run_until(loop, cond_no_calls, alice, 1000);
+    run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
     testrun(0 == ov_sip_ua_calls(alice));
     testrun(0 == ra.terminated_calls);
     testrun(0 == ra.established_calls);
@@ -2666,8 +2890,8 @@ static int test_ov_sip_ua_invite_ok_without_contact(void) {
      * transaction (64 * T1). Until then the 2xx is acknowledged. */
 
     ov_sip_ua_config quick = script_ua_config(loop, "alice", &ra);
-    quick.timer.t1_usec = 5 * 1000;
-    quick.timer.t2_usec = 20 * 1000;
+    quick.timer.t1_usec = 50 * 1000;
+    quick.timer.t2_usec = 100 * 1000;
     quick.timer.t4_usec = 5 * 1000;
     quick.timer.d_usec = 5 * 1000;
 
@@ -2694,7 +2918,7 @@ static int test_ov_sip_ua_invite_ok_without_contact(void) {
     testrun(script_reply(&s, inv, 200, "late", NULL));
     testrun(script_wait(loop, &s, OV_SIP_METHOD_ACK, acks + 2));
 
-    run_until(loop, cond_no_calls, alice, 3000);
+    run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
     testrun(0 == ov_sip_ua_calls(alice));
     testrun(NULL == alice->calls);
     testrun(NULL == alice->pending);
@@ -2729,15 +2953,7 @@ static int check_too_big_paths(void) {
     testrun(loop && io);
 
     Script s = {0};
-    testrun(script_create(loop, &s));
-
-    // the same port for TCP
-    ov_sip_transport *tcp = ov_sip_transport_create((ov_sip_transport_config){
-        .loop = loop,
-        .io = io,
-        .tcp = {.host = "127.0.0.1", .port = s.port, .type = TCP},
-        .callbacks = {.userdata = &s, .message = script_msg},
-    });
+    ov_sip_transport *tcp = script_create_tcp(loop, io, &s);
     testrun(tcp);
 
     UaRecorder ra = {0};
@@ -2875,7 +3091,7 @@ static int check_too_big_paths(void) {
 
     memset(alice->no_tcp, 0, sizeof(alice->no_tcp));
     testrun(script_reply(&s, invite, 180, "t4", NULL));
-    run_until(loop, cond_progress, &ra, 1000);
+    run_until(loop, cond_progress, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.progress_calls);
 
     testrun(ov_sip_ua_call_hangup(alice, id));
@@ -2930,7 +3146,7 @@ static int check_wrong_password_once(void) {
 
         if (0 == i) {
 
-            run_until(loop, cond_terminated, &ra, 1000);
+            run_until(loop, cond_terminated, &ra, FLOW_DEADLINE_MS);
             testrun(1 == ra.terminated_calls);
             testrun(407 == ra.terminated_code);
             run_ms(loop, 30);
@@ -2962,15 +3178,7 @@ static int test_ov_sip_ua_auth_retry_too_big(void) {
     testrun(NULL != io);
 
     Script s = {0};
-    testrun(script_create(loop, &s));
-
-    // the same port for TCP
-    ov_sip_transport *tcp = ov_sip_transport_create((ov_sip_transport_config){
-        .loop = loop,
-        .io = io,
-        .tcp = {.host = "127.0.0.1", .port = s.port, .type = TCP},
-        .callbacks = {.userdata = &s, .message = script_msg},
-    });
+    ov_sip_transport *tcp = script_create_tcp(loop, io, &s);
     testrun(NULL != tcp);
 
     UaRecorder ra = {0};
@@ -3159,7 +3367,7 @@ static int test_ov_sip_ua_auth_retries(void) {
 
     testrun(script_reply(&s, i3, 407, "p1", OV_SIP_PROXY_AUTHENTICATE, ch256,
                          NULL));
-    run_until(loop, cond_terminated, &ra, 1000);
+    run_until(loop, cond_terminated, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.terminated_calls);
     testrun(id == ra.terminated_id);
     testrun(407 == ra.terminated_code);
@@ -3183,7 +3391,7 @@ static int test_ov_sip_ua_auth_retries(void) {
     testrun(NULL == ov_sip_message_header(o2, OV_SIP_PROXY_AUTHORIZATION));
     testrun(0 == ra.options_calls);
     testrun(script_reply(&s, o2, 200, "o", NULL));
-    run_until(loop, cond_options_done, &ra, 1000);
+    run_until(loop, cond_options_done, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.options_calls);
     testrun(oid == ra.options_id);
     testrun(200 == ra.options_code);
@@ -3197,7 +3405,7 @@ static int test_ov_sip_ua_auth_retries(void) {
     testrun(script_wait(loop, &s, OV_SIP_METHOD_INVITE, 4));
     testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_INVITE), 407, "p3",
                          OV_SIP_PROXY_AUTHENTICATE, ch256, NULL));
-    run_until(loop, cond_no_calls, alice, 1000);
+    run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
     testrun(0 == ov_sip_ua_calls(alice));
     run_ms(loop, 30);
     testrun(4 == script_count(&s, OV_SIP_METHOD_INVITE));
@@ -3228,7 +3436,7 @@ static int test_ov_sip_ua_auth_retries(void) {
     testrun(0 == ra.reinvite_res_calls);
 
     testrun(script_reply(&s, r2, 200, NULL, OV_SIP_CONTACT, s.contact, NULL));
-    run_until(loop, cond_reinvite_res, &ra, 1000);
+    run_until(loop, cond_reinvite_res, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.reinvite_res_calls);
     testrun(id == ra.reinvite_res_id);
     testrun(200 == ra.reinvite_res_code);
@@ -3254,7 +3462,7 @@ static int test_ov_sip_ua_auth_retries(void) {
     testrun(script_cseq(b2) == script_cseq(b1) + 1);
     testrun(1 == ov_sip_ua_calls(alice));
     testrun(script_reply(&s, b2, 200, NULL, NULL));
-    run_until(loop, cond_no_calls, alice, 1000);
+    run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
     testrun(0 == ov_sip_ua_calls(alice));
     testrun(0 == ra.terminated_calls);
 
@@ -3308,7 +3516,7 @@ static int test_ov_sip_ua_reinvite_responses(void) {
     const ov_sip_message *ack = script_last(&s, OV_SIP_METHOD_ACK);
     testrun(ov_sip_pointer_equals(ack->request.uri, moved));
     testrun(script_cseq(ack) == script_cseq(rinv));
-    run_until(loop, cond_reinvite_res, &ra, 1000);
+    run_until(loop, cond_reinvite_res, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.reinvite_res_calls);
     testrun(200 == ra.reinvite_res_code);
     testrun(0 == alice->calls->reinvite_out);
@@ -3322,7 +3530,7 @@ static int test_ov_sip_ua_reinvite_responses(void) {
     rinv = script_last(&s, OV_SIP_METHOD_INVITE);
     testrun(ov_sip_pointer_equals(rinv->request.uri, moved));
     testrun(script_reply(&s, rinv, 481, NULL, NULL));
-    run_until(loop, cond_terminated, &ra, 1000);
+    run_until(loop, cond_terminated, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.terminated_calls);
     testrun(id == ra.terminated_id);
     testrun(481 == ra.terminated_code);
@@ -3333,7 +3541,7 @@ static int test_ov_sip_ua_reinvite_responses(void) {
     testrun(CALL_TERMINATING == alice->calls->state);
     testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_BYE), 200, NULL,
                          NULL));
-    run_until(loop, cond_no_calls, alice, 1000);
+    run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
     testrun(0 == ov_sip_ua_calls(alice));
     testrun(1 == ra.terminated_calls);
 
@@ -3347,14 +3555,14 @@ static int test_ov_sip_ua_reinvite_responses(void) {
     testrun(script_wait(loop, &s, OV_SIP_METHOD_INVITE, ++invites));
     testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_INVITE), 408, NULL,
                          NULL));
-    run_until(loop, cond_terminated, &ra, 1000);
+    run_until(loop, cond_terminated, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.terminated_calls);
     testrun(408 == ra.terminated_code);
     testrun(0 == ra.reinvite_res_calls);
     testrun(script_wait(loop, &s, OV_SIP_METHOD_BYE, ++byes));
     testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_BYE), 200, NULL,
                          NULL));
-    run_until(loop, cond_no_calls, alice, 1000);
+    run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
     testrun(0 == ov_sip_ua_calls(alice));
 
     /* 4. The call is ended by the application while the re-INVITE is
@@ -3381,7 +3589,7 @@ static int test_ov_sip_ua_reinvite_responses(void) {
     testrun(0 == ra.terminated_calls);
     testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_BYE), 200, NULL,
                          NULL));
-    run_until(loop, cond_no_calls, alice, 1000);
+    run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
     testrun(0 == ov_sip_ua_calls(alice));
 
     /* 5. The BYE is answered first: the call is gone, the 2xx of the
@@ -3398,7 +3606,7 @@ static int test_ov_sip_ua_reinvite_responses(void) {
     testrun(script_wait(loop, &s, OV_SIP_METHOD_BYE, ++byes));
     testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_BYE), 200, NULL,
                          NULL));
-    run_until(loop, cond_no_calls, alice, 1000);
+    run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
     testrun(0 == ov_sip_ua_calls(alice));
     acks = script_count(&s, OV_SIP_METHOD_ACK);
     testrun(script_reply(&s, rinv, 200, NULL, OV_SIP_CONTACT, s.contact,
@@ -3428,10 +3636,299 @@ static int test_ov_sip_ua_reinvite_responses(void) {
     testrun(1 == ov_sip_ua_calls(alice));
     testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_BYE), 200, NULL,
                          NULL));
-    run_until(loop, cond_no_calls, alice, 1000);
+    run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
     testrun(0 == ov_sip_ua_calls(alice));
 
     ov_sip_ua_free(alice);
+    script_free(&s);
+    ov_event_loop_free(loop);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A re-INVITE whose 2xx cannot be acknowledged: the result of the send of the
+ * ACK was ignored, the application was told 200 and the other side sent its 2xx
+ * until it gave up. The call is ended with a BYE, terminated told 503. */
+static int check_reinvite_ack_fails(void) {
+
+    ov_event_loop *loop = ov_event_loop_default(ov_event_loop_config_default());
+    testrun(NULL != loop);
+
+    const ov_memory_pointer none = {0};
+
+    // the ACK is refused for a passing reason, a name which cannot be looked
+    // up (too many), transports which are not configured
+    for (int i = 0; i < 4; i++) {
+
+        Script s = {0};
+        testrun(script_create(loop, &s));
+
+        UaRecorder ra = {0};
+        ov_sip_ua *alice =
+            ov_sip_ua_create(script_ua_config(loop, "alice", &ra));
+        testrun(NULL != alice);
+
+        uint64_t id = script_establish(loop, alice, &s, "n1");
+        testrun(0 != id);
+        size_t acks = script_count(&s, OV_SIP_METHOD_ACK);
+
+        testrun(ov_sip_ua_call_reinvite(alice, id, NULL, none));
+        testrun(script_wait(loop, &s, OV_SIP_METHOD_INVITE, 2));
+
+        fake_reset();
+
+        char contact[OV_HOST_NAME_MAX + 64] = {0};
+        switch (i) {
+        case 0:
+            fake.refuse_ack = 1;
+            snprintf(contact, sizeof(contact), "<sip:moved@%s:%u>", s.host,
+                     s.port);
+            break;
+        case 1:
+            fake.hold = true;
+            fake.count = FAKE_MAX;
+            for (size_t k = 0; k < FAKE_MAX; k++)
+                fake.lookup[k].done = true;
+            snprintf(contact, sizeof(contact), "<sip:moved@peer.test:%u>",
+                     s.port);
+            break;
+        case 2:
+            snprintf(contact, sizeof(contact),
+                     "<sip:moved@%s:%u;transport=tls>", s.host, s.port);
+            break;
+        default:
+            snprintf(contact, sizeof(contact), "<sips:moved@%s:%u>", s.host,
+                     s.port);
+            break;
+        }
+
+        testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_INVITE), 200,
+                             NULL, OV_SIP_CONTACT, contact, NULL));
+
+        run_until(loop, cond_terminated, &ra, FLOW_DEADLINE_MS);
+        testrun(1 == ra.terminated_calls);
+        testrun(id == ra.terminated_id);
+        testrun(503 == ra.terminated_code);
+        testrun(0 == ra.reinvite_res_calls);
+        testrun(acks == script_count(&s, OV_SIP_METHOD_ACK));
+
+        // the other side is told, at the target which can be talked to
+        testrun(script_wait(loop, &s, OV_SIP_METHOD_BYE, 1));
+        const ov_sip_message *bye = script_last(&s, OV_SIP_METHOD_BYE);
+        testrun(script_reply(&s, bye, 200, NULL, NULL));
+        run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
+        testrun(0 == ov_sip_ua_calls(alice));
+        testrun(1 == ra.terminated_calls);
+
+        fake_reset();
+        ov_sip_ua_free(alice);
+        script_free(&s);
+    }
+
+    ov_event_loop_free(loop);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The ACK of the 2xx of a re-INVITE has the credentials of the re-INVITE
+ * (RFC 3261 22.1), also if it is sent after a lookup: it had the ones of the
+ * first INVITE. The re-INVITE is gone by then. */
+static int check_reinvite_ack_credentials(void) {
+
+    ov_event_loop *loop = ov_event_loop_default(ov_event_loop_config_default());
+    testrun(NULL != loop);
+
+    const ov_memory_pointer none = {0};
+
+    Script s = {0};
+    testrun(script_create(loop, &s));
+
+    UaRecorder ra = {0};
+    ov_sip_ua_config cfg = script_ua_config(loop, "alice", &ra);
+    strncpy(cfg.auth.user, "alice-auth", sizeof(cfg.auth.user) - 1);
+    strncpy(cfg.auth.password, "pw", sizeof(cfg.auth.password) - 1);
+    strncpy(cfg.auth.challengers[0], "127.0.0.1",
+            sizeof(cfg.auth.challengers[0]) - 1);
+    ov_sip_ua *alice = ov_sip_ua_create(cfg);
+    testrun(NULL != alice);
+
+    char *challenge = ov_sip_auth_challenge_create(
+        "r.test", "0123456789abcdef", NULL, OV_SIP_AUTH_SHA256, true, false,
+        false);
+    testrun(challenge);
+
+    size_t invites = 1;
+    size_t acks = 1;
+
+    // the first INVITE without credentials
+    uint64_t id = script_establish(loop, alice, &s, "c1");
+    testrun(0 != id);
+
+    for (int named = 0; named < 2; named++) {
+
+        ra.reinvite_res_calls = 0;
+        testrun(ov_sip_ua_call_reinvite(alice, id, NULL, none));
+        testrun(script_wait(loop, &s, OV_SIP_METHOD_INVITE, ++invites));
+        testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_INVITE), 407,
+                             NULL, OV_SIP_PROXY_AUTHENTICATE, challenge,
+                             NULL));
+        testrun(script_wait(loop, &s, OV_SIP_METHOD_INVITE, ++invites));
+        // (the ACK of the 407)
+        testrun(script_wait(loop, &s, OV_SIP_METHOD_ACK, ++acks));
+
+        const ov_sip_message *invite = script_last(&s, OV_SIP_METHOD_INVITE);
+        testrun(ov_sip_message_header(invite, OV_SIP_PROXY_AUTHORIZATION));
+
+        char contact[OV_HOST_NAME_MAX + 32] = {0};
+        snprintf(contact, sizeof(contact), "<sip:moved@%s:%u>",
+                 named ? "peer.test" : s.host, s.port);
+
+        fake_reset();
+        fake.hold = (0 != named);
+        testrun(script_reply(&s, invite, 200, NULL, OV_SIP_CONTACT, contact,
+                             NULL));
+
+        if (named) {
+            // told once the ACK is sent
+            WAIT_WHILE(loop, 0 == fake.count);
+            testrun(1 == fake.count);
+            testrun(0 == ra.reinvite_res_calls);
+            testrun(fake_answer(0, s.host, s.port));
+        }
+
+        run_until(loop, cond_reinvite_res, &ra, FLOW_DEADLINE_MS);
+        testrun(1 == ra.reinvite_res_calls);
+
+        testrun(script_wait(loop, &s, OV_SIP_METHOD_ACK, ++acks));
+        const ov_sip_message *ack = script_last(&s, OV_SIP_METHOD_ACK);
+        testrun(script_cseq(ack) == script_cseq(invite));
+        testrun(script_header_equal(ack, invite, OV_SIP_PROXY_AUTHORIZATION));
+    }
+
+    // a lookup without answer when the user agent is freed: no leak
+    ra.reinvite_res_calls = 0;
+    fake_reset();
+    fake.hold = true;
+    testrun(ov_sip_ua_call_reinvite(alice, id, NULL, none));
+    testrun(1 == fake.count);
+    testrun(fake_answer(0, s.host, s.port));
+    testrun(script_wait(loop, &s, OV_SIP_METHOD_INVITE, ++invites));
+    testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_INVITE), 200, NULL,
+                         NULL));
+    run_until(loop, cond_reinvite_res, &ra, FLOW_DEADLINE_MS);
+    testrun(2 == fake.count);
+
+    free(challenge);
+    ov_sip_ua_free(alice);
+    fake_reset();
+    script_free(&s);
+    ov_event_loop_free(loop);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A request is sent again with the next number, less than 2**31 (8.1.1.5): the
+ * 407 is the final response of one which has none left */
+static int check_request_again_last_cseq(void) {
+
+    ov_event_loop *loop = ov_event_loop_default(ov_event_loop_config_default());
+    testrun(NULL != loop);
+
+    Script s = {0};
+    testrun(script_create(loop, &s));
+
+    UaRecorder ra = {0};
+    ov_sip_ua_config cfg = script_ua_config(loop, "alice", &ra);
+    strncpy(cfg.auth.user, "alice-auth", sizeof(cfg.auth.user) - 1);
+    strncpy(cfg.auth.password, "pw", sizeof(cfg.auth.password) - 1);
+    strncpy(cfg.auth.challengers[0], "127.0.0.1",
+            sizeof(cfg.auth.challengers[0]) - 1);
+    ov_sip_ua *alice = ov_sip_ua_create(cfg);
+    testrun(NULL != alice);
+
+    uint64_t id = script_establish(loop, alice, &s, "q1");
+    testrun(0 != id);
+
+    alice->calls->dialog->local_cseq = 0x7ffffffe;
+    testrun(ov_sip_ua_call_reinvite(alice, id, NULL, (ov_memory_pointer){0}));
+    testrun(script_wait(loop, &s, OV_SIP_METHOD_INVITE, 2));
+    const ov_sip_message *invite = script_last(&s, OV_SIP_METHOD_INVITE);
+    testrun(0x7fffffff == script_cseq(invite));
+
+    char *challenge = ov_sip_auth_challenge_create(
+        "r.test", "0123456789abcdef", NULL, OV_SIP_AUTH_SHA256, true, false,
+        false);
+    testrun(challenge);
+    testrun(script_reply(&s, invite, 407, NULL, OV_SIP_PROXY_AUTHENTICATE,
+                         challenge, NULL));
+    run_until(loop, cond_reinvite_res, &ra, FLOW_DEADLINE_MS);
+    testrun(1 == ra.reinvite_res_calls);
+    testrun(407 == ra.reinvite_res_code);
+    testrun(0x7fffffff == alice->calls->dialog->local_cseq);
+    testrun(2 == script_count(&s, OV_SIP_METHOD_INVITE));
+
+    free(challenge);
+    ov_sip_ua_free(alice);
+    script_free(&s);
+    ov_event_loop_free(loop);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A rejection which cannot be made with the headers of the application (more
+ * than a message may have): sent without them. It was told as sent, and the
+ * other side had no answer. */
+static int check_reject_without_response(void) {
+
+    ov_event_loop *loop = ov_event_loop_default(ov_event_loop_config_default());
+    testrun(NULL != loop);
+
+    Script s = {0};
+    testrun(script_create(loop, &s));
+
+    UaRecorder rb = {0};
+    ov_sip_ua_config cfg = script_ua_config(loop, "bob", &rb);
+    cfg.transport.message.header.capacity = 10;
+    ov_sip_ua *bob = ov_sip_ua_create(cfg);
+    testrun(NULL != bob);
+
+    char host[OV_HOST_NAME_MAX] = {0};
+    uint16_t port = 0;
+    testrun(ov_sip_ua_local(bob, OV_SIP_TRANSPORT_UDP, host, sizeof(host),
+                            &port));
+
+    ov_sip_ua_header header[OV_SIP_UA_HEADERS_MAX] = {0};
+    for (size_t i = 0; i < OV_SIP_UA_HEADERS_MAX; i++)
+        header[i] = (ov_sip_ua_header){.name = "X-Reason", .value = "busy"};
+    const ov_sip_ua_headers headers = {.count = OV_SIP_UA_HEADERS_MAX,
+                                       .header = header};
+
+    testrun(script_send(&s, host, port, OV_SIP_METHOD_INVITE, "z9hG4bKrj1",
+                        "rj1@script", "f1", NULL, 1, s.contact_line));
+    run_until(loop, cond_incoming, &rb, FLOW_DEADLINE_MS);
+    testrun(1 == rb.incoming_calls);
+    testrun(ov_sip_ua_call_reject_headers(bob, rb.incoming_id, 486, &headers));
+    testrun(0 == ov_sip_ua_calls(bob));
+    const ov_sip_message *response = script_wait_response(
+        loop, &s, "z9hG4bKrj1", OV_SIP_METHOD_INVITE, 486);
+    testrun(response);
+    testrun(!ov_sip_message_header(response, "X-Reason"));
+
+    // no transaction to answer: false, the call is gone nevertheless
+    rb = (UaRecorder){0};
+    testrun(script_send(&s, host, port, OV_SIP_METHOD_INVITE, "z9hG4bKrj2",
+                        "rj2@script", "f2", NULL, 1, s.contact_line));
+    run_until(loop, cond_incoming, &rb, FLOW_DEADLINE_MS);
+    testrun(1 == rb.incoming_calls);
+    bob->calls->invite_txn = 0;
+    testrun(!ov_sip_ua_call_reject_headers(bob, rb.incoming_id, 486, NULL));
+    testrun(0 == ov_sip_ua_calls(bob));
+
+    ov_sip_ua_free(bob);
     script_free(&s);
     ov_event_loop_free(loop);
     return testrun_log_success();
@@ -3692,7 +4189,7 @@ static int test_ov_sip_ua_register_responses(void) {
 
     registers = 0;
     REGISTER_REPLY(200, OV_SIP_EXPIRES, "100", NULL);
-    run_until(loop, cond_reg_called, &ra, 1000);
+    run_until(loop, cond_reg_called, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.reg_calls);
     testrun(rid == ra.reg_id);
     testrun(200 == ra.reg_code);
@@ -3709,7 +4206,7 @@ static int test_ov_sip_ua_register_responses(void) {
     rid = ov_sip_ua_register(alice, registrar, 600);
     testrun(0 != rid);
     REGISTER_REPLY(200, OV_SIP_EXPIRES, "100", OV_SIP_CONTACT, contacts, NULL);
-    run_until(loop, cond_reg_called, &ra, 1000);
+    run_until(loop, cond_reg_called, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.reg_calls);
     testrun(rid == ra.reg_id);
     testrun(77 == ra.reg_expires);
@@ -3719,7 +4216,7 @@ static int test_ov_sip_ua_register_responses(void) {
     rid = ov_sip_ua_register(alice, registrar, 600);
     testrun(0 != rid);
     REGISTER_REPLY(200, OV_SIP_EXPIRES, "90", OV_SIP_CONTACT, own, NULL);
-    run_until(loop, cond_reg_called, &ra, 1000);
+    run_until(loop, cond_reg_called, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.reg_calls);
     testrun(90 == ra.reg_expires);
 
@@ -3728,7 +4225,7 @@ static int test_ov_sip_ua_register_responses(void) {
     rid = ov_sip_ua_register(alice, registrar, 600);
     testrun(0 != rid);
     REGISTER_REPLY(200, NULL);
-    run_until(loop, cond_reg_called, &ra, 1000);
+    run_until(loop, cond_reg_called, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.reg_calls);
     testrun(200 == ra.reg_code);
     testrun(600 == ra.reg_expires);
@@ -3738,7 +4235,7 @@ static int test_ov_sip_ua_register_responses(void) {
     rid = ov_sip_ua_register(alice, registrar, 600);
     testrun(0 != rid);
     REGISTER_REPLY(200, OV_SIP_EXPIRES, "8", NULL);
-    run_until(loop, cond_reg_called, &ra, 1000);
+    run_until(loop, cond_reg_called, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.reg_calls);
     testrun(8 == ra.reg_expires);
     testrun(OV_TIMER_INVALID != registration_find(alice, rid)->timer);
@@ -3748,7 +4245,7 @@ static int test_ov_sip_ua_register_responses(void) {
     rid = ov_sip_ua_register(alice, registrar, 600);
     testrun(0 != rid);
     REGISTER_REPLY(200, OV_SIP_EXPIRES, "0", NULL);
-    run_until(loop, cond_reg_called, &ra, 1000);
+    run_until(loop, cond_reg_called, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.reg_calls);
     testrun(rid == ra.reg_id);
     testrun(200 == ra.reg_code);
@@ -3762,7 +4259,7 @@ static int test_ov_sip_ua_register_responses(void) {
     rid = ov_sip_ua_register(alice, registrar, 30);
     testrun(0 != rid);
     REGISTER_REPLY(423, OV_SIP_MIN_EXPIRES, "20", NULL);
-    run_until(loop, cond_reg_called, &ra, 1000);
+    run_until(loop, cond_reg_called, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.reg_calls);
     testrun(423 == ra.reg_code);
     testrun(0 == ra.reg_expires);
@@ -3772,7 +4269,7 @@ static int test_ov_sip_ua_register_responses(void) {
     rid = ov_sip_ua_register(alice, registrar, 30);
     testrun(0 != rid);
     REGISTER_REPLY(423, NULL);
-    run_until(loop, cond_reg_called, &ra, 1000);
+    run_until(loop, cond_reg_called, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.reg_calls);
     testrun(423 == ra.reg_code);
 
@@ -3787,7 +4284,7 @@ static int test_ov_sip_ua_register_responses(void) {
     testrun(script_header_is(req, OV_SIP_EXPIRES, "60"));
     testrun(script_header_is(req, OV_SIP_CSEQ, "2 REGISTER"));
     REGISTER_REPLY(423, OV_SIP_MIN_EXPIRES, "120", NULL);
-    run_until(loop, cond_reg_called, &ra, 1000);
+    run_until(loop, cond_reg_called, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.reg_calls);
     testrun(rid == ra.reg_id);
     testrun(423 == ra.reg_code);
@@ -3800,7 +4297,7 @@ static int test_ov_sip_ua_register_responses(void) {
     rid = ov_sip_ua_register(alice, registrar, 600);
     testrun(0 != rid);
     REGISTER_REPLY(200, NULL);
-    run_until(loop, cond_reg_called, &ra, 1000);
+    run_until(loop, cond_reg_called, &ra, FLOW_DEADLINE_MS);
     testrun(600 == ra.reg_expires);
 
     testrun(ov_sip_ua_unregister(alice, rid));
@@ -3809,7 +4306,7 @@ static int test_ov_sip_ua_register_responses(void) {
     REGISTER_REPLY(403, NULL);
     testrun(script_header_is(script_last(&s, OV_SIP_METHOD_REGISTER),
                              OV_SIP_EXPIRES, "0"));
-    run_until(loop, cond_reg_called, &ra, 1000);
+    run_until(loop, cond_reg_called, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.reg_calls);
     testrun(rid == ra.reg_id);
     testrun(403 == ra.reg_code);
@@ -3829,7 +4326,7 @@ static int test_ov_sip_ua_register_responses(void) {
     rid = ov_sip_ua_register(alice, registrar, 600);
     testrun(0 != rid);
     REGISTER_REPLY(401, OV_SIP_WWW_AUTHENTICATE, challenge, NULL);
-    run_until(loop, cond_reg_called, &ra, 1000);
+    run_until(loop, cond_reg_called, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.reg_calls);
     testrun(401 == ra.reg_code);
     run_ms(loop, 30);
@@ -3843,7 +4340,7 @@ static int test_ov_sip_ua_register_responses(void) {
     testrun(OV_TIMER_INVALID != reg->timer);
     registration_schedule(alice, reg, 0);
     testrun(OV_TIMER_INVALID != reg->timer);
-    run_ms(loop, 30);
+    loop->run(loop, 0); // (it is due within a second)
     testrun(registers == script_count(&s, OV_SIP_METHOD_REGISTER));
 
     ov_sip_ua_free(alice);
@@ -3924,7 +4421,7 @@ static int test_ov_sip_ua_requests_received(void) {
 
     testrun(script_send(&s, bhost, bport, "INVITE", "z9hG4bKi1", "c1", "f1",
                         NULL, 1, s.contact_line));
-    run_until(loop, cond_incoming, &rb, 1000);
+    run_until(loop, cond_incoming, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.incoming_calls);
     uint64_t call1 = rb.incoming_id;
     testrun(1 == ov_sip_ua_calls(bob));
@@ -3945,7 +4442,7 @@ static int test_ov_sip_ua_requests_received(void) {
     testrun(script_send(&s, bhost, bport, "INVITE", "z9hG4bKi2", "c1", "f2",
                         NULL, 1, s.contact_line));
     rb.incoming_calls = 0;
-    run_until(loop, cond_incoming, &rb, 1000);
+    run_until(loop, cond_incoming, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.incoming_calls);
     testrun(NULL == script_response(&s, "z9hG4bKi2", "INVITE", 482));
     uint64_t call2 = rb.incoming_id;
@@ -4015,7 +4512,7 @@ static int test_ov_sip_ua_requests_received(void) {
     rb = (UaRecorder){0};
     testrun(script_send(&s, bhost, bport, "INVITE", "z9hG4bKi4", "c4", "f4",
                         NULL, 1, s.contact_line));
-    run_until(loop, cond_incoming, &rb, 1000);
+    run_until(loop, cond_incoming, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.incoming_calls);
     uint64_t call3 = rb.incoming_id;
 
@@ -4075,11 +4572,31 @@ static int test_ov_sip_ua_requests_received(void) {
 
     testrun(script_send(&s, bhost, bport, "ACK", "z9hG4bKa1", "c4", "f4", tag,
                         1, NULL));
-    run_until(loop, cond_established, &rb, 1000);
+    run_until(loop, cond_established, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.established_calls);
     testrun(call3 == rb.established_id);
     testrun(CALL_ESTABLISHED == bob->calls->state);
     testrun(NULL == bob->calls->ok);
+
+    /* A re-INVITE which is rejected takes nothing: neither its CSeq (the
+     * last one there is: each request after it would get 500) nor its
+     * Contact as the remote target (12.2.2: with the 2xx only) */
+
+    char *target = ov_sip_dialog_request_uri(bob->calls->dialog);
+    testrun(target);
+    testrun(script_send(&s, bhost, bport, "INVITE", "z9hG4bKrx", "c4", "f4",
+                        tag, 2147483647,
+                        "Contact: <sip:evil@192.0.2.66;transport=tcp>\r\n"));
+    run_until(loop, cond_reinvite, &rb, FLOW_DEADLINE_MS);
+    testrun(1 == rb.reinvite_calls);
+    testrun(ov_sip_ua_call_reject(bob, call3, 488));
+    testrun(NULL !=
+            script_wait_response(loop, &s, "z9hG4bKrx", "INVITE", 488));
+    char *now = ov_sip_dialog_request_uri(bob->calls->dialog);
+    testrun(now && (0 == strcmp(target, now)));
+    free(now);
+    free(target);
+    rb.reinvite_calls = 0;
 
     /* 5. re-INVITE: nobody to ask (488), asked, another one meanwhile
      * (500 with Retry-After), cancelled (487, the session is as it
@@ -4094,7 +4611,7 @@ static int test_ov_sip_ua_requests_received(void) {
 
     testrun(script_send(&s, bhost, bport, "INVITE", "z9hG4bKr2", "c4", "f4",
                         tag, 2, s.contact_line));
-    run_until(loop, cond_reinvite, &rb, 1000);
+    run_until(loop, cond_reinvite, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.reinvite_calls);
     testrun(call3 == rb.reinvite_id);
     testrun(0 != bob->calls->reinvite_in);
@@ -4125,7 +4642,7 @@ static int test_ov_sip_ua_requests_received(void) {
     rb.reinvite_calls = 0;
     testrun(script_send(&s, bhost, bport, "INVITE", "z9hG4bKr4", "c4", "f4",
                         tag, 4, s.contact_line));
-    run_until(loop, cond_reinvite, &rb, 1000);
+    run_until(loop, cond_reinvite, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.reinvite_calls);
     testrun(!ov_sip_ua_call_answer(bob, call3, NULL, body));
     testrun(ov_sip_ua_call_answer(bob, call3, NULL, none));
@@ -4171,18 +4688,23 @@ static int test_ov_sip_ua_requests_received(void) {
     testrun(NULL != ov_sip_message_header(r, OV_SIP_ALLOW));
     testrun(NULL == ov_sip_message_header(r, OV_SIP_SERVER));
 
-    // its number counts as the one of any request of the dialog
+    // its number is checked as the one of any request of the dialog, but
+    // not taken: an OPTIONS is answered for anybody (12.2.2)
     testrun(script_send(&s, bhost, bport, "OPTIONS", "z9hG4bKo4", "c4", "f4",
                         tag, 5, NULL));
     testrun(NULL !=
-            script_wait_response(loop, &s, "z9hG4bKo4", "OPTIONS", 500));
+            script_wait_response(loop, &s, "z9hG4bKo4", "OPTIONS", 200));
+    testrun(script_send(&s, bhost, bport, "OPTIONS", "z9hG4bKo5", "c4", "f4",
+                        tag, 4, NULL));
+    testrun(NULL !=
+            script_wait_response(loop, &s, "z9hG4bKo5", "OPTIONS", 500));
 
     /* BYE while a re-INVITE is open: 487 for it */
 
     rb.reinvite_calls = 0;
     testrun(script_send(&s, bhost, bport, "INVITE", "z9hG4bKr7", "c4", "f4",
                         tag, 6, s.contact_line));
-    run_until(loop, cond_reinvite, &rb, 1000);
+    run_until(loop, cond_reinvite, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.reinvite_calls);
 
     testrun(script_send(&s, bhost, bport, "BYE", "z9hG4bKb4", "c4", "f4", tag,
@@ -4201,7 +4723,7 @@ static int test_ov_sip_ua_requests_received(void) {
     rb = (UaRecorder){0};
     testrun(script_send(&s, bhost, bport, "INVITE", "z9hG4bKi5", "c5", "f5",
                         NULL, 1, s.contact_line));
-    run_until(loop, cond_incoming, &rb, 1000);
+    run_until(loop, cond_incoming, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.incoming_calls);
     uint64_t call4 = rb.incoming_id;
     testrun(ov_sip_ua_call_answer(bob, call4, NULL, none));
@@ -4227,7 +4749,7 @@ static int test_ov_sip_ua_requests_received(void) {
     testrun(ov_sip_pointer_equals(bye->request.uri, s.uri));
     testrun(0 == rb.established_calls);
     testrun(script_reply(&s, bye, 200, NULL, NULL));
-    run_until(loop, cond_no_calls, bob, 1000);
+    run_until(loop, cond_no_calls, bob, FLOW_DEADLINE_MS);
     testrun(0 == ov_sip_ua_calls(bob));
     testrun(0 == rb.terminated_calls);
 
@@ -4237,7 +4759,7 @@ static int test_ov_sip_ua_requests_received(void) {
     rb = (UaRecorder){0};
     testrun(script_send(&s, bhost, bport, "INVITE", "z9hG4bKi6", "c6", "f6",
                         NULL, 1, s.contact_line));
-    run_until(loop, cond_incoming, &rb, 1000);
+    run_until(loop, cond_incoming, &rb, FLOW_DEADLINE_MS);
     uint64_t call5 = rb.incoming_id;
     testrun(ov_sip_ua_call_answer(bob, call5, NULL, none));
     r = script_wait_response(loop, &s, "z9hG4bKi6", "INVITE", 200);
@@ -4245,12 +4767,12 @@ static int test_ov_sip_ua_requests_received(void) {
     testrun(script_tag(r, false, tag, sizeof(tag)));
     testrun(script_send(&s, bhost, bport, "ACK", "z9hG4bKa6", "c6", "f6", tag,
                         1, NULL));
-    run_until(loop, cond_established, &rb, 1000);
+    run_until(loop, cond_established, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.established_calls);
 
     testrun(script_send(&s, bhost, bport, "INVITE", "z9hG4bKr8", "c6", "f6",
                         tag, 2, s.contact_line));
-    run_until(loop, cond_reinvite, &rb, 1000);
+    run_until(loop, cond_reinvite, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.reinvite_calls);
 
     testrun(ov_sip_ua_call_hangup(bob, call5));
@@ -4259,7 +4781,7 @@ static int test_ov_sip_ua_requests_received(void) {
     testrun(script_wait(loop, &s, OV_SIP_METHOD_BYE, 2));
     testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_BYE), 200, NULL,
                          NULL));
-    run_until(loop, cond_no_calls, bob, 1000);
+    run_until(loop, cond_no_calls, bob, FLOW_DEADLINE_MS);
     testrun(0 == ov_sip_ua_calls(bob));
     testrun(0 == rb.terminated_calls);
 
@@ -4342,7 +4864,7 @@ static int test_ov_sip_ua_names_and_foreign_response(void) {
     testrun(0 == ra.options_calls);
 
     testrun(script_reply(&s, req, 200, "o", NULL));
-    run_until(loop, cond_options_done, &ra, 1000);
+    run_until(loop, cond_options_done, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.options_calls);
     testrun(oid == ra.options_id);
     testrun(200 == ra.options_code);
@@ -4530,7 +5052,7 @@ static int test_ov_sip_ua_async_hostname_requests(void) {
     /* 1. Async hostname OPTIONS completes with 200 OK */
     uint64_t opt_id = ov_sip_ua_options(alice, uri);
     testrun(0 != opt_id);
-    run_until(loop, cond_options_done, &ra, 2000 * 1000);
+    run_until(loop, cond_options_done, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.options_calls);
     testrun(opt_id == ra.options_id);
     testrun(200 == ra.options_code);
@@ -4539,10 +5061,10 @@ static int test_ov_sip_ua_async_hostname_requests(void) {
     uint64_t call_id =
         ov_sip_ua_call(alice, uri, NULL, (ov_memory_pointer){0});
     testrun(0 != call_id);
-    run_until(loop, cond_incoming_call, &rb, 2000 * 1000);
+    run_until(loop, cond_incoming_call, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.incoming_calls);
     testrun(ov_sip_ua_call_reject(bob, rb.incoming_id, 486));
-    run_until(loop, cond_terminated, &ra, 2000 * 1000);
+    run_until(loop, cond_terminated, &ra, FLOW_DEADLINE_MS);
     testrun(486 == ra.terminated_code);
 
     /* 3. Hangup while async hostname INVITE is still queued cancels cleanly */
@@ -4580,6 +5102,22 @@ static int test_ov_sip_ua_async_hostname_requests(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The BYE number count arrives and is answered: no call is left */
+static bool script_bye_ends(ov_event_loop *loop, Script *s, ov_sip_ua *ua,
+                            size_t count) {
+
+    if (!script_wait(loop, s, OV_SIP_METHOD_BYE, count) ||
+        (1 != ov_sip_ua_calls(ua)) ||
+        !script_reply(s, script_last(s, OV_SIP_METHOD_BYE), 200, NULL, NULL))
+        return false;
+
+    WAIT_WHILE(loop, 0 != ov_sip_ua_calls(ua));
+    return (0 == ov_sip_ua_calls(ua)) &&
+           (count == script_count(s, OV_SIP_METHOD_BYE));
+}
+
+/*----------------------------------------------------------------------------*/
+
 static int test_ov_sip_ua_async_lookup_failures(void) {
 
     /* What is done with a name which cannot be resolved:
@@ -4587,7 +5125,7 @@ static int test_ov_sip_ua_async_lookup_failures(void) {
      * - the next hop of the ACK of a 2xx (a name of the Contact of the
      *   other side): the call was told as established, the ACK was never
      *   sent, and nothing ended the call at this side. It is ended now,
-     *   with 503.
+     *   with 503, and a BYE to where the INVITE went.
      * - the URI of a call, of a registrar, of OPTIONS: 503 as for any
      *   request which cannot be sent (was 0, documented as a BYE of the
      *   other side for a call).
@@ -4621,7 +5159,7 @@ static int test_ov_sip_ua_async_lookup_failures(void) {
     testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_INVITE), 200,
                          "lk1", OV_SIP_CONTACT, contact, NULL));
 
-    run_until(loop, cond_established, &ra, 1000);
+    run_until(loop, cond_established, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.established_calls);
     testrun(1 == fake.count);
     testrun(fake.lookup[0].peer);
@@ -4641,8 +5179,7 @@ static int test_ov_sip_ua_async_lookup_failures(void) {
     testrun(script_wait(loop, &s, OV_SIP_METHOD_BYE, 1));
     testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_BYE), 200, NULL,
                          NULL));
-    for (size_t i = 0; (i < 200) && (0 != ov_sip_ua_calls(alice)); i++)
-        loop->run(loop, 5 * 1000);
+    WAIT_WHILE(loop, 0 != ov_sip_ua_calls(alice));
     testrun(0 == ov_sip_ua_calls(alice));
     testrun(0 == ra.terminated_calls);
 
@@ -4656,7 +5193,7 @@ static int test_ov_sip_ua_async_lookup_failures(void) {
     testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_INVITE), 200,
                          "lk2", OV_SIP_CONTACT, contact, NULL));
 
-    run_until(loop, cond_established, &ra, 1000);
+    run_until(loop, cond_established, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.established_calls);
     testrun(3 == fake.count);
     testrun(fake.lookup[2].peer);
@@ -4667,12 +5204,13 @@ static int test_ov_sip_ua_async_lookup_failures(void) {
     testrun(1 == ra.terminated_calls);
     testrun(id == ra.terminated_id);
     testrun(503 == ra.terminated_code);
-    testrun(0 == ov_sip_ua_calls(alice));
+    testrun(script_bye_ends(loop, &s, alice, 2));
     testrun(1 == script_count(&s, OV_SIP_METHOD_ACK));
 
     /* 2b. the ACK of the 2xx: resolved, but it cannot be sent (port 0).
      * The result of the send was ignored, the call stayed established
-     * without ACK. As without lookup: ended with 503. */
+     * without ACK. As without lookup: ended with 503, the BYE cannot be sent
+     * there either and goes to where the INVITE went. */
 
     ra = (UaRecorder){0};
 
@@ -4682,7 +5220,7 @@ static int test_ov_sip_ua_async_lookup_failures(void) {
     testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_INVITE), 200,
                          "lk2b", OV_SIP_CONTACT, contact, NULL));
 
-    run_until(loop, cond_established, &ra, 1000);
+    run_until(loop, cond_established, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.established_calls);
     testrun(4 == fake.count);
     testrun(fake.lookup[3].peer);
@@ -4692,7 +5230,7 @@ static int test_ov_sip_ua_async_lookup_failures(void) {
     testrun(1 == ra.terminated_calls);
     testrun(id == ra.terminated_id);
     testrun(503 == ra.terminated_code);
-    testrun(0 == ov_sip_ua_calls(alice));
+    testrun(script_bye_ends(loop, &s, alice, 3));
     testrun(1 == script_count(&s, OV_SIP_METHOD_ACK));
 
     /* 2c. the ACK of the 2xx: resolved to a peer which can be reached,
@@ -4707,7 +5245,7 @@ static int test_ov_sip_ua_async_lookup_failures(void) {
     testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_INVITE), 200,
                          "lk2c", OV_SIP_CONTACT, contact, NULL));
 
-    run_until(loop, cond_established, &ra, 1000);
+    run_until(loop, cond_established, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.established_calls);
     testrun(5 == fake.count);
     testrun(fake.lookup[4].peer);
@@ -4721,7 +5259,6 @@ static int test_ov_sip_ua_async_lookup_failures(void) {
     testrun(1 == ra.terminated_calls);
     testrun(id == ra.terminated_id);
     testrun(503 == ra.terminated_code);
-    testrun(0 == ov_sip_ua_calls(alice));
 
     testrun(script_wait(loop, &s, OV_SIP_METHOD_BYE, byes + 1));
     const ov_sip_message *bye = script_last(&s, OV_SIP_METHOD_BYE);
@@ -4729,7 +5266,7 @@ static int test_ov_sip_ua_async_lookup_failures(void) {
     char tag[64] = {0};
     testrun(script_tag(bye, false, tag, sizeof(tag)));
     testrun(0 == strcmp(tag, "lk2c"));
-    testrun(script_reply(&s, bye, 200, NULL, NULL));
+    testrun(script_bye_ends(loop, &s, alice, byes + 1));
     testrun(1 == script_count(&s, OV_SIP_METHOD_ACK));
 
     /* 3. the URI of a call */
@@ -4781,8 +5318,10 @@ static int test_ov_sip_ua_async_lookup_failures(void) {
 
 /*----------------------------------------------------------------------------*/
 
-/* A short time for the final response of an INVITE: 360*T1 = 720 ms */
-#define EXPIRE_T1_USEC (2 * 1000)
+/* A short time for the final response of an INVITE: 360*T1 = 3.6 s. What is
+ * to come within 64*T1 has 640 ms (of 2 ms, 128 ms were not enough under
+ * load). */
+#define EXPIRE_T1_USEC (10 * 1000)
 
 static bool cond_reinvite_closed(void *ctx) {
     Call *call = ctx;
@@ -4818,7 +5357,7 @@ static int test_ov_sip_ua_incoming_not_answered(void) {
 
     testrun(script_send(&s, bhost, bport, "INVITE", "z9hG4bKn1", "n1", "f1",
                         NULL, 1, s.contact_line));
-    run_until(loop, cond_incoming, &rb, 1000);
+    run_until(loop, cond_incoming, &rb, FLOW_DEADLINE_MS);
     uint64_t id = rb.incoming_id;
     testrun(ov_sip_ua_call_ring(bob, id, 180));
 
@@ -4830,7 +5369,7 @@ static int test_ov_sip_ua_incoming_not_answered(void) {
     testrun(NULL != r);
     testrun(script_tag(r, false, tag, sizeof(tag)));
 
-    run_until(loop, cond_terminated, &rb, 5000);
+    run_until(loop, cond_terminated, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.terminated_calls);
     testrun(id == rb.terminated_id);
     testrun(480 == rb.terminated_code);
@@ -4847,25 +5386,29 @@ static int test_ov_sip_ua_incoming_not_answered(void) {
     rb = (UaRecorder){0};
     testrun(script_send(&s, bhost, bport, "INVITE", "z9hG4bKn2", "n2", "f2",
                         NULL, 1, s.contact_line));
-    run_until(loop, cond_incoming, &rb, 1000);
+    run_until(loop, cond_incoming, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.incoming_calls);
     id = rb.incoming_id;
+
+    // (its ACK has to come, also if the machine stands still for a while)
+    bob->config.timer.t1_usec = SCRIPT_T1_USEC;
     testrun(ov_sip_ua_call_answer(bob, id, NULL, none));
     r = script_wait_response(loop, &s, "z9hG4bKn2", "INVITE", 200);
     testrun(NULL != r);
     testrun(script_tag(r, false, tag, sizeof(tag)));
     testrun(script_send(&s, bhost, bport, "ACK", "z9hG4bKn2a", "n2", "f2", tag,
                         1, NULL));
-    run_until(loop, cond_established, &rb, 1000);
+    run_until(loop, cond_established, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.established_calls);
+    bob->config.timer.t1_usec = EXPIRE_T1_USEC;
 
     testrun(script_send(&s, bhost, bport, "INVITE", "z9hG4bKn3", "n2", "f2",
                         tag, 2, s.contact_line));
-    run_until(loop, cond_reinvite, &rb, 1000);
+    run_until(loop, cond_reinvite, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.reinvite_calls);
     testrun(0 != bob->calls->reinvite_in);
 
-    run_until(loop, cond_reinvite_closed, bob->calls, 5000);
+    run_until(loop, cond_reinvite_closed, bob->calls, FLOW_DEADLINE_MS);
     testrun(0 == bob->calls->reinvite_in);
     testrun(NULL != script_wait_response(loop, &s, "z9hG4bKn3", "INVITE", 480));
     testrun(!ov_sip_ua_call_answer(bob, id, NULL, none));
@@ -4876,8 +5419,7 @@ static int test_ov_sip_ua_incoming_not_answered(void) {
 
     testrun(script_send(&s, bhost, bport, "INVITE", "z9hG4bKn4", "n2", "f2",
                         tag, 3, s.contact_line));
-    for (size_t i = 0; (i < 200) && (2 > rb.reinvite_calls); i++)
-        loop->run(loop, 5 * 1000);
+    WAIT_WHILE(loop, 2 > rb.reinvite_calls);
     testrun(2 == rb.reinvite_calls);
 
     /* 3. The transaction of the re-INVITE, or of the INVITE, failed */
@@ -4887,13 +5429,13 @@ static int test_ov_sip_ua_incoming_not_answered(void) {
     testrun(0 == bob->calls->reinvite_in);
     testrun(0 == rb.terminated_calls);
     testrun(ov_sip_ua_call_hangup(bob, id));
-    run_until(loop, cond_no_calls, bob, 1000);
+    run_until(loop, cond_no_calls, bob, FLOW_DEADLINE_MS);
     testrun(0 == ov_sip_ua_calls(bob));
 
     rb = (UaRecorder){0};
     testrun(script_send(&s, bhost, bport, "INVITE", "z9hG4bKn5", "n5", "f5",
                         NULL, 1, s.contact_line));
-    run_until(loop, cond_incoming, &rb, 1000);
+    run_until(loop, cond_incoming, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.incoming_calls);
     tu_error(bob, bob->calls->invite_txn, NULL, false,
              OV_SIP_TRANSACTION_TRANSPORT_ERROR);
@@ -4943,7 +5485,7 @@ static int test_ov_sip_ua_reinvite_ack(void) {
 
     testrun(script_send_body(&s, bhost, bport, "INVITE", "z9hG4bKk1", "k1",
                              "f1", NULL, 1, s.contact_line, offer));
-    run_until(loop, cond_incoming, &rb, 1000);
+    run_until(loop, cond_incoming, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.incoming_calls);
     uint64_t id = rb.incoming_id;
     testrun(ov_sip_ua_call_answer(bob, id, "application/sdp",
@@ -4959,7 +5501,7 @@ static int test_ov_sip_ua_reinvite_ack(void) {
     testrun(script_tag(r, false, tag, sizeof(tag)));
     testrun(script_send(&s, bhost, bport, "ACK", "z9hG4bKk1a", "k1", "f1", tag,
                         1, NULL));
-    run_until(loop, cond_established, &rb, 1000);
+    run_until(loop, cond_established, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.established_calls);
     testrun(0 == rb.reinvite_ack_calls);
 
@@ -4968,7 +5510,7 @@ static int test_ov_sip_ua_reinvite_ack(void) {
 
     testrun(script_send(&s, bhost, bport, "INVITE", "z9hG4bKk2", "k1", "f1",
                         tag, 2, s.contact_line));
-    run_until(loop, cond_reinvite, &rb, 1000);
+    run_until(loop, cond_reinvite, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.reinvite_calls);
     testrun(0 == rb.reinvite_body_len);
     testrun(ov_sip_ua_call_answer(bob, id, "application/sdp",
@@ -4982,7 +5524,7 @@ static int test_ov_sip_ua_reinvite_ack(void) {
 
     testrun(script_send_body(&s, bhost, bport, "ACK", "z9hG4bKk2a", "k1", "f1",
                              tag, 2, NULL, offer));
-    run_until(loop, cond_reinvite_ack, &rb, 1000);
+    run_until(loop, cond_reinvite_ack, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.reinvite_ack_calls);
     testrun(id == rb.reinvite_ack_id);
     testrun(strlen(offer) == rb.reinvite_ack_body_len);
@@ -5001,9 +5543,8 @@ static int test_ov_sip_ua_reinvite_ack(void) {
 
     testrun(script_send_body(&s, bhost, bport, "INVITE", "z9hG4bKk3", "k1",
                              "f1", tag, 3, s.contact_line, offer));
-    run_until(loop, cond_reinvite, &rb, 1000);
-    for (size_t i = 0; (i < 200) && (2 > rb.reinvite_calls); i++)
-        loop->run(loop, 5 * 1000);
+    run_until(loop, cond_reinvite, &rb, FLOW_DEADLINE_MS);
+    WAIT_WHILE(loop, 2 > rb.reinvite_calls);
     testrun(2 == rb.reinvite_calls);
     testrun(ov_sip_ua_call_answer(bob, id, "application/sdp",
                                   (ov_memory_pointer){
@@ -5012,8 +5553,7 @@ static int test_ov_sip_ua_reinvite_ack(void) {
     testrun(NULL != script_wait_response(loop, &s, "z9hG4bKk3", "INVITE", 200));
     testrun(script_send(&s, bhost, bport, "ACK", "z9hG4bKk3a", "k1", "f1", tag,
                         3, NULL));
-    for (size_t i = 0; (i < 200) && (2 > rb.reinvite_ack_calls); i++)
-        loop->run(loop, 5 * 1000);
+    WAIT_WHILE(loop, 2 > rb.reinvite_ack_calls);
     testrun(2 == rb.reinvite_ack_calls);
     testrun(0 == rb.reinvite_ack_body_len);
 
@@ -5021,8 +5561,7 @@ static int test_ov_sip_ua_reinvite_ack(void) {
 
     testrun(script_send(&s, bhost, bport, "INVITE", "z9hG4bKk4", "k1", "f1",
                         tag, 4, s.contact_line));
-    for (size_t i = 0; (i < 200) && (3 > rb.reinvite_calls); i++)
-        loop->run(loop, 5 * 1000);
+    WAIT_WHILE(loop, 3 > rb.reinvite_calls);
     testrun(3 == rb.reinvite_calls);
     testrun(ov_sip_ua_call_answer(bob, id, "application/sdp",
                                   (ov_memory_pointer){
@@ -5056,7 +5595,7 @@ static int test_ov_sip_ua_outgoing_not_answered(void) {
 
     UaRecorder ra = {0};
     ov_sip_ua_config cfg = script_ua_config(loop, "alice", &ra);
-    cfg.timer.t1_usec = 2 * EXPIRE_T1_USEC;
+    cfg.timer.t1_usec = EXPIRE_T1_USEC;
 
     ov_sip_ua *alice = ov_sip_ua_create(cfg);
     testrun(NULL != alice);
@@ -5069,7 +5608,7 @@ static int test_ov_sip_ua_outgoing_not_answered(void) {
     const ov_sip_message *inv = script_last(&s, OV_SIP_METHOD_INVITE);
     testrun(script_reply(&s, inv, 180, "l1", NULL));
 
-    run_until(loop, cond_terminated, &ra, 5000);
+    run_until(loop, cond_terminated, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.terminated_calls);
     testrun(id == ra.terminated_id);
     testrun(408 == ra.terminated_code);
@@ -5085,7 +5624,7 @@ static int test_ov_sip_ua_outgoing_not_answered(void) {
     testrun(script_wait(loop, &s, OV_SIP_METHOD_BYE, 1));
     testrun(
         script_reply(&s, script_last(&s, OV_SIP_METHOD_BYE), 200, NULL, NULL));
-    run_until(loop, cond_no_calls, alice, 1000);
+    run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
     testrun(0 == ov_sip_ua_calls(alice));
     testrun(1 == ra.terminated_calls);
     testrun(0 == ra.established_calls);
@@ -5100,11 +5639,11 @@ static int test_ov_sip_ua_outgoing_not_answered(void) {
     inv = script_last(&s, OV_SIP_METHOD_INVITE);
     testrun(script_reply(&s, inv, 180, "l2", NULL));
 
-    run_until(loop, cond_terminated, &ra, 5000);
+    run_until(loop, cond_terminated, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.terminated_calls);
     testrun(408 == ra.terminated_code);
     testrun(script_wait(loop, &s, OV_SIP_METHOD_CANCEL, 2));
-    run_until(loop, cond_no_calls, alice, 2000);
+    run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
     testrun(0 == ov_sip_ua_calls(alice));
     testrun(1 == ra.terminated_calls);
 
@@ -5124,7 +5663,7 @@ static int test_ov_sip_ua_outgoing_not_answered(void) {
     testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_INVITE), 100, NULL,
                          NULL));
 
-    run_until(loop, cond_terminated, &ra, 5000);
+    run_until(loop, cond_terminated, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.terminated_calls);
     testrun(id == ra.terminated_id);
     testrun(408 == ra.terminated_code);
@@ -5133,7 +5672,7 @@ static int test_ov_sip_ua_outgoing_not_answered(void) {
     testrun(cancels == script_count(&s, OV_SIP_METHOD_CANCEL));
     testrun(
         script_reply(&s, script_last(&s, OV_SIP_METHOD_BYE), 200, NULL, NULL));
-    run_until(loop, cond_no_calls, alice, 1000);
+    run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
     testrun(0 == ov_sip_ua_calls(alice));
     testrun(1 == ra.terminated_calls);
 
@@ -5176,10 +5715,10 @@ static int test_ov_sip_ua_unwanted_ok_hostname(void) {
     testrun(script_wait(loop, &s, OV_SIP_METHOD_INVITE, 1));
     const ov_sip_message *inv = script_last(&s, OV_SIP_METHOD_INVITE);
     testrun(script_reply(&s, inv, 180, "u1", NULL));
-    run_until(loop, cond_progress, &ra, 1000);
+    run_until(loop, cond_progress, &ra, FLOW_DEADLINE_MS);
     testrun(ov_sip_ua_call_hangup(alice, id));
     testrun(script_reply(&s, inv, 200, "u1", OV_SIP_CONTACT, contact, NULL));
-    run_until(loop, cond_no_calls, alice, 1000);
+    run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
     testrun(0 == ov_sip_ua_calls(alice));
     testrun(1 == fake.count);
     testrun(fake.lookup[0].peer);
@@ -5235,11 +5774,50 @@ static int test_ov_sip_ua_unwanted_ok_hostname(void) {
 
     /* 3. A name which is not resolved: nothing is sent */
 
+    size_t byes = 0;
     testrun(fake_answer(lookups + 1, NULL, 0));
     run_ms(loop, 50);
     testrun(acks + 1 == script_count(&s, OV_SIP_METHOD_ACK));
     testrun(1 == ov_sip_ua_calls(alice));
     testrun(0 == ra.terminated_calls);
+
+    /* The next 2xx of this dialog tries it again: the other side had a call
+     * with nobody. Once its BYE is sent, the 2xx is acknowledged only. */
+
+    for (size_t i = 0; i < 2; i++) {
+
+        lookups = fake.count;
+        acks = script_count(&s, OV_SIP_METHOD_ACK);
+        testrun(script_reply(&s, inv, 200, "fork1", OV_SIP_CONTACT, contact,
+                             NULL));
+        run_ms(loop, 50);
+        testrun(lookups + 1 == fake.count);
+        testrun(fake_answer(lookups, s.host, s.port));
+        testrun(script_wait(loop, &s, OV_SIP_METHOD_ACK, acks + 1));
+        run_ms(loop, 50);
+        testrun(script_tag(script_last(&s, OV_SIP_METHOD_BYE), false, tag,
+                           sizeof(tag)));
+        testrun(0 == strcmp(tag, "fork1"));
+        testrun(alice->ended[0].dialog != 0);
+
+        // answered: not sent again by its transaction
+        if (0 == i) {
+            testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_BYE), 200,
+                                 NULL, NULL));
+            run_ms(loop, 50);
+            byes = script_count(&s, OV_SIP_METHOD_BYE);
+        }
+    }
+
+    testrun(byes == script_count(&s, OV_SIP_METHOD_BYE));
+
+    // nor is each of any number of them acknowledged
+    lookups = fake.count;
+    for (size_t i = 0; i < IMPL_ENDED_MAX; i++)
+        alice->ended[i].acks = IMPL_ENDED_ACKS_MAX;
+    testrun(script_reply(&s, inv, 200, "fork1", OV_SIP_CONTACT, contact, NULL));
+    run_ms(loop, 50);
+    testrun(lookups == fake.count);
 
     /* 4. The user agent is freed before its lookups are */
 
@@ -5247,6 +5825,67 @@ static int test_ov_sip_ua_unwanted_ok_hostname(void) {
     testrun(NULL == ov_sip_ua_free(alice));
     fake_reset();
 
+    script_free(&s);
+    ov_event_loop_free(loop);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The credentials of an INVITE are sent again in the ACK (22.1), but not to a
+ * host which the other side named in its Contact: it could try passwords */
+static int test_ov_sip_ua_ack_credentials(void) {
+
+    ov_event_loop *loop = ov_event_loop_default(ov_event_loop_config_default());
+    testrun(NULL != loop);
+
+    Script s = {0};
+    testrun(script_create(loop, &s));
+
+    UaRecorder ra = {0};
+    ov_sip_ua *alice = ov_sip_ua_create(script_ua_config(loop, "alice", &ra));
+    testrun(NULL != alice);
+
+    ov_sip_peer first = {.transport = OV_SIP_TRANSPORT_UDP, .port = s.port};
+    snprintf(first.host, sizeof(first.host), "%s", s.host);
+
+    ov_sip_message *invite =
+        request_create(alice, OV_SIP_METHOD_INVITE, s.uri, &first);
+    testrun(NULL != invite);
+    testrun(ov_sip_message_add_header(invite, OV_SIP_AUTHORIZATION,
+                                      "Digest username=\"alice\""));
+    testrun(ov_sip_message_add_header(invite, OV_SIP_PROXY_AUTHORIZATION,
+                                      "Digest username=\"alice\""));
+    invite = ov_sip_message_finish(invite, NULL, (ov_memory_pointer){0});
+    testrun(NULL != invite);
+
+    // (0: the host the credentials are for, 1: any other one)
+    for (int i = 0; i < 2; i++) {
+
+        ov_sip_peer peer = {.transport = OV_SIP_TRANSPORT_UDP, .port = 5060};
+        snprintf(peer.host, sizeof(peer.host), "%s", i ? "192.0.2.1" : s.host);
+
+        Spec spec = {.method = OV_SIP_METHOD_ACK,
+                     .uri = i ? "sip:x@192.0.2.1" : s.uri,
+                     .from = "<sip:alice@a.test>;tag=1",
+                     .to = "<sip:bob@a.test>;tag=2",
+                     .call_id = "1",
+                     .cseq = 1,
+                     .credentials = invite};
+
+        snprintf(alice->challenger_address[0], OV_HOST_NAME_MAX, "%s", s.host);
+
+        ov_sip_message *ack = compose(alice, &spec, &peer);
+        testrun(NULL != ack);
+        testrun((0 == i) ==
+                (NULL != ov_sip_message_header(ack, OV_SIP_AUTHORIZATION)));
+        testrun((0 == i) == (NULL != ov_sip_message_header(
+                                         ack, OV_SIP_PROXY_AUTHORIZATION)));
+        ov_sip_message_free(ack);
+    }
+
+    ov_sip_message_free(invite);
+    testrun(NULL == ov_sip_ua_free(alice));
     script_free(&s);
     ov_event_loop_free(loop);
     return testrun_log_success();
@@ -5267,7 +5906,7 @@ static int test_ov_sip_ua_unregister_serialized(void) {
 
     UaRecorder ra = {0};
     ov_sip_ua_config cfg = script_ua_config(loop, "alice", &ra);
-    cfg.timer.t1_usec = 5 * 1000;
+    cfg.timer.t1_usec = 50 * 1000;
     strncpy(cfg.auth.user, "alice", sizeof(cfg.auth.user) - 1);
     strncpy(cfg.auth.password, "pw", sizeof(cfg.auth.password) - 1);
 
@@ -5314,7 +5953,7 @@ static int test_ov_sip_ua_unregister_serialized(void) {
     testrun(0 == ra.reg_calls);
     testrun(script_reply(&s, req, 200, "t", NULL));
 
-    run_until(loop, cond_reg_called, &ra, 1000);
+    run_until(loop, cond_reg_called, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.reg_calls);
     testrun(rid == ra.reg_id);
     testrun(200 == ra.reg_code);
@@ -5333,7 +5972,7 @@ static int test_ov_sip_ua_unregister_serialized(void) {
     testrun(script_header_is(req, OV_SIP_EXPIRES, "0"));
     testrun(0 == ra.reg_calls);
     testrun(script_reply(&s, req, 200, "t", NULL));
-    run_until(loop, cond_reg_called, &ra, 1000);
+    run_until(loop, cond_reg_called, &ra, FLOW_DEADLINE_MS);
     testrun(200 == ra.reg_code);
     testrun(NULL == alice->registrations);
 
@@ -5347,7 +5986,7 @@ static int test_ov_sip_ua_unregister_serialized(void) {
     req = script_last(&s, OV_SIP_METHOD_REGISTER);
     testrun(script_header_is(req, OV_SIP_EXPIRES, "0"));
     testrun(script_reply(&s, req, 200, "t", NULL));
-    run_until(loop, cond_reg_called, &ra, 1000);
+    run_until(loop, cond_reg_called, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.reg_calls);
     testrun(NULL == alice->registrations);
 
@@ -5366,7 +6005,7 @@ static int test_ov_sip_ua_unregister_serialized(void) {
     req = script_last(&s, OV_SIP_METHOD_REGISTER);
     testrun(script_header_is(req, OV_SIP_EXPIRES, "0"));
     testrun(script_reply(&s, req, 200, "t", NULL));
-    run_until(loop, cond_reg_called, &ra, 1000);
+    run_until(loop, cond_reg_called, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.reg_calls);
     testrun(200 == ra.reg_code);
     testrun(0 == ra.reg_expires);
@@ -5416,7 +6055,7 @@ static int test_ov_sip_ua_reinvite_during_lookup(void) {
     testrun(script_wait(loop, &s, OV_SIP_METHOD_INVITE, 1));
     const ov_sip_message *inv = script_last(&s, OV_SIP_METHOD_INVITE);
     testrun(script_reply(&s, inv, 200, "b1", OV_SIP_CONTACT, contact, NULL));
-    run_until(loop, cond_established, &ra, 1000);
+    run_until(loop, cond_established, &ra, FLOW_DEADLINE_MS);
     testrun(1 == fake.count);
     testrun(fake_answer(0, s.host, s.port));
     testrun(script_wait(loop, &s, OV_SIP_METHOD_ACK, 1));
@@ -5446,7 +6085,7 @@ static int test_ov_sip_ua_reinvite_during_lookup(void) {
     testrun(script_wait(loop, &s, OV_SIP_METHOD_INVITE, 2));
     testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_INVITE), 488, NULL,
                          NULL));
-    run_until(loop, cond_reinvite_res, &ra, 1000);
+    run_until(loop, cond_reinvite_res, &ra, FLOW_DEADLINE_MS);
     testrun(488 == ra.reinvite_res_code);
 
     /* The call is ended while the name is looked up: no re-INVITE within a
@@ -5463,7 +6102,7 @@ static int test_ov_sip_ua_reinvite_during_lookup(void) {
     testrun(script_wait(loop, &s, OV_SIP_METHOD_BYE, 1));
     testrun(
         script_reply(&s, script_last(&s, OV_SIP_METHOD_BYE), 200, NULL, NULL));
-    run_until(loop, cond_no_calls, alice, 1000);
+    run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
     testrun(0 == ov_sip_ua_calls(alice));
     testrun(2 == script_count(&s, OV_SIP_METHOD_INVITE));
     testrun(0 == ra.terminated_calls);
@@ -5582,7 +6221,7 @@ static int test_ov_sip_ua_application_headers(void) {
     free(challenge);
 
     testrun(script_reply(&s, inv, 486, "t2", NULL));
-    run_until(loop, cond_terminated, &ra, 1000);
+    run_until(loop, cond_terminated, &ra, FLOW_DEADLINE_MS);
     testrun(486 == ra.terminated_code);
 
     /* 3. Calls to the user agent: the 2xx and the rejection with them */
@@ -5599,11 +6238,10 @@ static int test_ov_sip_ua_application_headers(void) {
     testrun(script_send(&s, bhost, bport, "INVITE", "z9hG4bKh1", "h1", "f1",
                         NULL, 1,
                         "WG67-Version: radio.01\r\nSubject: radio\r\n"));
-    run_until(loop, cond_incoming, &rb, 1000);
 
     /* (an INVITE without Contact is answered by the user agent: 400) */
-    testrun(0 == rb.incoming_calls);
     testrun(NULL != script_wait_response(loop, &s, "z9hG4bKh1", "INVITE", 400));
+    testrun(0 == rb.incoming_calls);
 
     char extra[256] = {0};
     snprintf(extra, sizeof(extra), "%sWG67-Version: radio.01\r\n",
@@ -5611,7 +6249,7 @@ static int test_ov_sip_ua_application_headers(void) {
 
     testrun(script_send(&s, bhost, bport, "INVITE", "z9hG4bKh2", "h2", "f2",
                         NULL, 1, extra));
-    run_until(loop, cond_incoming, &rb, 1000);
+    run_until(loop, cond_incoming, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.incoming_calls);
     testrun(0 == strcmp("radio.01", rb.incoming_wg67));
 
@@ -5629,8 +6267,7 @@ static int test_ov_sip_ua_application_headers(void) {
 
     testrun(script_send(&s, bhost, bport, "INVITE", "z9hG4bKh3", "h3", "f3",
                         NULL, 1, s.contact_line));
-    for (size_t i = 0; (i < 200) && (rb.incoming_calls < 2); i++)
-        run_ms(loop, 5);
+    WAIT_WHILE(loop, rb.incoming_calls < 2);
     testrun(2 == rb.incoming_calls);
     testrun(0 == rb.incoming_wg67[0]);
 
@@ -5662,7 +6299,7 @@ static int test_ov_sip_ua_application_headers(void) {
     id = ov_sip_ua_call_headers(alice, uri, &(ov_sip_ua_headers){1, &version},
                                 NULL, none);
     testrun(0 != id);
-    run_until(loop, cond_incoming, &rc, 1500);
+    run_until(loop, cond_incoming, &rc, FLOW_DEADLINE_MS);
     testrun(1 == rc.incoming_calls);
     testrun(0 == strcmp("phone.01", rc.incoming_wg67));
     testrun(ov_sip_ua_call_reject(carol, rc.incoming_id, 486));
@@ -5748,7 +6385,7 @@ static ov_sip_message *rfc2543_response(ov_event_loop *loop, int fd,
     char buffer[4096] = {0};
     uint64_t start = now_usec();
 
-    while ((now_usec() - start) < 1500 * 1000ULL) {
+    while ((now_usec() - start) < FLOW_DEADLINE_MS * 1000ULL) {
 
         ssize_t bytes = recv(fd, buffer, sizeof(buffer) - 1, 0);
 
@@ -5793,7 +6430,7 @@ static int test_ov_sip_ua_rfc2543_peer(void) {
     /* an INVITE without From tag is a call */
 
     testrun(rfc2543_send(fd, own, bport, "INVITE", "old1", NULL, 1, "INVITE"));
-    run_until(loop, cond_incoming, &rb, 1000);
+    run_until(loop, cond_incoming, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.incoming_calls);
     uint64_t call = rb.incoming_id;
 
@@ -5828,7 +6465,7 @@ static int test_ov_sip_ua_rfc2543_peer(void) {
     /* ACK and BYE without From tag are of the dialog */
 
     testrun(rfc2543_send(fd, own, bport, "ACK", "old2", tag, 1, "ACK"));
-    run_until(loop, cond_established, &rb, 1000);
+    run_until(loop, cond_established, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.established_calls);
     testrun(call == rb.established_id);
 
@@ -5837,7 +6474,7 @@ static int test_ov_sip_ua_rfc2543_peer(void) {
     testrun(NULL != r);
     r = ov_sip_message_free(r);
 
-    run_until(loop, cond_terminated, &rb, 1000);
+    run_until(loop, cond_terminated, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.terminated_calls);
     testrun(call == rb.terminated_id);
     testrun(0 == ov_sip_ua_calls(bob));
@@ -5906,7 +6543,7 @@ static int test_ov_sip_ua_call_request(void) {
 
     uint64_t call_a = ov_sip_ua_call(alice, uri, NULL, (ov_memory_pointer){0});
     testrun(0 != call_a);
-    run_until(loop, cond_incoming, &rb, 1000);
+    run_until(loop, cond_incoming, &rb, FLOW_DEADLINE_MS);
     uint64_t call_b = rb.incoming_id;
     testrun(0 != call_b);
 
@@ -5916,8 +6553,8 @@ static int test_ov_sip_ua_call_request(void) {
     testrun(NULL == ov_sip_ua_call_dialog(alice, call_a));
 
     testrun(ov_sip_ua_call_answer(bob, call_b, NULL, (ov_memory_pointer){0}));
-    run_until(loop, cond_established, &ra, 1000);
-    run_until(loop, cond_established, &rb, 1000);
+    run_until(loop, cond_established, &ra, FLOW_DEADLINE_MS);
+    run_until(loop, cond_established, &rb, FLOW_DEADLINE_MS);
     testrun(1 == ra.established_calls);
     testrun(1 == rb.established_calls);
 
@@ -5953,13 +6590,13 @@ static int test_ov_sip_ua_call_request(void) {
                                          &refer, NULL, (ov_memory_pointer){0});
     testrun(0 != id);
 
-    run_until(loop, cond_request, &rb, 1000);
+    run_until(loop, cond_request, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.request_calls);
     testrun(call_b == rb.request_call);
     testrun(0 == strcmp("REFER", rb.request_method));
     testrun(0 == strcmp("<sip:20@example.test>", rb.request_header));
 
-    run_until(loop, cond_request_res, &ra, 1000);
+    run_until(loop, cond_request_res, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.request_res_calls);
     testrun(call_a == ra.request_res_call);
     testrun(id == ra.request_res_id);
@@ -5978,14 +6615,14 @@ static int test_ov_sip_ua_call_request(void) {
                                 text_pointer("SIP/2.0 200 OK\r\n"));
     testrun(0 != id);
 
-    run_until(loop, cond_request, &ra, 1000);
+    run_until(loop, cond_request, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.request_calls);
     testrun(call_a == ra.request_call);
     testrun(0 == strcmp("NOTIFY", ra.request_method));
     testrun(0 == strcmp("refer", ra.request_header));
     testrun(0 == strcmp("SIP/2.0 200 OK\r\n", ra.request_body));
 
-    run_until(loop, cond_request_res, &rb, 1000);
+    run_until(loop, cond_request_res, &rb, FLOW_DEADLINE_MS);
     testrun(1 == rb.request_res_calls);
     testrun(id == rb.request_res_id);
     testrun(200 == rb.request_res_code);
@@ -6004,9 +6641,7 @@ static int test_ov_sip_ua_call_request(void) {
         text_pointer("Signal=6\r\nDuration=160\r\n"));
     testrun((0 != one) && (0 != two) && (one != two));
 
-    uint64_t start = now_usec();
-    while ((ra.request_res_calls < 2) && (now_usec() - start < 1000000))
-        loop->run(loop, 5000);
+    WAIT_WHILE(loop, ra.request_res_calls < 2);
 
     testrun(2 == ra.request_res_calls);
     testrun(415 == ra.request_res_code);
@@ -6022,7 +6657,7 @@ static int test_ov_sip_ua_call_request(void) {
     testrun(0 != ov_sip_ua_call_request(alice, call_a, OV_SIP_METHOD_MESSAGE,
                                         NULL, "text/plain",
                                         text_pointer("hello")));
-    run_until(loop, cond_request_res, &ra, 1000);
+    run_until(loop, cond_request_res, &ra, FLOW_DEADLINE_MS);
     testrun(500 == ra.request_res_code);
 
     /* 481: the call is over for Alice, Bob gets the BYE */
@@ -6032,15 +6667,15 @@ static int test_ov_sip_ua_call_request(void) {
     testrun(0 != ov_sip_ua_call_request(alice, call_a, OV_SIP_METHOD_INFO,
                                         NULL, NULL, (ov_memory_pointer){0}));
 
-    run_until(loop, cond_terminated, &ra, 1000);
-    run_until(loop, cond_terminated, &rb, 1000);
+    run_until(loop, cond_terminated, &ra, FLOW_DEADLINE_MS);
+    run_until(loop, cond_terminated, &rb, FLOW_DEADLINE_MS);
     testrun(1 == ra.terminated_calls);
     testrun(481 == ra.terminated_code);
     testrun(0 == ra.request_res_calls);
     testrun(1 == rb.terminated_calls);
     testrun(0 == rb.terminated_code);
 
-    run_until(loop, cond_no_calls, alice, 1000);
+    run_until(loop, cond_no_calls, alice, FLOW_DEADLINE_MS);
     testrun(0 == ov_sip_ua_calls(alice));
     testrun(0 == ov_sip_ua_calls(bob));
 
@@ -6137,7 +6772,7 @@ static int test_ov_sip_ua_requests_of_extensions_received(void) {
     testrun(0 != ov_sip_ua_call_request(bob, call, OV_SIP_METHOD_INFO, NULL,
                                         NULL, (ov_memory_pointer){0}));
     testrun(script_wait(loop, &s, OV_SIP_METHOD_INFO, 1));
-    run_until(loop, cond_terminated, &rb, 8000); // Timer F: 64*T1
+    run_until(loop, cond_terminated, &rb, FLOW_DEADLINE_MS); // Timer F: 64*T1
     testrun(1 == rb.terminated_calls);
     testrun(408 == rb.terminated_code);
     testrun(0 == rb.request_res_calls);
@@ -6339,7 +6974,7 @@ static int test_ov_sip_ua_auth_challengers(void) {
     testrun(script_wait(loop, &s, OV_SIP_METHOD_INVITE, 1));
     testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_INVITE), 407, "p",
                          OV_SIP_PROXY_AUTHENTICATE, challenge, NULL));
-    run_until(loop, cond_terminated, &ra, 1000);
+    run_until(loop, cond_terminated, &ra, FLOW_DEADLINE_MS);
     testrun(1 == ra.terminated_calls);
     testrun(407 == ra.terminated_code);
     run_ms(loop, 30);
@@ -6453,6 +7088,581 @@ static int test_ov_sip_ua_call_from(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/*----------------------------------------------------------------------------*/
+
+/* A 2xx for a re-INVITE whose Contact is a name: its result is told once the
+ * ACK is sent. Nothing there: the BYE goes to the former target. A hang-up
+ * during the lookup waits for it. */
+static int check_reinvite_ack_lookup(void) {
+
+    ov_event_loop *loop = ov_event_loop_default(ov_event_loop_config_default());
+    testrun(NULL != loop);
+
+    const ov_memory_pointer none = {0};
+
+    Script s = {0};
+    testrun(script_create(loop, &s));
+
+    UaRecorder ra = {0};
+    ov_sip_ua *alice = ov_sip_ua_create(script_ua_config(loop, "alice", &ra));
+    testrun(NULL != alice);
+
+    // lookup succeeds or not, hung up while it is under way or not
+    for (int round = 0; round < 4; round++) {
+
+        const bool found = (0 == round % 2);
+        const bool hangup = (round >= 2);
+
+        ra = (UaRecorder){0};
+        size_t invites = script_count(&s, OV_SIP_METHOD_INVITE);
+        size_t byes = script_count(&s, OV_SIP_METHOD_BYE);
+
+        char tag[16] = {0};
+        snprintf(tag, sizeof(tag), "rl%i", round);
+        uint64_t id = script_establish(loop, alice, &s, tag);
+        testrun(0 != id);
+        size_t acks = script_count(&s, OV_SIP_METHOD_ACK);
+
+        testrun(ov_sip_ua_call_reinvite(alice, id, NULL, none));
+        testrun(script_wait(loop, &s, OV_SIP_METHOD_INVITE, invites + 2));
+
+        fake_reset();
+        fake.hold = true;
+        testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_INVITE), 200,
+                             NULL, OV_SIP_CONTACT,
+                             "<sip:moved@gone.test:5999>", NULL));
+        WAIT_WHILE(loop, 0 == fake.count);
+        testrun(1 == fake.count);
+
+        // neither told nor open for another one yet
+        testrun(0 == ra.reinvite_res_calls);
+        testrun(!ov_sip_ua_call_reinvite(alice, id, NULL, none));
+
+        if (hangup) {
+            testrun(ov_sip_ua_call_hangup(alice, id));
+            testrun(1 == fake.count);
+            testrun(1 == ov_sip_ua_calls(alice));
+        }
+
+        testrun(fake_answer(0, found ? s.host : NULL, found ? s.port : 0));
+
+        // the hang-up is no news for the application
+        testrun((found && !hangup ? 1 : 0) == ra.reinvite_res_calls);
+        testrun((!found && !hangup ? 1 : 0) == ra.terminated_calls);
+
+        if (found) {
+
+            testrun(script_wait(loop, &s, OV_SIP_METHOD_ACK, acks + 1));
+
+            if (!hangup) {
+                testrun(200 == ra.reinvite_res_code);
+                testrun(ov_sip_ua_call_hangup(alice, id));
+            }
+
+            // the name is the target from now on
+            testrun(2 == fake.count);
+            testrun(fake_answer(1, s.host, s.port));
+
+        } else if (!hangup) {
+
+            testrun(503 == ra.terminated_code);
+        }
+
+        testrun(script_bye_ends(loop, &s, alice, byes + 1));
+        testrun(acks + (found ? 1 : 0) == script_count(&s, OV_SIP_METHOD_ACK));
+        fake_reset();
+    }
+
+    /* The first 2xx: hung up while its ACK waits for the lookup. The BYE was
+     * lost with the call if the lookup failed. */
+    for (int found = 0; found < 2; found++) {
+
+        ra = (UaRecorder){0};
+        size_t invites = script_count(&s, OV_SIP_METHOD_INVITE);
+        size_t byes = script_count(&s, OV_SIP_METHOD_BYE);
+        size_t acks = script_count(&s, OV_SIP_METHOD_ACK);
+
+        fake.hold = true;
+        uint64_t id = ov_sip_ua_call(alice, s.uri, NULL, none);
+        testrun(0 != id);
+        testrun(script_wait(loop, &s, OV_SIP_METHOD_INVITE, invites + 1));
+        testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_INVITE), 200,
+                             found ? "hl1" : "hl0", OV_SIP_CONTACT,
+                             "<sip:moved@gone.test:5999>", NULL));
+        WAIT_WHILE(loop, 0 == fake.count);
+        testrun(ov_sip_ua_call_hangup(alice, id));
+        testrun(1 == fake.count);
+
+        testrun(fake_answer(0, found ? s.host : NULL, found ? s.port : 0));
+
+        if (found) {
+            testrun(script_wait(loop, &s, OV_SIP_METHOD_ACK, acks + 1));
+            testrun(2 == fake.count);
+            testrun(fake_answer(1, s.host, s.port));
+        }
+
+        testrun(script_bye_ends(loop, &s, alice, byes + 1));
+        testrun(acks + (found ? 1 : 0) == script_count(&s, OV_SIP_METHOD_ACK));
+        testrun(0 == ra.terminated_calls);
+        fake_reset();
+    }
+
+    testrun(NULL == ov_sip_ua_free(alice));
+    script_free(&s);
+    testrun(NULL == ov_event_loop_free(loop));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A 407 for a re-INVITE or a request which arrives after the hang-up: nothing
+ * is sent again, the BYE is the last request of the dialog */
+static int check_no_retry_after_hangup(void) {
+
+    ov_event_loop *loop = ov_event_loop_default(ov_event_loop_config_default());
+    testrun(NULL != loop);
+
+    const ov_memory_pointer none = {0};
+
+    Script s = {0};
+    testrun(script_create(loop, &s));
+
+    UaRecorder ra = {0};
+    ov_sip_ua_config cfg = script_ua_config(loop, "alice", &ra);
+    snprintf(cfg.auth.user, sizeof(cfg.auth.user), "alice-auth");
+    snprintf(cfg.auth.password, sizeof(cfg.auth.password), "pw");
+    snprintf(cfg.auth.challengers[0], sizeof(cfg.auth.challengers[0]),
+             "127.0.0.1");
+    char *challenge =
+        ov_sip_auth_challenge_create("r.test", "0123456789abcdef", NULL,
+                                     OV_SIP_AUTH_SHA256, true, false, false);
+    testrun(challenge);
+
+    // re-INVITE or INFO, the BYE answered before the 407 or not
+    for (int round = 0; round < 4; round++) {
+
+        const bool gone = (0 != round % 2);
+        const char *method = (round < 2) ? OV_SIP_METHOD_INVITE : "INFO";
+
+        ov_sip_ua *alice = ov_sip_ua_create(cfg);
+        testrun(NULL != alice);
+
+        char tag[16] = {0};
+        snprintf(tag, sizeof(tag), "nr%i", round);
+        size_t byes = script_count(&s, OV_SIP_METHOD_BYE);
+        uint64_t id = script_establish(loop, alice, &s, tag);
+        testrun(0 != id);
+
+        size_t before = script_count(&s, method);
+        testrun((round < 2) ? ov_sip_ua_call_reinvite(alice, id, NULL, none)
+                            : (0 != ov_sip_ua_call_request(alice, id, "INFO",
+                                                           NULL, NULL, none)));
+        testrun(script_wait(loop, &s, method, before + 1));
+        const ov_sip_message *request = script_last(&s, method);
+
+        testrun(ov_sip_ua_call_hangup(alice, id));
+        testrun(script_wait(loop, &s, OV_SIP_METHOD_BYE, byes + 1));
+
+        if (gone)
+            testrun(script_bye_ends(loop, &s, alice, byes + 1));
+
+        testrun(alice->pending);
+        testrun(script_reply(&s, request, 407, NULL, OV_SIP_PROXY_AUTHENTICATE,
+                             challenge, NULL));
+
+        // the 407 is there once nobody waits for the response any more
+        if (gone)
+            WAIT_WHILE(loop, alice->pending);
+        else
+            WAIT_WHILE(loop, alice->pending && alice->pending->next);
+
+        testrun(!alice->pending || !alice->pending->next);
+        testrun(!gone || !alice->pending);
+        run_ms(loop, 50);
+        testrun(before + 1 == script_count(&s, method));
+
+        testrun(NULL == ov_sip_ua_free(alice));
+    }
+
+    free(challenge);
+    script_free(&s);
+    testrun(NULL == ov_event_loop_free(loop));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A re-INVITE of the other side which is not answered yet when this side ends
+ * the call by itself: 487, it waited for 180 s */
+static int check_open_reinvite_ended(void) {
+
+    ov_event_loop *loop = ov_event_loop_default(ov_event_loop_config_default());
+    testrun(NULL != loop);
+
+    Script s = {0};
+    testrun(script_create(loop, &s));
+
+    UaRecorder rb = {0};
+    ov_sip_ua *bob = ov_sip_ua_create(script_ua_config(loop, "bob", &rb));
+    testrun(NULL != bob);
+
+    char host[OV_HOST_NAME_MAX] = {0};
+    uint16_t port = 0;
+    char tag[128] = {0};
+    testrun(ov_sip_ua_local(bob, OV_SIP_TRANSPORT_UDP, host, sizeof(host),
+                            &port));
+
+    testrun(script_send(&s, host, port, "INVITE", "z9hG4bKoe1", "oe1", "f1",
+                        NULL, 1, s.contact_line));
+    run_until(loop, cond_incoming, &rb, FLOW_DEADLINE_MS);
+    testrun(ov_sip_ua_call_answer(bob, rb.incoming_id, NULL,
+                                  (ov_memory_pointer){0}));
+    const ov_sip_message *response =
+        script_wait_response(loop, &s, "z9hG4bKoe1", "INVITE", 200);
+    testrun(response && script_tag(response, false, tag, sizeof(tag)));
+    testrun(script_send(&s, host, port, "ACK", "z9hG4bKoe2", "oe1", "f1", tag,
+                        1, NULL));
+    run_until(loop, cond_established, &rb, FLOW_DEADLINE_MS);
+
+    testrun(0 != ov_sip_ua_call_request(bob, rb.incoming_id, "INFO", NULL, NULL,
+                                        (ov_memory_pointer){0}));
+    testrun(script_wait(loop, &s, "INFO", 1));
+    testrun(script_send(&s, host, port, "INVITE", "z9hG4bKoe3", "oe1", "f1",
+                        tag, 2, s.contact_line));
+    run_until(loop, cond_reinvite, &rb, FLOW_DEADLINE_MS);
+    testrun(1 == rb.reinvite_calls);
+
+    // the dialog is gone at the other side
+    testrun(script_reply(&s, script_last(&s, "INFO"), 481, NULL, NULL));
+    run_until(loop, cond_terminated, &rb, FLOW_DEADLINE_MS);
+    testrun(1 == rb.terminated_calls);
+    testrun(481 == rb.terminated_code);
+    testrun(script_wait_response(loop, &s, "z9hG4bKoe3", "INVITE", 487));
+    testrun(script_bye_ends(loop, &s, bob, 1));
+
+    testrun(NULL == ov_sip_ua_free(bob));
+    script_free(&s);
+    testrun(NULL == ov_event_loop_free(loop));
+    return testrun_log_success();
+}
+
+/* The loop has no timer for a while: for the next ones asked for (refuse), or
+ * for none at all (none) */
+static struct {
+
+    uint32_t (*set)(ov_event_loop *, uint64_t, void *,
+                    bool (*)(uint32_t, void *));
+    bool none;
+    size_t refuse;
+    size_t refused;
+
+} gate;
+
+static uint32_t gate_set(ov_event_loop *l, uint64_t usec, void *data,
+                         bool (*callback)(uint32_t, void *)) {
+
+    if (gate.none || (0 < gate.refuse)) {
+
+        if (0 < gate.refuse)
+            gate.refuse--;
+        gate.refused++;
+        return OV_TIMER_INVALID;
+    }
+
+    return gate.set(l, usec, data, callback);
+}
+
+static void gate_open(ov_event_loop *l) {
+
+    memset(&gate, 0, sizeof(gate));
+    gate.set = l->timer.set;
+    l->timer.set = gate_set;
+}
+
+static void gate_close(ov_event_loop *l) { l->timer.set = gate.set; }
+
+/*----------------------------------------------------------------------------*/
+
+static bool registered(void *ctx) {
+
+    const UaRecorder *r = ctx;
+    return (200 == r->reg_code) && (2 == r->reg_expires);
+}
+
+static int check_registration_without_timer(void) {
+
+    /* 0: one timer is refused, the spare one stands in for it
+     * 1: there is none until some event, before the binding expired
+     * 2: ... after it expired
+     * 3: ... and there is none for the event itself */
+    for (int round = 0; round < 4; round++) {
+
+        ov_event_loop *loop =
+            ov_event_loop_default(ov_event_loop_config_default());
+        testrun(NULL != loop);
+
+        Script s = {0};
+        testrun(script_create(loop, &s));
+
+        UaRecorder ra = {0};
+        ov_sip_ua *alice =
+            ov_sip_ua_create(script_ua_config(loop, "alice", &ra));
+        testrun(NULL != alice);
+
+        char host[OV_HOST_NAME_MAX] = {0};
+        uint16_t port = 0;
+        testrun(ov_sip_ua_local(alice, OV_SIP_TRANSPORT_UDP, host, sizeof(host),
+                                &port));
+
+        testrun(0 != ov_sip_ua_register(alice, s.uri, 2));
+        testrun(script_wait(loop, &s, OV_SIP_METHOD_REGISTER, 1));
+
+        gate_open(loop);
+        gate.refuse = 1;
+        gate.none = (0 != round);
+
+        testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_REGISTER), 200,
+                             "r1", OV_SIP_EXPIRES, "2", NULL));
+        run_until(loop, registered, &ra, FLOW_DEADLINE_MS);
+        testrun(registered(&ra));
+        testrun(1 == ra.reg_calls);
+        testrun(0 < gate.refused);
+
+        if (0 != round) {
+
+            run_ms(loop, (1 == round) ? 1100 : 2100);
+            testrun(1 == script_count(&s, OV_SIP_METHOD_REGISTER));
+
+            if (3 != round)
+                gate.none = false;
+
+            testrun(script_send(&s, host, port, "OPTIONS", "z9hG4bKe1", "e1",
+                                "f1", NULL, 1, s.contact_line));
+        }
+
+        testrun(script_wait(loop, &s, OV_SIP_METHOD_REGISTER, 2));
+
+        if (round > 1) {
+            testrun(2 == ra.reg_calls);
+            testrun(0 == ra.reg_expires);
+            testrun(503 == ra.reg_code);
+        } else {
+            testrun((1 == ra.reg_calls) || (0 == ra.reg_expires));
+        }
+
+        gate.none = false;
+        ra.reg_code = 0;
+        testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_REGISTER), 200,
+                             "r1", OV_SIP_EXPIRES, "2", NULL));
+        run_until(loop, registered, &ra, FLOW_DEADLINE_MS);
+        testrun(registered(&ra));
+
+        // and so on
+        testrun(script_wait(loop, &s, OV_SIP_METHOD_REGISTER, 3));
+
+        gate_close(loop);
+        testrun(NULL == ov_sip_ua_free(alice));
+        script_free(&s);
+        testrun(NULL == ov_event_loop_free(loop));
+    }
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_answer_without_timer(void) {
+
+    for (int round = 0; round < 2; round++) {
+
+        ov_event_loop *loop =
+            ov_event_loop_default(ov_event_loop_config_default());
+        testrun(NULL != loop);
+
+        Script s = {0};
+        testrun(script_create(loop, &s));
+
+        UaRecorder rb = {0};
+        ov_sip_ua *bob = ov_sip_ua_create(script_ua_config(loop, "bob", &rb));
+        testrun(NULL != bob);
+
+        char host[OV_HOST_NAME_MAX] = {0};
+        uint16_t port = 0;
+        testrun(ov_sip_ua_local(bob, OV_SIP_TRANSPORT_UDP, host, sizeof(host),
+                                &port));
+
+        testrun(script_send(&s, host, port, "INVITE", "z9hG4bKn1", "n1", "f1",
+                            NULL, 1, s.contact_line));
+        run_until(loop, cond_incoming, &rb, FLOW_DEADLINE_MS);
+        testrun(1 == rb.incoming_calls);
+
+        gate_open(loop);
+        gate.refuse = 1;
+        gate.none = (0 != round);
+
+        testrun(ov_sip_ua_call_answer(bob, rb.incoming_id, NULL,
+                                      (ov_memory_pointer){0}));
+        testrun(0 < gate.refused);
+
+        if (0 != round) {
+
+            run_ms(loop, 300);
+            testrun(1 == ov_sip_ua_calls(bob));
+            gate.none = false;
+            testrun(script_send(&s, host, port, "OPTIONS", "z9hG4bKe1", "e1",
+                                "f1", NULL, 1, s.contact_line));
+        }
+
+        // no ACK: sent again, and given up
+        run_until(loop, cond_terminated, &rb, 6 * FLOW_DEADLINE_MS);
+        testrun(1 == rb.terminated_calls);
+        testrun(408 == rb.terminated_code);
+        testrun(2 < s.repeated);
+        testrun(0 == ov_sip_ua_calls(bob));
+
+        gate_close(loop);
+        testrun(NULL == ov_sip_ua_free(bob));
+        script_free(&s);
+        testrun(NULL == ov_event_loop_free(loop));
+    }
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static ov_sip_ua *established_ua;
+static uint64_t established_request;
+
+static void established_goes_on(void *userdata, uint64_t call,
+                                const ov_sip_message *msg) {
+
+    rec_established(userdata, call, msg);
+
+    const ov_memory_pointer none = {0};
+
+    if (ov_sip_ua_call_reinvite(established_ua, call, NULL, none))
+        established_request = ov_sip_ua_call_request(
+            established_ua, call, OV_SIP_METHOD_INFO, NULL, NULL, none);
+}
+
+/* A re-INVITE (and an INFO) of the application within established, while the
+ * ACK of the first 2xx waits for its lookup: the ACK is the first one */
+static int check_ack_before_requests(void) {
+
+    ov_event_loop *loop = ov_event_loop_default(ov_event_loop_config_default());
+    testrun(NULL != loop);
+
+    const ov_memory_pointer none = {0};
+
+    Script s = {0};
+    testrun(script_create(loop, &s));
+
+    UaRecorder ra = {0};
+    ov_sip_ua_config cfg = script_ua_config(loop, "alice", &ra);
+    cfg.callbacks.established = established_goes_on;
+    ov_sip_ua *alice = ov_sip_ua_create(cfg);
+    testrun(NULL != alice);
+    established_ua = alice;
+
+    // the lookup of the ACK succeeds, fails, the call is hung up or freed
+    for (int round = 0; round < 4; round++) {
+
+        ra = (UaRecorder){0};
+        established_request = 0;
+        size_t invites = script_count(&s, OV_SIP_METHOD_INVITE);
+        size_t acks = script_count(&s, OV_SIP_METHOD_ACK);
+        size_t infos = script_count(&s, OV_SIP_METHOD_INFO);
+        size_t byes = script_count(&s, OV_SIP_METHOD_BYE);
+
+        fake.hold = true;
+        uint64_t id = ov_sip_ua_call(alice, s.uri, NULL, none);
+        testrun(0 != id);
+        testrun(script_wait(loop, &s, OV_SIP_METHOD_INVITE, invites + 1));
+
+        char tag[16] = {0};
+        snprintf(tag, sizeof(tag), "ab%i", round);
+        testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_INVITE), 200,
+                             tag, OV_SIP_CONTACT, "<sip:moved@gone.test:5999>",
+                             NULL));
+        WAIT_WHILE(loop, 3 > fake.count);
+        testrun(3 == fake.count);
+        testrun(1 == ra.established_calls);
+        testrun(0 != established_request);
+
+        // the lookups of both requests are done first
+        testrun(fake_answer(2, s.host, s.port));
+        testrun(fake_answer(1, s.host, s.port));
+        run_ms(loop, 100);
+        testrun(invites + 1 == script_count(&s, OV_SIP_METHOD_INVITE));
+        testrun(infos == script_count(&s, OV_SIP_METHOD_INFO));
+        testrun(!ov_sip_ua_call_reinvite(alice, id, NULL, none));
+
+        if (3 == round)
+            break;
+
+        if (2 == round)
+            testrun(ov_sip_ua_call_hangup(alice, id));
+
+        testrun(
+            fake_answer(0, (1 == round) ? NULL : s.host, s.port));
+
+        if (0 == round) {
+
+            testrun(script_wait(loop, &s, OV_SIP_METHOD_INVITE, invites + 2));
+            testrun(script_wait(loop, &s, OV_SIP_METHOD_INFO, infos + 1));
+            testrun(script_wait(loop, &s, OV_SIP_METHOD_ACK, acks + 1));
+
+            size_t ack = 0;
+            size_t invite = 0;
+            for (size_t i = 0; i < s.request_count; i++) {
+                if (ov_sip_message_method_is(s.requests[i], OV_SIP_METHOD_ACK))
+                    ack = i;
+                if (ov_sip_message_method_is(s.requests[i],
+                                             OV_SIP_METHOD_INVITE))
+                    invite = i;
+            }
+            testrun(ack < invite);
+
+            fake.hold = false;
+            testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_INFO), 200,
+                                 NULL, NULL));
+            testrun(script_reply(&s, script_last(&s, OV_SIP_METHOD_INVITE), 200,
+                                 NULL, OV_SIP_CONTACT, s.contact, NULL));
+            testrun(script_wait(loop, &s, OV_SIP_METHOD_ACK, acks + 2));
+            WAIT_WHILE(loop, 0 == ra.reinvite_res_calls);
+            testrun(200 == ra.reinvite_res_code);
+            testrun(ov_sip_ua_call_hangup(alice, id));
+
+        } else {
+
+            if (2 == round) {
+                WAIT_WHILE(loop, 4 > fake.count);
+                testrun(fake_answer(3, s.host, s.port));
+            }
+
+            testrun((1 == round ? 1 : 0) == ra.terminated_calls);
+        }
+
+        testrun(script_bye_ends(loop, &s, alice, byes + 1));
+
+        if (0 != round) {
+            testrun(invites + 1 == script_count(&s, OV_SIP_METHOD_INVITE));
+            testrun(infos == script_count(&s, OV_SIP_METHOD_INFO));
+        }
+
+        fake_reset();
+    }
+
+    testrun(NULL == ov_sip_ua_free(alice));
+    fake_reset();
+    script_free(&s);
+    testrun(NULL == ov_event_loop_free(loop));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int all_tests(void) {
 
     testrun_init();
@@ -6474,6 +7684,10 @@ int all_tests(void) {
     testrun_test(check_too_big_paths);
     testrun_test(check_wrong_password_once);
     testrun_test(test_ov_sip_ua_reinvite_responses);
+    testrun_test(check_reinvite_ack_fails);
+    testrun_test(check_reinvite_ack_credentials);
+    testrun_test(check_request_again_last_cseq);
+    testrun_test(check_reject_without_response);
     testrun_test(test_ov_sip_ua_transaction_errors);
     testrun_test(test_ov_sip_ua_register_responses);
     testrun_test(test_ov_sip_ua_requests_received);
@@ -6481,9 +7695,13 @@ int all_tests(void) {
     testrun_test(test_ov_sip_ua_required_options_bounded);
     testrun_test(test_ov_sip_ua_async_hostname_requests);
     testrun_test(test_ov_sip_ua_async_lookup_failures);
+    testrun_test(check_reinvite_ack_lookup);
+    testrun_test(check_no_retry_after_hangup);
+    testrun_test(check_open_reinvite_ended);
     testrun_test(test_ov_sip_ua_incoming_not_answered);
     testrun_test(test_ov_sip_ua_reinvite_ack);
     testrun_test(test_ov_sip_ua_outgoing_not_answered);
+    testrun_test(test_ov_sip_ua_ack_credentials);
     testrun_test(test_ov_sip_ua_unwanted_ok_hostname);
     testrun_test(test_ov_sip_ua_unregister_serialized);
     testrun_test(test_ov_sip_ua_reinvite_during_lookup);
@@ -6493,6 +7711,9 @@ int all_tests(void) {
     testrun_test(test_ov_sip_ua_requests_of_extensions_received);
     testrun_test(test_ov_sip_ua_auth_challengers);
     testrun_test(test_ov_sip_ua_call_from);
+    testrun_test(check_registration_without_timer);
+    testrun_test(check_answer_without_timer);
+    testrun_test(check_ack_before_requests);
 
     return testrun_counter;
 }

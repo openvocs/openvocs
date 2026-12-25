@@ -1,13 +1,14 @@
 # Default config of all services which are daemons of ov_cc (ov_cc_vocs,
-# ov_cc_ice_proxy, ov_cc_mixer, ov_cc_vad, ov_cc_interconnect). It is the same for
+# ov_cc_ice_proxy, ov_cc_mixer, ov_cc_vad, ov_cc_merge, ov_cc_interconnect). It is the same for
 # each of them: how to connect to ov_cc.
 # Whatever else a service needs is set at ov_cc, see README.
 #
 # Relative paths are taken from the working directory: start the services in
 # the root of the repository.
 
-# Mixer, VAD and interconnect: the interface of the network of the loops (an
-# IPv4 address of this host), where their multicast groups are joined. Without,
+# Mixer, VAD, merge, interconnect and ICE proxy: the interface of the network of
+# the loops (an IPv4 address of this host, not the one of another host), where
+# their multicast groups are joined, and are sent to. Without,
 # the one of the routing table; set it on a host with several networks.
 # multicast:
 #   interface: 10.1.0.5

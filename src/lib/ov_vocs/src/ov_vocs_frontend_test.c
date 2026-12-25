@@ -281,6 +281,17 @@ static bool env_open(Env *env, uint64_t request_usec) {
     return NULL != env->frontend;
 }
 
+/* A long time for whatever is to be answered in time, a short one for the
+ * request which is not: a host busy with other tests may stand still for longer
+ * than that. (Read by the thread of the test only) */
+static void env_request_usec(Env *env, uint64_t usec) {
+
+    env->frontend->config.limits.request_usec = usec;
+}
+
+#define ANSWERED_USEC (10 * 1000 * 1000)
+#define NOT_ANSWERED_USEC (200 * 1000)
+
 static bool env_close(Env *env) {
 
     bool ok = (NULL == ov_vocs_frontend_free(env->frontend));
@@ -312,6 +323,10 @@ static void env_run(Env *env, uint64_t usec) {
         }                                                                      \
         testrun(condition);                                                    \
     } while (0)
+
+/* The proxy is answered first and used right after that: whoever saw the answer
+ * may be faster, "no ICE proxy registered" then */
+#define REGISTERED(env, count) WAIT(env, count == (env)->told.registered)
 
 /*----------------------------------------------------------------------------*/
 
@@ -533,6 +548,45 @@ int test_ov_vocs_frontend_config_from_value(void) {
     config = ov_vocs_frontend_config_from_value(NULL);
     testrun(0 == config.listener.socket.host[0]);
 
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Set once, before a thread waits for a timer: it reads loop->timer.set */
+static atomic_bool no_timers = false;
+static uint32_t (*timer_set_of_loop)(ov_event_loop *, uint64_t, void *,
+                                     bool (*)(uint32_t, void *)) = NULL;
+
+static uint32_t timer_or_none(ov_event_loop *self, uint64_t usec, void *data,
+                         bool (*callback)(uint32_t id, void *data)) {
+
+    if (atomic_load(&no_timers)) return OV_TIMER_INVALID;
+    return timer_set_of_loop(self, usec, data, callback);
+}
+
+/* A loop without a timer: the checks (of requests not answered, ...) go on as
+ * soon as it has one, they ended for good */
+int test_timer(void) {
+
+    Env env = {0};
+    testrun(env_open(&env, 0));
+
+    timer_set_of_loop = env.loop->timer.set;
+    env.loop->timer.set = timer_or_none;
+    atomic_store(&no_timers, true);
+    timer_set(env.frontend, 1000);
+    testrun(OV_TIMER_INVALID == env.frontend->timer);
+    atomic_store(&no_timers, false);
+
+    // (cb_check sets the next one)
+    const uint64_t end = ov_time_get_abs_timeout_usec(10 * 1000 * 1000);
+    while ((OV_TIMER_INVALID == env.frontend->timer) &&
+           (ov_time_get_abs_timeout_usec(0) < end))
+        ov_event_loop_run(env.loop, 10000);
+    testrun(OV_TIMER_INVALID != env.frontend->timer);
+
+    testrun(env_close(&env));
     return testrun_log_success();
 }
 
@@ -831,6 +885,7 @@ int test_register(void) {
     Fake fake = {0};
     testrun(fake_open(&fake, &env, PASSWORD_FILE, "proxy-1"));
     WAIT(&env, 1 == fake.received);
+    REGISTERED(&env, 1);
     testrun(0 == ov_value_api_get_error_code(fake.last));
     testrun(1 == told->registered);
 
@@ -882,16 +937,49 @@ int test_register(void) {
 
 /*----------------------------------------------------------------------------*/
 
+static bool set_replaced(const void *key, void *value, void *data) {
+
+    if (key) ((Proxy *)value)->replaced = *(bool *)data;
+    return true;
+}
+
+/* A connection which was replaced, and could not be closed then, is closed with
+ * a check: until then the new one of the proxy is not announced */
+int test_replaced_not_closed(void) {
+
+    Env env = {0};
+    testrun(env_open(&env, 0));
+
+    Fake fake = {0};
+    testrun(fake_open(&fake, &env, PASSWORD_FILE, "proxy-1"));
+    WAIT(&env, 1 == env.told.registered);
+    testrun(0 == env.told.lost);
+
+    bool replaced = true;
+    testrun(lock(env.frontend));
+    ov_dict_for_each(env.frontend->proxies, &replaced, set_replaced);
+    unlock(env.frontend);
+
+    WAIT(&env, 1 <= env.told.lost);
+
+    fake_close(&fake);
+    testrun(env_close(&env));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 /* Requests for a session which are answered after we gave them up */
 int test_answered_late(void) {
 
     Env env = {0};
-    testrun(env_open(&env, 200000));
+    testrun(env_open(&env, ANSWERED_USEC));
     Told *told = &env.told;
 
     Fake fake = {0};
     testrun(fake_open(&fake, &env, PASSWORD_FILE, NULL));
     WAIT(&env, 1 == fake.received);
+    REGISTERED(&env, 1);
     testrun(ov_vocs_frontend_create_session(env.frontend, "1"));
     WAIT(&env, 2 == fake.received);
     testrun(fake_answer(&fake, OV_KEY_ICE_SESSION_CREATE, SESSION("s1")));
@@ -901,7 +989,9 @@ int test_answered_late(void) {
     ov_mc_loop_data loop = {.name = "loop1",
                             .socket = {.host = "224.0.0.1", .port = 12345,
                                        .type = UDP}};
+    env_request_usec(&env, NOT_ANSWERED_USEC);
     testrun(ov_vocs_frontend_talk(env.frontend, "2", "s1", true, loop));
+    env_request_usec(&env, ANSWERED_USEC);
     WAIT(&env, 1 == told->errors[OV_VOCS_FRONTEND_TALK]);
     WAIT(&env, 4 == fake.received);
     testrun(ov_value_api_event_is(fake.last, OV_KEY_TALK));
@@ -912,13 +1002,17 @@ int test_answered_late(void) {
     testrun(0 == count(env.frontend, &env.frontend->requests));
 
     // not to talk any more: nothing to be taken back
+    env_request_usec(&env, NOT_ANSWERED_USEC);
     testrun(ov_vocs_frontend_talk(env.frontend, "3", "s1", false, loop));
+    env_request_usec(&env, ANSWERED_USEC);
     WAIT(&env, 2 == told->errors[OV_VOCS_FRONTEND_TALK]);
     env_run(&env, 50000);
     testrun(5 == fake.received);
 
     // the session does not count for the load of the proxy any more
+    env_request_usec(&env, NOT_ANSWERED_USEC);
     testrun(ov_vocs_frontend_drop_session(env.frontend, "4", "s1"));
+    env_request_usec(&env, ANSWERED_USEC);
     WAIT(&env, 1 == told->responses[OV_VOCS_FRONTEND_DROP_SESSION]);
     testrun(1 == told->closed[OV_VOCS_FRONTEND_CLOSED_DROPPED]);
     testrun(0 == ov_vocs_frontend_count_sessions(env.frontend));
@@ -938,26 +1032,32 @@ int test_answered_late(void) {
 int test_proxy_silent(void) {
 
     Env env = {0};
-    testrun(env_open(&env, 200000));
+    testrun(env_open(&env, ANSWERED_USEC));
     Told *told = &env.told;
 
     Fake hung = {0};
     Fake good = {0};
     testrun(fake_open(&hung, &env, PASSWORD_FILE, NULL));
     WAIT(&env, 1 == hung.received);
+    REGISTERED(&env, 1);
 
     // the only one: used, and not answered
+    env_request_usec(&env, NOT_ANSWERED_USEC);
     testrun(ov_vocs_frontend_create_session(env.frontend, "1"));
+    env_request_usec(&env, ANSWERED_USEC);
     WAIT(&env, 1 == told->created);
     testrun(OV_ERROR_TIMEOUT == told->code);
 
     // the only one still: tried again
+    env_request_usec(&env, NOT_ANSWERED_USEC);
     testrun(ov_vocs_frontend_create_session(env.frontend, "2"));
+    env_request_usec(&env, ANSWERED_USEC);
     WAIT(&env, 2 == told->created);
     testrun(3 == hung.received);
 
     testrun(fake_open(&good, &env, PASSWORD_FILE, NULL));
     WAIT(&env, 1 == good.received);
+    REGISTERED(&env, 2);
 
     // each one to the other, though it has more sessions
     const char *answers[] = {SESSION("g1"), SESSION("g2"), SESSION("g3")};
@@ -991,12 +1091,13 @@ int test_proxy_silent(void) {
 int test_create_answers(void) {
 
     Env env = {0};
-    testrun(env_open(&env, 200000));
+    testrun(env_open(&env, ANSWERED_USEC));
     Told *told = &env.told;
 
     Fake fake = {0};
     testrun(fake_open(&fake, &env, PASSWORD_FILE, NULL));
     WAIT(&env, 1 == fake.received);
+    REGISTERED(&env, 1);
 
     // refused by the proxy
     testrun(ov_vocs_frontend_create_session(env.frontend, "1"));
@@ -1016,7 +1117,9 @@ int test_create_answers(void) {
     testrun(ov_value_api_event_is(fake.last, OV_KEY_ICE_SESSION_DROP));
 
     // not answered in time, and answered late: the session is dropped
+    env_request_usec(&env, NOT_ANSWERED_USEC);
     testrun(ov_vocs_frontend_create_session(env.frontend, "3"));
+    env_request_usec(&env, ANSWERED_USEC);
     WAIT(&env, 3 == told->created);
     testrun(OV_ERROR_TIMEOUT == told->code);
     testrun(0 == strcmp("3", told->uuid));
@@ -1081,6 +1184,7 @@ int test_events_of_proxy(void) {
     Fake fake = {0};
     testrun(fake_open(&fake, &env, PASSWORD_FILE, NULL));
     WAIT(&env, 1 == fake.received);
+    REGISTERED(&env, 1);
 
     for (int i = 0; i < 2; i++) {
         testrun(ov_vocs_frontend_create_session(env.frontend, "1"));
@@ -1107,6 +1211,7 @@ int test_events_of_proxy(void) {
     Fake other = {0};
     testrun(fake_open(&other, &env, PASSWORD_FILE, NULL));
     WAIT(&env, 1 == other.received);
+    REGISTERED(&env, 2);
 
     const char *events[] = {candidate, end, completed, failed};
     for (size_t i = 0; i < 4; i++) {
@@ -1175,6 +1280,7 @@ int test_requests_within_callback(void) {
     Fake one = {0};
     testrun(fake_open(&one, &env, PASSWORD_FILE, NULL));
     WAIT(&env, 1 == one.received);
+    REGISTERED(&env, 1);
 
     for (int i = 0; i < 2; i++) {
         testrun(ov_vocs_frontend_create_session(env.frontend, "1"));
@@ -1187,6 +1293,7 @@ int test_requests_within_callback(void) {
     Fake two = {0};
     testrun(fake_open(&two, &env, PASSWORD_FILE, NULL));
     WAIT(&env, 1 == two.received);
+    REGISTERED(&env, 2);
 
     ov_thread_lock_lock(&g_lock);
     g_told.again = env.frontend;
@@ -1402,6 +1509,7 @@ int all_tests(void) {
     testrun_init();
     testrun_test(test_ov_vocs_frontend_config_from_value);
     testrun_test(test_ov_vocs_frontend_create);
+    testrun_test(test_timer);
     testrun_test(test_login_required);
     testrun_test(test_login_late);
     testrun_test(test_proxies_multiplexing);
@@ -1409,6 +1517,7 @@ int all_tests(void) {
     testrun_test(test_register);
     testrun_test(test_proxy_silent);
     testrun_test(test_create_answers);
+    testrun_test(test_replaced_not_closed);
     testrun_test(test_answered_late);
     testrun_test(test_events_of_proxy);
     testrun_test(test_requests_within_callback);

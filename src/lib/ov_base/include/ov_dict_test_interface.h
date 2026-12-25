@@ -38,6 +38,10 @@
 #include "ov_dict.h"
 #include <ov_test/testrun.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*---------------------------------------------------------------------------*/
 
 /** Factory function pointer used by the ov_dict interface test suite. */
@@ -89,5 +93,10 @@ int test_impl_dict_remove(void);
 
 /** Interface test for ov_dict::for_each. */
 int test_impl_dict_for_each(void);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_dict_test_interface_h */

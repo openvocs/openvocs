@@ -108,11 +108,16 @@
 #ifndef ov_file_format_h
 #define ov_file_format_h
 
+#include <inttypes.h>
 #include <limits.h>
 #include <stdbool.h>
 
 #include <ov_value/ov_value.h>
 #include <ov_base/ov_memory_pointer.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 /* The declarations here have no restrict, which C++ does not know; the
  * definitions keep it (a qualifier of a parameter itself is not part of
@@ -165,6 +170,8 @@ struct ov_file_format_parameter {
 
     /** Optional (recommended) ov_format handler callbacks. */
     ov_format_handler handler;
+
+    uint64_t reserved[8]; /**< For later versions, MUST be 0. */
 };
 
 /*----------------------------------------------------------------------------*/
@@ -186,6 +193,7 @@ struct ov_file_desc {
      */
     char ext[OV_FILE_EXT_MAX][OV_FILE_EXT_STRING_MAX];
 };
+/* The layout is frozen: no member is added to it. */
 
 /*----------------------------------------------------------------------------*/
 
@@ -197,6 +205,7 @@ struct ov_file_format_desc {
     /** MIME type/subtype, e.g. audio/opus, video/ogg, text/html. */
     char mime[OV_FILE_FORMAT_MIME_MAX];
 };
+/* The layout is frozen: no member is added to it. */
 
 /*
  *      ------------------------------------------------------------------------
@@ -456,6 +465,11 @@ ov_file_format_register_values_to_value(ov_file_format_parameter param,
 
 #ifdef __cplusplus
 }
+#endif
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
 #endif
 
 #endif /* ov_file_format_h */

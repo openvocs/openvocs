@@ -27,7 +27,8 @@
         @brief          Some access header to makefile based version
                         and build number management.
 
-        @note           header only implementation.
+        @note           the macros are the ones of whoever is compiled, the
+                        functions tell the version of the library.
 
         ------------------------------------------------------------------------
 */
@@ -38,6 +39,10 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 #ifndef OV_VERSION
 #error "Must provide -D OV_VERSION=value while compiling."
@@ -108,18 +113,19 @@
 
 /*----------------------------------------------------------------------------*/
 
-/** Return the compile-time version string (OV_VERSION). */
-inline const char *ov_version(void) { return OV_VERSION; }
+/** Return the version of the library which is loaded, not of the caller (its
+ * own is the macro OV_VERSION). */
+const char *ov_version(void);
 
 /*----------------------------------------------------------------------------*/
 
-/** Return the compile-time build identifier string (OV_VERSION_BUILD_ID). */
-inline const char *ov_version_build_id(void) { return OV_VERSION_BUILD_ID; }
+/** Return the build identifier of the library which is loaded. */
+const char *ov_version_build_id(void);
 
 /*----------------------------------------------------------------------------*/
 
-/** Return the compile-time build date string (OV_VERSION_BUILD_DATE). */
-inline const char *ov_version_build_date(void) { return OV_VERSION_BUILD_DATE; }
+/** Return the build date of the library which is loaded. */
+const char *ov_version_build_date(void);
 
 /*----------------------------------------------------------------------------*/
 
@@ -127,5 +133,10 @@ inline const char *ov_version_build_date(void) { return OV_VERSION_BUILD_DATE; }
 char const *ov_version_additional_info(void);
 /** Set optional additional runtime version info string. */
 bool ov_version_set_additional_info(char const *additional_info);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_version_h */

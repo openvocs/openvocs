@@ -133,6 +133,23 @@ static void cb_socket_close(void *userdata, int socket) {
 
 /*---------------------------------------------------------------------------*/
 
+/* Closed: the io connects again, and it is tried once more. Without an answer
+ * the connection stayed as it was, and no voice was detected. out is freed. */
+static void send_request(ov_vad_app *self, int socket, ov_value *out,
+                         const char *what) {
+
+    const bool sent = out && ov_app_send(self->app, socket, out);
+    out = ov_value_free(out);
+
+    if (sent)
+        return;
+
+    ov_log_error("VAD: %s not sent to the manager, trying again", what);
+    ov_app_close(self->app, socket);
+}
+
+/*---------------------------------------------------------------------------*/
+
 static void cb_socket_connected(void *userdata, int socket) {
 
     ov_vad_app *self = ov_vad_app_cast(userdata);
@@ -142,13 +159,7 @@ static void cb_socket_connected(void *userdata, int socket) {
     self->socket = socket;
     ov_log_info("VAD manager socket connected at %i", socket);
 
-    ov_value *out = ov_vad_app_msg_register();
-
-    if (out)
-        ov_app_send(self->app, socket, out);
-
-    out = ov_value_free(out);
-
+    send_request(self, socket, ov_vad_app_msg_register(), OV_KEY_REGISTER);
     return;
 }
 
@@ -175,12 +186,7 @@ static void cb_register_response(ov_vad_app *self, int socket,
 
     ov_log_info("VAD registered at the manager at %i", socket);
 
-    ov_value *out = ov_vad_app_msg_loops();
-
-    if (out)
-        ov_app_send(self->app, socket, out);
-
-    out = ov_value_free(out);
+    send_request(self, socket, ov_vad_app_msg_loops(), OV_KEY_LOOPS);
 
     /* A manager which does not tell thresholds leaves us with ours */
 
@@ -322,16 +328,17 @@ static void tell_loops(ov_vad_app *self) {
 static void cb_loops(void *userdata, const char *name, int socket,
                      const ov_value *input) {
 
-    UNUSED(socket);
-
     ov_vad_app *self = ov_vad_app_cast(userdata);
     if (!self || !name || !input)
         goto error;
 
     if (ov_value_api_get_error(input)) {
-        ov_log_error("VAD manager refused to tell its loops: %" PRIu64 " %s",
+        // as with register: we would never ask again
+        ov_log_error("VAD manager refused to tell its loops: %" PRIu64 " %s - "
+                     "closing, trying again",
                      ov_value_api_get_error_code(input),
                      ov_string_sanitize(ov_value_api_get_error_desc(input)));
+        ov_app_close(self->app, socket);
         goto error;
     }
 

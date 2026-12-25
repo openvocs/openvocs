@@ -138,6 +138,14 @@ static bool impl_has_more_data(ov_format const *f, void *data) {
         memcpy(&magic_bytes, data, sizeof(magic_bytes));
     }
 
+    /* Its searches for a page have used up their limit: nothing is read any
+     * more, whatever the lower layer has left. "while there is more data"
+     * would never end. */
+    if ((OGG_IN_MAGIC_BYTES == magic_bytes) &&
+        ov_format_ogg_i_in_exhausted(data)) {
+        return false;
+    }
+
     /* A page is read as a whole: the lower layer is at its end while the
      * packets of the last page are still to be read. Not only the lower
      * layer is asked, so "while there is more data" gets the last page. */

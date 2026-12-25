@@ -30,6 +30,10 @@
 #ifndef ov_turn_refresh_h
 #define ov_turn_refresh_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define TURN_REFRESH 0x004 /**< TURN Refresh method identifier (RFC 8656). */
 
 #include "ov_stun_frame.h"
@@ -76,5 +80,10 @@ bool ov_turn_refresh_generate_request_lifetime(
     const uint8_t *realm, size_t realm_length, const uint8_t *nonce,
     size_t nonce_length, const uint8_t *key, size_t key_len, bool fingerprint,
     uint32_t lifetime);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_turn_refresh_h */

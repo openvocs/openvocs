@@ -259,6 +259,38 @@ ov_codec *mockup_3_codec_create(uint32_t ssid,
 #define TEST_PLUGIN_DIR OPENVOCS_ROOT "/build/test/ov_codec/plugins/"
 #define TEST_PLUGIN_SO TEST_PLUGIN_DIR "ov_codec_test_plugin.so"
 
+/* Without /proc (e.g. macOS) a plugin is only loaded if no directory above it
+ * is writable by others than root and this user. A tree checked out below
+ * such a directory (e.g. /private/tmp) cannot load the test plugin at all:
+ * the tests which need it are skipped there. */
+static bool test_plugin_loadable(char const *test) {
+
+    /* Built with group or world write (e.g. by hand under umask 002, the
+     * makefile sets 0755): refused by plugin_file_is_trusted */
+    struct stat st = {0};
+    if ((0 != stat(TEST_PLUGIN_SO, &st)) || !plugin_file_is_trusted(&st)) {
+        testrun_log("%s skipped: %s is missing, or no regular file of root or "
+                    "this user, or others may write to it",
+                    test, TEST_PLUGIN_SO);
+        return false;
+    }
+
+    if (0 == access("/proc/self/fd", F_OK)) return true;
+    if (plugin_dirs_are_trusted(TEST_PLUGIN_SO)) return true;
+
+    testrun_log("%s skipped: %s cannot be loaded, a directory above it is "
+                "writable by others than root and this user (and there is "
+                "no /proc)",
+                test, TEST_PLUGIN_SO);
+    return false;
+}
+
+#define SKIP_UNLESS_PLUGIN_LOADABLE()                                          \
+    do {                                                                       \
+        if (!test_plugin_loadable(__func__))                                   \
+            return testrun_log_skipped("the test plugin cannot be loaded");    \
+    } while (0)
+
 /*****************************************************************************
                                 JSON TEST CODEC
  ****************************************************************************/
@@ -822,6 +854,8 @@ int test_ov_codec_factory_get_codec_from_value(void) {
 
 int test_ov_codec_factory_install_codec_from_so(void) {
 
+    SKIP_UNLESS_PLUGIN_LOADABLE();
+
     char const *invalid_so = OPENVOCS_ROOT "/build/lib/ov_base.so";
 
     ov_codec_factory *f = ov_codec_factory_create();
@@ -966,6 +1000,8 @@ int test_ov_codec_factory_install_codec_from_so(void) {
 /*----------------------------------------------------------------------------*/
 
 int test_ov_codec_factory_install_codec_from_so_dir(void) {
+
+    SKIP_UNLESS_PLUGIN_LOADABLE();
 
     testrun(0 > ov_codec_factory_install_codec_from_so_dir(0, 0, 0));
 
@@ -1206,6 +1242,8 @@ int test_failed_decode_changes_nothing(void) {
 
 int test_replace_so_codec_in_use(void) {
 
+    SKIP_UNLESS_PLUGIN_LOADABLE();
+
     /* A codec created from a shared object must stay usable if its entry in
      * the factory is replaced */
 
@@ -1426,6 +1464,8 @@ static ov_codec *refuse_to_free(ov_codec *codec) {
 
 static int test_plugin_codec_free_trampoline(void) {
 
+    SKIP_UNLESS_PLUGIN_LOADABLE();
+
     testrun(0 == plugin_codec_free_trampoline(0));
     testrun(0 == g_plugin_bindings);
 
@@ -1572,6 +1612,8 @@ static ov_codec *zero_rate_codec_create(uint32_t ssid,
 
 static int test_get_codec_failures(void) {
 
+    SKIP_UNLESS_PLUGIN_LOADABLE();
+
     const size_t dls_before = open_dls;
 
     ov_codec_factory *f = ov_codec_factory_create();
@@ -1588,7 +1630,7 @@ static int test_get_codec_failures(void) {
 
     // The same with generators which belong to a shared object: The
     // reference taken for the codec is given back
-    dl_handle_ref *ref = open_dl_handle(TEST_PLUGIN_SO);
+    dl_handle_ref *ref = open_dl_handle(TEST_PLUGIN_SO, 0);
     testrun(0 != ref);
     testrun(1 == ref->refcount);
     testrun(dls_before + 1 == open_dls);
@@ -1603,7 +1645,7 @@ static int test_get_codec_failures(void) {
     testrun(0 == f->active_generators);
 
     // Generator which does not yield a codec (the mockup wants parameters)
-    dl_handle_ref *ref_2 = open_dl_handle(TEST_PLUGIN_SO);
+    dl_handle_ref *ref_2 = open_dl_handle(TEST_PLUGIN_SO, 0);
     testrun(0 != ref_2);
     testrun(dls_before + 2 == open_dls);
 
@@ -1664,6 +1706,8 @@ static int test_get_codec_failures(void) {
 
 static int test_free_factory_with_many_shared_objects(void) {
 
+    SKIP_UNLESS_PLUGIN_LOADABLE();
+
     /* More shared objects than the factory collects in one go */
 
     const size_t dls_before = open_dls;
@@ -1677,7 +1721,7 @@ static int test_free_factory_with_many_shared_objects(void) {
         char name[32] = {0};
         snprintf(name, sizeof(name), "so_codec_%zu", i);
 
-        dl_handle_ref *ref = open_dl_handle(TEST_PLUGIN_SO);
+        dl_handle_ref *ref = open_dl_handle(TEST_PLUGIN_SO, 0);
         testrun(0 != ref);
 
         testrun(codec_factory_install_codec(f, name, mockup_codec_create_json,
@@ -1870,6 +1914,8 @@ static ov_codec *zero_rate_refusing_codec_create(uint32_t ssid,
 
 static int test_get_codec_refusing_free(void) {
 
+    SKIP_UNLESS_PLUGIN_LOADABLE();
+
     /* A codec which cannot be resampled is freed and not handed out. If
      * its free refused, the codec was handed out nevertheless: without
      * resampler, it took our PCM as if it had its own sample rate. */
@@ -1909,7 +1955,7 @@ static int test_get_codec_refusing_free(void) {
     /* The same from a shared object: the codec which is still there is
      * made of its code, the reference taken for the codec is kept. */
 
-    dl_handle_ref *ref = open_dl_handle(TEST_PLUGIN_SO);
+    dl_handle_ref *ref = open_dl_handle(TEST_PLUGIN_SO, 0);
     testrun(0 != ref);
     testrun(1 == ref->refcount);
 
@@ -2127,9 +2173,9 @@ static int test_install_codec_hooks(void) {
     testrun(0 == find_entry(f, "test_codec"));
 
     // Something which cannot be loaded leaves nothing open
-    testrun(0 == open_dl_handle(0));
+    testrun(0 == open_dl_handle(0, 0));
     testrun(0 == open_dl_handle(OPENVOCS_ROOT "/build/test/ov_codec/plugins/"
-                                              "there_is_no_such_plugin.so"));
+                                              "there_is_no_such_plugin.so", 0));
     testrun(!ov_codec_factory_install_codec_from_so(
         f, OPENVOCS_ROOT "/build/test/ov_codec/plugins/there_is_no_such.so",
         &res));
@@ -2177,7 +2223,7 @@ static bool loads_and_closes(char const *path) {
 
     const size_t dls_before = open_dls;
 
-    dl_handle_ref *ref = open_dl_handle(path);
+    dl_handle_ref *ref = open_dl_handle(path, 0);
 
     if (0 == ref) {
         return false;
@@ -2190,6 +2236,107 @@ static bool loads_and_closes(char const *path) {
     free(ref);
 
     return ok && (dls_before == open_dls);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool refused_because(ov_codec_factory *f, char const *path,
+                            char const *reason) {
+
+    ov_result res = {0};
+    bool ok = !ov_codec_factory_install_codec_from_so(f, path, &res);
+    char const *message = ov_result_get_message(res);
+    ok = ok && (0 != message) && (0 != strstr(message, reason));
+    if (!ok) {
+        testrun_log("%s: %s", path, message ? message : "no reason");
+    }
+    ov_result_clear(&res);
+    return ok;
+}
+
+#define TEST_PLUGIN_VERSION(n)                                                 \
+    OPENVOCS_ROOT "/build/test/ov_codec/plugins_version/version_" n ".so"
+
+/* A plugin tells the interface it was built for, and gets told why it is
+ * refused */
+static int test_plugin_version(void) {
+
+    SKIP_UNLESS_PLUGIN_LOADABLE();
+
+    const size_t dls_before = open_dls;
+
+    ov_codec_factory *f = ov_codec_factory_create();
+    testrun(0 != f);
+
+    ov_result res = {0};
+
+    // of openvocs up to 4.7.0: without a version
+    testrun(ov_codec_factory_install_codec_from_so(f, TEST_PLUGIN_SO, &res));
+    testrun(OV_ERROR_NOERROR == res.error_code);
+    ov_codec *codec = ov_codec_factory_get_codec(f, "test_codec", 1, 0);
+    testrun(0 != codec);
+    testrun(1 == ov_codec_get_channels(codec));
+    testrun(0 == ov_codec_free(codec));
+
+    // the one of this release
+    testrun(1 == OV_CODEC_PLUGIN_VERSION);
+    testrun(ov_codec_factory_install_codec_from_so(
+        f, TEST_PLUGIN_VERSION("1"), &res));
+    ov_result_clear(&res);
+    codec = ov_codec_factory_get_codec(f, "test_codec", 1, 0);
+    testrun(0 != codec);
+    testrun(0 == ov_codec_free(codec));
+
+    f = ov_codec_factory_free(f);
+    testrun(0 == f);
+
+    // another one
+    f = ov_codec_factory_create();
+    testrun(!ov_codec_factory_install_codec_from_so(
+        f, TEST_PLUGIN_VERSION("9999"), &res));
+    testrun(OV_ERROR_CODE_NOT_IMPLEMENTED == res.error_code);
+    ov_result_clear(&res);
+    testrun(refused_because(f, TEST_PLUGIN_VERSION("9999"), "9999"));
+    testrun(!ov_codec_factory_install_codec_from_so(
+        f, TEST_PLUGIN_VERSION("9999"), 0));
+    testrun(0 == f->next);
+
+    // the other reasons
+    testrun(refused_because(f, 0, "no path"));
+    testrun(refused_because(f, OPENVOCS_ROOT "/no_such_plugin.so",
+                            "No such file"));
+    testrun(refused_because(f, TEST_PLUGIN_DIR, "no regular file"));
+
+    char dir[PATH_MAX] = {0};
+    snprintf(dir, sizeof(dir), "%s",
+             OPENVOCS_ROOT "/build/test/ov_codec/plugin_reasonXXXXXX");
+    testrun(0 != mkdtemp(dir));
+    char so[PATH_MAX] = {0};
+    snprintf(so, sizeof(so), "%s/plugin.so", dir);
+
+    testrun(copy_file_with_mode(TEST_PLUGIN_SO, so, 0775));
+    testrun(refused_because(f, so, "nobody else may write"));
+
+    // no library: the reason of dlopen
+    FILE *text = fopen(so, "w");
+    testrun(0 != text);
+    testrun(0 < fputs("no library\n", text));
+    testrun(0 == fclose(text));
+    testrun(0 == chmod(so, 0755));
+    testrun(!ov_codec_factory_install_codec_from_so(f, so, &res));
+    testrun(OV_ERROR_BAD_ARG == res.error_code);
+    testrun(strlen(so) + 60 < strlen(ov_result_get_message(res)));
+    testrun(0 == strstr(ov_result_get_message(res), "unknown reason"));
+    ov_result_clear(&res);
+
+    testrun(0 == unlink(so));
+    testrun(0 == rmdir(dir));
+
+    f = ov_codec_factory_free(f);
+    testrun(0 == f);
+    testrun(dls_before == open_dls);
+
+    return testrun_log_success();
 }
 
 /*----------------------------------------------------------------------------*/
@@ -2222,6 +2369,8 @@ static int test_plugin_file_is_trusted(void) {
     if (0 == st.st_uid) st.st_uid = 2;
     testrun(!plugin_file_is_trusted(&st));
 
+    SKIP_UNLESS_PLUGIN_LOADABLE();
+
     /* Files on disk: A copy of the test plugin with several modes. Kept in
      * the build tree, as /tmp may be mounted noexec, but not below
      * TEST_PLUGIN_DIR, which other tests load all plugins of. */
@@ -2242,16 +2391,53 @@ static int test_plugin_file_is_trusted(void) {
     testrun(loads_and_closes(so));
 
     testrun(copy_file_with_mode(TEST_PLUGIN_SO, so, 0775));
-    testrun(0 == open_dl_handle(so));
+    testrun(0 == open_dl_handle(so, 0));
 
     testrun(copy_file_with_mode(TEST_PLUGIN_SO, so, 0757));
-    testrun(0 == open_dl_handle(so));
+    testrun(0 == open_dl_handle(so, 0));
 
     testrun(copy_file_with_mode(TEST_PLUGIN_SO, so, 0777));
-    testrun(0 == open_dl_handle(so));
+    testrun(0 == open_dl_handle(so, 0));
+
+#if defined(__APPLE__)
+
+    // The mode does not show an ACL: neither of the file nor of its directory
+    char command[PATH_MAX + 100] = {0};
+    testrun(copy_file_with_mode(TEST_PLUGIN_SO, so, 0755));
+    testrun(loads_and_closes(so));
+
+    static const struct {
+        char const *entry;
+        bool loads;
+    } acls[] = {
+        {"everyone allow write", false},
+        {"group:staff allow writesecurity", false},
+        {"everyone allow read", true},
+        {"everyone deny write", true},
+        {"user:root allow write", true},
+    };
+
+    for (size_t i = 0; i < sizeof(acls) / sizeof(acls[0]); ++i) {
+        snprintf(command, sizeof(command), "/bin/chmod +a '%s' '%s'",
+                 acls[i].entry, so);
+        testrun(0 == system(command));
+        testrun(acls[i].loads == loads_and_closes(so));
+        snprintf(command, sizeof(command), "/bin/chmod -N '%s'", so);
+        testrun(0 == system(command));
+    }
+
+    snprintf(command, sizeof(command),
+             "/bin/chmod +a 'everyone allow add_file' '%s'", dir);
+    testrun(0 == system(command));
+    testrun(!loads_and_closes(so));
+    snprintf(command, sizeof(command), "/bin/chmod -N '%s'", dir);
+    testrun(0 == system(command));
+    testrun(loads_and_closes(so));
+
+#endif
 
     // A directory is no plugin
-    testrun(0 == open_dl_handle(dir));
+    testrun(0 == open_dl_handle(dir, 0));
 
     /* Two files with the same content at once are two libraries - each
      * one named by a descriptor number of its own */
@@ -2261,8 +2447,8 @@ static int test_plugin_file_is_trusted(void) {
     testrun(copy_file_with_mode(TEST_PLUGIN_SO, so, 0755));
     testrun(copy_file_with_mode(TEST_PLUGIN_SO, so_2, 0755));
 
-    dl_handle_ref *ref = open_dl_handle(so);
-    dl_handle_ref *ref_2 = open_dl_handle(so_2);
+    dl_handle_ref *ref = open_dl_handle(so, 0);
+    dl_handle_ref *ref_2 = open_dl_handle(so_2, 0);
     testrun((0 != ref) && (0 != ref_2));
     testrun(ref->handle != ref_2->handle);
     testrun(dls_before + 2 == open_dls);
@@ -2305,6 +2491,8 @@ static int test_plugin_file_is_trusted(void) {
 /*----------------------------------------------------------------------------*/
 
 static int test_so_dir_loader(void) {
+
+    SKIP_UNLESS_PLUGIN_LOADABLE();
 
     testrun(!is_shared_object(""));
     testrun(!is_shared_object("so"));
@@ -2388,20 +2576,70 @@ static int test_so_dir_loader(void) {
 
 /*----------------------------------------------------------------------------*/
 
-/* Once all numbers of descriptors were used to name plugins, one whose name
- * no library is loaded by is taken again (Linux: /proc only) */
+/* Whether dir and each directory above it is owned by root or the effective
+ * user and writable by nobody else: what the test expects of the place it
+ * runs in, taken apart from the code under test */
+static bool dir_chain_is_trusted(char const *dir) {
+
+    char path[PATH_MAX] = {0};
+    if ((0 == dir) || (0 == realpath(dir, path))) {
+        return false;
+    }
+
+    for (;;) {
+
+        struct stat st = {0};
+        if ((0 != stat(path, &st)) ||
+            (0 != (st.st_mode & (S_IWGRP | S_IWOTH))) ||
+            ((0 != st.st_uid) && (geteuid() != st.st_uid))) {
+            return false;
+        }
+
+        char *slash = strrchr(path, '/');
+        if ((0 == slash) || (0 == strcmp(path, "/"))) {
+            return true;
+        }
+
+        if (slash == path) {
+            slash[1] = 0;
+        } else {
+            *slash = 0;
+        }
+    }
+}
+
+/*----------------------------------------------------------------------------*/
+
 static int test_plugin_dirs_are_trusted(void) {
 
     testrun(!plugin_dirs_are_trusted(0));
     testrun(!plugin_dirs_are_trusted("/no/such/plugin.so"));
 
+    /* The positive cases need a tree nobody else may write to. CI runners
+     * may not give one: the GitLab docker executor checks out and builds with
+     * umask 0000, leaving the build tree writable by all. */
+    const bool build_tree_trusted = dir_chain_is_trusted(TEST_PLUGIN_DIR);
+
     // the plugin of the tests, within the build tree of this user
-    testrun(plugin_dirs_are_trusted(TEST_PLUGIN_SO));
+    testrun(build_tree_trusted == plugin_dirs_are_trusted(TEST_PLUGIN_SO));
+
+    char const *base = OPENVOCS_ROOT "/build/test/ov_codec";
+    if (!build_tree_trusted) {
+        base = getenv("HOME");
+    }
+
+    const bool base_trusted = build_tree_trusted || dir_chain_is_trusted(base);
+
+    if (!base_trusted) {
+        testrun_log("no directory found writable only by root or this user: "
+                    "positive cases of plugin_dirs_are_trusted skipped");
+        base = OPENVOCS_ROOT "/build/test/ov_codec";
+    }
 
     // a directory others may write to
     char dir[PATH_MAX] = {0};
-    snprintf(dir, sizeof(dir), "%s",
-             OPENVOCS_ROOT "/build/test/ov_codec/plugin_dirXXXXXX");
+    testrun((int)sizeof(dir) >
+            snprintf(dir, sizeof(dir), "%s/plugin_dirXXXXXX", base));
     testrun(0 != mkdtemp(dir));
 
     char so[PATH_MAX] = {0};
@@ -2409,7 +2647,7 @@ static int test_plugin_dirs_are_trusted(void) {
     testrun(copy_file_with_mode(TEST_PLUGIN_SO, so, 0755));
 
     testrun(0 == chmod(dir, 0755));
-    testrun(plugin_dirs_are_trusted(so));
+    testrun(base_trusted == plugin_dirs_are_trusted(so));
     testrun(0 == chmod(dir, 0775));
     testrun(!plugin_dirs_are_trusted(so));
     testrun(0 == chmod(dir, 0757));
@@ -2424,11 +2662,83 @@ static int test_plugin_dirs_are_trusted(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Without /proc the path without links is loaded, the one whose directories
+ * were checked: a link in a directory others may write to is not followed
+ * again by dlopen (it could be swapped after the check) */
+static int test_plugin_loaded_by_resolved_path(void) {
+
+    SKIP_UNLESS_PLUGIN_LOADABLE();
+
+    char expected[PATH_MAX] = {0};
+    testrun(0 != realpath(TEST_PLUGIN_SO, expected));
+
+    char resolved[PATH_MAX] = {0};
+    testrun(!plugin_path_resolve_trusted(0, resolved));
+    testrun(!plugin_path_resolve_trusted(TEST_PLUGIN_SO, 0));
+
+    // a link to the plugin, in a directory others may write to
+    char dir[PATH_MAX] = {0};
+    testrun((int)sizeof(dir) >
+            snprintf(dir, sizeof(dir),
+                     OPENVOCS_ROOT "/build/test/ov_codec/plugin_linkXXXXXX"));
+    testrun(0 != mkdtemp(dir));
+    testrun(0 == chmod(dir, 0777));
+
+    char link[PATH_MAX] = {0};
+    snprintf(link, sizeof(link), "%s/plugin.so", dir);
+    testrun(0 == symlink(TEST_PLUGIN_SO, link));
+
+    bool const trusted = plugin_path_resolve_trusted(link, resolved);
+    testrun(trusted == plugin_dirs_are_trusted(TEST_PLUGIN_SO));
+
+    // what is checked and loaded is the target, not the link
+    testrun(0 == strcmp(expected, resolved));
+
+    struct stat st = {0};
+    testrun(0 == stat(TEST_PLUGIN_SO, &st));
+
+    // the file checked: loaded
+    void *handle = dlopen_checked_path(resolved, &st);
+    testrun(0 != handle);
+    testrun(0 == dlclose(handle));
+
+    // another file than the one checked: not loaded
+    struct stat other = st;
+    other.st_ino += 1;
+    testrun(0 == dlopen_checked_path(resolved, &other));
+
+    // a link is no file of its own
+    testrun(!same_file_at(link, &st));
+    testrun(same_file_at(resolved, &st));
+
+    // loaded by the link as well
+    dl_handle_ref *ref = open_dl_handle(link, 0);
+    testrun(0 != ref);
+    pthread_mutex_lock(&g_entries_lock);
+    handle = release_dl_ref_locked(ref);
+    pthread_mutex_unlock(&g_entries_lock);
+    testrun(0 != handle);
+    close_dl_handle(handle);
+
+    testrun(0 == unlink(link));
+    testrun(0 == chmod(dir, 0755));
+    testrun(0 == rmdir(dir));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Once all numbers of descriptors were used to name plugins, one whose name
+ * no library is loaded by is taken again (Linux: /proc only) */
 static int test_unique_fd_name_reused(void) {
 
     if (0 != access("/proc/self/fd", F_OK)) {
-        return testrun_log_success();
+        return testrun_log_skipped("needs /proc");
     }
+
+    // (it belongs to another user, if the tests are run as root e.g.)
+    SKIP_UNLESS_PLUGIN_LOADABLE();
 
     struct rlimit lim = {0};
     testrun(0 == getrlimit(RLIMIT_NOFILE, &lim));
@@ -2458,7 +2768,7 @@ static int test_unique_fd_name_reused(void) {
 
     // a plugin is loaded as often as wanted
     for (size_t i = 0; i < 50; i++) {
-        dl_handle_ref *ref = open_dl_handle(TEST_PLUGIN_SO);
+        dl_handle_ref *ref = open_dl_handle(TEST_PLUGIN_SO, 0);
         testrun(0 != ref);
         testrun(0 == close_dl_handle(release_dl_ref_locked(ref)));
     }
@@ -2493,7 +2803,9 @@ OV_TEST_RUN("ov_codec_factory", test_ov_codec_factory_create,
             test_free_waits_for_own_generators_only,
             test_get_codec_refusing_free,
             test_free_within_own_generator_is_refused, test_install_codec_hooks,
-            test_plugin_file_is_trusted, test_so_dir_loader,
-            test_unique_fd_name_reused, test_plugin_dirs_are_trusted);
+            test_plugin_version, test_plugin_file_is_trusted,
+            test_so_dir_loader,
+            test_unique_fd_name_reused, test_plugin_dirs_are_trusted,
+            test_plugin_loaded_by_resolved_path);
 
 /*----------------------------------------------------------------------------*/

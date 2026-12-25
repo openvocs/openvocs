@@ -535,8 +535,12 @@ static bool get_sockaddr(int domain, ov_socket_transport transport,
                          const char *host, int port,
                          struct sockaddr_storage *sockaddr,
                          socklen_t *sockaddr_len) {
+    if ((port < 0) || (port > UINT16_MAX)) {
+        goto error;
+    }
+
     struct addrinfo hints = {0};
-    struct addrinfo *result;
+    struct addrinfo *result = NULL;
 
     char portstring[6 + 1];
     if (1 > snprintf(portstring, sizeof(portstring), "%i", port)) {
@@ -567,8 +571,9 @@ static bool get_sockaddr(int domain, ov_socket_transport transport,
 
     int s = getaddrinfo(host, portstring, &hints, &result);
 
-    if (s != 0) {
-        ov_log_error("getaddrinfo: %s\n", gai_strerror(s));
+    if ((s != 0) || !result) {
+        if (s != 0)
+            ov_log_error("getaddrinfo: %s\n", gai_strerror(s));
         goto error;
     }
 

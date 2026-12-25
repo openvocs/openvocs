@@ -35,6 +35,7 @@
 
 #include <limits.h>
 #include <openssl/crypto.h>
+#include <openssl/err.h>
 #include <openssl/hmac.h>
 #include <string.h>
 
@@ -62,8 +63,10 @@ bool ov_hmac(ov_hash_function type, const uint8_t *buffer, size_t size,
      * openssl uses: result might be too small, and result_len is no
      * unsigned int. */
 
-    if (!HMAC(hash_func, key, (int)key_len, buffer, size, mac, &mac_len))
+    if (!HMAC(hash_func, key, (int)key_len, buffer, size, mac, &mac_len)) {
+        ERR_clear_error(); // else the next one to ask for its error gets it
         goto error;
+    }
 
     if ((size_t)mac_len > *result_len)
         goto error;

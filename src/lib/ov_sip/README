@@ -57,6 +57,13 @@ Limits (defaults, see ov_sip_message_config and the headers):
 
 - a message at most 1 MiB, a header line at most 8 KiB, a method name at
   most 20 bytes, 16 parameters of one URI or header value
+- a message received over TCP or TLS at most 64 KiB
+  (OV_SIP_TRANSPORT_STREAM_MAX_MESSAGE, if
+  ov_sip_transport_config.message.buffer.max_size is 0): it is buffered
+  for each connection until complete. A max_size set there applies to the
+  streams too; keep it small (SIP messages are some KiB), every connection
+  may hold that much
+- a status code of a response 100 .. 699, anything else is no SIP message
 - 4096 transactions at a time (OV_SIP_TRANSACTIONS_MAX_DEFAULT)
 - a request larger than 1300 bytes goes over TCP instead of UDP if TCP is
   configured (OV_SIP_UA_UDP_MAX)

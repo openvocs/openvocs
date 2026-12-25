@@ -50,6 +50,10 @@
 
 #include "ov_sip_header.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Digest authentication hash algorithms (RFC 3261, RFC 7616, RFC 8760). */
@@ -101,7 +105,8 @@ ov_sip_auth_algorithm ov_sip_auth_algorithm_from_string(const uint8_t *string,
  *      ------------------------------------------------------------------------
  */
 
-/** Parsed Digest challenge from WWW-Authenticate or Proxy-Authenticate. */
+/** Parsed Digest challenge from WWW-Authenticate or Proxy-Authenticate. The
+ * layout is frozen. */
 typedef struct {
 
     ov_memory_pointer realm;  /**< Realm value without quotes */
@@ -162,7 +167,8 @@ char *ov_sip_auth_challenge_create(const char *realm, const char *nonce,
  *      ------------------------------------------------------------------------
  */
 
-/** Parsed Digest credentials from Authorization or Proxy-Authorization. */
+/** Parsed Digest credentials from Authorization or Proxy-Authorization. The
+ * layout is frozen. */
 typedef struct {
 
     ov_memory_pointer username; /**< Username without quotes */
@@ -229,6 +235,9 @@ typedef struct {
 
     /** Request body for auth-int (empty body hash used if absent). */
     ov_memory_pointer body;
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_sip_auth_input;
 
@@ -386,8 +395,21 @@ bool ov_sip_auth_userhash(ov_sip_auth_algorithm algorithm,
  *      NONCE
  *
  *      A nonce of this implementation is "<time>.<random>.<mac>": the time
- *      of creation, random bytes and a HMAC-SHA-256 over both with a
- *      secret of the server. It is verified without state.
+ *      of creation, random bytes (with a number of the nonce) and a
+ *      HMAC-SHA-256 over both with a secret of the server. It is verified
+ *      without state.
+ *
+ *      The clock (now_sec of ov_sip_auth_nonce_create, _nonce_check, the
+ *      replay tracker and ov_sip_auth_verify_config): seconds of one and the
+ *      same clock for all of them. It SHOULD be one which is never set, e.g.
+ *      clock_gettime(CLOCK_MONOTONIC), if the secret is one of the process
+ *      (chosen at random when it starts). Only a secret which is kept, or
+ *      used by several hosts, needs the time of day.
+ *
+ *      With the time of day, a clock which is set back makes the nonces
+ *      issued before invalid (they are of the future), one which is set
+ *      forward makes them stale: each client is challenged once more. No
+ *      request is accepted twice, see ov_sip_auth_replay_check_nonce.
  *
  *      ------------------------------------------------------------------------
  */
@@ -397,7 +419,7 @@ bool ov_sip_auth_userhash(ov_sip_auth_algorithm algorithm,
 
         @param secret       secret of the server (at least 16 bytes)
         @param secret_len   length of the secret
-        @param now_sec      current time in seconds
+        @param now_sec      current time in seconds (see above)
         @param out          buffer for the nonce (zero terminated)
         @param size         size of out, at least OV_SIP_AUTH_NONCE_SIZE
 */
@@ -419,7 +441,8 @@ typedef enum {
         @param secret       secret the nonce was created with
         @param secret_len   length of the secret
         @param nonce        nonce received
-        @param now_sec      current time in seconds
+        @param now_sec      current time in seconds, of the clock the nonce
+                            was created with (see above)
         @param max_age_sec  lifetime of a nonce
 
         A nonce of the future (beyond a small clock skew) is invalid.
@@ -449,6 +472,9 @@ typedef struct {
 
     size_t capacity;      /**< Max tracked nonces (0 -> default 4096). */
     uint64_t max_age_sec; /**< Expiry window in seconds (0 -> default 300). */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_sip_auth_replay_config;
 
@@ -488,7 +514,8 @@ ov_sip_auth_replay *ov_sip_auth_replay_free(ov_sip_auth_replay *self);
         @param self         replay tracker
         @param nonce        validated Digest nonce from client credentials
         @param nonce_count  parsed `nc` value (> 0)
-        @param now_sec      current timestamp in seconds
+        @param now_sec      current time in seconds, of the clock the nonces
+                            were created with (see NONCE above)
         @return true if accepted and recorded, false on replay, on a nonce
         that may have been evicted, or invalid input
 */
@@ -527,11 +554,110 @@ typedef enum {
         client flooding the table faster than one capacity per second makes
         nonces of that same second stale too.
 
+        A clock which was set back (now_sec more than 10 s before the
+        latest one given) starts the table anew. Any nonce created before
+        is OV_SIP_AUTH_REPLAY_STALE from then on: its count is not known any
+        more. Nonces this process creates afterwards are accepted as before.
+        A nonce another process created with the same secret has its time
+        only: it is stale until the clock is where it was before.
+
         @return see ov_sip_auth_replay_result
 */
 ov_sip_auth_replay_result
 ov_sip_auth_replay_check_nonce(ov_sip_auth_replay *self,
                                ov_memory_pointer nonce, uint32_t nonce_count,
                                uint64_t now_sec);
+
+/*
+ *      ------------------------------------------------------------------------
+ *
+ *      VERIFICATION OF A REQUEST (SERVER)
+ *
+ *      ------------------------------------------------------------------------
+ */
+
+/** What ov_sip_auth_verify_request needs of the server and the request. */
+typedef struct {
+
+    const char *realm; /**< Own realm (required): the one of the challenge */
+
+    const uint8_t *secret; /**< Secret of ov_sip_auth_nonce_create */
+    size_t secret_len;     /**< Its length (at least 16) */
+    uint64_t max_age_sec;  /**< Lifetime of a nonce (required, > 0) */
+    /** Current time in seconds, of the clock the nonces are created with. It
+     * SHOULD be one which is never set (see NONCE above). */
+    uint64_t now_sec;
+
+    /** The weakest algorithm of the challenges sent: a weaker one of the
+     * credentials is a downgrade (see ov_sip_auth_credentials_verify_offered)
+     */
+    ov_sip_auth_algorithm weakest_offered;
+
+    /** Refuse credentials without qop (RFC 2069: no cnonce, no nonce count,
+     * a response which may be replayed as long as the nonce lives).
+     * Recommended; set it if every challenge offered qop. */
+    bool require_qop;
+
+    /** Replay tracker of the nonce counts (required): only credentials
+     * which are right are recorded */
+    ov_sip_auth_replay *replay;
+
+    const char *method;            /**< Method of the request (required) */
+    ov_memory_pointer request_uri; /**< Request-URI as received (required) */
+    ov_memory_pointer body;        /**< Body of the request, for auth-int */
+
+    /** Name of the user (the name itself), NULL for the username of the
+     * credentials (not possible with userhash) */
+    const char *username;
+    const char *password; /**< Password of the user (required) */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
+
+} ov_sip_auth_verify_config;
+
+/** Result of ov_sip_auth_verify_request */
+typedef enum {
+
+    OV_SIP_AUTH_VERIFY_REFUSED = 0, /**< Wrong, replayed or not of this server:
+                                         challenge again (or 403) */
+    OV_SIP_AUTH_VERIFY_STALE,       /**< Right, but the nonce is expired (or
+                                         its count may have been evicted):
+                                         challenge again with stale=true */
+    OV_SIP_AUTH_VERIFY_ACCEPTED     /**< Authenticated */
+
+} ov_sip_auth_verify_result;
+
+/**
+        Verify the credentials of a request (server), all of it, in this
+        order:
+
+            - the realm is the own one
+            - the uri of the credentials is the Request-URI (byte by byte)
+            - the algorithm is not weaker than weakest_offered
+            - with require_qop: qop is auth or auth-int
+            - the nonce is one of this server (ov_sip_auth_nonce_check),
+              not expired
+            - the response (ov_sip_auth_credentials_verify_user, or
+              ov_sip_auth_credentials_verify without username)
+            - with qop: the nonce count is new (replay), recorded only
+              now, after the response was found right: credentials which
+              are wrong do not take counts of the user
+
+        Use this one rather than the functions it is made of: each of them
+        checks a part only.
+
+        @param config       see ov_sip_auth_verify_config
+        @param credentials  parsed credentials of the request
+        @return see ov_sip_auth_verify_result
+*/
+ov_sip_auth_verify_result
+ov_sip_auth_verify_request(const ov_sip_auth_verify_config *config,
+                           const ov_sip_auth_credentials *credentials);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_sip_auth_h */

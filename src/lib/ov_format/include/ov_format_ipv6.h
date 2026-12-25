@@ -39,8 +39,9 @@
 #include "ov_format.h"
 #include "ov_format_registry.h"
 
-/** Format type identifier string for the IPv6 format. */
-extern char const *OV_FORMAT_IPV6_TYPE_STRING;
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 #include <stdbool.h>
 #include <stdlib.h>
@@ -48,6 +49,9 @@ extern char const *OV_FORMAT_IPV6_TYPE_STRING;
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/** Format type identifier string for the IPv6 format. */
+extern char const *OV_FORMAT_IPV6_TYPE_STRING;
 
 /*****************************************************************************
                                    Data types
@@ -75,6 +79,7 @@ typedef struct {
     uint8_t dst_ip[16]; /**< Destination IPv6 address octets. */
 
 } ov_format_ipv6_header;
+/* The layout is frozen: no member is added to it. */
 
 /*****************************************************************************
                     INSTALL function for the format registry
@@ -107,6 +112,11 @@ char *ov_format_ipv6_ip_to_string(uint8_t *ip, char *out_buf,
 
 #ifdef __cplusplus
 }
+#endif
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
 #endif
 
 #endif

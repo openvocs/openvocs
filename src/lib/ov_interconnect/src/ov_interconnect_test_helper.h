@@ -185,9 +185,13 @@ static inline int domains_init(void) {
  *      ------------------------------------------------------------------------
  */
 
-/* Runs of the eventloop a helper waits for something at most, each one of
- * 10 msecs or less. */
-#define TEST_RUNS_MAX 5000
+/* How long to wait for something which has to happen: the machine may stand
+ * still for some seconds. The wait is over once it happened. */
+#define TEST_DEADLINE_USECS (10 * 1000 * 1000)
+
+/* Runs of the eventloop a helper waits for something at most, the end if the
+ * clock cannot be read. Far more than the deadline has. */
+#define TEST_RUNS_MAX 100000
 
 #define TEST_PASSWORD "password"
 #define TEST_MIXER_PASSWORD "mixer password"
@@ -231,11 +235,15 @@ static const char *test_mixer_password_path(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* At least as many runs as the time has: what came while the machine stood
+ * still is to be handled as well. */
 static inline void run_loop(ov_event_loop *loop, uint64_t usecs) {
 
     uint64_t start = ov_time_get_current_time_usecs();
 
-    while (ov_time_get_current_time_usecs() - start < usecs)
+    for (uint64_t i = 0; (i <= usecs / (10 * 1000)) ||
+                         (ov_time_get_current_time_usecs() - start < usecs);
+         i++)
         loop->run(loop, 10 * 1000);
 
     return;
@@ -243,20 +251,39 @@ static inline void run_loop(ov_event_loop *loop, uint64_t usecs) {
 
 /*----------------------------------------------------------------------------*/
 
+/* A free port of type at 127.0.0.1, other than taken: the port of a socket
+ * is free again once it is closed, the next one may get the same (as the
+ * signaling and the mixer socket, both TCP, did) */
+static inline ov_socket_configuration test_dynamic_port(ov_socket_transport type,
+                                                        uint16_t taken) {
+
+    ov_socket_configuration socket = {0};
+
+    for (size_t i = 0; i < 100; i++) {
+        socket = ov_socket_load_dynamic_port(
+            (ov_socket_configuration){.type = type, .host = "127.0.0.1"});
+        if (socket.port != taken)
+            break;
+    }
+
+    return socket;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static inline ov_interconnect_config test_config(ov_event_loop *loop, ov_io *io) {
+
+    ov_socket_configuration signaling = test_dynamic_port(TLS, 0);
+    ov_socket_configuration media = test_dynamic_port(UDP, 0);
 
     ov_interconnect_config config = (ov_interconnect_config){
         .loop = loop,
         .io = io,
         .socket.client = false,
-        .socket.signaling = ov_socket_load_dynamic_port(
-            (ov_socket_configuration){.type = TLS, .host = "127.0.0.1"}),
-        .socket.media = ov_socket_load_dynamic_port(
-            (ov_socket_configuration){.type = UDP, .host = "127.0.0.1"}),
-        .socket.internal = ov_socket_load_dynamic_port(
-            (ov_socket_configuration){.type = UDP, .host = "127.0.0.1"}),
-        .socket.mixer = ov_socket_load_dynamic_port(
-            (ov_socket_configuration){.type = TCP, .host = "127.0.0.1"}),
+        .socket.signaling = signaling,
+        .socket.media = media,
+        .socket.internal = test_dynamic_port(UDP, media.port),
+        .socket.mixer = test_dynamic_port(TCP, signaling.port),
 
         // no process is started by some test
         .mixer_process.disabled = true,
@@ -307,7 +334,14 @@ static inline bool setup_interconnect(ov_event_loop **loop_out, ov_io **io_out,
     if (!io)
         return false;
 
-    ov_interconnect *inter = ov_interconnect_create(test_config(loop, io));
+    /* The ports are free when they are chosen, but another test which runs at
+     * the same time may take one before it is opened: others then */
+
+    ov_interconnect *inter = NULL;
+
+    for (size_t i = 0; !inter && (i < 20); i++)
+        inter = ov_interconnect_create(test_config(loop, io));
+
     if (!inter)
         return false;
 
@@ -420,11 +454,11 @@ static inline bool client_open(ov_event_loop *loop, ov_interconnect *self,
 
     uint64_t start = ov_time_get_current_time_usecs();
 
-    /* 3 seconds, and a number of runs at most: a clock which cannot be
+    /* The deadline, and a number of runs at most: a clock which cannot be
      * read (0) never said the time is over. */
 
     for (size_t i = 0; (i < TEST_RUNS_MAX) &&
-                       (ov_time_get_current_time_usecs() - start < 3000000);
+                       (ov_time_get_current_time_usecs() - start < TEST_DEADLINE_USECS);
          i++) {
 
         loop->run(loop, 10 * 1000);
@@ -507,7 +541,7 @@ static inline ov_value *client_request(ov_event_loop *loop, Client *client,
     ov_value *out = NULL;
 
     if (msg && client_send(client, msg))
-        out = client_recv(loop, client, 2000000, NULL);
+        out = client_recv(loop, client, TEST_DEADLINE_USECS, NULL);
 
     ov_value_free(msg);
     return out;
@@ -705,7 +739,7 @@ static inline bool mixer_login(ov_event_loop *loop, int mixer, const char *passw
     uint64_t start = ov_time_get_current_time_usecs();
     size_t have = 0;
 
-    while (ov_time_get_current_time_usecs() - start < 2000000) {
+    while (ov_time_get_current_time_usecs() - start < TEST_DEADLINE_USECS) {
 
         loop->run(loop, 10 * 1000);
 
@@ -757,7 +791,7 @@ static inline int add_mixer_login(ov_interconnect *self, ov_event_loop *loop,
     bytes = -1;
 
     while ((bytes < 0) &&
-           (ov_time_get_current_time_usecs() - start < 2000000)) {
+           (ov_time_get_current_time_usecs() - start < TEST_DEADLINE_USECS)) {
 
         loop->run(loop, 10 * 1000);
         bytes = recv(mixer, buffer, sizeof(buffer) - 1, 0);

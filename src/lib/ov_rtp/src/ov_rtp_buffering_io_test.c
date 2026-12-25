@@ -889,6 +889,13 @@ int check_transient_error_keeps_socket(void) {
     testrun(ov_rtp_socket_error_is_transient(ENOBUFS));
     testrun(ov_rtp_socket_error_is_transient(EHOSTUNREACH));
     testrun(ov_rtp_socket_error_is_transient(ENETUNREACH));
+    testrun(ov_rtp_socket_error_is_transient(ENETDOWN));
+    testrun(ov_rtp_socket_error_is_transient(EHOSTDOWN));
+    testrun(ov_rtp_socket_error_is_transient(ENOPROTOOPT));
+    testrun(ov_rtp_socket_error_is_transient(EMSGSIZE));
+#ifdef ENONET
+    testrun(ov_rtp_socket_error_is_transient(ENONET));
+#endif
     testrun(!ov_rtp_socket_error_is_transient(EBADF));
     testrun(!ov_rtp_socket_error_is_transient(ENOTCONN));
     testrun(!ov_rtp_socket_error_is_transient(ENOTSOCK));
@@ -1121,6 +1128,41 @@ int check_callback_and_registration(void) {
     frames = ov_rtp_buffering_io_next_frame_list(io);
     testrun(frames);
     testrun(0 == ov_list_count(frames));
+    frames = ov_list_free(frames);
+
+    // a datagram larger than OV_UDP_PAYLOAD_OCTETS was truncated by the
+    // read: it is dropped, the socket kept (macOS limits datagrams of
+    // AF_UNIX to 2048 octets unless the buffer is larger)
+    int octets = 65536;
+    testrun(0 == setsockopt(pair[1], SOL_SOCKET, SO_SNDBUF, &octets,
+                            sizeof(octets)));
+    testrun(0 == setsockopt(pair[0], SOL_SOCKET, SO_RCVBUF, &octets,
+                            sizeof(octets)));
+
+    uint8_t large[OV_UDP_PAYLOAD_OCTETS + 1] = {RTP_VERSION_2 << 6};
+    large[3] = 1;  // sequence number
+    large[11] = 9; // SSRC
+
+    testrun((ssize_t)sizeof(large) == write(pair[1], large, sizeof(large)));
+    testrun(cb_io_udp_media(pair[0], OV_EVENT_IO_IN, io));
+    testrun(pair[0] == io->fd);
+
+    frames = ov_rtp_buffering_io_next_frame_list(io);
+    testrun(frames);
+    testrun(0 == ov_list_count(frames));
+    frames = ov_list_free(frames);
+
+    // the same of OV_UDP_PAYLOAD_OCTETS is taken
+    testrun(OV_UDP_PAYLOAD_OCTETS ==
+            write(pair[1], large, OV_UDP_PAYLOAD_OCTETS));
+    testrun(cb_io_udp_media(pair[0], OV_EVENT_IO_IN, io));
+
+    frames = ov_rtp_buffering_io_next_frame_list(io);
+    testrun(frames);
+    testrun(1 == ov_list_count(frames));
+    frame = ov_list_pop(frames);
+    testrun(9 == frame->expanded.ssrc);
+    frame = ov_rtp_frame_free(frame);
     frames = ov_list_free(frames);
 
     // a frame still buffered is freed along with the io

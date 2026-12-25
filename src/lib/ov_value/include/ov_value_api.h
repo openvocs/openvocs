@@ -56,6 +56,10 @@
 
 #include "ov_value.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define OV_VALUE_API_KEY_EVENT "event"     /**< JSON key for the event name. */
 #define OV_VALUE_API_KEY_UUID "uuid"       /**< JSON key for the message UUID. */
 #define OV_VALUE_API_KEY_TYPE "type"       /**< JSON key for the message delivery type. */
@@ -121,6 +125,10 @@
 #define OV_VALUE_API_SWITCH_LOOP_STATE "client_switch_loop_state"   /**< Event name to switch a client's loop state. */
 #define OV_VALUE_API_SWITCH_LOOP_VOLUME "client_switch_loop_volume" /**< Event name to change a client's loop volume. */
 #define OV_VALUE_API_TALKING "client_talking"                       /**< Event name to report client talking state. */
+#define OV_VALUE_API_MERGE_LOOPS "merge_loops"                      /**< Event name to merge two loops. */
+#define OV_VALUE_API_UNMERGE_LOOPS "unmerge_loops"                  /**< Event name to end a merge of loops. */
+#define OV_VALUE_API_IS_MODULE_ENABLED "is_module_enabled"          /**< Event name to ask whether a module (plugin) of the vocs is loaded. */
+#define OV_VALUE_API_LOOP_MERGES "loop_merges"                      /**< Event name to get, and to be told, the merges of loops. */
 
 #define OV_VALUE_API_STATE_MIXER "monitor_state_mixer"             /**< Event name to query mixer state. */
 #define OV_VALUE_API_STATE_CONNECTIONS "monitor_state_connections" /**< Event name to query connection state. */
@@ -161,11 +169,15 @@ ov_value *ov_value_api_get_parameter(const ov_value *val);
 bool ov_value_api_add_error(ov_value *msg, uint64_t code,
                             const char *desc);
 
-/** Extract the error code and description from val into code and desc. */
+/** Extract the error code (see ov_value_api_get_error_code) and description from
+ *  val into code and desc. */
 bool ov_value_api_get_error_parameter(const ov_value *val, uint64_t *code,
                                       const char **desc);
 
-/** Return the numeric error code from val, or 0 if none is present. */
+/** Return the numeric error code from val, or 0 if there is no error: no
+ *  "error", an empty one (null, false, "", {}, []), or one with the code 0.
+ *  An error without a valid code (none, no number, negative, too big) is
+ *  OV_ERROR_CODE_PROCESSING_ERROR. */
 uint64_t ov_value_api_get_error_code(const ov_value *val);
 /** Return the error description string from val, or NULL if none is present. */
 const char *ov_value_api_get_error_desc(const ov_value *val);
@@ -304,5 +316,10 @@ ov_value *ov_value_api_create_pong(void);
 ov_value *ov_value_api_create_path(const char *path);
 /** Extract the path string from an event message or parameter object. */
 const char *ov_value_api_get_path(const ov_value *input);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_value_api_h */

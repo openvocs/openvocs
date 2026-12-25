@@ -59,7 +59,7 @@ int check_no_leaks(void) {
     testrun(!ov_value_api_add_error(non_obj, 4711, "some error"));
     non_obj = ov_value_free(non_obj);
 
-    // error codes which are no uint64_t
+    // error codes which are no uint64_t: an error all the same
     const double invalid[] = {-1, 1e30, -1e30, 18446744073709551616.0};
 
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
@@ -67,10 +67,48 @@ int check_no_leaks(void) {
         testrun(ov_value_object_set(ov_value_api_get_error(msg),
                                    OV_VALUE_API_KEY_CODE,
                                    ov_value_number(invalid[i])));
-        testrun(0 == ov_value_api_get_error_code(msg));
+        testrun(OV_ERROR_CODE_PROCESSING_ERROR ==
+                ov_value_api_get_error_code(msg));
     }
 
     testrun(0 == ov_value_api_get_error_code(NULL));
+
+    static const struct {
+        const char *json;
+        uint64_t code;
+    } errors[] = {
+        // no error
+        {"{}", 0},
+        {"{\"error\":null}", 0},
+        {"{\"error\":false}", 0},
+        {"{\"error\":\"\"}", 0},
+        {"{\"error\":{}}", 0},
+        {"{\"error\":[]}", 0},
+        {"{\"error\":{\"code\":0,\"description\":\"\"}}", 0},
+        // one with a code
+        {"{\"error\":{\"code\":5000}}", 5000},
+        // one without
+        {"{\"error\":{\"description\":\"failed\"}}", 1000},
+        {"{\"error\":{\"code\":\"5000\"}}", 1000},
+        {"{\"error\":{\"code\":null}}", 1000},
+        {"{\"error\":{\"code\":-1}}", 1000},
+        {"{\"error\":\"failed\"}", 1000},
+        {"{\"error\":true}", 1000},
+        {"{\"error\":[1]}", 1000},
+    };
+
+    for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); i++) {
+
+        ov_value *got = ov_value_json_decode(errors[i].json);
+        testrun(got);
+        testrun(errors[i].code == ov_value_api_get_error_code(got));
+
+        uint64_t code = 1;
+        const char *desc = NULL;
+        testrun(ov_value_api_get_error_parameter(got, &code, &desc));
+        testrun(errors[i].code == code);
+        got = ov_value_free(got);
+    }
 
     testrun(ov_value_api_set_current_timestamp(msg));
     testrun(ov_value_get_string(
@@ -263,7 +301,7 @@ int check_messages(void) {
     testrun(!ov_value_api_get_error_parameter(res, NULL, &desc));
     testrun(!ov_value_api_get_error_parameter(res, &code, NULL));
 
-    // codes which are no code are 0
+    // codes which are no code: an error all the same
     const double invalid[] = {-1, 1e30, -1e30, 18446744073709551616.0};
 
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
@@ -274,7 +312,7 @@ int check_messages(void) {
         code = 5;
         desc = NULL;
         testrun(ov_value_api_get_error_parameter(res, &code, &desc));
-        testrun(0 == code);
+        testrun(OV_ERROR_CODE_PROCESSING_ERROR == code);
         testrun(0 == strcmp("some error", desc));
     }
 

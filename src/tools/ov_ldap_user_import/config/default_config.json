@@ -8,6 +8,14 @@
 		"timeout (usec)" : 5000000
 	},
 
+	"control" :
+	{
+		"admins" : [ "admin" ]
+	},
+
+	"reserved_users" : [],
+	"cc_config" : null,
+
 	"path" : "/tmp/ov_auth_config",
 	"domain" : "example.org"
 }

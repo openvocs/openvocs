@@ -78,6 +78,9 @@ Each remote instance is a peer, with a name, a password and loops of its own:
   empty). A peer which asks for another loop does not get it, and is not told
   whether there is such a loop; it is logged (at most once in 10 seconds for
   a connection). A client asks only for the loops of its server.
+  A loop only one of the instances has (a misspelled name), or allows, is not
+  connected, and the other one is not told: look for "loops without audio" in both logs, a
+  warning at most once a minute for a connection.
 - sessions: connections with media this peer may have at the same time,
   default 1, at most 64. Each one starts mixers of its own, see "Several
   clients of one server". A peer which has all of them in use is refused
@@ -129,7 +132,9 @@ The signaling socket must be configured for a listener interface.
 
 Media socket must be configured for the external interface to connect media pathes. 
 
-Internal must be configured to the internal core network of the openvocs instance running. 
+Internal is the side of the mixers: use a loopback address (127.0.0.1), the RTP
+there is not authenticated. The network of the loops is "multicast/interface" of
+the local config file.
 
 ## Configure a client
 
@@ -142,7 +147,9 @@ Signaling socket must match the signaling socket of the server.
 
 Media socket must be configured for the external interface to connect media pathes. 
 
-Internal must be configured to the internal core network of the openvocs instance running.
+Internal is the side of the mixers: use a loopback address (127.0.0.1), the RTP
+there is not authenticated. The network of the loops is "multicast/interface" of
+the local config file.
 
 ## Configure the mixers
 
@@ -185,6 +192,15 @@ configuration the default settings are used.
 Set "mixer" within the interconnect to use the same settings for all of its
 mixers, whatever is configured for them.
 
+## Plaintext
+
+Passwords (of the peers, of the mixers, of the cc socket) over TCP at an
+address other than a loopback one are allowed only with
+"control" : { "service" : { "plaintext" : true } } in the local config file of
+the service. "plaintext" of the configuration at ov_cc is ignored (with a
+warning): ov_cc must not make the interconnect send a password in the clear to
+a host of its choice. The mixers it starts read the same local config file.
+
 ## Several clients of one server
 
 Each client which is connected with a loop of the server is a stream of its
@@ -193,10 +209,18 @@ Hence the clients hear the loop and each other. Do not connect two clients of
 a server with each other for the same loop: the audio would go round in
 circles. At most 64 clients use one loop at the same time.
 
+## Loops which are merged
+
+Loops of one connection may be merged (ov_cc_merge) at one of the instances, or
+at both: what comes from the other instance is not sent back to it, in whichever
+of these loops it is. This is so within one connection only. Do not use two
+connections for the loops two instances share. See docs/ARCHITECTURE.md,
+"Merging two loops" and "Connecting two instances".
+
 ## Configure volume, keepalive and command socket
 
 - "volume" : 0 ... 100 percent of the loops sent to the remote instance, default 100.
-- "limits" : { "keepalive (sec)" : 300 } interval of the keepalive of the media.
+- "limits" : { "keepalive (sec)" : 30 } interval of the keepalive of the media.
 - "socket" : { "cc" : { "host" : ..., "port" : ..., "type" : "TCP" } } an
   optional socket to connect loops by command (ov_interconnect_command). It
   requires a password of its own, which is no password of a peer:
@@ -210,17 +234,18 @@ circles. At most 64 clients use one loop at the same time.
 ## Keepalive of the media
 
 Each instance sends a STUN binding request to the media address of the other
-one each "keepalive (sec)", and sets up the session again if 5 of them are not
+one each "keepalive (sec)", and sets up the session again if 4 of them are not
 answered. Requests and responses are signed (MESSAGE-INTEGRITY, HMAC-SHA1) with
 a key of the session, which both instances agree on with "connect_media" of
 the signaling ("keepalive_key"): a request without valid signature is not
 answered, a response without one is no answer. Hence somebody on the path of
 the media cannot keep a session alive whose remote is gone.
 
-An instance of a former version does not send "keepalive_key". The session
-with it works as before, without signatures, and a warning is logged at both
-ends ("does not sign its keepalives"): update it. The key is as secret as the
-signaling is, use TLS for the signaling socket.
+An instance before 4.5.7 does not send "keepalive_key" and gets no session
+("does not sign its keepalives", "keepalive key missing."): update it. While
+instances are updated, "require_signed_keepalive" : false allows its session
+without signatures, with a warning. The key is as secret as the signaling is, use
+TLS for the signaling socket.
 
 ## Configure TLS
 
@@ -229,14 +254,16 @@ The signaling listener of a server uses the certificate of the domain.
 
 For client connections a CA file must be provided to verify the server file during connection setup. 
 
-For server instances the DTLS part must be configured with valid certificate and key pathes. 
+The DTLS part ("tls/dtls") must be configured with valid certificate and key
+paths at both instances. A client also needs "CA file" or "CA path" there, to
+verify the certificate of the server: without it there is no audio.
 
 ## Configure LOOPS
 
 Within the loops section a local loop will be configured e.g. Loop 1 of form:
 
 `"loop1" : {
-	"host" : "224.0.0.1",
+	"host" : "239.255.0.1",
 	"port" : 12345
 }`
 

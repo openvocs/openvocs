@@ -34,6 +34,7 @@ Copyright   2017        German Aerospace Center DLR e.V.,
 #include <ov_base/ov_utils.h>
 
 #include "../include/ov_codec_pcm16_signed.h"
+#include "ov_codec_internal.h"
 #include <ov_base/ov_utils.h>
 
 /*---------------------------------------------------------------------------*/
@@ -154,6 +155,7 @@ static ov_codec *impl_codec_create(uint32_t ssid,
                                    const ov_value *parameters) {
 
     UNUSED(ssid);
+    ov_codec_warn_sample_rate(ov_codec_pcm16_signed_id(), parameters);
 
     char const *endianness = OV_KEY_BIG_ENDIAN;
 

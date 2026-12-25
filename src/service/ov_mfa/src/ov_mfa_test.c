@@ -30,9 +30,26 @@
         ------------------------------------------------------------------------
 */
 
+/* Connections set as logged in (ov_io_set_authenticated), the last one */
+#include <ov_io/ov_io.h>
+static int g_authenticated_calls;
+static int g_authenticated_socket = -1;
+static bool spy_set_authenticated(ov_io *io, int socket, uint64_t id,
+                                  bool authenticated) {
+    (void)io;
+    (void)id;
+    if (authenticated) {
+        g_authenticated_calls++;
+        g_authenticated_socket = socket;
+    }
+    return true;
+}
+#define ov_io_set_authenticated spy_set_authenticated
+
 #define main ov_mfa_main
 #include "ov_mfa.c"
 #undef main
+#undef ov_io_set_authenticated
 
 #include <ov_test/ov_test.h>
 
@@ -189,6 +206,16 @@ static uint64_t login(env *e, int socket, const char *user, const char *pass,
     return send_event(e, socket, "login", NULL, user, pass, session_out);
 }
 
+/* An admin allows the first registration of user (the DB copies it) */
+static bool allow_enrol(env *e, const char *user) {
+
+    ov_value *yes = ov_value_true();
+    bool ok = ov_vocs_db_update_entity_key(e->db, OV_VOCS_DB_USER, user,
+                                           OV_WEBAUTHN_KEY_ENROL, yes);
+    ov_value_free(yes);
+    return ok;
+}
+
 /*----------------------------------------------------------------------------*/
 
 static size_t sessions_of(env *e, const char *user) {
@@ -239,11 +266,15 @@ int test_login_and_sessions(void) {
     testrun(MFA_ERROR_NOT_AUTHENTICATED ==
             send_event(&e, 3, "register", s1, NULL, NULL, NULL));
 
-    /* Registering: after the password, on its connection only */
+    /* Registering: after the password, on its connection only, and only if
+     * an admin allowed first enrolment (OV_WEBAUTHN_KEY_ENROL). */
     testrun(MFA_ERROR_NOT_AUTHENTICATED ==
             send_event(&e, 4, "register", s2, NULL, NULL, NULL));
     testrun(MFA_ERROR_NOT_AUTHENTICATED ==
             send_event(&e, 3, "register", NULL, NULL, NULL, NULL));
+    testrun(MFA_ERROR_NOT_AUTHENTICATED ==
+            send_event(&e, 3, "register", s2, NULL, NULL, NULL));
+    testrun(allow_enrol(&e, "alice"));
     testrun(0 == send_event(&e, 3, "register", s2, NULL, NULL, NULL));
 
     /* At most SESSION_MAX_PER_USER of a user, on many connections */
@@ -343,7 +374,7 @@ int test_login_attempts_limited(void) {
     testrun(!ov_auth_throttle_is_blocked_at(
         e.mfa.throttle, 5, NULL, "alice",
         alice_last + LOGIN_BLOCK_FIRST_USECS + 1));
-    record_success(&e.mfa, 5, "alice", true);
+    record_success(&e.mfa, 5, "alice", true, true);
     testrun(0 == login(&e, 5, "alice", "alice-secret", NULL));
     testrun(!ov_auth_throttle_has_user(e.mfa.throttle, "alice"));
 
@@ -653,6 +684,56 @@ int test_login_off_the_loop(void) {
     return testrun_log_success();
 }
 
+/* A pending check as one whose answer was lost: it began at since */
+static bool pending_lost(env *e, int socket, uint64_t since) {
+
+    char key[32] = {0};
+    snprintf(key, sizeof(key), "%i", socket);
+
+    ov_value *entry = ov_value_object();
+    return entry && set_new(entry, "ticket", ov_value_number(999999)) &&
+           set_new(entry, "ip", ov_value_string("")) &&
+           set_new(entry, "since", ov_value_number((double)since)) &&
+           ov_value_object_set(e->mfa.pending, key, entry);
+}
+
+int test_login_pending_lost(void) {
+
+    env e = {0};
+    testrun(env_create(&e, 0));
+
+    uint64_t now = mfa_now_usecs();
+    testrun(now > LOGIN_PENDING_MAX_USECS);
+
+    /* pending, not lost (yet): the connection waits for it */
+    testrun(pending_lost(&e, 8, now));
+    testrun(MFA_ERROR_TOO_MANY_ATTEMPTS ==
+            login(&e, 8, "alice", "alice-secret", NULL));
+    testrun(1 == ov_value_object_count(e.mfa.pending));
+    testrun(0 == e.mfa.stale);
+
+    /* without an answer for too long: dropped at the next login of any
+     * connection, which is checked */
+    testrun(pending_lost(&e, 8, now - LOGIN_PENDING_MAX_USECS));
+    testrun(0 == login(&e, 8, "alice", "alice-secret", NULL));
+    testrun(0 == ov_value_object_count(e.mfa.pending));
+    testrun(1 == e.mfa.stale);
+
+    /* or by the cleanup of the timer */
+    testrun(pending_lost(&e, 9, now - LOGIN_PENDING_MAX_USECS - 1));
+    testrun(pending_lost(&e, 10, mfa_now_usecs()));
+    cleanup(&e.mfa);
+    testrun(1 == ov_value_object_count(e.mfa.pending));
+    testrun(2 == e.mfa.stale);
+
+    /* an answer which still comes for it is one of a closed connection */
+    login_check check = {.public.socket = 9, .ticket = 999999};
+    testrun(!pending_take(&e.mfa, &check));
+
+    env_free(&e);
+    return testrun_log_success();
+}
+
 /*----------------------------------------------------------------------------*/
 
 int test_login_check_secrets(void) {
@@ -702,8 +783,281 @@ int test_login_check_secrets(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* A response of an authenticator to challenge, the clientDataJSON only */
+static ov_value *response_to(const char *challenge) {
+
+    char json[512] = {0};
+    snprintf(json, sizeof(json),
+             "{\"type\":\"webauthn.get\",\"challenge\":\"%s\","
+             "\"origin\":\"https://" DOMAIN "\"}",
+             challenge);
+
+    uint8_t *b64 = NULL;
+    size_t b64_len = 0;
+    if (!ov_base64_url_encode((const uint8_t *)json, strlen(json), &b64,
+                              &b64_len))
+        return NULL;
+
+    ov_base64_url_strip_equals(b64, &b64_len);
+
+    char *str = calloc(1, b64_len + 1);
+    if (str) memcpy(str, b64, b64_len);
+    b64 = ov_data_pointer_free(b64);
+
+    ov_value *params = ov_value_object();
+    ov_value *response = ov_value_object();
+    ov_value_object_set(response, "clientDataJSON", ov_value_string(str));
+    ov_value_object_set(params, "response", response);
+    free(str);
+    return params;
+}
+
+static const char *challenge_of(env *e, const char *token) {
+
+    return ov_value_get_string(
+        ov_value_object_get(session_entry(e, token), "challenge"));
+}
+
+/* The answer to the challenge of a session is the one of that session, not
+ * the one of another session of the user */
+int test_challenge_of_session(void) {
+
+    env e = {0};
+    testrun(env_create(&e, 0));
+    testrun(give_authenticator(&e, "bob"));
+
+    char s3[SESSION_TOKEN_MAX] = {0};
+    char s4[SESSION_TOKEN_MAX] = {0};
+    char c3[256] = {0};
+    char c4[256] = {0};
+
+    testrun(0 == login(&e, 3, "bob", "bob-secret", s3));
+    testrun(0 == login(&e, 4, "bob", "bob-secret", s4));
+    testrun(challenge_of(&e, s3));
+    testrun(challenge_of(&e, s4));
+    ov_string_copy(c3, challenge_of(&e, s3), sizeof(c3));
+    ov_string_copy(c4, challenge_of(&e, s4), sizeof(c4));
+    testrun(0 != strcmp(c3, c4));
+
+    ov_value *other = response_to(c4);
+    ov_value *own = response_to(c3);
+    testrun(other && own);
+
+    // used once, whatever the result
+    testrun(!session_take_challenge(session_entry(&e, s3), other));
+    testrun(!challenge_of(&e, s3));
+    testrun(!session_take_challenge(session_entry(&e, s3), own));
+
+    testrun(session_take_challenge(session_entry(&e, s4), other));
+    testrun(!challenge_of(&e, s4));
+    testrun(!session_take_challenge(session_entry(&e, s4), other));
+    testrun(!session_take_challenge(session_entry(&e, s4), NULL));
+    testrun(!session_take_challenge(NULL, other));
+
+    /* An answer to the challenge of another session fails the login of
+     * this one, the other session keeps its challenge */
+    testrun(0 == login(&e, 3, "bob", "bob-secret", s3));
+    testrun(0 == login(&e, 4, "bob", "bob-secret", s4));
+    other = ov_value_free(other);
+    other = response_to(challenge_of(&e, s4));
+    testrun(other);
+
+    ov_value *msg = request("mfa_login", s3, NULL, NULL);
+    ov_value *par = ov_value_object_get(msg, "parameter");
+    testrun(par);
+    ov_value *copy = NULL;
+    testrun(ov_value_copy((void **)&copy, ov_value_object_get(other, "response")));
+    testrun(ov_value_object_set(par, "response", copy));
+    g_authenticated_calls = 0;
+    ov_value *out = event_handle(&e.mfa, 3, DOMAIN, msg);
+    testrun(MFA_ERROR_SECOND_FACTOR == ov_value_api_get_error_code(out));
+    testrun(0 == g_authenticated_calls);
+    testrun(challenge_of(&e, s4));
+    msg = ov_value_free(msg);
+    out = ov_value_free(out);
+
+    // the registration challenge is the one of its session as well
+    testrun(allow_enrol(&e, "alice"));
+    testrun(0 == login(&e, 5, "alice", "alice-secret", s3));
+    testrun(!challenge_of(&e, s3));
+    testrun(0 == send_event(&e, 5, "register", s3, NULL, NULL, NULL));
+    testrun(challenge_of(&e, s3));
+    testrun(MFA_ERROR_REGISTRATION ==
+            send_event(&e, 5, "mfa_register", s3, NULL, NULL, NULL));
+    testrun(!challenge_of(&e, s3));
+
+    other = ov_value_free(other);
+    own = ov_value_free(own);
+    env_free(&e);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The password alone does not log in the connection, even of a user without
+ * a second factor, which may never get one */
+int test_password_only_not_logged_in(void) {
+
+    env e = {0};
+    testrun(env_create(&e, 0));
+    testrun(give_authenticator(&e, "bob"));
+
+    g_authenticated_calls = 0;
+    testrun(0 == login(&e, 3, "alice", "alice-secret", NULL));
+    testrun(0 == login(&e, 4, "bob", "bob-secret", NULL));
+    testrun(0 == g_authenticated_calls);
+
+    // the second factor (or the first one registered) does
+    record_success(&e.mfa, 4, "bob", true, true);
+    testrun(1 == g_authenticated_calls);
+    testrun(4 == g_authenticated_socket);
+
+    env_free(&e);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static size_t slots_busy(env *e) {
+
+    size_t busy = 0;
+    for (size_t i = 0; i < LOGIN_CHECKS_MAX; ++i) {
+        if (atomic_load(&e->mfa.check_slots[i].busy))
+            ++busy;
+    }
+    return busy;
+}
+
+/* The checks of a peer are limited by the checks in work, not by the
+ * pending entries: one dropped as stale did not let more checks of the IP
+ * through while the check was in work still */
+int test_login_checks_per_ip_in_work(void) {
+
+    env e = {0};
+    testrun(env_create(&e, 0));
+    testrun(env_threads(&e));
+
+    // a check sent to a thread takes a slot, its answer frees it
+    testrun(0 == slots_busy(&e));
+    testrun(login_queued(&e, 3, "alice", "wrong"));
+    testrun(1 == slots_busy(&e));
+    testrun(run_until_checked(&e));
+    testrun(0 == slots_busy(&e));
+
+    // checks in work of an IP, as many as allowed
+    const char *ip = "192.0.2.1";
+    login_check checks[LOGIN_CHECKS_PER_IP_MAX];
+    for (size_t i = 0; i < LOGIN_CHECKS_PER_IP_MAX; ++i) {
+        checks[i] = (login_check){0};
+        ov_string_copy(checks[i].ip, ip, sizeof(checks[i].ip));
+        testrun(check_begin(&e.mfa, &checks[i]));
+    }
+    testrun(LOGIN_CHECKS_PER_IP_MAX == e.mfa.checks);
+    testrun(0 != login_check_refused(&e.mfa, 20, ip));
+    // other peers are not
+    testrun(0 == login_check_refused(&e.mfa, 20, "192.0.2.2"));
+
+    // their pending entries are dropped as stale: still refused
+    uint64_t now = mfa_now_usecs();
+    for (int i = 0; i < (int)LOGIN_CHECKS_PER_IP_MAX; ++i) {
+        char key[32] = {0};
+        snprintf(key, sizeof(key), "%i", 30 + i);
+        ov_value *entry = ov_value_object();
+        testrun(set_new(entry, "ticket", ov_value_number(1000 + i)));
+        testrun(set_new(entry, "ip", ov_value_string(ip)));
+        testrun(set_new(entry, "since", ov_value_number((double)(
+                                            now - LOGIN_PENDING_MAX_USECS))));
+        testrun(ov_value_object_set(e.mfa.pending, key, entry));
+    }
+    cleanup(&e.mfa);
+    testrun(0 == ov_value_object_count(e.mfa.pending));
+    testrun(0 != login_check_refused(&e.mfa, 20, ip));
+
+    // one done: one more allowed
+    check_done(&e.mfa, &checks[0]);
+    testrun(LOGIN_CHECKS_PER_IP_MAX - 1 == e.mfa.checks);
+    testrun(0 == login_check_refused(&e.mfa, 20, ip));
+    // done twice is done once
+    check_done(&e.mfa, &checks[0]);
+    testrun(LOGIN_CHECKS_PER_IP_MAX - 1 == slots_busy(&e));
+
+    for (size_t i = 1; i < LOGIN_CHECKS_PER_IP_MAX; ++i)
+        check_done(&e.mfa, &checks[i]);
+    testrun(0 == slots_busy(&e));
+    testrun(0 == e.mfa.checks);
+
+    // no slot free: refused, nothing left pending
+    login_check full[LOGIN_CHECKS_MAX];
+    for (size_t i = 0; i < LOGIN_CHECKS_MAX; ++i) {
+        full[i] = (login_check){0};
+        testrun(check_begin(&e.mfa, &full[i]));
+    }
+    login_check one = {0};
+    testrun(!check_begin(&e.mfa, &one));
+    for (size_t i = 0; i < LOGIN_CHECKS_MAX; ++i)
+        check_done(&e.mfa, &full[i]);
+    testrun(0 == e.mfa.checks);
+
+    env_free(&e);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* An answer which could not be queued back to the loop: a wrong password is
+ * a failure of the user and the IP, a right one no failure */
+int test_login_check_lost(void) {
+
+    env e = {0};
+    testrun(env_create(&e, 0));
+
+    ov_value *msg = request("login", NULL, "alice", "wrong");
+    login_check *check = login_check_create(3, msg, "alice", "wrong", DOMAIN);
+    testrun(check);
+    ov_string_copy(check->ip, "192.0.2.7", sizeof(check->ip));
+
+    testrun(ov_auth_throttle_begin_at(e.mfa.throttle, 3, check->ip, "alice",
+                                      mfa_now_usecs()));
+    testrun(check_begin(&e.mfa, check));
+    login_check_password(e.db, check);
+    testrun(!check->valid);
+
+    login_check_lost(&e.mfa, check);
+    testrun(1 == e.mfa.lost);
+    testrun(0 == e.mfa.checks);
+    testrun(0 == slots_busy(&e));
+    testrun(ov_auth_throttle_has_user(e.mfa.throttle, "alice"));
+    login_check_free(&check->public);
+    msg = ov_value_free(msg);
+
+    // the right password: no failure
+    msg = request("login", NULL, "bob", "bob-secret");
+    check = login_check_create(4, msg, "bob", "bob-secret", DOMAIN);
+    testrun(check);
+    ov_string_copy(check->ip, "192.0.2.8", sizeof(check->ip));
+    testrun(ov_auth_throttle_begin_at(e.mfa.throttle, 4, check->ip, "bob",
+                                      mfa_now_usecs()));
+    testrun(check_begin(&e.mfa, check));
+    login_check_password(e.db, check);
+    testrun(check->valid);
+
+    login_check_lost(&e.mfa, check);
+    testrun(2 == e.mfa.lost);
+    testrun(0 == e.mfa.checks);
+    testrun(!ov_auth_throttle_has_user(e.mfa.throttle, "bob"));
+    login_check_free(&check->public);
+    msg = ov_value_free(msg);
+
+    env_free(&e);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 OV_TEST_RUN("ov_mfa", test_login_and_sessions, test_login_attempts_limited,
             test_login_while_name_in_backoff, test_failures_bounded,
             test_second_factor, test_challenge_failed,
-            test_unknown_event, test_login_off_the_loop,
-            test_login_check_secrets);
+            test_unknown_event, test_login_off_the_loop, test_login_pending_lost,
+            test_login_check_secrets, test_challenge_of_session,
+            test_password_only_not_logged_in,
+            test_login_checks_per_ip_in_work, test_login_check_lost);

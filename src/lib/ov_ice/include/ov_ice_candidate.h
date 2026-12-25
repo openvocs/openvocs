@@ -30,6 +30,10 @@
 #ifndef ov_ice_candidate_h
 #define ov_ice_candidate_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Forward declaration of an ICE transport candidate. */
 typedef struct ov_ice_candidate ov_ice_candidate;
 
@@ -66,7 +70,11 @@ typedef enum {
 
 /*----------------------------------------------------------------------------*/
 
-/** Key-value SDP candidate extension attribute (RFC 5245 / RFC 8839). */
+/**
+ * Key-value SDP candidate extension attribute (RFC 5245 / RFC 8839).
+ *
+ * The layout is frozen: no member is added within version 4.
+ */
 typedef struct {
 
     ov_node node;   /**< Intrusive list node for linking extensions. */
@@ -139,6 +147,9 @@ struct ov_ice_candidate {
         uint32_t timer_refresh; /**< Event loop timer ID for TURN allocation refresh. */
 
     } turn; /**< TURN allocation and authentication state. */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 };
 
 /*----------------------------------------------------------------------------*/
@@ -151,6 +162,8 @@ typedef struct {
     uint64_t SDPMid;        /**< Numeric SDP media identification tag. */
     const char *ufrag;      /**< ICE username fragment associated with the candidate. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 } ov_ice_candidate_info;
 
 /*
@@ -288,11 +301,58 @@ ov_value *ov_ice_candidate_info_to_value(ov_ice_candidate_info info);
 /*----------------------------------------------------------------------------*/
 
 /**
+        Note the ICE username fragment a candidate was trickled with (the
+        extension "ufrag" of its candidate line, RFC 8839 5.1), unless the
+        candidate names one already.
+
+        @returns false without ufrag, for one with spaces, or without memory
+*/
+bool ov_ice_candidate_set_ufrag(ov_ice_candidate *candidate,
+                                const char *ufrag);
+
+/*----------------------------------------------------------------------------*/
+
+/**
+        Whether a candidate belongs to the ICE session of ufrag, the username
+        fragment of the peer: one of another generation (before or after a
+        restart) is not to be used (RFC 8838 11).
+
+        @returns true as well if the candidate names no username fragment, or
+                 if ufrag is not known yet (NULL, empty)
+*/
+bool ov_ice_candidate_is_of_ufrag(const ov_ice_candidate *candidate,
+                                  const char *ufrag);
+
+/*----------------------------------------------------------------------------*/
+
+/**
         AF_INET or AF_INET6 if the connection address of the candidate is an
         IP address, AF_UNSPEC if it is something else (e.g. a name).
         Nothing is resolved.
 */
 int ov_ice_candidate_address_family(const ov_ice_candidate *candidate);
+
+/**
+        The connection address of a candidate, spelled as the source address
+        of a packet is (inet_ntop): the addresses are compared as text, and
+        an IPv6 address has many spellings ("0:0:0:0:0:0:0:1", "::0001",
+        upper case). To be used once when a candidate of a peer is taken.
+
+        The address itself is never another one: an IPv4-mapped one stays
+        IPv6 ("::ffff:192.0.2.1", as a socket for both has its peers). What
+        is no plain IP address (a name, an address with a scope "%eth0", any
+        other text) is copied as it is.
+
+        @param addr     address to read
+        @param out      buffer to write to (may be addr)
+        @param size     size of out, OV_HOST_NAME_MAX is enough for any
+                        address
+
+        @returns false (out unchanged) without addr or out, or if it does
+                 not fit
+*/
+bool ov_ice_candidate_address_canonical(const char *addr, char *out,
+                                        size_t size);
 
 /**
         Return true if addr is a syntactically valid unicast IPv4 or IPv6
@@ -309,5 +369,10 @@ bool ov_ice_candidate_ip_is_allowed(const char *addr, bool deny_private);
 /** Calculate and store the ICE priority and peer-reflexive priority for cand. */
 bool ov_ice_candidate_calculate_priority(ov_ice_candidate *cand,
                                          uint32_t interfaces);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_ice_candidate_h */

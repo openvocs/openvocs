@@ -30,6 +30,10 @@
 /*----------------------------------------------------------------------------*/
 #include <ov_value/ov_value.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Serialize jmsg as JSON and send it over socket fd. */
@@ -54,4 +58,9 @@ ssize_t ov_test_message_ok(char const *msg, size_t msglen, char const *event,
 bool ov_test_expect(int fd, char const *event_name, bool error_expected);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif

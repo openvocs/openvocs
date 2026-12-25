@@ -24,110 +24,107 @@
     @ingroup        vocs/views/auth
 
     @brief          init and load auth view
-    	
+
     ---------------------------------------------------------------------------
 */
-import * as ov_Websockets from "/lib/ov_websocket_list.js";
+import * as ov_Connection from "/lib/ov_connection.js";
 import * as ov_Auth from "/lib/ov_auth.js";
+import { config } from "/lib/ov_config.js";
 import * as View from "./view.js";
 
 export const VIEW_ID = "authentication_authorization";
 var view_container;
-var removed = false;
 
 export async function render(container) {
     view_container = container;
-    view_container.replaceChildren(await loadCSS());
-    view_container.appendChild(await loadHtml());
+    // (both, or nothing: a part of it was taken for the view)
+    const parts = [await loadCSS(), await loadHtml()];
+    view_container.replaceChildren(...parts);
 
-    ov_Websockets.on_disconnect(disconnect_handler);
+    ov_Connection.on_disconnect(disconnect_handler);
 
-    let authenticated = true;
-    for (let ws of ov_Websockets.list)
-        if (!ws.authenticated) {
-            authenticated = false;
-            break;
-        }
-
+    let authenticated = Boolean(ov_Connection.websocket && ov_Connection.websocket.authenticated);
     View.init(VIEW_ID, authenticated);
 
     console.log("(auth) View rendered");
-    removed = false;
 
-    ov_Websockets.addEventListener("broadcast", (event) => {
-        if (event.detail.message.type === "page_update") {
+    ov_Connection.addEventListener("broadcast", async (event) => {
+        if (event.detail?.message?.type === "page_update") {
             if ('caches' in window) {
-                caches.keys().then(function (cache_name_list) {
-                    cache_name_list.forEach(function (cache_name) {
-                        caches.delete(cache_name);
-                    });
-                });
+                try {
+                    const cache_name_list = await caches.keys();
+                    await Promise.all(cache_name_list.map((cache_name) => caches.delete(cache_name)));
+                } catch (err) {
+                    console.warn("(auth) failed to clear caches on page_update", err);
+                }
             }
-            ov_Websockets.reload_page();
+            ov_Connection.reload_page();
         }
     });
 }
 
 export function remove() {
     console.log("(auth) Unload view");
-    ov_Websockets.removeEventListeners();//prime_websocket.removeEventListener("disconnected", disconnect_handler);
-    if (!!view_container)
+    ov_Connection.removeEventListeners();
+    if (view_container)
         view_container.replaceChildren();
 }
 
 window.onbeforeunload = function () {
     remove();
-}
+};
 
 async function loadHtml() {
     const response = await fetch('/app/vocs/views/auth/auth.html');
     const dom = new DOMParser().parseFromString(await response.text(), 'text/html');
-    return dom.querySelector('.view');
+    const view = dom.querySelector('.view');
+    if (!view)
+        throw new Error("no view received, status " + response.status);
+    return view;
 }
 
+// a stylesheet of the server, no <style>: the CSP allows no inline style
 async function loadCSS() {
-    const response = await fetch('/app/vocs/views/auth/auth.css');
-    const style = document.createElement('style');
-    style.textContent = await response.text();
+    await fetch('/app/vocs/views/auth/auth.css'); // (in the cache before it is linked)
+    const style = document.createElement('link');
+    style.rel = 'stylesheet';
+    style.href = '/app/vocs/views/auth/auth.css';
     return style;
 }
 
+let disconnects = 0;
+
 async function disconnect_handler(websocket, error) {
-    if (ov_Websockets.list.length === ov_Websockets.disconnected_websockets.size) {
-        console.log("(auth) Logged out");
-        console.warn("(auth) Lead server disconnected.");
-        View.display_disconnect_notice(error);
-    }
-    if (error && error.code === 5000)
+    const latest = ++disconnects;
+    console.log("(auth) Logged out");
+    console.warn("(auth) Server disconnected.");
+    View.display_disconnect_notice(error);
+
+    if (error && error.code === 5000) {
         ov_Auth.connect(websocket);
-    else {
-        if (websocket === ov_Websockets.current_lead_websocket) {
-            ov_Websockets.find_new_connected_server().then((ws) => {
-                if (ws !== undefined && ws !== ov_Websockets.current_lead_websocket) {
-                    console.log("switch lead server to", ws.server_name);
-                    ov_Websockets.switch_lead_websocket(ws);
-                    View.set_server_id();
-                }
-            });
-        }
-        await ov_Websockets.sleep(PERS_ERROR_TIMEOUT, websocket);
-        if (await ov_Auth.connect(websocket)) {
-            View.set_message("");
-            let session = websocket.session;
-            if (!session) {
-                if (ov_Websockets.current_lead_websocket === websocket || !ov_Websockets.current_lead_websocket.connected)
-                    View.display_authentication();
-                else
-                    websocket.disconnect(); //we wait till registrations is complete and ask for login in next loop view
-            }
-            else {
-                await ov_Auth.login(session.user, session.session, websocket);
-                if (ov_Websockets.current_lead_websocket !== websocket) {
-                    let lead_session = ov_Websockets.current_lead_websocket.session;
-                    if (lead_session && lead_session.role)
-                        await ov_Auth.authorize_role(role, websocket);
-                }
-            }
+        return;
+    }
+
+    await ov_Connection.sleep(config.PERS_ERROR_TIMEOUT);
+    // (a later one waits as well, or somebody logged in by hand meanwhile)
+    if (latest !== disconnects || websocket.authenticated)
+        return;
+    if (await ov_Auth.connect(websocket)) {
+        View.set_message("");
+        let session = websocket.session;
+        if (!session) {
+            View.display_authentication();
+        } else {
+            const res = await ov_Auth.login(session.user, session.session, websocket);
+            if (!res || !res.authenticated) {
+                View.display_authentication();
+                if (res && res.error)
+                    View.display_disconnect_notice(res.error);
+            } else if (session.role && (await ov_Auth.authorize_role(session.role, websocket)).authorized) {
+                // as without the interruption, e.g. the page was loaded meanwhile
+                view_container.dispatchEvent(new CustomEvent("switch_view"));
+            } else
+                View.display_authorization();
         }
     }
 }

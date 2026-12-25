@@ -32,7 +32,12 @@
 #define ov_value_io_json_buffer_h
 
 #include "ov_value.h"
+#include <inttypes.h>
 #include <ov_base/ov_memory_pointer.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -72,6 +77,7 @@ typedef struct ov_value_io_json_buffer_config {
 
     } callback; /**< Delivery callbacks. */
 
+    uint64_t reserved[8]; /**< For later versions, MUST be 0. */
 } ov_value_io_json_buffer_config;
 
 /*
@@ -147,7 +153,11 @@ typedef struct ov_value_json_framer {
     bool in_string; /**< True while scanning inside a quoted JSON string. */
     bool escape;    /**< True when the previous byte inside a string was `\`. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[2];
+
 } ov_value_json_framer;
+/* The layout is frozen within version 4; reserved[] is for later versions. */
 
 /**
     As ov_value_json_frame, but continues where the last call with the same
@@ -206,6 +216,7 @@ typedef struct ov_value_json_stream_config {
     ov_value_json_stream_mode mode; /**< Allowed top-level JSON value kinds */
     bool wipe_on_clear;             /**< Scrub buffered bytes with explicit_bzero */
 
+    uint64_t reserved[8]; /**< For later versions, MUST be 0. */
 } ov_value_json_stream_config;
 
 /**
@@ -257,6 +268,11 @@ ov_value_json_stream_push(ov_value_json_stream *self, const uint8_t *data,
 
 #ifdef __cplusplus
 }
+#endif
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
 #endif
 
 #endif /* ov_value_io_json_buffer_h */

@@ -32,6 +32,10 @@
 #ifndef OV_ARCH_H
 #define OV_ARCH_H
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /**
@@ -160,4 +164,9 @@
 #endif /* compiler */
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif /* OV_ARCH_H */

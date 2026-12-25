@@ -212,6 +212,24 @@ static bool send_test_frame(int fd, uint16_t sequence_number) {
 
 /*----------------------------------------------------------------------------*/
 
+/* An RTP datagram of `size` octets: header and payload */
+static bool send_sized_frame(int fd, uint16_t sequence_number, size_t size) {
+
+    uint8_t datagram[OV_UDP_PAYLOAD_OCTETS + 64] = {0};
+
+    if ((size < 12) || (size > sizeof(datagram)))
+        return false;
+
+    datagram[0] = RTP_VERSION_2 << 6;
+    datagram[2] = (uint8_t)(sequence_number >> 8);
+    datagram[3] = (uint8_t)sequence_number;
+    datagram[11] = 12;
+
+    return (ssize_t)size == write(fd, datagram, size);
+}
+
+/*----------------------------------------------------------------------------*/
+
 /* A UDP socket with an error pending: it is connected to a port of the
  * loopback nobody receives its datagrams at, the answer to a datagram is
  * "port unreachable".
@@ -514,10 +532,37 @@ static int check_io_callback(void) {
     testrun(2 == frames_received);
     testrun(4713 == last_sequence_number);
 
-    // nobody to hand the frame to
+    // a datagram larger than OV_UDP_PAYLOAD_OCTETS was truncated by the
+    // read: it is dropped, the socket kept (macOS limits datagrams of
+    // AF_UNIX to 2048 octets unless the buffer is larger)
+    int octets = 65536;
+    testrun(0 == setsockopt(pair[1], SOL_SOCKET, SO_SNDBUF, &octets,
+                            sizeof(octets)));
+    testrun(0 == setsockopt(pair[0], SOL_SOCKET, SO_RCVBUF, &octets,
+                            sizeof(octets)));
+    testrun(send_sized_frame(pair[1], 4800, OV_UDP_PAYLOAD_OCTETS + 1));
+    testrun(cb_rtp_io(pair[0], OV_EVENT_IO_IN, &handler));
+    testrun(2 == frames_received);
+    testrun(4713 == last_sequence_number);
+
+    // one of OV_UDP_PAYLOAD_OCTETS is not
+    testrun(send_sized_frame(pair[1], 4801, OV_UDP_PAYLOAD_OCTETS));
+    testrun(cb_rtp_io(pair[0], OV_EVENT_IO_IN, &handler));
+    testrun(3 == frames_received);
+    testrun(4801 == last_sequence_number);
+    frames_received = 2;
+    last_sequence_number = 4713;
+
+    // nobody to hand the frame to: nothing is read
     testrun(send_test_frame(pair[1], 4714));
     testrun(!cb_rtp_io(pair[0], OV_EVENT_IO_IN, 0));
     testrun(2 == frames_received);
+    // ... the frame is still there
+    testrun(cb_rtp_io(pair[0], OV_EVENT_IO_IN, &handler));
+    testrun(3 == frames_received);
+    testrun(4714 == last_sequence_number);
+    frames_received = 2;
+    last_sequence_number = 4713;
 
     handler.handler = 0;
     testrun(send_test_frame(pair[1], 4715));

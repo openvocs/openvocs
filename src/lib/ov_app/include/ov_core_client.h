@@ -97,8 +97,16 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Opaque client instance. */
 typedef struct ov_core_client ov_core_client;
+
+/** Longest message of the control a daemon takes, in bytes: the connection is
+ * closed with a longer one. (The one with users, roles and loops for a vocs.) */
+#define OV_CORE_CLIENT_MESSAGE_MAX (64 * 1024 * 1024)
 
 /** Configuration of ov_core_client_create. */
 typedef struct ov_core_client_config {
@@ -159,7 +167,7 @@ typedef struct ov_core_client_config {
 
     struct {
 
-        void *userdata;
+        void *userdata; /**< Passed to the callbacks. */
 
         /** The configuration of the daemon, an empty object if none is set at
          * the control. Called on the event loop thread, with each answer of
@@ -174,7 +182,10 @@ typedef struct ov_core_client_config {
          * control. Called on the event loop thread, before callback.
          * configuration if both were received meanwhile. Of several updates
          * received meanwhile the last one is told only. The client must not
-         * be freed within. */
+         * be freed within.
+         *
+         * parameter is a copy for this call, freed after it: a value may be
+         * taken out of it (ov_value_object_remove) instead of copied. */
         void (*update)(void *userdata, const ov_value *parameter);
 
         /** Optional: the answer of the control to the changes with uuid, the
@@ -197,6 +208,9 @@ typedef struct ov_core_client_config {
                           const ov_value *parameter, ov_value **out);
 
     } callback; /**< Callbacks of the client. */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_core_client_config;
 
@@ -236,8 +250,10 @@ ov_core_client *ov_core_client_free(ov_core_client *self);
     @param changes  see ov_vocs_db_changes.h
     @param uuid     of the message, up to 36 characters
     @returns false if there is no connection, if the daemon is not registered
-    (yet), or if sending failed. With TLS it does not need to be registered, or
-    logged in: the control knows it by its certificate.
+    (yet: its registration was not accepted by the control, with TLS and a
+    certificate of the client as well), without callback.changes, for changes
+    which are no array, for a uuid which is empty or too long, or if sending
+    failed.
 */
 bool ov_core_client_send_changes(ov_core_client *self,
                                     const ov_value *changes, const char *uuid);
@@ -297,5 +313,10 @@ ov_core_client *ov_core_client_cast(const void *data);
 */
 ov_core_client_config
 ov_core_client_config_from_value(const ov_value *input);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_core_client_h */

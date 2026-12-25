@@ -396,6 +396,10 @@ static void cb_event_ice_candidate(void *userdata, const char *name,
     if (!candidate)
         goto error_response;
 
+    // compared with the one of the session, unless the candidate line has it
+    if (!ov_ice_candidate_set_ufrag(candidate, info.ufrag))
+        goto error_response;
+
     code = OV_ERROR_CODE_CANDIDATE_PROCESSING;
     desc = OV_ERROR_DESC_CANDIDATE_PROCESSING;
 

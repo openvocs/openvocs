@@ -972,6 +972,44 @@ int test_checks_repeated(void) {
     testrun(timer_fire(&f, stream));
     testrun(request_received(peer, a, true));
 
+    // the nomination is not answered: another valid pair is nominated
+    ov_ice_pair *c = host_pair(stream, remote_candidate(stream, port2, 80));
+    testrun(c);
+    c->state = OV_ICE_PAIR_SUCCESS;
+    c->success_count = 5;
+    a->success_count = 5;
+    testrun(ov_list_push(stream->valid, a));
+    testrun(ov_list_push(stream->valid, c));
+    stream->local.gathered = true;
+    session->nominate_started = true;
+
+    a->progress_count = NOMINATION_CHECKS_MAX - 1;
+    a->last_check_usec -= RETRANSMIT_USECS;
+    testrun(timer_fire(&f, stream));
+    testrun(request_received(peer, a, true));
+    testrun(a->nominated && !c->nominated);
+
+    a->last_check_usec -= RETRANSMIT_USECS;
+    testrun(timer_fire(&f, stream));
+    testrun(!a->nominated && c->nominated);
+    testrun(0 == a->success_count);
+    testrun(request_received(peer, a, false));
+    testrun(timer_fire(&f, stream));
+    testrun(request_received(peer2, c, true));
+
+    // one which is selected is left to follow_check()
+    stream->selected = c;
+    c->progress_count = NOMINATION_CHECKS_MAX + 1;
+    c->last_check_usec -= RETRANSMIT_USECS;
+    testrun(timer_fire(&f, stream));
+    testrun(c->nominated);
+    testrun(request_received(peer2, c, true));
+    stream->selected = NULL;
+
+    ov_list_clear(stream->valid);
+    c = ov_ice_pair_free(c);
+    testrun(nothing_received(peer) && nothing_received(peer2));
+
     // each pair in progress has its turn
     a->state = OV_ICE_PAIR_PROGRESS;
     a->nominated = false;
@@ -993,8 +1031,93 @@ int test_checks_repeated(void) {
         usleep(10);
     }
 
+    // one whose checks could not be sent leaves its turn to the others
+    a->send.errors = 5;
+    a->send.not_before_usec = UINT64_MAX;
+
+    for (int i = 0; i < 3; i++) {
+
+        testrun(timer_fire(&f, stream));
+        testrun(request_received(peer2, b, false));
+        testrun(nothing_received(peer));
+    }
+
+    // until it is due
+    a->send.not_before_usec = 1;
+    testrun(timer_fire(&f, stream));
+    testrun(request_received(peer, a, false));
+    testrun(0 == a->send.errors);
+    testrun(0 == a->send.not_before_usec);
+
     close(peer);
     close(peer2);
+    testrun(fixture_clear(&f));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_checks_prflx_unanswered(void) {
+
+    struct fixture f;
+    testrun(fixture_init(&f));
+
+    ov_ice_session *session = f.session;
+    ov_ice_stream *stream = session->streams;
+
+    uint16_t port = 0;
+    int peer = test_socket(&port);
+
+    ov_ice_candidate *remote = remote_candidate(stream, port, 100);
+    testrun(remote);
+    remote->type = OV_ICE_PEER_REFLEXIVE;
+
+    ov_ice_pair *a = host_pair(stream, remote);
+    testrun(a);
+
+    /* A peer reflexive pair (of a request whose source may be spoofed)
+     * whose check is never answered: sent once more, then failed, not
+     * retransmitted up to 100 times */
+    a->state = OV_ICE_PAIR_WAITING;
+    testrun(ov_ice_session_checklists_run(session));
+    testrun(request_received(peer, a, false));
+    testrun(OV_ICE_PAIR_PROGRESS == a->state);
+    testrun(1 == a->progress_count);
+
+    testrun(timer_fire(&f, stream));
+    testrun(request_received(peer, a, false));
+    testrun(2 == a->progress_count);
+
+    for (int i = 0; i < 5; i++) {
+        testrun(timer_fire(&f, stream));
+        testrun(nothing_received(peer));
+    }
+    testrun(OV_ICE_PAIR_FAILED == a->state);
+    testrun(2 == a->progress_count);
+
+    /* A request of the peer triggers a check again */
+    testrun(ov_list_queue_push(stream->trigger, a));
+    a->state = OV_ICE_PAIR_WAITING;
+    testrun(timer_fire(&f, stream));
+    testrun(request_received(peer, a, false));
+
+    /* Answered once: retransmitted as any other pair */
+    a->success_count = 1;
+    a->state = OV_ICE_PAIR_PROGRESS;
+    a->progress_count = 2;
+    testrun(timer_fire(&f, stream));
+    testrun(request_received(peer, a, false));
+    testrun(OV_ICE_PAIR_PROGRESS == a->state);
+    testrun(3 == a->progress_count);
+
+    /* A host pair never answered: retransmitted */
+    a->success_count = 0;
+    remote->type = OV_ICE_HOST;
+    testrun(timer_fire(&f, stream));
+    testrun(request_received(peer, a, false));
+    testrun(4 == a->progress_count);
+
+    close(peer);
     testrun(fixture_clear(&f));
     return testrun_log_success();
 }
@@ -2751,6 +2874,7 @@ int all_tests(void) {
     testrun_test(test_session_unfreeze);
     testrun_test(test_ov_ice_session_checklists_run);
     testrun_test(test_checks_repeated);
+    testrun_test(test_checks_prflx_unanswered);
     testrun_test(test_checklists_order);
     testrun_test(test_checklists_triggered);
     testrun_test(test_checklists_failures);

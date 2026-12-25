@@ -58,7 +58,15 @@
 
 #include <ov_net/ov_event_loop.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 ov_event_loop *ov_event_loop_linux(ov_event_loop_config config);
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_event_loop_linux_h */
 

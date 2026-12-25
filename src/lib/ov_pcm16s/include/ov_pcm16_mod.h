@@ -35,11 +35,16 @@
 #include <stdbool.h>
 #include <stdlib.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /**
  * All scaling functions round to the nearest integer and clip at the limits
- * of 32 bit. A scale factor which is no number yields silence.
+ * of 32 bit. A scale factor which is no finite number is refused: `false` is
+ * returned, and nothing is written.
  */
 
 /**
@@ -175,4 +180,9 @@ bool ov_pcm_vad_detected(uint64_t samplerate_hz, ov_vad_parameters params,
                          ov_vad_config limits);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif

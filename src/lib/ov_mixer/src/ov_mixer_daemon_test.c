@@ -31,6 +31,7 @@
 #undef OV_MIXER_DAEMON_PASSWORD_DIR
 #define OV_MIXER_DAEMON_PASSWORD_DIR "/tmp/"
 #include "ov_mixer_daemon.c"
+#include <sys/stat.h>
 
 #include <ov_app/ov_app.h>
 #include <ov_base/ov_time.h>
@@ -40,7 +41,14 @@
 #include <stdatomic.h>
 #include <unistd.h>
 
-#define PASSWORD_PATH "/tmp/ov_mixer_daemon_test_password"
+/* (with the pid: another run on this host has its own) */
+static const char *password_path(void) {
+
+    static char path[100];
+    snprintf(path, sizeof(path), "/tmp/ov_mixer_daemon_test_password_%li", (long)getpid());
+    return path;
+}
+#define PASSWORD_PATH password_path()
 
 static bool write_password(const char *path) {
 
@@ -113,8 +121,8 @@ static void set_config(char out[2048], ov_socket_configuration manager,
     snprintf(out, 2048,
              "{\"mixer\":{\"vad\":{\"enabled\":%s},\"manager\":"
              "{\"host\":\"127.0.0.1\",\"port\":%i,\"type\":\"TCP\"},"
-             "\"login\":{\"path\":\"" PASSWORD_PATH "\"}}}",
-             vad ? "true" : "false", manager.port);
+             "\"login\":{\"path\":\"%s\"}}}",
+             vad ? "true" : "false", manager.port, PASSWORD_PATH);
 }
 
 #define WAIT(condition)                                                        \
@@ -206,12 +214,14 @@ int test_configuration(void) {
                       control.app, (ov_io_socket_config){.socket = socket}));
 
     // registered, but no mixer without a config
-    ov_mixer_daemon *daemon =
-        ov_mixer_daemon_create((ov_mixer_daemon_config){
-            .loop = loop,
-            .io = io,
-            .control.connection.socket = socket,
-            .control.limits.retry_usec = 100000});
+    ov_mixer_daemon_config daemon_config = {
+        .loop = loop,
+        .io = io,
+        .control.connection.socket = socket,
+        .control.limits.retry_usec = 100000};
+    snprintf(daemon_config.login.path, sizeof(daemon_config.login.path), "%s",
+             PASSWORD_PATH);
+    ov_mixer_daemon *daemon = ov_mixer_daemon_create(daemon_config);
     testrun(daemon);
     testrun(daemon == ov_mixer_daemon_cast(daemon));
     WAIT(1 == control.daemons);
@@ -225,24 +235,18 @@ int test_configuration(void) {
     testrun(NULL == daemon->mixer);
     testrun(0 == control.mixers);
 
-    // nor without a login, or with a file the mixer may not send
-    const char *logins[] = {"", ",\"login\":{\"path\":\"/etc/passwd\"}",
-                            ",\"login\":{\"path\":\"/tmp/../etc/passwd\"}"};
-
+    // nor with a manager over TCP which is not at a loopback address, even
+    // if the control allows plaintext
     char refused[2048] = {0};
-
-    for (size_t i = 0; i < sizeof(logins) / sizeof(logins[0]); i++) {
-
-        snprintf(refused, sizeof(refused),
-                 "{\"mixer\":{\"manager\":{\"host\":\"127.0.0.1\","
-                 "\"port\":%i,\"type\":\"TCP\"}%s}}",
-                 socket.port, logins[i]);
-        control.config = refused;
-        testrun(tell_changed(&control));
-        run_msec(loop, 200);
-        testrun(NULL == daemon->mixer);
-        testrun(0 == control.mixers);
-    }
+    snprintf(refused, sizeof(refused),
+             "{\"mixer\":{\"manager\":{\"host\":\"192.0.2.1\","
+             "\"port\":%i,\"type\":\"TCP\"},\"plaintext\":true}}",
+             socket.port);
+    control.config = refused;
+    testrun(tell_changed(&control));
+    run_msec(loop, 200);
+    testrun(NULL == daemon->mixer);
+    testrun(0 == control.mixers);
 
     // started once it is assigned, and registers at the manager
     char plain[2048] = {0};
@@ -261,6 +265,36 @@ int test_configuration(void) {
     run_msec(loop, 100);
     testrun(mixer == daemon->mixer);
     testrun(1 == control.mixers);
+
+    /* one ov_mixer_app_create refuses: the mixer which runs was stopped
+     * before that was noticed */
+    control.config = refused;
+    testrun(tell_changed(&control));
+    run_msec(loop, 100);
+    testrun(mixer == daemon->mixer);
+    char noise[2048] = {0};
+    snprintf(noise, sizeof(noise),
+             "{\"mixer\":{\"noise\":5,\"manager\":{\"host\":\"127.0.0.1\","
+             "\"port\":%i,\"type\":\"TCP\"}}}",
+             socket.port);
+    control.config = noise;
+    testrun(tell_changed(&control));
+    run_msec(loop, 100);
+    testrun(mixer == daemon->mixer);
+
+    // and one while the password cannot be read (root reads any file)
+    if (0 != geteuid()) {
+        char other[2048] = {0};
+        set_config(other, socket, true);
+        testrun(0 == chmod(PASSWORD_PATH, 0));
+        control.config = other;
+        testrun(tell_changed(&control));
+        run_msec(loop, 100);
+        testrun(0 == chmod(PASSWORD_PATH, 0600));
+        testrun(mixer == daemon->mixer);
+    }
+
+    control.config = NULL;
 
     // the connection to the control is lost: kept
     testrun(ov_app_close(control.app, control.socket));
@@ -376,19 +410,20 @@ int test_manager(void) {
     testrun(NULL == ov_mixer_daemon_free(daemon));
 
     // the login of its manager is the choice of who started it
-    snprintf(config.login.path, sizeof(config.login.path), "%s",
-             "/tmp/../tmp/ov_mixer_daemon_test_password");
+    snprintf(config.login.path, sizeof(config.login.path), "/tmp/..%s",
+             PASSWORD_PATH);
     daemon = ov_mixer_daemon_create(config);
     testrun(daemon);
     WAIT(4 == control.mixers);
     testrun(NULL == ov_mixer_daemon_free(daemon));
 
-    // but it needs one
+    // without one: the one of the services
     config.login.path[0] = 0;
     daemon = ov_mixer_daemon_create(config);
     testrun(daemon);
-    run_msec(loop, 300);
-    testrun(NULL == daemon->mixer);
+    testrun(0 == strcmp(OV_MIXER_DAEMON_PASSWORD_DIR
+                        OV_PEER_LOGIN_LOCAL_DEFAULT_FILE,
+                        daemon->config.login.path));
     testrun(NULL == ov_mixer_daemon_free(daemon));
 
     // login of the manager only
@@ -414,6 +449,128 @@ int test_manager(void) {
     return testrun_log_success();
 }
 
+/*----------------------------------------------------------------------------*/
+
+static void manager_register(void *userdata, const char *name, int socket,
+                             const ov_value *input) {
+
+    UNUSED(name);
+
+    Control *manager = userdata;
+    manager->mixers++;
+    manager->socket = socket;
+    answer(manager, socket, input, NULL);
+}
+
+/* The password and plaintext are the ones of the local config, never the ones
+ * of the control: it must not send the password anywhere, or in the clear */
+int test_login_of_local_config(void) {
+
+    ov_event_loop *loop =
+        ov_event_loop_default(ov_event_loop_config_default());
+    ov_io *io = ov_io_create((ov_io_config){
+        .loop = loop, .limits.reconnect_interval_usec = 100000});
+    testrun(io);
+
+    char other_path[100] = {0};
+    snprintf(other_path, sizeof(other_path),
+             "/tmp/ov_mixer_daemon_test_other_%li", (long)getpid());
+    int fd = open(other_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    testrun(-1 != fd);
+    testrun(6 == write(fd, "wrong\n", 6));
+    close(fd);
+
+    ov_socket_configuration socket = free_socket();
+    ov_socket_configuration msocket = free_socket();
+
+    Control control = {0};
+    control.app = ov_app_create(
+        (ov_app_config){.loop = loop, .io = io, .name = "control"});
+    testrun(control.app);
+    testrun(ov_app_register(control.app, OV_KEY_REGISTER, &control,
+                            control_register));
+    testrun(ov_app_register(control.app, "get_configuration", &control,
+                            control_get_configuration));
+    testrun(-1 != ov_app_open_listener(
+                      control.app, (ov_io_socket_config){.socket = socket}));
+
+    // the manager knows the password of the local config only
+    Control manager = {0};
+    ov_app_config manager_config = {
+        .loop = loop, .io = io, .name = "manager", .events_in_loop = true};
+    snprintf(manager_config.peer.password_path,
+             sizeof(manager_config.peer.password_path), "%s", PASSWORD_PATH);
+    manager.app = ov_app_create(manager_config);
+    testrun(manager.app);
+    testrun(ov_app_register(manager.app, OV_KEY_REGISTER, &manager,
+                            manager_register));
+    testrun(-1 != ov_app_open_listener(
+                      manager.app, (ov_io_socket_config){.socket = msocket}));
+
+    char local_text[200] = {0};
+    snprintf(local_text, sizeof(local_text),
+             "{\"control\":{\"service\":{\"login\":{\"path\":\"%s\"}}}}",
+             PASSWORD_PATH);
+    ov_value *local = ov_value_json_decode(local_text);
+    testrun(local);
+    ov_mixer_daemon_config config = ov_mixer_daemon_config_from_value(local);
+    local = ov_value_free(local);
+    testrun(0 == strcmp(PASSWORD_PATH, config.login.path));
+    testrun(!config.plaintext);
+
+    config.loop = loop;
+    config.io = io;
+    config.control.connection.socket = socket;
+    config.control.limits.retry_usec = 100000;
+
+    // another file of the passwords named by the control is not sent
+    char text[2048] = {0};
+    snprintf(text, sizeof(text),
+             "{\"mixer\":{\"manager\":{\"host\":\"127.0.0.1\",\"port\":%i,"
+             "\"type\":\"TCP\"},\"login\":{\"path\":\"%s\"}}}",
+             msocket.port, other_path);
+    control.config = text;
+
+    ov_mixer_daemon *daemon = ov_mixer_daemon_create(config);
+    testrun(daemon);
+    WAIT(daemon->mixer);
+    WAIT(1 == manager.mixers);
+
+    // the control allows plaintext: ignored, the mixer which runs is kept
+    const ov_mixer_app *mixer = daemon->mixer;
+    snprintf(text, sizeof(text),
+             "{\"mixer\":{\"manager\":{\"host\":\"192.0.2.1\",\"port\":%i,"
+             "\"type\":\"TCP\"},\"plaintext\":true}}",
+             msocket.port);
+    testrun(tell_changed(&control));
+    run_msec(loop, 200);
+    testrun(mixer == daemon->mixer);
+    testrun(NULL == ov_mixer_daemon_free(daemon));
+
+    // nor is one started with it
+    daemon = ov_mixer_daemon_create(config);
+    testrun(daemon);
+    WAIT(daemon->mixer_config);
+    testrun(NULL == daemon->mixer);
+    testrun(NULL == ov_mixer_daemon_free(daemon));
+
+    // the local config does
+    config.plaintext = true;
+    daemon = ov_mixer_daemon_create(config);
+    testrun(daemon);
+    WAIT(daemon->mixer);
+    testrun(NULL == ov_mixer_daemon_free(daemon));
+
+    unlink(other_path);
+
+    testrun(NULL == ov_app_free(manager.app));
+    testrun(NULL == ov_app_free(control.app));
+    testrun(NULL == ov_io_free(io));
+    testrun(NULL == ov_event_loop_free(loop));
+
+    return testrun_log_success();
+}
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -421,6 +578,11 @@ int test_manager(void) {
  *
  *      ------------------------------------------------------------------------
  */
+
+static bool password_path_allowed(const char *path) {
+
+    return ov_peer_login_path_allowed(path, OV_MIXER_DAEMON_PASSWORD_DIR);
+}
 
 int test_password_path_allowed(void) {
 
@@ -486,6 +648,7 @@ int all_tests(void) {
     testrun_test(test_ov_mixer_daemon_config_from_value);
     testrun_test(test_configuration);
     testrun_test(test_manager);
+    testrun_test(test_login_of_local_config);
 
     unlink(PASSWORD_PATH);
     return testrun_counter;

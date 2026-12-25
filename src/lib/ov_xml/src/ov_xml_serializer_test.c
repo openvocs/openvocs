@@ -1004,6 +1004,33 @@ int test_encode_pretty_layout(void) {
 
     doc = ov_xml_node_free(doc);
 
+    /* Below an element with text nothing is indented, at any depth: the line
+     * ends and spaces were part of that text */
+    static const char *const mixed[] = {
+        "<p>text<b><i/><u/></b>tail</p>",
+        "<p>text<b><i><u/><!--c--><?p d?></i></b></p>",
+        "<p><b><i/></b><![CDATA[c]]></p>",
+        "<p>a<b>b<c><d/></c></b></p>"};
+
+    for (size_t i = 0; i < sizeof(mixed) / sizeof(mixed[0]); i++) {
+
+        ov_xml_node *node = parse_all(mixed[i]);
+        testrun(node);
+        testrun(encodes_pretty_to(node, 2, mixed[i]));
+        node = ov_xml_node_free(node);
+
+        // the ones next to it are
+        char text[200] = {0};
+        char expected[200] = {0};
+        snprintf(text, sizeof(text), "<r>%s<q><s/></q></r>", mixed[i]);
+        snprintf(expected, sizeof(expected),
+                 "<r>\n  %s\n  <q>\n    <s/>\n  </q>\n</r>", mixed[i]);
+        node = parse_all(text);
+        testrun(node);
+        testrun(encodes_pretty_to(node, 2, expected));
+        node = ov_xml_node_free(node);
+    }
+
     /* Comments and instructions of the document around the root: each on
      * a line of its own, also behind the root (they followed '</r>' on its
      * line) */

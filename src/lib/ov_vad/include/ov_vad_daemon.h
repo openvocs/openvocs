@@ -32,9 +32,15 @@
             }
 
         Files named there are the ones of the host of the VAD. The password
-        is sent to the manager: login/path must be an absolute path below
-        OV_VAD_DAEMON_PASSWORD_DIR without "..", where ov_config.sh puts the
-        password of the services (password_media).
+        sent to the manager and "plaintext" are never the ones of the
+        configuration assigned by the control: whoever controls ov_cc could
+        send the password to a host of its choice, or in the clear. They are
+        "control/service/login/path" of the local config file (default
+        OV_VAD_DAEMON_PASSWORD_DIR "password_media", where ov_config.sh puts
+        the password of the services) and "control/service/plaintext"
+        (default false), see ov_peer_login_local_from_value. A manager the
+        control assigns is reached over TLS, or over TCP at a loopback
+        address only.
 
         Once started the VAD is kept if the connection to the control is
         lost. It is replaced if the control answers with another config, and
@@ -50,8 +56,14 @@
 #include <ov_net/ov_event_loop.h>
 #include <ov_value/ov_value.h>
 
-/** Directory of the password files the VAD may send to its manager.
- * Any other file named by the control is refused. */
+#include <limits.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
+/** Directory of the password of the services: the default login/path is
+ * OV_VAD_DAEMON_PASSWORD_DIR "password_media". */
 #ifndef OV_VAD_DAEMON_PASSWORD_DIR
 #define OV_VAD_DAEMON_PASSWORD_DIR "/etc/openvocs/services/"
 #endif
@@ -73,6 +85,21 @@ typedef struct ov_vad_daemon_config {
     /** Connection to the control: loop, io, type and callback are set by the
      * daemon. */
     ov_core_client_config control;
+
+    struct {
+
+        /** File with the password of the manager, empty: the default of the
+         * services (see above). Never the one of the control. */
+        char path[PATH_MAX];
+
+    } login; /**< Login at the manager. */
+
+    /** A login over TCP at a host other than a loopback address is allowed
+     * (local config "control/service/plaintext"), never by the control. */
+    bool plaintext;
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_vad_daemon_config;
 
@@ -106,9 +133,16 @@ ov_vad_daemon *ov_vad_daemon_cast(const void *data);
 
 /**
     Read the config from input ("control" or the top level), see
-    ov_core_client_config_from_value. loop and io are left to the caller.
+    ov_core_client_config_from_value, with login/path and plaintext of
+    "service" (see ov_peer_login_local_from_value). loop and io are left to
+    the caller.
 */
 ov_vad_daemon_config
 ov_vad_daemon_config_from_value(const ov_value *input);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_vad_daemon_h */

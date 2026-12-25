@@ -27,7 +27,40 @@
 
         ------------------------------------------------------------------------
 */
+#include <ov_auth/ov_password.h>
+
+/* The checks of a password asked for: a refusal takes the time of the
+ * parameters given, see check_padded of ov_password_test.c */
+static size_t padded_calls = 0;
+static size_t padded_known = 0;
+static uint32_t padded_workfactor = 0;
+static size_t padded_length = 0;
+static size_t hashes_created = 0;
+
+static bool counted_padded(const char *password, const ov_value *input,
+                           ov_password_hash_parameter params, size_t length) {
+
+    padded_calls++;
+    if (input)
+        padded_known++;
+    padded_workfactor = params.workfactor;
+    padded_length = length;
+    return ov_password_is_valid_padded(password, input, params, length);
+}
+
+static ov_value *counted_hash(const char *password,
+                              ov_password_hash_parameter params,
+                              size_t length) {
+
+    hashes_created++;
+    return ov_password_hash(password, params, length);
+}
+
+#define ov_password_is_valid_padded counted_padded
+#define ov_password_hash counted_hash
 #include "ov_vocs_db_auth.c"
+#undef ov_password_is_valid_padded
+#undef ov_password_hash
 #include "ov_vocs_db_test_helper.h"
 #include <ov_test/testrun.h>
 
@@ -511,6 +544,15 @@ int check_admin_role(void) {
     testrun(ov_vocs_db_authorize_domain_admin(db, "user11", "domain2"));
     testrun(ov_vocs_db_authorize_domain_admin(db, "user31", "domain1"));
 
+    // takes the lock of the DB itself, with or without the caller holding it
+    testrun(!ov_vocs_db_is_admin(NULL, "user11"));
+    testrun(!ov_vocs_db_is_admin(db, NULL));
+    testrun(ov_vocs_db_is_admin(db, "user11"));
+    testrun(!ov_vocs_db_is_admin(db, "user12"));
+    testrun(ov_vocs_db_lock(db));
+    testrun(ov_vocs_db_is_admin(db, "user31"));
+    testrun(ov_vocs_db_unlock(db));
+
     testrun(ov_vocs_db_add_project_admin(db, "project1", "user12"));
     testrun(ov_vocs_db_add_project_admin(db, "project1", "user21"));
     testrun(ov_vocs_db_add_project_admin(db, "project2", "user21"));
@@ -918,6 +960,70 @@ static int check_upgrade(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Whoever is refused is so after the same derivations: a hash of former
+ * versions, or one which cannot be used, told the account from the others */
+static int check_refused_alike(void) {
+
+    ov_vocs_db_config config = {0};
+    config.password.params.workfactor = 2000;
+
+    ov_vocs_db *db = ov_vocs_db_create(config);
+    testrun(db);
+    testrun(two_domains(db));
+
+    const char *records[] = {
+        NULL, // a hash of former versions
+        "{\"hash\":\"!!!\",\"salt\":\"!!!\"}",
+        "{\"hash\":\"YWJj\",\"salt\":\"YWJj\",\"workfactor\":-1}",
+        "{}",
+        "\"secret\"",
+    };
+
+    for (size_t i = 0; i < sizeof(records) / sizeof(records[0]); i++) {
+
+        if (!records[i])
+            testrun(set_legacy_hash(db, "bob", "secret"));
+        else
+            testrun(ov_value_object_set(ov_dict_get(db->index.users, "bob"),
+                                        OV_KEY_PASSWORD,
+                                        ov_value_json_decode(records[i])));
+
+        padded_calls = padded_known = hashes_created = 0;
+        padded_workfactor = 0;
+        testrun(!ov_vocs_db_authenticate(db, "bob", "wrong"));
+        testrun(1 == padded_calls);
+        testrun((i < 3 ? 1 : 0) == padded_known);
+        testrun(2000 == padded_workfactor);
+        testrun(db->config.password.length == padded_length);
+        testrun(0 == hashes_created);
+    }
+
+    // no such user, no password: one derivation as well, the first one too
+    const char *user[] = {"nobody", "alice", "bob"};
+    const char *pass[] = {"wrong", "wrong", ""};
+
+    for (size_t i = 0; i < 3; i++) {
+
+        padded_calls = padded_known = hashes_created = 0;
+        testrun(!ov_vocs_db_authenticate(db, user[i], pass[i]));
+        testrun(1 == padded_calls);
+        testrun(0 == padded_known);
+        testrun(0 == hashes_created);
+    }
+
+    // valid, and replaced: the check and the new hash
+    testrun(set_legacy_hash(db, "bob", "secret"));
+    padded_calls = hashes_created = 0;
+    testrun(ov_vocs_db_authenticate(db, "bob", "secret"));
+    testrun(1 == padded_calls);
+    testrun(1 == hashes_created);
+
+    testrun(NULL == ov_vocs_db_free(db));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 /* A DB which is injected is the DB, whatever the config tells about new
  * hashes and new passwords */
 static int check_inject_as_sent(void) {
@@ -982,11 +1088,11 @@ static int check_password_hashes(void) {
 
     /* a DB whose passwords cannot be hashed: none is set, none is valid */
     ov_vocs_db_config config = {0};
-    config.password.length = 2000;
 
     ov_vocs_db *db = ov_vocs_db_create(config);
     testrun(db);
-    testrun(2000 == db->config.password.length);
+    // (not taken by ov_vocs_db_create)
+    db->config.password.length = 2000;
     testrun(two_domains(db));
 
     testrun(!ov_vocs_db_set_password(db, "bob", "secret"));
@@ -1333,6 +1439,7 @@ int all_tests(void) {
     testrun_test(check_auth_invalid);
     testrun_test(check_new_passwords);
     testrun_test(check_upgrade);
+    testrun_test(check_refused_alike);
     testrun_test(check_inject_as_sent);
     testrun_test(check_password_hashes);
     testrun_test(check_admins_added);

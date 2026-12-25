@@ -24,9 +24,7 @@
 
         @date           2019-07-23
 
-        @ingroup        ov_http
-
-        @brief          Definition of
+        @brief          MIME content type of a file extension
 
 
         ------------------------------------------------------------------------
@@ -36,9 +34,18 @@
 
 #include <stdlib.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /**
  * Look up the MIME content type string for a file extension of length size.
  */
 const char *ov_mimetype_from_file_extension(const char *ext, size_t size);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_mimetype_h */

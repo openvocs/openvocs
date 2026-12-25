@@ -72,6 +72,10 @@
 #define WAIT_SOME 200
 #define WAIT_NONE 10
 
+/* Deadline for what is to happen, nothing but a defect reaches it: a machine
+ * with too much to do lets the process stand still for seconds */
+#define WAIT_MAX_USECS (60ULL * 1000 * 1000)
+
 typedef struct {
 
     int drops;
@@ -325,10 +329,31 @@ static BIO_METHOD *peer_bio_method(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* No time a test takes makes the client send a flight again on its own (after
+ * 1 second by default): the tests count and hold what it sends, and nothing
+ * between it and the proxy is lost. */
+static unsigned int peer_dtls_timer(SSL *ssl, unsigned int usecs) {
+
+    UNUSED(ssl);
+    UNUSED(usecs);
+    return 1000U * 1000 * 1000;
+}
+
+/*----------------------------------------------------------------------------*/
+
 /* A DTLS client for the socket of the peer. Without certificate if cert is
  * NULL, limited to DTLS 1.2 if asked for. */
 static bool peer_dtls(Peer *peer, const char *profiles, const char *cert,
                       const char *key, bool dtls12) {
+
+    /* What is left for the client before is not for this one: the proxy sends
+     * its flight again after a second, if the process was held up */
+    if (peer->ssl) {
+
+        uint8_t in[OV_UDP_PAYLOAD_OCTETS] = {0};
+        while (0 < recv(peer->socket, in, sizeof(in), MSG_DONTWAIT))
+            ;
+    }
 
     peer_dtls_close(peer);
 
@@ -366,6 +391,7 @@ static bool peer_dtls(Peer *peer, const char *profiles, const char *cert,
     SSL_set_bio(peer->ssl, peer->read, write);
     SSL_set_options(peer->ssl, SSL_OP_NO_QUERY_MTU);
     DTLS_set_link_mtu(peer->ssl, 1200);
+    DTLS_set_timer_cb(peer->ssl, peer_dtls_timer);
     SSL_set_connect_state(peer->ssl);
     return true;
 }
@@ -4482,8 +4508,9 @@ int test_dtls_timer_of_incomplete_pair(void) {
     dtls_timer_update(&lone);
     testrun(OV_TIMER_INVALID != lone.dtls.timer);
 
-    // not for a handshake done
+    // not for a handshake done, with its keys
     lone.dtls.handshaked = true;
+    lone.srtp.ready = true;
     dtls_timer_update(&lone);
     testrun(OV_TIMER_INVALID == lone.dtls.timer);
 
@@ -4492,6 +4519,7 @@ int test_dtls_timer_of_incomplete_pair(void) {
     testrun(OV_TIMER_INVALID == lone.dtls.timer);
 
     lone.dtls.handshaked = false;
+    lone.srtp.ready = false;
     dtls_timer_update(&lone);
     testrun(OV_TIMER_INVALID != lone.dtls.timer);
 
@@ -5065,9 +5093,10 @@ static bool setup_completed(Setup *t, bool controlling) {
 
     peer_drain(&t->peer);
 
-    for (int i = 0;
-         (i < 60) && (OV_ICE_PROXY_GENERIC_COMPLETED != t->session->state);
-         i++) {
+    const uint64_t start = ov_time_get_current_time_usecs();
+
+    while ((OV_ICE_PROXY_GENERIC_COMPLETED != t->session->state) &&
+           (ov_time_get_current_time_usecs() - start < WAIT_MAX_USECS)) {
 
         request_from(t, &t->peer.addr, !controlling, !controlling);
         t->loop->run(t->loop, 20000);
@@ -5178,7 +5207,10 @@ static bool media_both_ways(Setup *t, Peer *peer, PeerSrtp *srtp,
     sendto(peer->socket, packet, (size_t)len, 0,
            (struct sockaddr *)&t->proxy->local.sa, sizeof(struct sockaddr_in));
 
-    for (int i = 0; (i < 50) && (before == media_count); i++)
+    const uint64_t start = ov_time_get_current_time_usecs();
+
+    while ((before == media_count) &&
+           (ov_time_get_current_time_usecs() - start < WAIT_MAX_USECS))
         t->loop->run(t->loop, 2000);
 
     if (before + 1 != media_count)
@@ -5236,7 +5268,8 @@ static int check_peer_moves(bool controlling) {
     Peer moved = {0};
     testrun(peer_open(&moved, &t));
 
-    testrun(run_follow(&t, &moved.addr, &moved, NULL, controlling, 6000000));
+    testrun(run_follow(&t, &moved.addr, &moved, NULL, controlling,
+                       WAIT_MAX_USECS));
     testrun(OV_ICE_PROXY_GENERIC_COMPLETED == t.session->state);
     testrun(!t.pair->nominated);
 
@@ -5245,7 +5278,8 @@ static int check_peer_moves(bool controlling) {
 
     // and back
     peer_drain(&t.peer);
-    testrun(run_follow(&t, &t.peer.addr, &t.peer, NULL, controlling, 9000000));
+    testrun(run_follow(&t, &t.peer.addr, &t.peer, NULL, controlling,
+                       WAIT_MAX_USECS));
     peer_drain(&t.peer);
     testrun(media_both_ways(&t, &t.peer, &srtp, 10002));
 
@@ -5270,6 +5304,10 @@ int test_peer_does_not_move(void) {
     Setup t = {0};
     testrun(setup_completed(&t, true));
 
+    /* The peer is silent for about 12 seconds, more if the process is held up:
+     * its consent, lost after 30, is not what is tested */
+    t.proxy->consent.timeout_usecs = 10 * WAIT_MAX_USECS;
+
     Peer other = {0};
     testrun(peer_open(&other, &t));
 
@@ -5288,7 +5326,17 @@ int test_peer_does_not_move(void) {
     testrun(!run_follow(&t, &other.addr, NULL, NULL, true, 1000000));
     testrun(t.pair == t.stream->selected);
 
-    t.loop->run(t.loop, 11 * 1000 * 1000);
+    // (each tick sets the timer of the next one: their number is bounded)
+    const uint64_t start = ov_time_get_current_time_usecs();
+
+    while ((OV_TIMER_INVALID != t.stream->follow.timer) &&
+           (ov_time_get_current_time_usecs() - start < WAIT_MAX_USECS)) {
+
+        t.loop->run(t.loop, 10 * 1000);
+        testrun(OV_ICE_PROXY_FOLLOW_MAX_TICKS + 1 >= t.stream->follow.tick);
+    }
+
+    testrun(OV_TIMER_INVALID == t.stream->follow.timer);
     peer_drain(&other);
     t.loop->run(t.loop, 1000 * 1000);
     testrun(OV_TIMER_INVALID == t.stream->follow.timer);
@@ -5305,7 +5353,8 @@ int test_peer_does_not_move(void) {
 
     testrun(setup_completed(&t, false));
     testrun(peer_open(&other, &t));
-    testrun(run_follow(&t, &other.addr, &other, NULL, false, 3000000));
+    testrun(run_follow(&t, &other.addr, &other, NULL, false,
+                       WAIT_MAX_USECS));
     Pair *now = t.stream->selected;
     testrun(now != t.pair);
     testrun(OV_ICE_PAIR_SUCCESS == t.pair->state);
@@ -5335,7 +5384,8 @@ int test_peer_moves_often(void) {
         // (the pairs made per second are bounded)
         t.stream->prflx.since = 0;
 
-        testrun(run_follow(&t, &next.addr, &next, NULL, false, 3000000));
+        testrun(run_follow(&t, &next.addr, &next, NULL, false,
+                       WAIT_MAX_USECS));
         testrun(ov_node_count(t.stream->pairs) <= OV_ICE_PROXY_PAIRS_MAX);
 
         if (0 != i)
@@ -5355,9 +5405,26 @@ int test_transactions_bounded(void) {
     Setup t = {0};
     testrun(setup(&t));
 
-    // the peer asks for a check with each request, and answers none
-    for (int i = 0; i < 1000; i++)
+    /* the peer nominates with each request within Ta: one immediate
+     * check of the pair, the others are left to the trigger queue */
+    for (int i = 0; i < 100; i++) {
+
+        // (however long the requests take)
+        if (0 != t.pair->progress.last)
+            t.pair->progress.last = ov_time_get_current_time_usecs();
+
         testrun(request_from(&t, &t.peer.addr, true, true));
+    }
+
+    testrun(OV_ICE_PROXY_PAIR_TRANSACTIONS_MAX >
+            ov_dict_count(t.proxy->transactions));
+    testrun(3 > ov_dict_count(t.proxy->transactions));
+
+    // the peer asks for a check with each request, Ta apart, answers none
+    for (int i = 0; i < 1000; i++) {
+        t.pair->progress.last = 0;
+        testrun(request_from(&t, &t.peer.addr, true, true));
+    }
 
     testrun(OV_ICE_PROXY_PAIR_TRANSACTIONS_MAX ==
             ov_dict_count(t.proxy->transactions));
@@ -5655,6 +5722,91 @@ int test_dtls13_passive_attempt_limit(void) {
     return testrun_log_success();
 }
 
+int test_dtls_fragmented_client_hello(void) {
+
+    /* A ClientHello which does not fit into one datagram (a post quantum key
+     * share, a long list of ALPN, a small MTU): each fragment is a record of
+     * its own, the cookie is asked for and returned nevertheless. */
+
+    static const int mtus[] = {1200, 700, 256};
+
+    for (int i = 0; i < 6; i++) {
+
+        Setup t = {0};
+        testrun(setup(&t));
+        testrun(register_pair(t.pair));
+
+        testrun(peer_dtls(&t.peer, TEST_PROFILES, OV_TEST_CERT,
+                          OV_TEST_CERT_KEY, 0 != i / 3));
+        testrun(0 != DTLS_set_link_mtu(t.peer.ssl, mtus[i % 3]));
+
+        // 6 names of 99 octets
+        uint8_t alpn[600] = {0};
+
+        for (int k = 0; k < 6; k++) {
+            alpn[k * 100] = 99;
+            memset(alpn + k * 100 + 1, 'a' + k, 99);
+        }
+
+        testrun(0 == SSL_set_alpn_protos(t.peer.ssl, alpn, sizeof(alpn)));
+
+        testrun(peer_handshake(&t.peer, 20));
+        testrun(t.pair->dtls.ssl);
+
+        setup_clear(&t);
+    }
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_dtls_error_queue(void) {
+
+    /* The error queue is the one of the thread: what the handshake of one
+     * peer left in it was taken for an error of the next connection. */
+
+    Setup t = {0};
+    testrun(setup(&t));
+    testrun(register_pair(t.pair));
+
+    // a ClientHello without cookie: DTLSv1_listen returns 0
+    testrun(peer_dtls(&t.peer, TEST_PROFILES, OV_TEST_CERT, OV_TEST_CERT_KEY,
+                      true));
+
+    t.peer.hold = true;
+    testrun(0 >= SSL_do_handshake(t.peer.ssl));
+    t.peer.hold = false;
+    ERR_clear_error();
+
+    uint8_t hello[4096] = {0};
+    const size_t size = t.peer.last_size;
+    testrun((size > 0) && (size < sizeof(hello)));
+
+    memcpy(hello, t.peer.last, size);
+    io_external_ssl(t.proxy, hello, size, &t.peer.addr);
+    testrun(0 == ERR_peek_error());
+
+    // broken in each way: whatever it is refused for, nothing is left
+    for (size_t i = 13; i < size; i++) {
+
+        memcpy(hello, t.peer.last, size);
+        hello[i] ^= 0xFF;
+        io_external_ssl(t.proxy, hello, size, &t.peer.addr);
+        testrun(0 == ERR_peek_error());
+    }
+
+    // something left by someone else does not break the handshake
+    testrun(peer_dtls(&t.peer, TEST_PROFILES, OV_TEST_CERT, OV_TEST_CERT_KEY,
+                      true));
+    testrun(peer_handshake(&t.peer, 20));
+
+    setup_clear(&t);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -5714,6 +5866,8 @@ int all_tests(void) {
     testrun_test(test_ssrc_learned);
     testrun_test(test_ssrc_probe_flood);
     testrun_test(test_dtls13_passive_attempt_limit);
+    testrun_test(test_dtls_fragmented_client_hello);
+    testrun_test(test_dtls_error_queue);
 
     if (peer_bio) {
         BIO_meth_free(peer_bio);

@@ -42,29 +42,32 @@ export default class ov_Websocket {
     static EVENT = {
         REGISTER: "register",
         LOGIN: "login",
-        EXTEND_SESSION: "update_login",
+        EXTEND_SESSION: "extend_login_session",
         AUTHORIZE_ROLE: "authorize",
         LOGOUT: "logout",
 
-        GET: "get", //domain, project, user details
-        USER_ROLES: "user_roles",
-        ADMIN_DOMAINS: "admin_domains",
-        ADMIN_PROJECTS: "admin_projects",
+        GET: "db_get", //domain, project, user details
+        USER_ROLES: "db_get_user_roles",
+        ADMIN_DOMAINS: "db_get_admin_domains",
+        ADMIN_PROJECTS: "db_get_admin_projects",
 
-        KEYSET_LAYOUT: "get_keyset_layout",
-        UPDATE_USER_SETTINGS: "set_user_data",
-        USER_SETTINGS: "get_user_data",
+        KEYSET_LAYOUT: "db_get_keyset_layout",
+        UPDATE_USER_SETTINGS: "db_set_user_data",
+        USER_SETTINGS: "db_get_user_data",
 
         MEDIA: "media",
         CANDIDATE: "candidate",
         END_OF_CANDIDATES: "end_of_candidates",
         MEDIA_READY: "media_ready",
 
-        ROLE_LOOPS: "role_loops",
-        SWITCH_LOOP_STATE: "switch_loop_state",
-        SWITCH_LOOP_VOLUME: "switch_loop_volume",
-        TALKING: "talking",
+        ROLE_LOOPS: "db_get_role_loops",
+        SWITCH_LOOP_STATE: "client_switch_loop_state",
+        SWITCH_LOOP_VOLUME: "client_switch_loop_volume",
+        TALKING: "client_talking",
         VAD: "vad",
+        MERGE_LOOPS: "merge_loops",
+        UNMERGE_LOOPS: "unmerge_loops",
+        LOOP_MERGES: "loop_merges",
 
         CREATE: "create", //project, user, role, loop
         UPDATE: "update", //project, user, role, loop
@@ -193,18 +196,29 @@ export default class ov_Websocket {
     }
 
     get connecting() {
-        return !ov_Websocket.WEBSOCKET_STATE.DISCONNECTED;
+        return false;
     }
 
     get connected() {
-        return !ov_Websocket.WEBSOCKET_STATE.DISCONNECTED;
+        return this.#ws_state !== ov_Websocket.WEBSOCKET_STATE.DISCONNECTED;
     }
 
-    login(user_id, password) {
-        this.#user = new ov_User(user_id);
-        this.#user.password = password;
+    get session() {
+        return null;
+    }
 
+    get mfa_pending() {
+        return false;
+    }
+
+    login(user_id) {
+        this.#user = new ov_User(user_id);
         this.#ws_state = ov_Websocket.WEBSOCKET_STATE.AUTHENTICATED;
+        return true;
+    }
+
+    logout() {
+        this.#ws_state = ov_Websocket.WEBSOCKET_STATE.DISCONNECTED;
         return true;
     }
 
@@ -279,52 +293,15 @@ export default class ov_Websocket {
                     case ov_Websocket.REQUEST_SCOPE.PROJECT:
                         message = { result: this.#user.projects.has(parameter.id) };
                         break;
-                    case ov_Websocket.REQUEST_SCOPE.PROJECT:
-                        const response = await fetch("/lib/data/demoCOL2.json");
-                        message = await response.json();
-                        break;
                 }
-                break;
-            case ov_Websocket.EVENT.SIP_CALL:
-                let call_id = create_uuid();
-                message = { call_id: call_id }
-                setTimeout(() => {
-                    this.#event_target.dispatchEvent(new CustomEvent("call", {
-                        detail: {
-                            sender: {
-                                message_type: "loop_broadcast"
-                            },
-                            new_call: {
-                                "call-id": call_id,
-                                loop: parameter.loop
-                            }
-                        }
-                    }));
-                }, 1000);
-                break;
-            case ov_Websocket.EVENT.SIP_HANGUP:
-                setTimeout(() => {
-                    this.#event_target.dispatchEvent(new CustomEvent("hangup", {
-                        detail: {
-                            sender: {
-                                message_type: "loop_broadcast"
-                            },
-                            call: {
-                                "call-id": parameter.call,
-                                loop: parameter.loop
-                            }
-                        }
-                    }))
-                }, 1000);
                 break;
             default:
                 message = null;
                 console.error("(" + this.#name + " gateway) Event " + event_name + " is not supported");
         }
-        //return message;
         return new Promise((resolve, reject) => {
             if (event_name === ov_Websocket.EVENT.DELETE)
-                reject({ error: error, response: message });
+                reject({ error: "delete not supported in dummy", response: message });
             else
                 resolve(message);
         });

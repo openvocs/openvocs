@@ -30,6 +30,7 @@
 #include "ov_vocs_api_internal.h"
 
 #include <ov_app/ov_core_admin.h>
+#include <ov_base/ov_time.h>
 
 /*
  *      ------------------------------------------------------------------------
@@ -151,6 +152,100 @@ static bool send_broadcast(const void *key, void *value, void *data) {
     return true;
 }
 
+static bool message_fits(const ov_value *message) {
+
+    if (!ov_value_is_object(message)) return false;
+
+    char *json = ov_value_json_encode(message);
+    bool ok = json && (strlen(json) <= OV_CORE_ADMIN_MESSAGE_MAX);
+    free(json);
+    return ok;
+}
+
+/* Users kept with their windows at most: beyond the ones whose window is
+ * over are forgotten (admins log in, there are few) */
+#define BROADCAST_USERS_MAX 1024
+
+static bool window_over(const BroadcastWindow *w, uint64_t now) {
+
+    // (the clock may be set back)
+    return (now < w->start) ||
+           (now - w->start >= OV_VOCS_API_BROADCAST_WINDOW_USEC);
+}
+
+struct forget_windows {
+    uint64_t now;
+    ov_list *over;
+};
+
+static bool add_window_over(const void *key, void *value, void *data) {
+
+    struct forget_windows *f = data;
+    if (!key || !value || !window_over(value, f->now)) return true;
+    return ov_list_push(f->over, (void *)key);
+}
+
+void ov_vocs_api_i_broadcasts_forget(ov_vocs_api *self, uint64_t now) {
+
+    struct forget_windows f = {
+        .now = now, .over = ov_linked_list_create((ov_list_config){0})};
+    if (!f.over) return;
+
+    if (ov_dict_for_each(self->broadcasts, &f, add_window_over)) {
+        // (the keys are of the dict: collected first, deleted by a copy)
+        void *key = NULL;
+        while (NULL != (key = ov_list_pop(f.over))) {
+            char *copy = ov_string_dup(key);
+            if (copy) ov_dict_del(self->broadcasts, copy);
+            free(copy);
+        }
+    }
+
+    ov_list_free(f.over);
+}
+
+/* The broadcasts of an admin of a client: OV_VOCS_API_BROADCAST_MAX within
+ * OV_VOCS_API_BROADCAST_WINDOW_USEC per user (of all its connections, also
+ * after a reconnect). Each one goes to each client of the admin's domains. */
+static bool broadcast_allowed(ov_vocs_api *self, const Conn *conn) {
+
+    if (!conn->user) return false;
+
+    uint64_t now = ov_time_get_current_time_usecs();
+
+    BroadcastWindow *w = ov_dict_get(self->broadcasts, conn->user);
+
+    if (!w) {
+
+        if (ov_dict_count(self->broadcasts) >= BROADCAST_USERS_MAX)
+            ov_vocs_api_i_broadcasts_forget(self, now);
+
+        if (ov_dict_count(self->broadcasts) >= BROADCAST_USERS_MAX)
+            return false;
+
+        w = calloc(1, sizeof(BroadcastWindow));
+        char *key = ov_string_dup(conn->user);
+
+        if (!w || !key || !ov_dict_set(self->broadcasts, key, w, NULL)) {
+            free(w);
+            free(key);
+            return false;
+        }
+
+        w->start = now;
+    }
+
+    if (window_over(w, now)) {
+        w->start = now;
+        w->count = 0;
+    }
+
+    if (w->count >= OV_VOCS_API_BROADCAST_MAX) return false;
+
+    w->count++;
+    return true;
+}
+
 /* To the clients registered of the domains the admin is admin of (all of them
  * with all), restricted to the target if there is one. The one way of each
  * broadcast of an admin: of a client, and of the control. */
@@ -163,10 +258,13 @@ static uint64_t broadcast_unlocked(ov_vocs_api *self, struct broadcast *b,
     b->self = self;
     b->msg = msg;
 
+    /* One client which could not be sent to (closing, too slow) does not
+     * make it an error for the others: it is one if none was reached */
     bool ok =
         ov_vocs_api_i_set(msg, OV_VALUE_API_KEY_PARAMETER,
                           ov_value_clone(par)) &&
-        ov_dict_for_each(self->conns, b, send_broadcast) && !b->failed;
+        ov_dict_for_each(self->conns, b, send_broadcast) &&
+        (!b->failed || (0 < b->reached));
 
     ov_value_free(msg);
     b->msg = NULL;
@@ -177,13 +275,29 @@ static uint64_t broadcast_unlocked(ov_vocs_api *self, struct broadcast *b,
 uint64_t ov_vocs_api_i_event_broadcast(ov_vocs_api *self, Conn *conn,
                                        const ov_value *input, ov_value **out) {
 
-    UNUSED(out);
-
     const ov_value *par = ov_value_api_get_parameter(input);
-    if (!par) return OV_ERROR_CODE_PARAMETER_ERROR;
+
+    // as large as one of the control at most
+    if (!message_fits(par)) return OV_ERROR_CODE_PARAMETER_ERROR;
+
+    if (!broadcast_allowed(self, conn)) {
+        ov_log_warning("broadcast of admin %s: more than %d within %d s - "
+                       "refused",
+                       conn->user ? conn->user : "", OV_VOCS_API_BROADCAST_MAX,
+                       (int)(OV_VOCS_API_BROADCAST_WINDOW_USEC / 1000000));
+        return OV_ERROR_CODE_MAX_ERROR;
+    }
 
     struct broadcast b = {.admin = conn->user};
-    return broadcast_unlocked(self, &b, par);
+    uint64_t code = broadcast_unlocked(self, &b, par);
+
+    // how many clients got it, as for one of the control
+    *out = ov_value_object();
+    if (!ov_vocs_api_i_set(*out, OV_CORE_ADMIN_KEY_REACHED,
+                           ov_value_number((double)b.reached)))
+        return OV_ERROR_CODE_PROCESSING_ERROR;
+
+    return code;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -330,16 +444,19 @@ uint64_t ov_vocs_api_i_event_get_clients(ov_vocs_api *self, Conn *conn,
 
     UNUSED(input);
 
+    // at most as many as the control is told of, see control_state
     struct clients clients = {.self = self,
                               .admin = conn->user,
-                              .max = SIZE_MAX,
+                              .max = OV_CORE_ADMIN_CLIENTS_MAX,
                               .out = ov_value_object()};
     ov_dict_for_each(self->conns, &clients, add_client);
 
     *out = ov_value_object();
-    return ov_vocs_api_i_set(*out, OV_KEY_RESULT, clients.out)
-               ? 0
-               : OV_ERROR_CODE_PROCESSING_ERROR;
+    bool ok = ov_vocs_api_i_set(*out, OV_KEY_RESULT, clients.out);
+    ok = ov_vocs_api_i_set(*out, OV_CORE_ADMIN_KEY_TRUNCATED,
+                           ov_value_bool(clients.truncated)) &&
+         ok;
+    return ok ? 0 : OV_ERROR_CODE_PROCESSING_ERROR;
 }
 
 /*
@@ -381,16 +498,6 @@ static bool is_target_type(const char *type) {
                     (0 == strcmp(type, OV_CORE_ADMIN_TARGET_PROJECT)) ||
                     (0 == strcmp(type, OV_CORE_ADMIN_TARGET_ROLE)) ||
                     (0 == strcmp(type, OV_CORE_ADMIN_TARGET_LOOP)));
-}
-
-static bool message_fits(const ov_value *message) {
-
-    if (!ov_value_is_object(message)) return false;
-
-    char *json = ov_value_json_encode(message);
-    bool ok = json && (strlen(json) <= OV_CORE_ADMIN_MESSAGE_MAX);
-    free(json);
-    return ok;
 }
 
 static uint64_t control_broadcast(ov_vocs_api *self, const char *admin,

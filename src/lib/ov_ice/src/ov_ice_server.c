@@ -157,6 +157,8 @@ ov_ice_server ov_ice_server_config_from_value(ov_value *value) {
 done:
     return config;
 error:
+    ov_log_error("ICE server config broken: user or password too long - "
+                 "ignored");
     return (ov_ice_server){0};
 }
 

@@ -1603,6 +1603,19 @@ int test_limits_zero_selects_default(void) {
     testrun(normal.options.include_comments);
     testrun(normal.options.include_pi);
 
+    /* Larger limits than the ones of the library are reduced to them */
+    set.limits.max_attributes = SIZE_MAX;
+    set.limits.max_name_length = SIZE_MAX;
+    normal = ov_xml_i_normalize_config(set);
+    testrun(OV_XML_MAX_ATTRIBUTES_LIMIT == normal.limits.max_attributes);
+    testrun(OV_XML_MAX_NAME_LIMIT == normal.limits.max_name_length);
+
+    set.limits.max_attributes = OV_XML_MAX_ATTRIBUTES_LIMIT;
+    set.limits.max_name_length = OV_XML_MAX_NAME_LIMIT;
+    normal = ov_xml_i_normalize_config(set);
+    testrun(OV_XML_MAX_ATTRIBUTES_LIMIT == normal.limits.max_attributes);
+    testrun(OV_XML_MAX_NAME_LIMIT == normal.limits.max_name_length);
+
     /* A zeroed config parses with the default limits and all options off */
     testrun(parses_to("<a> <!--c--> <?p?> <b> </b> t </a>", zero,
                       "<a><b> </b> t </a>"));

@@ -33,6 +33,10 @@
 #include "ov_format.h"
 #include "ov_format_registry.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -69,6 +73,13 @@ extern char const *OV_FORMAT_WAV_TYPE_STRING;
  *
  * Anything else is refused (and logged) when the format is created.
  * Options 0 when writing: PCM, 1 channel, 16 bit, OV_DEFAULT_SAMPLERATE.
+ *
+ * Writing: the sizes in the headers are updated (overwritten) with each
+ * chunk written. A lower layer which cannot overwrite (ov_format_crypt,
+ * ogg, ...) is refused when the format is created: the headers are written
+ * to it then, which the caller discards. The warning about a file larger
+ * than OV_FORMAT_FILE_READ_MAX_OCTETS is logged only if the lower layer is
+ * a file (ov_format_open), whose size the WAV octets are.
  */
 typedef struct {
 
@@ -81,6 +92,7 @@ typedef struct {
     uint16_t blockAlignmentBytes; /**< Bytes per sample frame (0 to auto-compute on write). */
     uint16_t bitsPerSample;       /**< Bits per sample (8, 16, 24, or 32). */
 
+    uint64_t reserved[8]; /**< For later versions, MUST be 0. */
 } ov_format_wav_options;
 
 /*****************************************************************************
@@ -117,6 +129,11 @@ bool ov_format_wav_has_more_data(ov_format const *fmt);
 /*----------------------------------------------------------------------------*/
 #ifdef __cplusplus
 }
+#endif
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
 #endif
 
 #endif

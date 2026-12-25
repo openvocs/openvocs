@@ -179,6 +179,7 @@ int test_ov_ice_proxy_vocs_msg_register(void) {
     testrun(ov_value_pointer_get(msg, "/" OV_KEY_UUID));
     testrun(0 == strcmp("1", ov_value_get_string(ov_value_pointer_get(
                                  msg, "/" OV_KEY_PARAMETER "/" OV_KEY_UUID))));
+    testrun(OV_APP_PROTOCOL_SAME == ov_app_protocol_check(msg, "x", 1));
 
     msg = ov_value_free(msg);
 

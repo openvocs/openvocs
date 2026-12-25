@@ -185,11 +185,13 @@ static bool write_output(const char *path, const char *text) {
     return ok;
 }
 
+/* Ends the tool if there is none: "verify --crl" without a file must not end as
+ * a check without a revocation list. (Nothing is open yet) */
 static const char *arg_val(int argc, char **argv, int *idx, const char *flag) {
 
     if (*idx + 1 >= argc) {
         fprintf(stderr, "error: missing argument for %s\n", flag);
-        return NULL;
+        exit(EXIT_FAILURE);
     }
     (*idx)++;
     return argv[*idx];
@@ -261,7 +263,6 @@ static int cmd_issue(int argc, char **argv) {
             exp_str = arg_val(argc, argv, &i, "--expires");
         else if (0 == strcmp(argv[i], "--days")) {
             const char *v = arg_val(argc, argv, &i, "--days");
-            if (!v) return 1;
             char *end = NULL;
             errno = 0;
             days = strtol(v, &end, 10);

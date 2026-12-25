@@ -28,11 +28,19 @@
         ------------------------------------------------------------------------
 */
 
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <ov_net/ov_config.h>
+#include <ov_net/ov_mc_socket.h>
 #include <ov_log/ov_log_forward.h>
 #include <ov_value/ov_config_log.h>
 #include <ov_net/ov_event_loop.h>
 #include <ov_value/ov_value.h>
+#include <ov_os/ov_os.h>
 #include <ov_os/ov_os_event_loop.h>
 #include <ov_io/ov_io.h>
 
@@ -47,6 +55,57 @@
     OPENVOCS_ROOT                                                              \
     "/src/service/config/default_config.yaml"
 #endif
+
+/*---------------------------------------------------------------------------*/
+
+/* Whether an interface of this host has the address, now */
+static bool is_local_address(const char *address) {
+
+    struct sockaddr_in sa = {.sin_family = AF_INET};
+
+    if (1 != inet_pton(AF_INET, address, &sa.sin_addr))
+        return false;
+
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (0 > fd)
+        return true; // unknown
+
+    const bool result =
+        (0 == bind(fd, (struct sockaddr *)&sa, sizeof(sa))) ||
+        (EADDRNOTAVAIL != errno);
+
+    close(fd);
+    return result;
+}
+
+/*---------------------------------------------------------------------------*/
+
+/* The interface of the network of the loops, of this host: who talks is sent
+ * to the multicast groups there, not on the one of the internal address (see
+ * ov_mc_socket_set_interface).
+ *
+ * The proxy of 4.7.0 did not read this key: a value which cannot be used is
+ * no reason not to start, it is told and left out. */
+static void set_multicast_interface(const ov_value *config) {
+
+    const ov_value *value = ov_value_pointer_get(config, "/multicast/interface");
+    if (!value)
+        return;
+
+    const char *address = ov_value_get_string(value);
+
+    if (!ov_value_is_string(value) || !ov_mc_socket_set_interface(address)) {
+        ov_log_error("multicast/interface is no IPv4 address of an interface: "
+                     "ignored, who talks is sent on the interface of "
+                     "proxy/internal");
+        return;
+    }
+
+    if (address && address[0] && !is_local_address(address))
+        ov_log_error("multicast/interface %s is no address of this host: "
+                     "nobody who talks is heard until an interface has it",
+                     address);
+}
 
 /*---------------------------------------------------------------------------*/
 
@@ -79,6 +138,10 @@ int main(int argc, char **argv) {
     // all log messages are sent to ov_cc
     ov_log_forward_start(argv[0]);
 
+    // no other process of openvocs (the same user) looks into this one
+
+    ov_os_protect_process();
+
     json_config = ov_config_load(path);
     if (!json_config) {
         ov_log_error("Failed to load config from %s", path);
@@ -89,6 +152,8 @@ int main(int argc, char **argv) {
 
     if (!ov_config_log_from_value(json_config))
         goto error;
+
+    set_multicast_interface(json_config);
 
     loop = ov_os_event_loop(loop_config);
 
@@ -122,7 +187,9 @@ int main(int argc, char **argv) {
     }
 
     /*  Run event loop */
+    ov_os_systemd_ready(loop);
     loop->run(loop, OV_RUN_MAX);
+    ov_os_systemd_stopping(loop);
 
     retval = EXIT_SUCCESS;
 

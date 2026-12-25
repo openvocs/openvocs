@@ -218,7 +218,10 @@ error:
 
 ov_vocs_db *ov_vocs_test_db_create(void) {
 
-    ov_vocs_db *db = ov_vocs_db_create((ov_vocs_db_config){0});
+    /* A cheap hash: with the one of today, made to be slow, the logins of the
+     * tests take longer than they wait for on a host with some load */
+    ov_vocs_db *db = ov_vocs_db_create((ov_vocs_db_config){
+        .password.params = {.workfactor = 1024, .blocksize = 8, .parallel = 1}});
 
     if (!create_test_db(db))
         goto error;

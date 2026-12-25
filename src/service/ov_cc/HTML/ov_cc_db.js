@@ -27,6 +27,9 @@ const ADMIN = "admin";
  * of its config). A hint only: ov_cc checks it, with its own setting. */
 const PASSWORD_MIN_LENGTH = 12;
 
+/* Key of a user: the first authenticator may be set up */
+const MFA_ENROL = "mfa_enrol";
+
 /* What the "errors" of db_update_password tell, by field */
 const PASSWORD_FIELDS = {
     current_password: "Your current password",
@@ -183,8 +186,10 @@ const db = {
     /* @param selected  entity to edit, the first one if there is no such */
     open: async function (selected) {
 
+        const is_shown = page.visit();
         const [{ domains }, { projects }] = await Promise.all([
             ov_cc.request("db_get_admin_domains"), ov_cc.request("db_get_admin_projects")]);
+        if (!is_shown()) return;
 
         const options = domains.sort().map(id =>
             new Option("Domain " + id, JSON.stringify({ type: "domain", id })));
@@ -204,6 +209,7 @@ const db = {
         if (options.some(option => option.value === wanted)) select.value = wanted;
 
         await db.load();
+        if (!is_shown()) return;
         page.show("view_db");
         page.current("db");
     },
@@ -229,8 +235,9 @@ const db = {
         db.render();
     },
 
-    discard: async function () {
+    discard: async function (lock) {
 
+        lock();
         await db.load();
         page.notice("Changes discarded.");
     },
@@ -258,7 +265,55 @@ const db = {
         return ov_cc.request("db_update_password", parameter);
     },
 
-    save: async function () {
+    /* Whether the first authenticator may be set up is changed by ov_cc as well,
+     * e.g. by a login: no change of somebody else, and what is there now stays */
+    keep_enrolment: function (now) {
+
+        const users = data => Object.fromEntries([data, ...Object.values(data.projects || {})]
+            .flatMap(scope => Object.entries(scope.users || {})).filter(([, user]) => is_object(user)));
+        const take = (data, id, from) => {
+            if (from && Object.hasOwn(from, MFA_ENROL)) data[id][MFA_ENROL] = from[MFA_ENROL];
+            else delete data[id][MFA_ENROL];
+        };
+
+        const saved = JSON.parse(db.saved);
+        const [before, there, mine] = [users(saved), users(now), users(db.data)];
+
+        for (const id of Object.keys(before)) {
+            if (!there[id]) continue;
+            // (not if it was changed here, within the JSON)
+            if (mine[id] && mine[id][MFA_ENROL] === before[id][MFA_ENROL])
+                take(mine, id, there[id]);
+            take(before, id, there[id]);
+        }
+
+        db.saved = sorted(saved);
+    },
+
+    /* The loops which are new or changed: what is no group is saved, and the
+     * loop is silent */
+    check_groups: function () {
+
+        const saved = JSON.parse(db.saved);
+        const before = new Map([saved, ...Object.values(saved.projects || {})]
+            .flatMap(scope => Object.entries(scope.loops || {})));
+
+        for (const { id, item } of db.items("loops", db.scopes())) {
+
+            const group = item && item.multicast;
+            const former = (before.get(id) || {}).multicast;
+            if (!group || (former && former.host === group.host && former.port === group.port))
+                continue;
+
+            const parts = /^\d{1,3}(\.\d{1,3}){3}$/.test(group.host) ? group.host.split(".").map(Number) : [];
+            if (4 !== parts.length || parts[0] < 224 || parts[0] > 239 || parts.some(part => part > 255))
+                throw new Error("Loop " + id + ": enter a multicast address from 224.0.0.0 to 239.255.255.255.");
+            if (!Number.isInteger(group.port) || group.port < 1 || group.port > 65535)
+                throw new Error("Loop " + id + ": enter a port from 1 to 65535.");
+        }
+    },
+
+    save: async function (lock) {
 
         db.read_json();
 
@@ -268,42 +323,79 @@ const db = {
         if (Object.hasOwn(db.passwords, page.user) && !db.current_password)
             throw new Error("Enter your current password to change your own one.");
 
+        db.check_groups();
+
         if (db.is_admin(JSON.parse(db.saved)) && !db.is_admin(db.data) &&
             !confirm("You are no admin of " + db.entity.id + " any more with these changes. Save them?"))
             return;
 
+        lock();
+
         // saved as a whole: not in place of what somebody else did meanwhile
-        const { data } = await ov_cc.request("db_get", db.entity);
+        const { entity } = db;
+        const { data } = await ov_cc.request("db_get", entity);
+
+        if (!is_object(data))
+            throw new Error("There is no " + entity.type + " " + entity.id + " any more.");
+
+        db.keep_enrolment(data);
+        if ("json" === db.view) // (it is read again if this is refused)
+            page.element("db_json").value = JSON.stringify(db.data, null, 2);
 
         if (db.saved !== sorted(data))
-            throw new Error(db.entity.id + " was changed by somebody else meanwhile. " +
+            throw new Error(entity.id + " was changed by somebody else meanwhile. " +
                 "Discard your changes to load it, and enter them again.");
 
-        await ov_cc.request("db_update", { ...db.entity, data: db.data });
+        const updated = await ov_cc.request("db_update", { ...entity, data: db.data });
+        let unwritten = Boolean(updated && updated.errors);
 
         const failed = [];
 
-        for (const [user, password] of Object.entries(db.passwords))
+        for (const [user, password] of Object.entries(db.passwords)) {
             await db.update_password(user, password)
+                .then(response => { unwritten = unwritten || Boolean(response && response.errors); })
                 .catch(error => failed.push(user + " (" + db.password_error(error) + ")"));
+            if (db.entity !== entity) // (cleared with the end of the connection)
+                throw new Error("The connection was closed. Sign in again: not all passwords were saved.");
+        }
 
+        // done, whatever happens from here on
         db.current_password = "";
+        db.passwords = {};
+        db.saved = sorted(db.data);
 
-        await db.open(db.entity);
+        const told = [
+            unwritten ? "Saved and sent to each vocs, but ov_cc could not write it to its disk (see its log). " +
+                "It tries again later: a restart before that loses the changes." : "",
+            failed.length ? "Saved, but not the passwords of: " + failed.join(", ") : ""
+        ].filter(Boolean).join(" ");
 
-        if (failed.length)
-            throw new Error("Saved, but not the passwords of: " + failed.join(", "));
+        const admin = db.is_admin(db.data);
+
+        try {
+            await db.open(entity);
+        } catch (error) {
+            // (whoever is admin of nothing any more has nothing to edit)
+            if (admin || !page.signed_in) throw error;
+            db.clear();
+            page.show("view_services");
+            page.current("services");
+        }
+
+        if (told)
+            throw new Error(told);
 
         page.notice("Saved and sent to each vocs.");
     },
 
-    create_domain: async function (id) {
+    create_domain: async function (id, lock) {
 
         if (!id)
             throw new Error("Enter the ID of the new domain.");
         if (db.changed())
             throw new Error("Save or discard your changes first.");
 
+        lock();
         await ov_cc.request("db_create",
             { type: "domain", id, scope: { type: "domain", id: db.entity.id } });
         await db.open({ type: "domain", id });
@@ -322,10 +414,12 @@ const db = {
         page.notice("The authenticator of " + user + " was reset.");
     },
 
-    ldap_import: async function () {
+    ldap_import: async function (lock) {
 
         if (db.changed())
             throw new Error("Save or discard your changes first.");
+
+        lock();
 
         await ov_cc.request("db_ldap_import", { domain: db.entity.id });
         await db.load();
@@ -395,11 +489,15 @@ const db = {
         });
     },
 
+    /* A row may have one cell more than there are columns, for its buttons */
     table: function (columns, rows) {
+
+        const buttons = rows.some(cells => cells.length > columns.length);
 
         return create("div", { className: "scroll" }, create("table", {},
             create("thead", {}, create("tr", {},
-                ...columns.map(text => create("th", { scope: "col" }, text)), create("td"))),
+                ...columns.map(text => create("th", { scope: "col" }, text)),
+                ...(buttons ? [create("td")] : []))),
             create("tbody", {}, ...rows.map(cells => create("tr", {},
                 ...cells.map(cell => create("td", {}, cell)))))));
     },
@@ -463,7 +561,10 @@ const db = {
                         for (const id of Object.keys(scope.data[kind] || {}))
                             db.remove(kind, { scope, id });
                     delete db.data.projects[scope.id];
-                    page.element("db_shown").value = "";
+                    const shown = page.element("db_shown");
+                    for (const option of [...shown.options])
+                        if (option.value === scope.id) option.remove();
+                    shown.value = "";
                 })
             }, "Remove")
         ]);
@@ -495,7 +596,8 @@ const db = {
                 className: "add",
                 onsubmit: event => {
                     event.preventDefault();
-                    page.run(event.submitter, () => db.create_domain(id.value.trim()));
+                    page.run(event.submitter, lock => db.create_domain(id.value.trim(), lock),
+                        page.element("view_db"));
                 }
             }, create("h2", {}, "New domain"), create("label", {}, "ID", id),
                 create("button", { type: "submit" }, "Create"))];
@@ -560,7 +662,7 @@ const db = {
         if ("domain" === db.entity.type)
             out.push(create("button", {
                 type: "button", id: "db_ldap", className: "quiet",
-                onclick: event => page.run(event.currentTarget, db.ldap_import)
+                onclick: event => page.run(event.currentTarget, db.ldap_import, page.element("view_db"))
             }, "Import users from LDAP"));
 
         return out;
@@ -599,7 +701,7 @@ const db = {
         return [db.table(["ID", "Name", "Multicast address", "Port", "Part of"], rows),
             db.add_form("New loop", {
                 id: ["ID"], name: ["Name"],
-                host: ["Multicast address", { value: last.host || "224.0.0.1" }],
+                host: ["Multicast address", { value: last.host || "239.255.0.1" }],
                 port: ["Port", { ...port, value: Math.min((last.port || 19999) + 1, 65535) }]
             }, (scope, { id, name, host, port }) => {
 
@@ -744,14 +846,28 @@ const db = {
         // (the button is enabled once the action is done)
         for (const [id, action] of [["db_save", db.save], ["db_discard", db.discard]])
             page.element(id).addEventListener("click", event =>
-                page.run(event.currentTarget, action).then(() => { if (db.data) db.touched(); }));
+                page.run(event.currentTarget, action, page.element("view_db")).then(() => { if (db.data) db.touched(); }));
 
         page.element("db_shown").addEventListener("change", () => db.show(db.view));
 
         page.element("db_entity").addEventListener("change", event => {
 
-            if (db.may_leave()) page.run(event.currentTarget, db.load);
-            else event.currentTarget.value = JSON.stringify(db.entity);
+            const select = event.currentTarget;
+            const reset = () => { if (db.entity) select.value = JSON.stringify(db.entity); };
+
+            if (!db.may_leave()) return reset();
+
+            // (locked: what is entered meanwhile is lost. Not loaded: the one
+            // before is edited still)
+            page.run(select, async lock => {
+                lock();
+                try {
+                    await db.load();
+                } catch (error) {
+                    reset();
+                    throw error;
+                }
+            }, page.element("view_db"));
         });
 
         page.element("db_close").addEventListener("click", () => {

@@ -37,6 +37,10 @@
 #include <ov_value/ov_value.h>
 #include "ov_sdp.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /**
@@ -221,6 +225,12 @@ const char *ov_sdp_get_fmtp(const ov_sdp_description *description,
         DEPRECATED: use ov_sdp_remove_fmtp. CHANGES the attributes of
         description although it is const (the signature is kept for
         compatibility): every a=fmtp of the format is removed and freed.
+        The description is modified in place: pointers to the removed
+        list items (e.g. from iterating description->attributes) are
+        invalid after it. The strings themselves (as ov_sdp_get_fmtp
+        returned them) are not freed: they point into the buffer of the
+        session (or memory of the caller) and stay valid until the
+        session is persisted or freed.
 
         @param description      description to search
         @param name             name to search
@@ -263,6 +273,12 @@ const char *ov_sdp_get_rtpmap(const ov_sdp_description *description,
         DEPRECATED: use ov_sdp_remove_rtpmap. CHANGES the attributes of
         description although it is const (the signature is kept for
         compatibility): every a=rtpmap of the format is removed and freed.
+        The description is modified in place: pointers to the removed
+        list items (e.g. from iterating description->attributes) are
+        invalid after it. The strings themselves (as ov_sdp_get_rtpmap
+        returned them) are not freed: they point into the buffer of the
+        session (or memory of the caller) and stay valid until the
+        session is persisted or freed.
 
         @param description      description to search
         @param name             name to search
@@ -298,5 +314,10 @@ bool ov_sdp_add_fmt(ov_sdp_description *description, const char *fmt);
  */
 ov_value *ov_sdp_rtpmap_to_value(const ov_sdp_description *desc,
                                      const char *fmt);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_sdp_attribute_h */

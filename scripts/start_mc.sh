@@ -27,13 +27,19 @@
 CONFDIR=/opt/openvocs/config
 
 function start_mixers() {
-    for i in `seq 20`; do
-        $OPENVOCS_ROOT/build/bin/ov_cc_mixer -c $CONFDIR/config.json &
+    for _ in $(seq 20); do
+        "$OPENVOCS_ROOT/build/bin/ov_cc_mixer" -c "$CONFDIR/config.json" &
     done
 }
 
-$OPENVOCS_ROOT/build/bin/ov_cc -c $CONFDIR/ov_cc/config.json &
-$OPENVOCS_ROOT/build/bin/ov_cc_vocs -c $CONFDIR/config.json &
-$OPENVOCS_ROOT/build/bin/ov_cc_ice_proxy -c $CONFDIR/config.json &
-$OPENVOCS_ROOT/build/bin/ov_cc_vad -c $CONFDIR/config.json &
+if [ -z "${OPENVOCS_ROOT:-}" ]; then
+    echo "OPENVOCS_ROOT is not set (source env.sh)" >&2
+    exit 1
+fi
+
+"$OPENVOCS_ROOT/build/bin/ov_cc" -c "$CONFDIR/ov_cc/config.json" &
+"$OPENVOCS_ROOT/build/bin/ov_cc_vocs" -c "$CONFDIR/config.json" &
+"$OPENVOCS_ROOT/build/bin/ov_cc_ice_proxy" -c "$CONFDIR/config.json" &
+"$OPENVOCS_ROOT/build/bin/ov_cc_vad" -c "$CONFDIR/config.json" &
+"$OPENVOCS_ROOT/build/bin/ov_cc_merge" -c "$CONFDIR/config.json" &
 start_mixers

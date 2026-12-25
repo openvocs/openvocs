@@ -48,6 +48,10 @@
 
 #include <stdbool.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -92,6 +96,7 @@ typedef struct {
     uint32_t data_link_type; /**< Link-layer type ('network'), one of OV_FORMAT_PCAP_LINKTYPE_*. */
 
 } ov_format_pcap_global_header;
+/* The layout is frozen: no member is added to it. */
 
 /** Parsed per-packet record header in a PCAP capture file. */
 typedef struct {
@@ -110,6 +115,7 @@ typedef struct {
     uint32_t length_origin_bytes; /**< Original length of the packet on the wire. */
 
 } ov_format_pcap_packet_header;
+/* The layout is frozen: no member is added to it. */
 
 /*****************************************************************************
                     INSTALL function for the format registry
@@ -169,6 +175,11 @@ ov_format *ov_format_pcap_create_network_layer_format(ov_format *pcap);
 /*----------------------------------------------------------------------------*/
 #ifdef __cplusplus
 }
+#endif
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
 #endif
 
 #endif

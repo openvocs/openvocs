@@ -32,6 +32,10 @@
 
 #include "ov_stun_attribute.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define TURN_REQUESTED_TRANSPORT 0x0019 /**< TURN REQUESTED-TRANSPORT attribute type (RFC 8656). */
 
 /*
@@ -86,5 +90,10 @@ bool ov_turn_attr_requested_transport_encode(uint8_t *buffer, size_t length,
 */
 bool ov_turn_attr_requested_transport_decode(const uint8_t *buffer,
                                              size_t length, uint8_t *protocol);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_turn_attr_requested_transport_h */

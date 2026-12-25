@@ -38,6 +38,8 @@ static FILE *input_from(const char *content, size_t len) {
 
     outstream = stderr;
     err_outstream = fopen("/dev/null", "w");
+    if (!err_outstream)
+        return NULL;
 
     input_eof = false;
     line_pending = false;
@@ -100,6 +102,7 @@ int check_get_next_message(void) {
                            "#4<SND>\n" MSG1 "#5<SND>\n" MSG2 "\n#6<RCV>\n" MSG1;
     const char *expected[] = {MSG1, MSG2, MSG3, MSG1};
     in = input_from(received, strlen(received));
+    testrun(in);
 
     for (size_t i = 0; i < 4; i++) {
         msg = get_next_message(in, first_line);
@@ -114,12 +117,14 @@ int check_get_next_message(void) {
 
     // empty input
     in = input_from("", 0);
+    testrun(in);
     testrun(NULL == get_next_message(in, first_line));
     input_close(in);
 
     // no message to replay at all
     const char *snd = "#2<SND>\n" MSG2;
     in = input_from(snd, strlen(snd));
+    testrun(in);
     testrun(NULL == get_next_message(in, first_line));
     input_close(in);
 

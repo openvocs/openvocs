@@ -29,7 +29,10 @@
         ------------------------------------------------------------------------
 */
 #include "../include/ov_event_session.h"
+#include <stdatomic.h>
 #include <ov_base/ov_utils.h>
+#include <ov_vocs_db/ov_disk_format.h>
+#include <ov_net/ov_timer_keep.h>
 
 #include <ov_arch/ov_arch_memory.h>
 #include <ov_base/ov_config_keys.h>
@@ -37,10 +40,12 @@
 #include <ov_base/ov_dir.h>
 #include <ov_base/ov_id.h>
 #include <ov_base/ov_linked_list.h>
+#include <ov_base/ov_random.h>
 #include <ov_base/ov_string.h>
 #include <ov_base/ov_time.h>
 #include <ov_base/ov_thread_lock.h>
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -48,6 +53,7 @@
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -58,6 +64,11 @@
 #define OV_EVENT_SESSION_DEFAULT_ABSOLUTE_LIFETIME (24ULL * 3600000000ULL)
 #define OV_EVENT_SESSION_DEFAULT_SESSIONS_PER_USER 16
 #define OV_EVENT_SESSION_DEFAULT_LIFETIME_CHECK 60 * 1000 * 1000 // 1 min
+
+/* Of the file, written and read: more than 250000 sessions. (The most
+ * former versions read, which is why it is not more.) */
+#define SESSIONS_MAX_BYTES ((size_t)64 * 1024 * 1024 - 1)
+
 #define OV_EVENT_SESSION_MAX_CLOCK_SKEW_USEC (60ULL * 1000000ULL)
 #define OV_EVENT_SESSION_KEY_CREATED_AT "created_at"
 #define OV_EVENT_SESSION_HASH_BYTES 32
@@ -136,6 +147,10 @@ struct ov_event_session {
      * a crash, the updates of up to that interval are lost, and a session
      * loaded again may expire that much earlier than it would have. */
     bool dirty;
+
+    /* The files are of a later version, see ov_disk_format.h: they are neither
+     * loaded nor written. Set by the load, read by the thread which saves. */
+    atomic_bool format_refused;
 
     struct {
 
@@ -283,7 +298,8 @@ static bool check_config(ov_event_session_config *config) {
             OV_EVENT_SESSION_DEFAULT_SESSIONS_PER_USER;
 
     if (0 == config->path[0])
-        strncpy(config->path, OV_EVENT_SESSIONS_PATH, PATH_MAX);
+        snprintf(config->path, sizeof(config->path), "%s",
+                 OV_EVENT_SESSIONS_PATH);
 
     return true;
 error:
@@ -420,7 +436,15 @@ static void save_in_background(ov_event_session *self) {
     self->active_timers++;
     pthread_mutex_unlock(&g_session_lifecycle_lock);
 
-    if (0 == pthread_create(&thread, NULL, run_save, self)) {
+    // signals are for the threads of the service
+    sigset_t all;
+    sigset_t old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old);
+    const bool created = (0 == pthread_create(&thread, NULL, run_save, self));
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+
+    if (created) {
         pthread_detach(thread);
         return;
     }
@@ -479,25 +503,25 @@ reschedule:
 
     uint32_t new_timer = OV_TIMER_INVALID;
     if (!freeing) {
-        new_timer = ov_event_loop_timer_set(
-            loop, OV_EVENT_SESSION_DEFAULT_LIFETIME_CHECK, self,
-            invalidate_expired_sessions);
+        ov_timer_keep_set(loop, OV_EVENT_SESSION_DEFAULT_LIFETIME_CHECK, self,
+                          invalidate_expired_sessions, &new_timer);
     }
 
     pthread_mutex_lock(&g_session_lifecycle_lock);
     if (!self->freeing) {
         self->timer.invalidate = new_timer;
-        new_timer = OV_TIMER_INVALID;
+    } else if (!freeing) {
+        /* Freed meanwhile: before the count tells that this is done, self
+         * and maybe the loop are gone then */
+        pthread_mutex_unlock(&g_session_lifecycle_lock);
+        ov_timer_keep_unset(loop, new_timer, self, invalidate_expired_sessions);
+        pthread_mutex_lock(&g_session_lifecycle_lock);
     }
     if (self->active_timers > 0)
         self->active_timers--;
     if (self->freeing && (0 == self->active_timers))
         pthread_cond_broadcast(&g_session_lifecycle_cond);
     pthread_mutex_unlock(&g_session_lifecycle_lock);
-
-    if (OV_TIMER_INVALID != new_timer) {
-        ov_event_loop_timer_unset(loop, new_timer, NULL);
-    }
 
     return true;
 }
@@ -519,8 +543,8 @@ static ov_event_session *session_destroy(ov_event_session *self) {
     self->timer.invalidate = OV_TIMER_INVALID;
     pthread_mutex_unlock(&g_session_lifecycle_lock);
 
-    if (OV_TIMER_INVALID != timer_id)
-        ov_event_loop_timer_unset(self->config.loop, timer_id, NULL);
+    ov_timer_keep_unset(self->config.loop, timer_id, self,
+                        invalidate_expired_sessions);
 
     pthread_mutex_lock(&g_session_lifecycle_lock);
     while (self->active_timers > 0) {
@@ -543,6 +567,69 @@ static ov_event_session *session_destroy(ov_event_session *self) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Temporary files of write_private older than this are left of a save which
+ * never ended (crash, power loss) */
+#define STALE_TEMP_SECONDS 60
+
+static bool path_is_private(const char *path);
+static bool path_is_private_resolved(const char *dir, char real[PATH_MAX]);
+
+/* Removes the temporary files of saves which never ended: each one was a copy
+ * of all sessions, kept for ever. A younger one may be written right now. */
+static size_t remove_stale_temps(const char *dir) {
+
+    /* The path checked is the one resolved (realpath): a link as the
+     * configured directory, checked through, was refused by O_NOFOLLOW
+     * here, the temporary files were never removed. */
+    char real[PATH_MAX] = {0};
+    if (!dir || !path_is_private_resolved(dir, real))
+        return 0;
+
+    char prefix[64] = {0};
+    snprintf(prefix, sizeof(prefix), ".%s.", OV_EVENT_SESSIONS_FILE);
+    size_t plen = strlen(prefix);
+    size_t removed = 0;
+
+    int dfd = open(real, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0)
+        return 0;
+
+    DIR *d = fdopendir(dfd);
+    if (!d) {
+        close(dfd);
+        return 0;
+    }
+
+    uid_t me = geteuid();
+    time_t now = time(NULL);
+    struct dirent *entry = NULL;
+
+    while (NULL != (entry = readdir(d))) {
+
+        // .sessions.json.XXXXXX of mkstemp
+        if ((0 != strncmp(entry->d_name, prefix, plen)) ||
+            (6 != strlen(entry->d_name + plen)))
+            continue;
+
+        struct stat st = {0};
+        if ((0 != fstatat(dirfd(d), entry->d_name, &st, AT_SYMLINK_NOFOLLOW)) ||
+            !S_ISREG(st.st_mode) || (st.st_uid != me) || (st.st_mtime > now) ||
+            (now - st.st_mtime < STALE_TEMP_SECONDS))
+            continue;
+
+        if (0 == unlinkat(dirfd(d), entry->d_name, 0)) {
+            ov_log_warning("sessions: removed stale temporary file %s/%s", dir,
+                           entry->d_name);
+            removed++;
+        }
+    }
+
+    closedir(d);
+    return removed;
+}
+
+/*----------------------------------------------------------------------------*/
+
 ov_event_session *ov_event_session_create(ov_event_session_config config) {
 
     ov_event_session *self = NULL;
@@ -556,7 +643,7 @@ ov_event_session *ov_event_session_create(ov_event_session_config config) {
     self->magic_bytes = OV_EVENT_SESSION_MAGIC_BYTES;
     self->config = config;
 
-    ov_dict_config d_config = ov_dict_string_key_config(255);
+    ov_dict_config d_config = ov_dict_string_key_config(4096);
     d_config.value.data_function.free = session_free;
 
     self->sessions = ov_dict_create(d_config);
@@ -584,6 +671,9 @@ ov_event_session *ov_event_session_create(ov_event_session_config config) {
         goto error;
 
     ov_event_session_load(self);
+
+    if (!self->format_refused)
+        (void)remove_stale_temps(self->config.path);
 
     return self;
 
@@ -624,7 +714,6 @@ struct user_sessions {
     size_t count;
     const void *oldest_key;
     uint64_t oldest_update;
-    ov_list *keys; // all of them, if set
 };
 
 static bool find_user_sessions(const void *key, void *val, void *data) {
@@ -647,9 +736,6 @@ static bool find_user_sessions(const void *key, void *val, void *data) {
         u->oldest_key = key;
         u->oldest_update = s->last_update;
     }
-
-    if (u->keys)
-        ov_list_push(u->keys, (void *)key);
 
     return true;
 }
@@ -746,7 +832,10 @@ bool ov_event_session_init_id(ov_event_session *self, const char *client,
 
     ov_thread_lock_unlock(&self->lock);
 
-    ov_event_session_save(self);
+    /* By a thread: a login does not wait for the whole file to be written
+     * and synced (fsync). A session not saved yet is lost with a crash, the
+     * user logs in with the password again. */
+    save_in_background(self);
     return true;
 }
 
@@ -799,19 +888,56 @@ bool ov_event_session_renew_id(ov_event_session *self, const char *client,
 
     ov_thread_lock_unlock(&self->lock);
 
+    // by a thread, as the one of ov_event_session_init_id
     if (changed)
-        ov_event_session_save(self);
+        save_in_background(self);
 
     return ok;
 }
 
 /*----------------------------------------------------------------------------*/
 
-static bool delete_key(void *key, void *data) {
+bool ov_event_session_delete_user_checked(ov_event_session *self,
+                                          const char *user, size_t *deleted) {
 
-    ov_event_session *self = (ov_event_session *)data;
-    if (key)
-        ov_dict_del(self->sessions, key);
+    size_t count = 0;
+
+    if (deleted)
+        *deleted = 0;
+
+    if (!self || !user)
+        return false;
+
+    if (!ov_thread_lock_lock(&self->lock)) {
+        ov_log_error("sessions of a user NOT deleted, they are valid still");
+        return false;
+    }
+
+    /* One after the other (there are max_sessions_per_user at most): without
+     * a list of them, which could not be made without memory */
+    for (;;) {
+
+        struct user_sessions u = {.user = user};
+        ov_dict_for_each(self->sessions, &u, find_user_sessions);
+
+        if (!u.oldest_key || !ov_dict_del(self->sessions, u.oldest_key))
+            break;
+
+        count++;
+        self->dirty = true;
+    }
+
+    ov_thread_lock_unlock(&self->lock);
+
+    if (deleted)
+        *deleted = count;
+
+    /* By a thread, and many users at once (an import) as one: it writes and
+     * syncs all sessions, for each user on the event loop of the caller. One
+     * which fails is tried again, see dirty. */
+    if (0 != count)
+        save_in_background(self);
+
     return true;
 }
 
@@ -819,31 +945,9 @@ static bool delete_key(void *key, void *data) {
 
 size_t ov_event_session_delete_user(ov_event_session *self, const char *user) {
 
-    if (!self || !user)
-        return 0;
-
-    if (!ov_thread_lock_lock(&self->lock))
-        return 0;
-
-    struct user_sessions u = {
-        .user = user, .keys = ov_linked_list_create((ov_list_config){0})};
-
-    if (u.keys) {
-        ov_dict_for_each(self->sessions, &u, find_user_sessions);
-        ov_list_for_each(u.keys, self, delete_key);
-        if (0 != u.count)
-            self->dirty = true;
-        u.keys = ov_list_free(u.keys);
-    } else {
-        u.count = 0;
-    }
-
-    ov_thread_lock_unlock(&self->lock);
-
-    if (0 != u.count)
-        ov_event_session_save(self);
-
-    return u.count;
+    size_t deleted = 0;
+    ov_event_session_delete_user_checked(self, user, &deleted);
+    return deleted;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -863,10 +967,11 @@ bool ov_event_session_delete(ov_event_session *self, const char *client) {
 
     ov_thread_lock_unlock(&self->lock);
 
-    /* Saving writes and syncs all sessions on the thread of the caller:
-     * only if a session is gone. */
+    /* By a thread, and only if a session is gone: all sessions are written and
+     * synced. A logout did that on the event loop, with the lock of the vocs:
+     * nobody could talk or switch loops while the disk was busy. */
     if (found)
-        ov_event_session_save(self);
+        save_in_background(self);
 
     return result;
 error:
@@ -910,7 +1015,7 @@ bool ov_event_session_update(ov_event_session *self, const char *client,
         ov_dict_del(self->sessions, client);
         self->dirty = true;
         ov_thread_lock_unlock(&self->lock);
-        ov_event_session_save(self);
+        save_in_background(self);
         goto error;
     }
 
@@ -963,7 +1068,7 @@ bool ov_event_session_get_user_copy(ov_event_session *self, const char *client,
     ov_thread_lock_unlock(&self->lock);
 
     if (expired)
-        ov_event_session_save(self);
+        save_in_background(self);
 
     return found;
 error:
@@ -1003,7 +1108,7 @@ bool ov_event_session_verify(ov_event_session *self, const char *client,
         ov_dict_del(self->sessions, client);
         self->dirty = true;
         ov_thread_lock_unlock(&self->lock);
-        ov_event_session_save(self);
+        save_in_background(self);
         goto error;
     }
 
@@ -1136,23 +1241,233 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-static bool add_session_to_out(const void *key, void *value, void *data) {
+/* What is saved of the sessions: copied with them locked, which takes as long as
+ * copying the strings, the JSON is made of it afterwards. It was made with the
+ * sessions locked, as one object: everybody waited for seconds with some
+ * 10000 sessions. */
+
+struct session_copy {
+
+    uint64_t last_update;
+    uint64_t created_at;
+    uint8_t id_hash[OV_EVENT_SESSION_HASH_BYTES];
+    size_t key; // offsets in text
+    size_t client;
+    size_t user;
+};
+
+struct session_copies {
+
+    struct session_copy *items;
+    size_t count;
+    size_t max;
+
+    char *text; // the strings, each with its zero byte
+    size_t length;
+    size_t size;
+};
+
+static void session_copies_clear(struct session_copies *c) {
+
+    if (c->items)
+        ov_arch_explicit_bzero(c->items, c->max * sizeof(c->items[0]));
+    free(c->items);
+    free(c->text);
+    *c = (struct session_copies){0};
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool text_append(char **text, size_t *length, size_t *size,
+                        const char *str, size_t len) {
+
+    if (*size - *length < len) {
+
+        size_t next = (*size < 4096) ? 4096 : *size;
+        while (next - *length < len) {
+            if (next > SIZE_MAX / 2)
+                return false;
+            next *= 2;
+        }
+
+        char *more = realloc(*text, next);
+        if (!more)
+            return false;
+
+        *text = more;
+        *size = next;
+    }
+
+    memcpy(*text + *length, str, len);
+    *length += len;
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool copy_string(struct session_copies *c, const char *str,
+                        size_t *offset) {
+
+    *offset = c->length;
+    return text_append(&c->text, &c->length, &c->size, str, strlen(str) + 1);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool copy_session(const void *key, void *value, void *data) {
+
+    const Session *s = value;
+    struct session_copies *c = data;
 
     if (!key)
         return true;
 
-    ov_value *out = ov_value_cast(data);
+    if (!s || !s->has_hash || !s->client || !s->user)
+        return false;
 
-    Session *session = (Session *)value;
+    if (c->count == c->max) {
 
-    ov_value *val = session_to_value(session);
-    if (!ov_value_object_set(out, (char *)key, val))
+        const size_t max = c->max ? 2 * c->max : 64;
+
+        // (not realloc: the hashes are not left in freed memory)
+        struct session_copy *items = calloc(max, sizeof(items[0]));
+        if (!items)
+            return false;
+
+        if (c->items) {
+            memcpy(items, c->items, c->count * sizeof(items[0]));
+            ov_arch_explicit_bzero(c->items, c->max * sizeof(items[0]));
+        }
+
+        free(c->items);
+        c->items = items;
+        c->max = max;
+    }
+
+    struct session_copy *copy = &c->items[c->count];
+
+    copy->last_update = s->last_update;
+    copy->created_at = s->created_at;
+    memcpy(copy->id_hash, s->id_hash, sizeof(copy->id_hash));
+
+    if (!copy_string(c, key, &copy->key) ||
+        !copy_string(c, s->client, &copy->client) ||
+        !copy_string(c, s->user, &copy->user))
+        return false;
+
+    c->count++;
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int newest_first(const void *a, const void *b) {
+
+    const struct session_copy *x = a;
+    const struct session_copy *y = b;
+
+    if (x->last_update == y->last_update)
+        return 0;
+
+    return (x->last_update > y->last_update) ? -1 : 1;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* "<key>":{...} @returns NULL on error */
+static char *session_member(const struct session_copies *c,
+                            const struct session_copy *copy) {
+
+    Session s = {.last_update = copy->last_update,
+                 .created_at = copy->created_at,
+                 .has_hash = true,
+                 .client = c->text + copy->client,
+                 .user = c->text + copy->user};
+    memcpy(s.id_hash, copy->id_hash, sizeof(s.id_hash));
+
+    char *out = NULL;
+    ov_value *key = ov_value_string(c->text + copy->key);
+    ov_value *val = session_to_value(&s);
+    char *k = key ? ov_value_json_encode(key) : NULL;
+    char *v = val ? ov_value_json_encode(val) : NULL;
+
+    if (k && v) {
+
+        const size_t size = strlen(k) + strlen(v) + 2;
+        out = malloc(size);
+        if (out)
+            snprintf(out, size, "%s:%s", k, v);
+    }
+
+    if (v)
+        ov_arch_explicit_bzero(v, strlen(v));
+
+    ov_arch_explicit_bzero(s.id_hash, sizeof(s.id_hash));
+    free(k);
+    free(v);
+    ov_value_free(key);
+    ov_value_free(val);
+    return out;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The sessions as JSON, max bytes at most: the ones used last. A file which is
+ * larger is not loaded, all of the sessions were lost. */
+static char *encode_sessions(struct session_copies *c, size_t max) {
+
+    char *out = NULL;
+    size_t length = 0;
+    size_t size = 0;
+    size_t i = 0;
+
+    if (1 < c->count)
+        qsort(c->items, c->count, sizeof(c->items[0]), newest_first);
+
+    if (!text_append(&out, &length, &size, "{", 1))
         goto error;
 
-    return true;
+    for (; i < c->count; i++) {
+
+        char *member = session_member(c, &c->items[i]);
+        if (!member)
+            goto error;
+
+        const size_t len = strlen(member);
+
+        // with the separator, and the end
+        const bool fits = (length + len + 2 <= max);
+        const bool ok =
+            !fits || (((0 == i) ||
+                       text_append(&out, &length, &size, ",", 1)) &&
+                      text_append(&out, &length, &size, member, len));
+
+        ov_arch_explicit_bzero(member, len);
+        free(member);
+
+        if (!ok)
+            goto error;
+
+        if (!fits)
+            break;
+    }
+
+    if (i < c->count)
+        ov_log_error("sessions: too many to be saved, the %zu unused longest "
+                     "of %zu are not: they end with a restart",
+                     c->count - i, c->count);
+
+    // (with its zero byte)
+    if (!text_append(&out, &length, &size, "}", 2))
+        goto error;
+
+    return out;
+
 error:
-    ov_value_free(val);
-    return false;
+    if (out)
+        ov_arch_explicit_bzero(out, length);
+    free(out);
+    return NULL;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -1162,12 +1477,15 @@ error:
  * path is owned by us or root, and not writable by others - unless it is
  * sticky (e.g. /tmp), where nobody else may remove or rename what is ours.
  * The directory of the file itself is ours, without access of others. */
-static bool path_is_private(const char *dir) {
-
-    char real[PATH_MAX] = {0};
+/* As path_is_private, real is the path resolved which was checked */
+static bool path_is_private_resolved(const char *dir, char real[PATH_MAX]) {
 
     if (!dir || !realpath(dir, real)) {
-        ov_log_error("sessions: cannot resolve %s", dir ? dir : "(null)");
+
+        // not there: created with the first session which is saved
+        if (!dir || (ENOENT != errno))
+            ov_log_error("sessions: cannot resolve %s", dir ? dir : "(null)");
+
         return false;
     }
 
@@ -1220,6 +1538,14 @@ static bool path_is_private(const char *dir) {
 
 /*----------------------------------------------------------------------------*/
 
+static bool path_is_private(const char *dir) {
+
+    char real[PATH_MAX] = {0};
+    return path_is_private_resolved(dir, real);
+}
+
+/*----------------------------------------------------------------------------*/
+
 /* Whatever is missing of the path is created for us only (mode 700): a
  * directory created with the umask was writable by the group. */
 static bool ensure_private_dir(const char *dir) {
@@ -1253,20 +1579,79 @@ static bool ensure_private_dir(const char *dir) {
 
 /*----------------------------------------------------------------------------*/
 
-/* Written to a file of mode 600 which replaces the sessions file: the file
- * was written with the umask (readable by all), following a link. */
-static bool write_private(const char *dir, const char *path, const char *str) {
+/* The directory checked by path_is_private, opened: what is saved and loaded
+ * is done relative to it (openat, renameat). The configured path was used
+ * again for each of them before: a link or a directory of the path changed
+ * after the check named another directory. -1 if it is not private. */
+static int open_private_dir(const char *dir) {
 
-    char tmp[2 * PATH_MAX + 32] = {0};
-    int n = snprintf(tmp, sizeof(tmp), "%s/.%s.XXXXXX", dir,
-                     OV_EVENT_SESSIONS_FILE);
-    if ((n <= 0) || ((size_t)n >= sizeof(tmp)))
+    char real[PATH_MAX] = {0};
+    if (!dir || !path_is_private_resolved(dir, real))
+        return -1;
+
+    int dfd = open(real, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) {
+        ov_log_error("sessions: cannot open %s", real);
+        return -1;
+    }
+
+    // the one opened is the one checked: ours, without access of others
+    struct stat st = {0};
+    if ((0 != fstat(dfd, &st)) || !S_ISDIR(st.st_mode) ||
+        (st.st_uid != geteuid()) || (0 != (st.st_mode & 077))) {
+        ov_log_error("sessions: %s changed after its check", real);
+        close(dfd);
+        return -1;
+    }
+
+    return dfd;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A temporary file of mode 600 within dfd, ".sessions.json.XXXXXX" as of
+ * mkstemp (see remove_stale_temps), its name in name */
+static int create_temp_at(int dfd, char *name, size_t size) {
+
+    static const char alphabet[] = "abcdefghijklmnopqrstuvwxyz"
+                                   "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+    for (size_t attempt = 0; attempt < 100; ++attempt) {
+
+        char suffix[7] = {0};
+        for (size_t i = 0; i < 6; ++i)
+            suffix[i] = alphabet[ov_random_range(0, sizeof(alphabet) - 2)];
+
+        int n = snprintf(name, size, ".%s.%s", OV_EVENT_SESSIONS_FILE, suffix);
+        if ((n <= 0) || ((size_t)n >= size))
+            return -1;
+
+        int fd = openat(dfd, name,
+                        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                        0600);
+
+        if ((fd >= 0) || (EEXIST != errno))
+            return fd;
+    }
+
+    return -1;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Written to a file of mode 600 which replaces the sessions file within the
+ * directory dfd (of open_private_dir, dir its name for the log): the file was
+ * written with the umask (readable by all), following a link. */
+static bool write_private(int dfd, const char *dir, const char *str) {
+
+    char tmp[64] = {0};
+
+    if ((dfd < 0) || !str)
         return false;
 
-    int fd = mkstemp(tmp);
+    int fd = create_temp_at(dfd, tmp, sizeof(tmp));
     if (fd < 0)
         return false;
-    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
 
     size_t len = strlen(str);
     size_t done = 0;
@@ -1296,18 +1681,18 @@ static bool write_private(const char *dir, const char *path, const char *str) {
 
     fd = -1;
 
-    if (0 != rename(tmp, path))
+    if (0 != renameat(dfd, tmp, dfd, OV_EVENT_SESSIONS_FILE))
         goto error;
 
     // replaced already: nothing to be undone if this fails
-    if (!ov_dir_sync(dir))
-        ov_log_warning("failed to sync directory %s", dir);
+    if (0 != fsync(dfd))
+        ov_log_warning("failed to sync directory %s", dir ? dir : "?");
 
     return true;
 error:
     if (fd >= 0)
         close(fd);
-    unlink(tmp);
+    unlinkat(dfd, tmp, 0);
     return false;
 }
 
@@ -1315,15 +1700,18 @@ error:
 
 bool ov_event_session_save(ov_event_session *self) {
 
-    ov_value *out = NULL;
+    struct session_copies copies = {0};
     char *str = NULL;
     bool save_locked = false;
+    bool was_dirty = false;
+    int dfd = -1;
 
-    if (!self)
-        goto error;
+    // (told when they were loaded)
+    if (!self || self->format_refused)
+        return false;
 
     if (!ensure_private_dir(self->config.path))
-        goto error;
+        return false;
 
     if (self->save_lock_init) {
         pthread_mutex_lock(&self->save_lock);
@@ -1333,30 +1721,49 @@ bool ov_event_session_save(ov_event_session *self) {
     if (!ov_thread_lock_lock(&self->lock))
         goto error;
 
-    out = ov_value_object();
+    const bool copied = ov_dict_for_each(self->sessions, &copies, copy_session);
 
-    if (!ov_dict_for_each(self->sessions, out, add_session_to_out)){
-        ov_thread_lock_unlock(&self->lock);
-        goto error;
+    // all updates are in the copies, see dirty
+    if (copied) {
+        was_dirty = self->dirty;
+        self->dirty = false;
     }
-
-    // all updates are in out, see dirty
-    bool was_dirty = self->dirty;
-    self->dirty = false;
 
     ov_thread_lock_unlock(&self->lock);
 
-    char path[2 * PATH_MAX] = {0};
-    int path_len = snprintf(path, sizeof(path), "%s/%s", self->config.path,
-                            OV_EVENT_SESSIONS_FILE);
-    if ((path_len <= 0) || ((size_t)path_len >= sizeof(path)))
+    str = copied ? encode_sessions(&copies, SESSIONS_MAX_BYTES) : NULL;
+
+    // the directory checked, not the path once more (see open_private_dir)
+    dfd = str ? open_private_dir(self->config.path) : -1;
+
+    /* Not only at the start: the directory may be there since (a volume mounted
+     * late), with the files of a later version */
+    if ((0 <= dfd) &&
+        !ov_disk_format_check_at(dfd, self->config.path, "Sessions")) {
+
+        if (0 == errno) {
+            self->format_refused = true;
+            goto error;
+        }
+
+        /* Only not read now (no descriptor left, ...): tried again as any other
+         * save which failed. Else a session ended meanwhile was valid again
+         * after a restart. */
+        if (was_dirty && ov_thread_lock_lock(&self->lock)) {
+            self->dirty = true;
+            ov_thread_lock_unlock(&self->lock);
+        }
+
         goto error;
+    }
 
-    str = ov_value_json_encode(out);
+    if (0 <= dfd)
+        ov_disk_format_write_at(dfd, self->config.path);
 
-    if (!str || !write_private(self->config.path, path, str)) {
+    if (!str || !write_private(dfd, self->config.path, str)) {
 
-        ov_log_error("Failed to save sessions at %s", path);
+        ov_log_error("Failed to save sessions at %s/%s", self->config.path,
+                     OV_EVENT_SESSIONS_FILE);
 
         // the updates are tried to be saved again
         if (was_dirty && ov_thread_lock_lock(&self->lock)) {
@@ -1370,17 +1777,20 @@ bool ov_event_session_save(ov_event_session *self) {
     if (save_locked)
         pthread_mutex_unlock(&self->save_lock);
 
+    close(dfd);
+    session_copies_clear(&copies);
     ov_arch_explicit_bzero(str, strlen(str));
-    str = ov_data_pointer_free(str);
-    ov_value_free(out);
+    free(str);
     return true;
 error:
+    if (dfd >= 0)
+        close(dfd);
     if (save_locked)
         pthread_mutex_unlock(&self->save_lock);
+    session_copies_clear(&copies);
     if (str)
         ov_arch_explicit_bzero(str, strlen(str));
-    str = ov_data_pointer_free(str);
-    ov_value_free(out);
+    free(str);
     return false;
 }
 
@@ -1430,6 +1840,72 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+/* The sessions saved, of fd, which is closed. NULL if they are none (logged)
+ * @param path  for the log */
+static ov_value *read_sessions(int fd, const char *path) {
+
+    struct stat st = {0};
+
+    if ((0 != fstat(fd, &st)) || !S_ISREG(st.st_mode) ||
+        (st.st_uid != geteuid()) || (0 != (st.st_mode & 022))) {
+
+        ov_log_error("sessions: %s is not a file of this user only - "
+                     "not loaded",
+                     path);
+        close(fd);
+        return NULL;
+    }
+
+    // readable by others before: not any more
+    if ((0 != (st.st_mode & 077)) && (0 != fchmod(fd, 0600))) {
+        ov_log_error("sessions: failed to restrict permissions on %s", path);
+        close(fd);
+        return NULL;
+    }
+
+    /* What was checked is read: not the path once more, which might be
+     * some other file by now. */
+
+    size_t size = (size_t)st.st_size;
+    char *buffer = (size <= SESSIONS_MAX_BYTES) ? calloc(1, size + 1) : NULL;
+    size_t have = 0;
+
+    while (buffer && (have < size)) {
+
+        ssize_t bytes = read(fd, buffer + have, size - have);
+
+        if ((bytes < 0) && (EINTR == errno))
+            continue;
+
+        if (bytes <= 0)
+            break;
+
+        have += (size_t)bytes;
+    }
+
+    close(fd);
+
+    /* With the limits for the input of others (100000 values) a file of 17000
+     * sessions was written, but not loaded */
+    ov_value *data = NULL;
+    if (buffer && (have == size))
+        data = ov_value_json_parse(buffer, size, ov_disk_json_limits(), NULL);
+
+    if (buffer)
+        ov_arch_explicit_bzero(buffer, size + 1);
+    free(buffer);
+
+    if (data && !ov_value_is_object(data))
+        data = ov_value_free(data);
+
+    if (!data)
+        ov_log_error("Failed to read sessions from %s", path);
+
+    return data;
+}
+
+/*----------------------------------------------------------------------------*/
+
 bool ov_event_session_load(ov_event_session *self) {
 
     ov_value *data = NULL;
@@ -1450,73 +1926,61 @@ bool ov_event_session_load(ov_event_session *self) {
     /* Some file of another one, or some file others may write, logged
      * in whoever it named. */
 
-    if (!path_is_private(self->config.path))
+    int dfd = open_private_dir(self->config.path);
+    if (dfd < 0)
         goto error;
 
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-    if (fd < 0) {
+    if (!ov_disk_format_check_at(dfd, self->config.path, "Sessions")) {
 
-        if (ENOENT != errno)
-            ov_log_error("Failed to open sessions %s", path);
+        self->format_refused = (0 == errno);
 
-        goto error;
-    }
-
-    struct stat st = {0};
-
-    if ((0 != fstat(fd, &st)) || !S_ISREG(st.st_mode) ||
-        (st.st_uid != geteuid()) || (0 != (st.st_mode & 022))) {
-
-        ov_log_error("sessions: %s is not a file of this user only - "
-                     "not loaded",
-                     path);
-        close(fd);
-        goto error;
-    }
-
-    // readable by others before: not any more
-    if (0 != (st.st_mode & 077)) {
-        if (0 != fchmod(fd, 0600)) {
-            ov_log_error("sessions: failed to restrict permissions on %s",
-                         path);
-            close(fd);
-            goto error;
+        /* Only not read now: nobody is logged in, and this is saved once it
+         * can be read. Left in place the file was loaded with the next start,
+         * with the sessions which were ended meanwhile. */
+        if (!self->format_refused && ov_thread_lock_lock(&self->lock)) {
+            self->dirty = true;
+            ov_thread_lock_unlock(&self->lock);
         }
+
+        close(dfd);
+        goto error;
     }
 
-    /* What was checked is read: not the path once more, which might be
-     * some other file by now. */
+    self->format_refused = false;
 
-    size_t size = (size_t)st.st_size;
-    char *buffer = (size < 64 * 1024 * 1024) ? calloc(1, size + 1) : NULL;
-    size_t have = 0;
+    // within the directory checked, not the path once more
+    int fd = openat(dfd, OV_EVENT_SESSIONS_FILE,
+                    O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
 
-    while (buffer && (have < size)) {
-
-        ssize_t bytes = read(fd, buffer + have, size - have);
-
-        if ((bytes < 0) && (EINTR == errno))
-            continue;
-
-        if (bytes <= 0)
-            break;
-
-        have += (size_t)bytes;
+    if ((fd < 0) && (ENOENT == errno)) {
+        close(dfd);
+        goto error;
     }
 
-    close(fd);
-
-    if (buffer && (have == size))
-        data = ov_value_json_parse(buffer, size, ov_value_config_default(), NULL);
-
-    if (buffer)
-        ov_arch_explicit_bzero(buffer, size + 1);
-    buffer = ov_data_pointer_free(buffer);
+    if (fd < 0)
+        ov_log_error("Failed to open sessions %s: %s", path,
+                     ov_arch_strerror(errno, (char[128]){0}, 128));
+    else
+        data = read_sessions(fd, path);
 
     if (!data) {
-        ov_log_error("Failed to read sessions from %s", path);
+
+        /* Else the next login replaces it. Also if it could not be read: left
+         * in place it was loaded with the next start, with the sessions which
+         * were ended meanwhile. */
+        char aside[NAME_MAX + 1] = {0};
+
+        if (ov_disk_keep_aside(dfd, OV_EVENT_SESSIONS_FILE, aside,
+                               sizeof(aside)))
+            ov_log_error("sessions: starting without, everybody has to log in "
+                         "again. The file is kept as %s/%s",
+                         self->config.path, aside);
+
+        close(dfd);
         goto error;
     }
+
+    close(dfd);
 
     if (!ov_thread_lock_lock(&self->lock)) goto error;
 

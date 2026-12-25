@@ -104,7 +104,7 @@ int test_auth_consume_challenge(void){
 
 int test_cb_event_mfa_wire_errors(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     void (*handlers[])(void *, const char *, int, const ov_value *) = {
@@ -221,7 +221,7 @@ int test_auth_user_may_register(void) {
     ov_vocs_db *db = app_test_db();
     testrun(db);
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, db, 500000));
 
     int s = 51;
@@ -613,7 +613,7 @@ int test_mfa_enrolment_and_login(void) {
     ov_vocs_db *db = app_test_db();
     testrun(db);
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, db, 500000));
     f.app->config.mfa = true;
     testrun(forget_peer_ip(&f));
@@ -634,6 +634,8 @@ int test_mfa_enrolment_and_login(void) {
     testrun(is_success(in, "p-1"));
     testrun(NULL == ov_value_pointer_get(in, "/response/mfa"));
     testrun(NULL == ov_value_pointer_get(in, "/response/session"));
+    // said as such, not by a session missing
+    testrun(ov_value_is_true(ov_value_pointer_get(in, "/response/mfa_required")));
     in = ov_value_free(in);
 
     testrun(!ov_app_is_authenticated(f.app, f.conn));
@@ -806,6 +808,7 @@ int test_mfa_enrolment_and_login(void) {
     testrun(2 == ov_value_array_count(ov_value_pointer_get(
                      in, "/response/mfa/allowCredentials")));
     testrun(NULL == ov_value_pointer_get(in, "/response/session"));
+    testrun(ov_value_is_true(ov_value_pointer_get(in, "/response/mfa_required")));
     in = ov_value_free(in);
 
     testrun(!ov_app_i_auth_mfa_passed(f.app, f.conn));
@@ -946,7 +949,7 @@ int test_mfa_refused(void) {
     ov_vocs_db *db = app_test_db();
     testrun(db);
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, db, 500000));
     testrun(allow_enrol(db, "alice")); // by an admin
     f.app->config.mfa = true;
@@ -1102,7 +1105,7 @@ int test_mfa_name_blocked(void) {
     ov_vocs_db *db = app_test_db();
     testrun(db);
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, db, 500000));
     testrun(allow_enrol(db, "alice")); // by an admin
     f.app->config.mfa = true;
@@ -1357,7 +1360,7 @@ int test_mfa_mark_passed_outdated(void) {
     ov_vocs_db *db = app_test_db();
     testrun(db);
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, db, 500000));
     f.app->config.mfa = true;
 

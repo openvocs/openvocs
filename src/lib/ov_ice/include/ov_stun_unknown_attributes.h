@@ -43,6 +43,10 @@
 #ifndef ov_stun_unknown_attributes_h
 #define ov_stun_unknown_attributes_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define STUN_UNKNOWN_ATTRIBUTES 0x000A /**< STUN UNKNOWN-ATTRIBUTES attribute type (RFC 5389). */
 
 #include "ov_stun_attribute.h"
@@ -109,5 +113,10 @@ uint16_t ov_stun_unknown_attributes_decode_pointer(const uint8_t *pointer);
 bool ov_stun_unknown_attributes_encode(uint8_t *buffer, size_t length,
                                        uint8_t **next, uint16_t unknown[],
                                        size_t items);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_stun_unknown_attributes_h */

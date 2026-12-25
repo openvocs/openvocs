@@ -91,6 +91,57 @@ static size_t count_nodes(const void *list) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Whether a request of remote may change anything: from a remote candidate,
+ * or from an address a peer reflexive candidate may have (pair_for_new_peer
+ * refuses others, without an answer) */
+static bool sender_is_allowed(ov_ice_base *base, const ov_socket_data *remote) {
+
+    ov_ice_stream *stream = base->stream;
+
+    for (ov_ice_candidate *c = stream->candidates.remote; c;
+         c = ov_node_next(c)) {
+
+        if ((c->port == remote->port) &&
+            (0 == strncmp(c->addr, remote->host, OV_HOST_NAME_MAX)))
+            return true;
+    }
+
+    /* the session is set: the caller took its ice already */
+    bool deny_private = false;
+    if (stream->session->ice)
+        deny_private = ov_ice_config_of(stream->session->ice)
+                           ->limits.deny_private_candidates;
+
+    return ov_ice_candidate_ip_is_allowed(remote->host, deny_private);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* true if the peer was seen at the host of remote: the host of a pair whose
+ * check was answered, or of the pair selected. A candidate of the SDP of the
+ * peer, not checked, is not taken: its host is known to whoever knows the
+ * address of the peer. */
+static bool host_is_of_peer(const ov_ice_stream *stream,
+                            const ov_socket_data *remote) {
+
+    for (const ov_ice_pair *pair = stream->pairs; pair;
+         pair = ov_node_next((void *)pair)) {
+
+        if (!pair->remote)
+            continue;
+
+        if ((0 == pair->success_count) && (pair != stream->selected))
+            continue;
+
+        if (0 == strncmp(pair->remote->addr, remote->host, OV_HOST_NAME_MAX))
+            return true;
+    }
+
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static ov_ice_pair *pair_for_new_peer(ov_ice_base *base,
                                       const ov_socket_data *remote,
                                       uint32_t priority) {
@@ -102,21 +153,34 @@ static ov_ice_pair *pair_for_new_peer(ov_ice_base *base,
 
     /* As a candidate of the SDP: one deny_private_candidates refuses gets
      * no pair and no answer (the source of a request may be spoofed) */
+    /* the session is set: the caller took its ice already */
     bool deny_private = false;
-    if (stream->session && stream->session->ice)
-        deny_private = ov_ice_get_config(stream->session->ice)
-                           .limits.deny_private_candidates;
+    if (stream->session->ice)
+        deny_private = ov_ice_config_of(stream->session->ice)
+                           ->limits.deny_private_candidates;
 
     if (!ov_ice_candidate_ip_is_allowed(remote->host, deny_private))
         return NULL;
+
+    /* With one bound for all, whoever sent a captured request again from
+     * as many (spoofed) addresses at the start of each second used it up:
+     * the address the peer moved to got no pair and no answer. An address
+     * of a host the peer was seen at (a new port of its NAT) has a bound of
+     * its own, used up only by whoever sends with the address of that host
+     * (as ov_ice_proxy, see stream_add_peer_reflexive_pair). */
 
     uint64_t sec = ov_time_get_current_time_usecs() / 1000000ULL;
     if (stream->prflx.second != sec) {
         stream->prflx.second = sec;
         stream->prflx.count = 0;
+        stream->prflx.known = 0;
     }
 
-    if (stream->prflx.count >= OV_ICE_PRFLX_PAIRS_PER_SECOND)
+    uint32_t *prflx_count = host_is_of_peer(stream, remote)
+                                ? &stream->prflx.known
+                                : &stream->prflx.count;
+
+    if (*prflx_count >= OV_ICE_PRFLX_PAIRS_PER_SECOND)
         return NULL;
 
     /* Room is made by dropping the oldest peer reflexive candidate whose
@@ -181,7 +245,7 @@ static ov_ice_pair *pair_for_new_peer(ov_ice_base *base,
         goto error;
 
     pair->state = OV_ICE_PAIR_WAITING;
-    stream->prflx.count++;
+    (*prflx_count)++;
 
     return pair;
 
@@ -301,6 +365,34 @@ static bool stun_unauth_source_check(uint64_t now, uint64_t *last_refill_usec,
 
 /*----------------------------------------------------------------------------*/
 
+/* An authenticated error response (487 Role Conflict) to remote: within the
+ * limit of the source address. A captured request, sent again with the
+ * address of a victim as source, is answered at most as often as an
+ * unauthenticated one. Not under the limits of the base and of the
+ * instance: whoever floods those does not keep the peer from its 487. */
+static bool ice_stun_source_allow(ov_ice_base *base,
+                                  const ov_socket_data *remote) {
+
+    ov_ice *ice = (base && base->stream && base->stream->session)
+                      ? base->stream->session->ice
+                      : NULL;
+
+    if (!ice || !remote)
+        return false;
+
+    size_t slot = stun_unauth_source_slot(ice, remote);
+    if (!stun_unauth_source_check(
+            ov_time_get_current_time_usecs(),
+            &ice->stun_unauth_source.slot[slot].last_refill_usec,
+            &ice->stun_unauth_source.slot[slot].tokens))
+        return false;
+
+    ice->stun_unauth_source.slot[slot].tokens--;
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
 /* An unauthenticated response to remote: within the limits of the base, of
  * the instance and of the source address. Nothing is taken if one is out. */
 static bool ice_stun_unauth_allow(ov_ice_base *base,
@@ -373,7 +465,15 @@ static bool io_process_stun_request(ov_ice_base *base,
             (OV_STUN_ICE_AUTH_ROLE_CONFLICT == status) &&
             (NULL != auth.local_pass) && (0 != auth.local_pass[0]);
 
-        if (!is_authenticated_err && !ice_stun_unauth_allow(base, remote))
+        /* No response at all to a source which gets no answer to a
+         * request that passes (deny_private_candidates): the source of a
+         * request may be spoofed. Authenticated errors, the request may be
+         * a captured one sent again, are limited per source as well. */
+        if (!sender_is_allowed(base, remote))
+            goto done;
+
+        if (is_authenticated_err ? !ice_stun_source_allow(base, remote)
+                                 : !ice_stun_unauth_allow(base, remote))
             goto done;
 
         response_length = ov_stun_ice_encode_error_response(
@@ -388,6 +488,11 @@ static bool io_process_stun_request(ov_ice_base *base,
         goto done;
     }
 
+    /* a source which gets no answer changes no role either (as the ICE
+     * proxy: the source of a request may be spoofed) */
+    if (!sender_is_allowed(base, remote))
+        goto done;
+
     if (auth.role_change_needed)
         ov_ice_session_change_role(session, auth.peer_tiebreaker);
 
@@ -397,8 +502,10 @@ static bool io_process_stun_request(ov_ice_base *base,
     /*
      *      Find the pairs of this socket and the sender.
      *
-     *      Not before the roles are settled: a change of the role creates
-     *      the pairs of the session anew.
+     *      Not before the roles are settled: a change of the role keeps
+     *      the pairs, but recalculates their priorities and orders them
+     *      anew (ov_ice_session_change_role), and the nominations of the
+     *      former role are void.
      */
 
     pair_list = ov_linked_list_create((ov_list_config){0});
@@ -548,6 +655,28 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+static bool send_keepalive_to_server(uint32_t timer_id, void *data);
+
+static void server_keepalive_ensure(ov_ice_candidate *candidate) {
+
+    if (OV_TIMER_INVALID != candidate->server.timer.keepalive)
+        return;
+
+    uint64_t interval = candidate->server.limits.keepalive_time_usecs;
+    if (0 == interval)
+        interval = OV_ICE_DEFAULT_KEEPALIVE_USECS;
+
+    candidate->server.timer.keepalive = ov_event_loop_timer_set(
+        ov_ice_get_event_loop(candidate->base->stream->session->ice), interval,
+        candidate, send_keepalive_to_server);
+
+    if (OV_TIMER_INVALID == candidate->server.timer.keepalive)
+        ov_log_error("ICE could not set the timer for the keepalive of a "
+                     "STUN server, tried again with its next answer");
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool send_keepalive_to_server(uint32_t timer_id, void *data) {
 
     ov_ice_candidate *candidate = ov_ice_candidate_cast(data);
@@ -557,16 +686,8 @@ static bool send_keepalive_to_server(uint32_t timer_id, void *data) {
 
     candidate->server.timer.keepalive = OV_TIMER_INVALID;
 
-    ov_event_loop *loop =
-        ov_ice_get_event_loop(candidate->base->stream->session->ice);
-
-    uint64_t interval = candidate->server.limits.keepalive_time_usecs;
-    if (0 == interval)
-        interval = OV_ICE_DEFAULT_KEEPALIVE_USECS;
-
     // first: a send may fail once, the binding has to be kept still
-    candidate->server.timer.keepalive = ov_event_loop_timer_set(
-        loop, interval, candidate, send_keepalive_to_server);
+    server_keepalive_ensure(candidate);
 
     if (!ov_ice_base_send_stun_binding_request(candidate->base, candidate))
         goto error;
@@ -588,13 +709,18 @@ static bool io_process_stun_candidate_success_response(
         goto error;
 
     ov_event_loop *loop = ov_ice_get_event_loop(base->stream->session->ice);
-    ov_ice_config config = ov_ice_get_config(base->stream->session->ice);
+    const ov_ice_config *config = ov_ice_config_of(base->stream->session->ice);
 
     if (OV_ICE_SERVER_REFLEXIVE != candidate->type)
         goto ignore;
 
-    if (candidate->gathering == OV_ICE_GATHERING_SUCCESS)
+    if (candidate->gathering == OV_ICE_GATHERING_SUCCESS) {
+
+        /* The answer to a keepalive, whose timer could not be set again when
+         * it was sent */
+        server_keepalive_ensure(candidate);
         goto ignore;
+    }
 
     uint8_t *xmap =
         ov_stun_attributes_get_type(attr, attr_size, STUN_XOR_MAPPED_ADDRESS);
@@ -623,12 +749,10 @@ static bool io_process_stun_candidate_success_response(
     memcpy(candidate->raddr, base->local.data.host, OV_HOST_NAME_MAX);
     candidate->rport = base->local.data.port;
 
-    if (OV_TIMER_INVALID == candidate->server.timer.keepalive) {
-
+    if (OV_TIMER_INVALID == candidate->server.timer.keepalive)
         candidate->server.timer.keepalive =
-            loop->timer.set(loop, config.limits.stun.keepalive_usecs, candidate,
-                            send_keepalive_to_server);
-    }
+            loop->timer.set(loop, config->limits.stun.keepalive_usecs,
+                            candidate, send_keepalive_to_server);
 
     ov_ice_stream_process_remote_gathered(base->stream, candidate);
 

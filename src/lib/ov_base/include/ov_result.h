@@ -34,6 +34,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Operation result containing an error code and optional diagnostic message. */
@@ -43,15 +47,18 @@ typedef struct ov_result {
     char *message;       /**< Optional heap-allocated error message (NULL if error_code == OV_ERROR_NOERROR). */
 
 } ov_result;
+/* The layout is frozen: no member is added to it. */
 
 /*----------------------------------------------------------------------------*/
 
-/** Set error_code and copy message into result. */
+/** Set error_code and copy message into result. An error needs a message, and
+ * OV_ERROR_NOERROR has none (NULL).
+ * @returns false otherwise, and without memory: result is as it was */
 bool ov_result_set(ov_result *result, int error_code, char const *message);
 
 /*----------------------------------------------------------------------------*/
 
-/** Return the error message string for result, or a default string if unset. */
+/** Return the error message string for result, or "" if unset. */
 char const *ov_result_get_message(ov_result const result);
 
 /*----------------------------------------------------------------------------*/
@@ -60,4 +67,9 @@ char const *ov_result_get_message(ov_result const result);
 bool ov_result_clear(ov_result *result);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif

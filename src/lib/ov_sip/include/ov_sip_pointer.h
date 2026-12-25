@@ -38,6 +38,10 @@
 #include <ov_value/ov_value.h>
 #include <ov_base/ov_memory_pointer.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define OV_SIP_CONTENT_LENGTH "Content-Length" /**< SIP Content-Length header name. */
 #define OV_SIP_CONTENT_LENGTH_COMPACT "l"      /**< Compact SIP Content-Length header name. */
 #define OV_SIP_CONTENT_TYPE "Content-Type"     /**< SIP Content-Type header name. */
@@ -86,11 +90,15 @@ typedef struct ov_sip_message_config {
 
     } buffer; /**< Message buffer sizing limits. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
+
 } ov_sip_message_config;
 
 /*----------------------------------------------------------------------------*/
 
-/** SIP protocol version (major.minor). */
+/** SIP protocol version (major.minor). The layout of this type and of the
+ * three below (ov_sip_status, ov_sip_request, ov_sip_header) is frozen. */
 typedef struct {
 
     uint8_t major; /**< Major SIP version number. */
@@ -131,7 +139,9 @@ typedef struct {
 
 /*----------------------------------------------------------------------------*/
 
-/** Parsed or constructed SIP message backed by a contiguous byte buffer. */
+/** Parsed or constructed SIP message backed by a contiguous byte buffer.
+ * Allocated by the library only (never on a stack nor copied elsewhere): reserved is
+ * where later versions have their members, header stays where it is. */
 typedef struct {
 
     uint16_t magic_byte;          /**< Magic byte identifying an ov_sip_message instance. */
@@ -146,6 +156,14 @@ typedef struct {
     ov_sip_status status;
 
     ov_memory_pointer body; /**< Message body slice within buffer. */
+
+    /** Entries of header which were allocated, at least config.header.capacity
+     * (a message of the cache may have more): config.header.capacity is the
+     * limit of the parser, not this. */
+    size_t header_allocated;
+
+    /** For later versions, 0. */
+    uint64_t reserved[8];
 
     /** Array of header field pointers in order of reception. */
     ov_sip_header header[];
@@ -352,5 +370,10 @@ ov_sip_message *ov_sip_message_ack_from_msg(
     const ov_sip_message *in,
     const char *via);
 
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_sip_pointer_h */

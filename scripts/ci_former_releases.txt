@@ -1,0 +1,15 @@
+# Former releases the tests build and use (scripts/ci_former_release.sh), with
+# their commits (not each release has a tag):
+#
+#   <version> <commit> [update] [mixed]
+#
+# update: scripts/ci_update_test.sh updates from this release, and back to it
+# mixed:  scripts/ci.sh mixed runs services of it together with the present ones
+#
+# The oldest one is 4.7.0: configurations of releases before are not supported
+# (docs/Upgrade.md). In a branch support/<line>: its .0 release with "update mixed",
+# which stays there, and the last patch release. And each release of the line before
+# which docs/Upgrade.md promises the direct update from, with "update" only: for
+# support/4.8 this is 4.7.0, as long as the line is supported. In development: the last
+# release.
+4.7.0 4885f9b69abb02b41224153190428273edd4fdfc update mixed

@@ -31,6 +31,11 @@
 */
 #include "ov_vocs_db_persistance_ldap.c"
 #include "ov_vocs_db_persistance_test_helper.h"
+#include <ov_base/ov_time.h>
+
+/* What only has to happen gets 10 s, counted by the clock: the turns of a loop
+ * are no time, there are many of them while a thread waits for a processor */
+#define WAIT_USEC (10ULL * 1000 * 1000)
 
 /*
  *      ------------------------------------------------------------------------
@@ -84,6 +89,10 @@ static void fake_reset(void) {
     atomic_store(&fake.alive, 0);
 }
 
+/* The stubs replace the functions of libldap for ov_ldap: visible outside
+ * of this program, though it is built with -fvisibility=hidden */
+#pragma GCC visibility push(default)
+
 int ldap_initialize(LDAP **ldp, LDAP_CONST char *url) {
     snprintf(fake.url, sizeof(fake.url), "%s", url);
     atomic_fetch_add(&fake.inits, 1);
@@ -133,10 +142,21 @@ int ldap_sasl_bind_s(LDAP *ld, LDAP_CONST char *dn, LDAP_CONST char *mechanism,
     return fake.bind_result;
 }
 
-int ldap_search_ext_s(LDAP *ld, LDAP_CONST char *base, int scope,
-                      LDAP_CONST char *filter, char **attrs, int attrsonly,
-                      LDAPControl **s, LDAPControl **c, struct timeval *timeout,
-                      int sizelimit, LDAPMessage **res) {
+/* A search (ldap_search_ext) is read message by message (ldap_result):
+ * one for each entry, then the result */
+
+struct fake_msg {
+
+    int type;
+    struct fake_entry *entry;
+};
+
+static size_t fake_cursor = 0;
+
+int ldap_search_ext(LDAP *ld, LDAP_CONST char *base, int scope,
+                    LDAP_CONST char *filter, char **attrs, int attrsonly,
+                    LDAPControl **s, LDAPControl **c, struct timeval *timeout,
+                    int sizelimit, int *msgidp) {
     UNUSED(ld);
     UNUSED(base);
     UNUSED(scope);
@@ -147,9 +167,31 @@ int ldap_search_ext_s(LDAP *ld, LDAP_CONST char *base, int scope,
     UNUSED(c);
     UNUSED(timeout);
     UNUSED(sizelimit);
-    *res = (LDAPMessage *)calloc(1, 16);
-    atomic_fetch_add(&fake.alive, 1);
+    fake_cursor = 0;
+    *msgidp = 1;
     return LDAP_SUCCESS;
+}
+
+int ldap_result(LDAP *ld, int msgid, int all, struct timeval *timeout,
+                LDAPMessage **result) {
+    UNUSED(ld);
+    UNUSED(msgid);
+    UNUSED(all);
+    UNUSED(timeout);
+
+    struct fake_msg *msg = calloc(1, sizeof(struct fake_msg));
+    if (!msg) return -1;
+    atomic_fetch_add(&fake.alive, 1);
+
+    if (fake_cursor < fake.count) {
+        msg->type = LDAP_RES_SEARCH_ENTRY;
+        msg->entry = &fake.entries[fake_cursor++];
+    } else {
+        msg->type = LDAP_RES_SEARCH_RESULT;
+    }
+
+    *result = (LDAPMessage *)msg;
+    return msg->type;
 }
 
 int ldap_msgfree(LDAPMessage *lm) {
@@ -160,22 +202,31 @@ int ldap_msgfree(LDAPMessage *lm) {
     return LDAP_RES_SEARCH_RESULT;
 }
 
-int ldap_count_entries(LDAP *ld, LDAPMessage *chain) {
+int ldap_parse_result(LDAP *ld, LDAPMessage *res, int *errcodep,
+                      char **matcheddnp, char **diagmsgp, char ***referralsp,
+                      LDAPControl ***serverctrls, int freeit) {
     UNUSED(ld);
-    UNUSED(chain);
-    return (int)fake.count;
+    UNUSED(matcheddnp);
+    UNUSED(diagmsgp);
+    UNUSED(referralsp);
+    UNUSED(serverctrls);
+    if (errcodep) *errcodep = LDAP_SUCCESS;
+    if (freeit) ldap_msgfree(res);
+    return LDAP_SUCCESS;
+}
+
+int ldap_abandon_ext(LDAP *ld, int msgid, LDAPControl **s, LDAPControl **c) {
+    UNUSED(ld);
+    UNUSED(msgid);
+    UNUSED(s);
+    UNUSED(c);
+    return LDAP_SUCCESS;
 }
 
 LDAPMessage *ldap_first_entry(LDAP *ld, LDAPMessage *chain) {
     UNUSED(ld);
-    UNUSED(chain);
-    return fake.count ? (LDAPMessage *)&fake.entries[0] : NULL;
-}
-
-LDAPMessage *ldap_next_entry(LDAP *ld, LDAPMessage *entry) {
-    UNUSED(ld);
-    size_t i = (size_t)((struct fake_entry *)entry - fake.entries) + 1;
-    return (i < fake.count) ? (LDAPMessage *)&fake.entries[i] : NULL;
+    struct fake_msg *msg = (struct fake_msg *)chain;
+    return msg ? (LDAPMessage *)msg->entry : NULL;
 }
 
 static struct berval **fake_values(const char **values, size_t count) {
@@ -237,6 +288,8 @@ void ldap_value_free_len(struct berval **vals) {
     free(vals);
     atomic_fetch_sub(&fake.alive, 1);
 }
+
+#pragma GCC visibility pop
 
 #if defined(__APPLE__)
 
@@ -346,6 +399,10 @@ int test_member_to_uid(void) {
     return testrun_log_success();
 }
 
+/* The time a fetch may take, which no test waits for: 1 ms was too short on a
+ * machine under load */
+#define FETCH_USEC (10 * 1000 * 1000)
+
 /*----------------------------------------------------------------------------*/
 
 int test_ldap_bind_config(void) {
@@ -420,7 +477,7 @@ int test_ldap_fetch(void) {
     strcpy(config.role_dn_tree, "ou=groups,dc=example,dc=org");
 
     /* no entries is an error */
-    testrun(!ov_vocs_db_persistance_i_ldap_fetch_users(&config, 1000));
+    testrun(!ov_vocs_db_persistance_i_ldap_fetch_users(&config, FETCH_USEC));
     testrun(0 == atomic_load(&fake.alive));
     testrun(atomic_load(&fake.inits) == atomic_load(&fake.unbinds));
 
@@ -429,7 +486,7 @@ int test_ldap_fetch(void) {
     fake.entries[2] = (struct fake_entry){.uid = "bob"};
     fake.count = 3;
 
-    ov_value *users = ov_vocs_db_persistance_i_ldap_fetch_users(&config, 1000);
+    ov_value *users = ov_vocs_db_persistance_i_ldap_fetch_users(&config, FETCH_USEC);
     testrun(users);
     testrun(2 == ov_value_object_count(users));
     testrun(0 == strcmp("Alice",
@@ -455,7 +512,7 @@ int test_ldap_fetch(void) {
     fake.entries[2] = (struct fake_entry){.cn = "empty"};
     fake.count = 3;
 
-    ov_value *roles = ov_vocs_db_persistance_i_ldap_fetch_roles(&config, 1000);
+    ov_value *roles = ov_vocs_db_persistance_i_ldap_fetch_roles(&config, FETCH_USEC);
     testrun(roles);
     testrun(2 == ov_value_object_count(roles));
     testrun(2 == ov_value_object_count(ov_value_pointer_get(roles, "/ops/users")));
@@ -473,8 +530,8 @@ int test_ldap_fetch(void) {
     fake.entries[0] = (struct fake_entry){.cn = "Alice", .uid = "alice"};
     fake.count = 1;
     config.pass[0] = 0;
-    testrun(!ov_vocs_db_persistance_i_ldap_fetch_users(&config, 1000));
-    testrun(!ov_vocs_db_persistance_i_ldap_fetch_roles(&config, 1000));
+    testrun(!ov_vocs_db_persistance_i_ldap_fetch_users(&config, FETCH_USEC));
+    testrun(!ov_vocs_db_persistance_i_ldap_fetch_roles(&config, FETCH_USEC));
     testrun(0 == atomic_load(&fake.inits));
 
     fake_reset();
@@ -560,7 +617,9 @@ static void import_callback(void *userdata, const char *uuid,
 static bool run_until_called(ov_event_loop *loop, struct import_result *r,
                              int calls) {
 
-    for (int i = 0; (i < 300) && (r->calls < calls); i++) {
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (r->calls < calls) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);) {
         loop->run(loop, 10 * 1000);
     }
 
@@ -1172,8 +1231,9 @@ int test_async_ldap_cross_domain_isolation(void) {
 
 static bool run_until_idle(ov_event_loop *loop, ov_vocs_db_persistance *self) {
 
-    for (int i = 0; (i < 300) && (0 != atomic_load(&self->ldap_in_flight));
-         i++) {
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (0 != atomic_load(&self->ldap_in_flight)) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);) {
         loop->run(loop, 10 * 1000);
     }
 
@@ -1567,7 +1627,9 @@ int test_ldap_request_details(void) {
     testrun(test_add_user(test_ldap_users, "u6", "User 6"));
     testrun(ov_vocs_db_persistance_ldap_import(self, config, "uuid-9", &result,
                                                import_callback));
-    for (int i = 0; (i < 300) && !db_has(db, "/localhost/users/u6"); i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         !db_has(db, "/localhost/users/u6") &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         loop->run(loop, 10 * 1000);
     testrun(db_has(db, "/localhost/users/u6"));
     testrun(7 == result.calls);
@@ -1601,7 +1663,9 @@ static atomic_bool gate_release_second = false;
 
 static void gate_wait(atomic_bool *release) {
 
-    for (int i = 0; (i < 1000) && !atomic_load(release); i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         !atomic_load(release) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         usleep(5 * 1000);
 }
 
@@ -1686,8 +1750,9 @@ int test_ldap_import_uuid_reused_after_timeout(void) {
     testrun(1 == first.calls);
     testrun(db_has(db, "/localhost/users/u9"));
 
-    for (int i = 0; (i < 100) && (0 != atomic_load(&self->ldap_in_flight));
-         i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (0 != atomic_load(&self->ldap_in_flight)) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         loop->run(loop, 10 * 1000);
     testrun(0 == atomic_load(&self->ldap_in_flight));
 

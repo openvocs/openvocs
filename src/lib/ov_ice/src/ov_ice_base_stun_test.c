@@ -90,6 +90,13 @@ static void cb_state(void *userdata, const char *uuid, ov_ice_state state) {
 
 /*----------------------------------------------------------------------------*/
 
+/* limits.deny_private_candidates of the next fixture */
+static bool g_deny_private = false;
+
+/* The interface of the next fixture, and the family of the addresses */
+static const char *g_interface = "127.0.0.1";
+static sa_family_t g_family = AF_INET;
+
 static bool fixture_init(struct fixture *f) {
 
     /* An ICE core with one interface, and a session of two streams. The
@@ -100,6 +107,7 @@ static bool fixture_init(struct fixture *f) {
     f->loop = ov_event_loop_default(ov_event_loop_config_default());
 
     ov_ice_config config = {.loop = f->loop};
+    config.limits.deny_private_candidates = g_deny_private;
     strcpy(config.dtls.cert, OV_TEST_CERT);
     strcpy(config.dtls.key, OV_TEST_CERT_KEY);
     config.callbacks.userdata = f;
@@ -107,7 +115,7 @@ static bool fixture_init(struct fixture *f) {
 
     f->ice = ov_ice_create(&config);
 
-    if (!f->ice || !ov_ice_add_interface(f->ice, "127.0.0.1"))
+    if (!f->ice || !ov_ice_add_interface(f->ice, g_interface))
         return false;
 
     ov_sdp_session *sdp = ov_sdp_parse(OFFER, strlen(OFFER));
@@ -294,7 +302,7 @@ static ov_socket_data address(const char *host, uint16_t port) {
 
     strcpy(data.host, host);
     data.port = port;
-    ov_socket_fill_sockaddr_storage(&data.sa, AF_INET, host, port);
+    ov_socket_fill_sockaddr_storage(&data.sa, g_family, host, port);
 
     return data;
 }
@@ -419,7 +427,7 @@ static size_t response_encode(uint8_t *buf, size_t size, const uint8_t *tid,
 
         struct sockaddr_storage sa = {0};
 
-        if (!ov_socket_fill_sockaddr_storage(&sa, AF_INET, mapped_host,
+        if (!ov_socket_fill_sockaddr_storage(&sa, g_family, mapped_host,
                                              mapped_port))
             return 0;
 
@@ -1396,6 +1404,48 @@ int test_request_rejected(void) {
 
 /*----------------------------------------------------------------------------*/
 
+int test_request_role_conflict_of_denied_source(void) {
+
+    /* A request with the credentials, of an address which gets no answer
+     * (no candidate, deny_private_candidates): it changes no role */
+
+    g_deny_private = true;
+    struct fixture f;
+    testrun(fixture_init(&f));
+    g_deny_private = false;
+
+    ov_ice_session *session = f.session;
+
+    uint16_t port = 0;
+    int peer = test_socket(&port);
+    ov_socket_data from = address("127.0.0.1", port);
+
+    char username[OV_ICE_STUN_USER_MAX] = {0};
+    struct request r = request_of_peer(&f, username, sizeof(username));
+    r.controlled = false;
+    r.controlling = true;
+    r.tiebreaker = 1001;
+
+    session->controlling = true;
+    session->tiebreaker = 1000;
+
+    uint8_t buf[OV_UDP_PAYLOAD_OCTETS] = {0};
+    size_t len = request_encode(buf, sizeof(buf), "request-0001", r);
+
+    testrun(process(f.base, &from, buf, len));
+    testrun(nothing_pending(peer));
+
+    testrun(session->controlling);
+    testrun(1000 == session->tiebreaker);
+    testrun(NULL == f.stream->candidates.remote);
+
+    close(peer);
+    testrun(fixture_clear(&f));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_request_role_conflict(void) {
 
     struct fixture f;
@@ -2051,6 +2101,81 @@ int test_response_of_pair(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* An IPv6 candidate is the address its packets come from, however the peer
+ * spells it: each response was ignored but with the spelling of inet_ntop */
+int test_response_of_ipv6_candidate(void) {
+
+    const char *spelled[] = {"::1", "0:0:0:0:0:0:0:1", "::0001",
+                             "0000:0000:0000:0000:0000:0000:0000:0001"};
+
+    g_interface = "::1";
+    g_family = AF_INET6;
+
+    for (size_t i = 0; i < sizeof(spelled) / sizeof(spelled[0]); i++) {
+
+        struct fixture f;
+
+        if (!fixture_init(&f)) {
+            testrun_log("no IPv6 loopback: not tested");
+            fixture_clear(&f);
+            break;
+        }
+
+        ov_ice_candidate c = {.type = OV_ICE_HOST,
+                              .transport = UDP,
+                              .component_id = 1,
+                              .priority = 1000,
+                              .port = 40000};
+        strcpy(c.addr, spelled[i]);
+        strcpy(c.raddr, spelled[i]);
+        strcpy((char *)c.foundation, "1");
+
+        testrun(ov_ice_stream_candidate(f.stream, &c));
+        ov_ice_pair *pair = f.stream->pairs;
+        testrun(pair && pair->remote);
+        testrun(0 == strcmp("::1", pair->remote->addr));
+
+        // another spelling is no other candidate
+        for (size_t k = 0; k < sizeof(spelled) / sizeof(spelled[0]); k++) {
+            strcpy(c.addr, spelled[k]);
+            strcpy(c.raddr, spelled[k]);
+            testrun(ov_ice_stream_candidate(f.stream, &c));
+        }
+        testrun(1 == ov_node_count(f.stream->candidates.remote));
+        testrun(1 == ov_node_count(f.stream->pairs));
+
+        uint8_t buf[OV_UDP_PAYLOAD_OCTETS] = {0};
+        ov_socket_data from = address("::1", 40000);
+
+        testrun(pair_waits_for_response(&f, pair));
+        size_t len = response_encode(
+            buf, sizeof(buf), pair->transaction_id, 0, f.base->local.data.host,
+            f.base->local.data.port, PEER_PASS);
+        testrun(len > 20);
+        testrun(process(f.base, &from, buf, len));
+        testrun(1 == pair->success_count);
+        testrun(NULL == ov_ice_transaction_peek(f.ice, pair->transaction_id));
+
+        // the filter of private addresses sees them all
+        g_deny_private = true;
+        struct fixture denied;
+        testrun(fixture_init(&denied));
+        g_deny_private = false;
+        strcpy(c.addr, spelled[i]);
+        testrun(ov_ice_stream_candidate(denied.stream, &c));
+        testrun(NULL == denied.stream->candidates.remote);
+        testrun(fixture_clear(&denied));
+
+        testrun(fixture_clear(&f));
+    }
+
+    g_interface = "127.0.0.1";
+    g_family = AF_INET;
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_response_of_pair_peer_reflexive(void) {
 
     /* The peer saw the request from another address than the one of the
@@ -2638,6 +2763,27 @@ int test_send_keepalive_to_server(void) {
     /* A request which cannot be sent: the next one may be */
 
     c->server.timer.keepalive = OV_TIMER_INVALID;
+
+    /* The timer could not be set (all of the loop are taken): set with the
+     * next answer. There was no keepalive any more. */
+
+    server_keepalive_ensure(c);
+    uint32_t keepalive = c->server.timer.keepalive;
+    testrun(OV_TIMER_INVALID != keepalive);
+    server_keepalive_ensure(c);
+    testrun(keepalive == c->server.timer.keepalive);
+    testrun(f.loop->timer.unset(f.loop, keepalive, NULL));
+    c->server.timer.keepalive = OV_TIMER_INVALID;
+
+    ov_socket_data remote = {0};
+    uint8_t answer[20] = {0};
+    uint8_t *attr[1] = {NULL};
+    testrun(io_process_stun_candidate_success_response(
+        base, c, &remote, answer, sizeof(answer), attr, 1));
+    testrun(OV_TIMER_INVALID != c->server.timer.keepalive);
+    testrun(f.loop->timer.unset(f.loop, c->server.timer.keepalive, NULL));
+    c->server.timer.keepalive = OV_TIMER_INVALID;
+
     strcpy(c->server.socket.host, "no address");
 
     testrun(!send_keepalive_to_server(0, c));
@@ -3266,6 +3412,242 @@ int test_prflx_rate_limit_and_global_stun_bucket(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The datagrams sent to fd so far, see nothing_pending */
+static int count_pending(int fd) {
+
+    static const char mark[] = "nothing was sent after this";
+
+    struct sockaddr_in sa = {0};
+    socklen_t len = sizeof(sa);
+
+    if (0 != getsockname(fd, (struct sockaddr *)&sa, &len))
+        return -1;
+
+    int out = socket(AF_INET, SOCK_DGRAM, 0);
+    if (out < 0)
+        return -1;
+
+    ssize_t n = sendto(out, mark, sizeof(mark), 0, (struct sockaddr *)&sa,
+                       sizeof(sa));
+    close(out);
+
+    if (n != (ssize_t)sizeof(mark))
+        return -1;
+
+    char in[OV_UDP_PAYLOAD_OCTETS] = {0};
+
+    for (int count = 0; count < 10000; count++) {
+
+        n = recv(fd, in, sizeof(in), 0);
+        if (n <= 0)
+            return -1;
+
+        if ((n == (ssize_t)sizeof(mark)) && (0 == memcmp(mark, in, n)))
+            return count;
+    }
+
+    return -1;
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_request_role_conflict_of_denied_source_not_answered(void) {
+
+    /* A request with the credentials which ends in a 487 Role Conflict, of
+     * an address deny_private_candidates refuses: no answer (the source may
+     * be spoofed, the request a captured one sent again), also not while
+     * the unauthenticated buckets are empty. */
+
+    g_deny_private = true;
+    struct fixture f;
+    testrun(fixture_init(&f));
+    g_deny_private = false;
+
+    ov_ice_session *session = f.session;
+
+    uint16_t port = 0;
+    int peer = test_socket(&port);
+    ov_socket_data from = address("127.0.0.1", port);
+
+    char username[OV_ICE_STUN_USER_MAX] = {0};
+    struct request r = request_of_peer(&f, username, sizeof(username));
+    r.controlled = false;
+    r.controlling = true;
+    r.tiebreaker = 999;
+
+    // both controlling, ours is larger: 487 to an allowed source
+    session->controlling = true;
+    session->tiebreaker = 1000;
+
+    f.base->stun_unauth_refill_usec = UINT64_MAX;
+    f.base->stun_unauth_tokens = 0;
+    f.ice->stun_unauth.last_refill_usec = UINT64_MAX;
+    f.ice->stun_unauth.tokens = 0;
+
+    uint8_t buf[OV_UDP_PAYLOAD_OCTETS] = {0};
+
+    for (int i = 0; i < 20; i++) {
+
+        char tid[13] = {0};
+        snprintf(tid, sizeof(tid), "req-%08d", i);
+        size_t len = request_encode(buf, sizeof(buf), tid, r);
+        testrun(process(f.base, &from, buf, len));
+    }
+
+    testrun(0 == count_pending(peer));
+    testrun(session->controlling);
+    testrun(1000 == session->tiebreaker);
+
+    close(peer);
+    testrun(fixture_clear(&f));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_request_role_conflict_limited_per_source(void) {
+
+    /* 487 Role Conflict is sent to an allowed source within the limit of
+     * the source address only: a captured request sent again with the
+     * address of a victim gets no more answers than an unauthenticated
+     * one. The empty buckets of the base and of the instance (whoever
+     * floods them) do not keep the 487 from the peer. */
+
+    struct fixture f;
+    testrun(fixture_init(&f));
+
+    ov_ice_session *session = f.session;
+
+    uint16_t port = 0;
+    int peer = test_socket(&port);
+    ov_socket_data from = address("127.0.0.1", port);
+
+    char username[OV_ICE_STUN_USER_MAX] = {0};
+    struct request r = request_of_peer(&f, username, sizeof(username));
+    r.controlled = false;
+    r.controlling = true;
+    r.tiebreaker = 999;
+
+    session->controlling = true;
+    session->tiebreaker = 1000;
+
+    f.base->stun_unauth_refill_usec = UINT64_MAX;
+    f.base->stun_unauth_tokens = 0;
+    f.ice->stun_unauth.last_refill_usec = UINT64_MAX;
+    f.ice->stun_unauth.tokens = 0;
+
+    uint8_t buf[OV_UDP_PAYLOAD_OCTETS] = {0};
+
+    for (int i = 0; i < 50; i++) {
+
+        char tid[13] = {0};
+        snprintf(tid, sizeof(tid), "req-%08d", i);
+        size_t len = request_encode(buf, sizeof(buf), tid, r);
+        testrun(process(f.base, &from, buf, len));
+    }
+
+    int got = count_pending(peer);
+
+    // the burst of the source, and what was refilled meanwhile
+    testrun(got >= 1);
+    testrun(got <= (int)ICE_STUN_UNAUTH_SOURCE_BURST + 2);
+    testrun(session->controlling);
+    testrun(1000 == session->tiebreaker);
+
+    close(peer);
+    testrun(fixture_clear(&f));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_request_of_new_peer_replayed_from_other_hosts(void) {
+
+    /* A captured request, sent again from OV_ICE_PRFLX_PAIRS_PER_SECOND
+     * (spoofed) addresses of other hosts at the start of a second, used up
+     * the bound of peer reflexive pairs of the stream: the address the peer
+     * moved to (a new port of its NAT) got no pair and no answer. A host the
+     * peer was seen at has a bound of its own. */
+
+    struct fixture f;
+    testrun(fixture_init(&f));
+
+    ov_ice_stream *stream = f.stream;
+
+    char username[OV_ICE_STUN_USER_MAX] = {0};
+    struct request r = request_of_peer(&f, username, sizeof(username));
+
+    uint8_t buf[OV_UDP_PAYLOAD_OCTETS] = {0};
+    size_t len = 0;
+
+    // the peer at 127.0.0.1, its check answered
+    uint16_t port = 0;
+    int peer = test_socket(&port);
+    ov_socket_data seen = address("127.0.0.1", port);
+
+    len = request_encode(buf, sizeof(buf), "request-0001", r);
+    checks_idle(&f);
+    testrun(process(f.base, &seen, buf, len));
+    testrun(1 == ov_node_count(stream->pairs));
+    stream->pairs->success_count = 1;
+    testrun(drain(peer));
+    close(peer);
+
+    // replayed from other hosts (ports nobody listens at)
+    stream->prflx.count = 0;
+    stream->prflx.known = 0;
+    uint64_t second = stream->prflx.second;
+
+    for (uint16_t i = 0; i < OV_ICE_PRFLX_PAIRS_PER_SECOND; i++) {
+
+        char host[OV_HOST_NAME_MAX] = {0};
+        snprintf(host, sizeof(host), "127.0.0.%u", (unsigned)(2 + i));
+        ov_socket_data bogus = address(host, (uint16_t)(3000 + i));
+        len = request_encode(buf, sizeof(buf), "request-0001", r);
+        checks_idle(&f);
+        testrun(process(f.base, &bogus, buf, len));
+    }
+
+    size_t pairs = ov_node_count(stream->pairs);
+
+    if (second == stream->prflx.second) {
+
+        // one more of another host: none
+        testrun(OV_ICE_PRFLX_PAIRS_PER_SECOND == stream->prflx.count);
+        ov_socket_data other = address("127.0.0.100", 4000);
+        len = request_encode(buf, sizeof(buf), "request-0001", r);
+        checks_idle(&f);
+        testrun(process(f.base, &other, buf, len));
+        if (second == stream->prflx.second)
+            testrun(pairs == ov_node_count(stream->pairs));
+    }
+
+    // the new port of the peer at its host: answered, with a pair
+    peer = test_socket(&port);
+    ov_socket_data moved = address("127.0.0.1", port);
+    len = request_encode(buf, sizeof(buf), "genuine-0001", r);
+    checks_idle(&f);
+    testrun(process(f.base, &moved, buf, len));
+
+    uint8_t in[OV_UDP_PAYLOAD_OCTETS] = {0};
+    ssize_t n = receive(peer, in, sizeof(in), NULL);
+    testrun(is_success_for(in, n, "genuine-0001", stream->local.pass, port));
+
+    bool found = false;
+    for (ov_ice_pair *p = stream->pairs; p; p = ov_node_next(p)) {
+        if ((port == p->remote->port) &&
+            (0 == strcmp("127.0.0.1", p->remote->addr)))
+            found = true;
+    }
+    testrun(found);
+
+    close(peer);
+    testrun(fixture_clear(&f));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -3287,11 +3669,16 @@ int all_tests(void) {
     testrun_test(test_request_of_new_peer_replayed);
     testrun_test(test_request_rejected);
     testrun_test(test_request_role_conflict);
+    testrun_test(test_request_role_conflict_of_denied_source);
+    testrun_test(test_request_role_conflict_of_denied_source_not_answered);
+    testrun_test(test_request_role_conflict_limited_per_source);
+    testrun_test(test_request_of_new_peer_replayed_from_other_hosts);
     testrun_test(test_request_rate_limit);
     testrun_test(test_request_use_candidate);
     testrun_test(test_request_use_candidate_controlling);
     testrun_test(test_request_pair_states);
     testrun_test(test_response_of_pair);
+    testrun_test(test_response_of_ipv6_candidate);
     testrun_test(test_response_of_pair_peer_reflexive);
     testrun_test(test_response_of_pair_relayed);
     testrun_test(test_error_response_of_pair);

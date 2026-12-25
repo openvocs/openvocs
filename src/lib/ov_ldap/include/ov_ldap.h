@@ -32,8 +32,13 @@
 
 #include <inttypes.h>
 #include <limits.h>
+#include <stdint.h>
 
 #include <ov_net/ov_thread_loop.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -53,14 +58,14 @@ extern "C" {
 /** Structure magic byte identifying an ov_ldap instance. */
 #define OV_LDAP_MAGIC_BYTE 0x7da6
 /** Default LDAP network timeout in microseconds (3 s). */
-#define OV_LDAP_DEFAULT_NETWORK_TIMEOUT_USEC 3000 * 1000
+#define OV_LDAP_DEFAULT_NETWORK_TIMEOUT_USEC (3000 * 1000)
 /**
  * Default worker queue capacity for pending LDAP requests.
  * Each request may block up to the network timeout if the server is silent.
  */
 #define OV_LDAP_DEFAULT_THREAD_QUEUE_CAPACITY 100
 /** Default lock acquisition timeout for LDAP worker queues in microseconds. */
-#define OV_LDAP_DEFAULT_THREAD_LOCK_TIMEOUT_USEC 1000 * 1000
+#define OV_LDAP_DEFAULT_THREAD_LOCK_TIMEOUT_USEC (1000 * 1000)
 /** Default number of LDAP worker threads. */
 #define OV_LDAP_DEFAULT_THREADS 4
 
@@ -99,6 +104,9 @@ typedef struct ov_ldap_auth_callback {
     /** Invoked on the event-loop thread once authentication completes. */
     void (*callback)(void *userdata, const char *uuid,
                      ov_ldap_auth_result result);
+
+    /** For later versions, MUST be NULL. */
+    void (*reserved[4])(void);
 
 } ov_ldap_auth_callback;
 
@@ -165,11 +173,15 @@ typedef struct ov_ldap_config {
 
     ov_thread_loop_config threads; /**< Worker thread-pool configuration. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
+
 } ov_ldap_config;
 
 /*---------------------------------------------------------------------------*/
 
-/** Polymorphic LDAP client interface structure. */
+/** Polymorphic LDAP client interface structure. Allocated by the library only:
+ * members are appended in later versions. */
 struct ov_ldap {
 
     uint16_t magic_byte; /**< Structure magic identifier (OV_LDAP_MAGIC_BYTE). */
@@ -221,6 +233,13 @@ ov_ldap *ov_ldap_create(ov_ldap_config config);
 
 /**
     Free the instance. No callback of a pending request is called any more.
+
+    Blocks the calling thread (the one of the event loop) until the worker
+    threads stopped: a worker within a request to a silent server returns
+    only when its network operations time out, i.e. after up to about three
+    times config.timeout.network_timeout_usec (connect/TLS, bind and the
+    search or check, each bounded by it). With TLS, it bounds each read of the socket: a
+    server which goes on sending single bytes of a record may take longer.
 */
 ov_ldap *ov_ldap_free(ov_ldap *self);
 /** Cast an untyped pointer to ov_ldap if magic bytes match. */
@@ -240,6 +259,10 @@ ov_ldap *ov_ldap_cast(const void *self);
     pending, with another event loop than the one of ov_ldap_create, if
     the threads cannot be set up with the new config, or from another
     thread than the one which called ov_ldap_create.
+
+    Stops and joins the worker threads like ov_ldap_free, so it blocks the
+    event loop as long as a worker waits for a silent server (up to about
+    three times the network timeout).
 
     If the threads cannot be started again at all (false is returned),
     requests are refused by ov_ldap_authenticate_password until they run:
@@ -348,6 +371,11 @@ ov_ldap_config ov_ldap_config_from_value(const ov_value *val);
 
 #ifdef __cplusplus
 }
+#endif
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
 #endif
 
 #endif /* ov_ldap_h */

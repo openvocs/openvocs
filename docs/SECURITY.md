@@ -2,10 +2,10 @@
 
 This document describes the security mechanisms of this repository as they are
 implemented: the services `ov_cc`, `ov_cc_vocs`, `ov_cc_ice_proxy`, `ov_cc_mixer`,
-`ov_cc_vad`, `ov_cc_interconnect`, the example `ov_mfa`, and the libraries they use.
+`ov_cc_vad`, `ov_cc_merge`, `ov_cc_interconnect`, the example `ov_mfa`, and the libraries they use.
 Paths are relative to the root of the repository. Module repositories (recorder,
-sip_gateway, alsa_gateway, pro, pbx) include this repository as submodule and refer
-to this file for the shared mechanisms.
+sip_gateway, alsa_gateway, ed137, logbook, turn-server, pro, pbx) include this
+repository as submodule and refer to this file for the shared mechanisms.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for how the services work together.
 
@@ -24,11 +24,12 @@ Ports as written by `resources/debian/scripts/ov_config.sh`:
 | all services | `ov_cc` | 11600 | JSON over TLS | TLS 1.3, mutual certificates (mTLS) + login with user/password |
 | admin browser | `ov_cc` | 1445 | HTTPS + WebSocket | TLS 1.3, password + WebAuthn (always) |
 | voice client | `ov_cc_vocs` | 443 | HTTPS + WSS `/api` | TLS 1.3, password (or LDAP), optional WebAuthn |
-| `ov_cc_ice_proxy` | `ov_cc_vocs` | 11601 | JSON over TCP | plain TCP at loopback by default; other hosts need TLS or `plaintext` (see 2.7); shared password (`broker_login`) |
+| `ov_cc_ice_proxy` | `ov_cc_vocs` | 11601 | JSON over TCP | plain TCP at loopback; between hosts a protected network or tunnel and `plaintext` (see 2.7); shared password (`broker_login`) |
 | `ov_cc_mixer` | `ov_cc_vocs` | 11602 | JSON over TCP | as 11601 |
 | `ov_cc_vad` | `ov_cc_vocs` | 11603 | JSON over TCP | as 11601 |
+| `ov_cc_merge` | `ov_cc_vocs` | 11614 | JSON over TCP | as 11601 |
 | browser | `ov_cc_ice_proxy` | UDP (ICE) | STUN / DTLS-SRTP | DTLS fingerprint from SDP verified, SRTP |
-| ICE proxy, mixers, VAD | multicast loop groups | UDP | RTP (Opus) | **none** |
+| ICE proxy, mixers, VAD, merge service | multicast loop groups | UDP | RTP (Opus) | **none** |
 | mixer | ICE proxy (session socket) | UDP | RTP | **none** |
 | `ov_cc_interconnect` | remote instance | 11606 | JSON signaling | TLS recommended, TCP allowed with warning; password per peer (see 3.3) |
 | `ov_cc_interconnect` | remote instance | 11607 | DTLS-SRTP | always encrypted (see 3.3) |
@@ -54,6 +55,13 @@ Trust assumptions stated in the code and docs:
   NONE. Each domain and project has a role `admin`, which grants no loop.
 - `ov_cc_vocs` checks every loop operation of a client against the role the client
   authorized with (`src/lib/ov_vocs/src/ov_vocs_api_loops.c`).
+- Merging two loops (`merge_loops`, only if `merge` is configured) needs the
+  permission to talk in both. From then on whoever may listen to one of them hears the
+  other one, **also without any permission for it**, as if a user repeated there what
+  is said here; recorders and interconnects of one loop get the audio of both. All
+  users see each merge, with the names of both loops, and **any user can end it**.
+  Merging and ending is logged with the name of the user. A merge does not end when
+  its user logs out or loses the permission.
 - IDs are restricted to 1..255 octets without `/`, `\`, control characters, or a
   leading `.` (prevents path traversal in the per-domain files).
 
@@ -114,7 +122,7 @@ Trust assumptions stated in the code and docs:
   both allow the next registration.
 - Users of `admins`, `daemon_users` and `vocs_users` are changed, created,
   deleted, given a password or an MFA reset at the web only by an admin of the
-  control (without `admins`: a domain admin). An own reset of the
+  control (one of `admins`: without it nobody). An own reset of the
   authenticator needs `current_password`; users of LDAP are reset by an admin.
 - At `ov_cc_vocs` WebAuthn is optional, config `"mfa": false` by default
   (`src/lib/ov_vocs/include/ov_vocs_api.h`). The first registration needs
@@ -128,10 +136,12 @@ Trust assumptions stated in the code and docs:
 `src/lib/ov_auth/include/ov_auth_throttle.h`: 5 free failures, then exponential
 backoff from 1 s up to 30 s, state forgotten after 15 min of inactivity, tracked per
 socket, per IP (with an aggregate per network) and per user name, bounded to 4096
-entries per table. Used by the user login (`ov_app_login.c`), the service login at
+entries per table. The user login has 3 free failures instead of 5
+(`LOGIN_FREE_FAILURES` of `ov_app`). Used by the user login (`ov_app_login.c`), the service login at
 `ov_cc` (`ov_core.c`), the worker login (`ov_peer_login.c`), and interconnect
-registration (`ov_interconnect_signaling.c`). There is no per-peer connection
-limit; banning of addresses is left to `ov_fail2ban_plugin` of the `pro` repository
+registration (`ov_interconnect_signaling.c`). Connections per address are limited
+only if `io/limits/max_connections_per_ip` is set (default 0: no limit); banning of
+addresses is left to `ov_fail2ban_plugin` of the `pro` repository
 (`src/lib/ov_io/include/ov_io.h`).
 
 ### 2.6 Services at `ov_cc`
@@ -163,10 +173,10 @@ limit; banning of addresses is left to `ov_fail2ban_plugin` of the `pro` reposit
 - A `db_changed` which was accepted is answered again without being applied
   again. It is known by its uuid together with the user and the name of the
   vocs, so the uuid of one vocs is not accepted for another one.
-- Admins of the control are the users of `control/admins`, otherwise the admins
-  of any domain. They see and change all service configurations.
+- Admins of the control are the users of `control/admins`, nobody without it
+  (up to 4.6.3 the admins of any domain). They see and change all service configurations.
 - `ov_config.sh` creates the users `ov_services` and `ov_vocs` with random
-  32-byte passwords in `/etc/openvocs/services/password` and `password_vocs` (0600),
+  32-byte passwords in `/etc/openvocs/services/password` and `password_vocs` (root:openvocs 0640),
   and sets `daemon_users` / `vocs_users` accordingly.
 - Admins at the web page of `ov_cc` send messages to the voice clients
   (`admin_broadcast`) and see the clients, mixers and proxies of each vocs
@@ -189,8 +199,8 @@ limit; banning of addresses is left to `ov_fail2ban_plugin` of the `pro` reposit
 
 ### 2.7 Workers at `ov_cc_vocs` (`ov_peer_login`)
 
-ICE proxies, mixers and VAD log in with `broker_login` and a password from a file
-(`/etc/openvocs/services/password_media`, 32 random bytes base64, 0600). The file is
+ICE proxies, mixers, VAD and merge service log in with `broker_login` and a password from a file
+(`/etc/openvocs/services/password_media`, 32 random bytes base64, root:openvocs 0640). The file is
 re-read on each login, compared with `CRYPTO_memcmp`, and wiped from memory after
 use. `ov_peer_login_check_file` warns if the file is accessible by group/others or
 contains the example password `test` (`src/lib/ov_app/src/ov_peer_login.c`).
@@ -198,10 +208,20 @@ contains the example password `test` (`src/lib/ov_app/src/ov_peer_login.c`).
 The password is in the clear over TCP. `ov_peer_login_socket_allowed` therefore
 refuses a TCP socket at or to a host that is not a loopback address (127.0.0.0/8,
 `::1`, `::ffff:127.0.0.0/104`, `localhost`; `0.0.0.0` is not one), on both sides:
-the listeners of `ov_cc_vocs` (`frontend`, `backend`, `vad`) and the manager
-sockets of ICE proxy, mixer and VAD. TLS and local sockets are always allowed.
-`"plaintext": true` next to the socket accepts such a socket with a warning, for
-networks protected otherwise. `ov_config.sh` uses 127.0.0.1.
+the listeners of `ov_cc_vocs` (`frontend`, `backend`, `vad`, `merge`) and the
+manager sockets of ICE proxy, mixer, VAD and merge service. `ov_config.sh` uses
+127.0.0.1.
+
+TLS cannot be used for these connections: the workers have no setting for the CA of
+the manager, and a TLS client without one does not connect. For workers at other
+hosts use a protected network or a tunnel (e.g. WireGuard), and allow TCP at both
+sides, which logs a warning:
+
+- `"plaintext": true` next to the socket (`frontend`, `backend`, `vad`, `merge`) in
+  the configuration of `ov_cc_vocs`,
+- `control/service/plaintext: true` in the local config file of the worker
+  (`/etc/openvocs/config.yaml`). `plaintext` of its configuration at `ov_cc` is
+  ignored.
 
 ## 3. Transport security
 
@@ -224,7 +244,7 @@ networks protected otherwise. `ov_config.sh` uses 127.0.0.1.
 - HTTPS responses carry HSTS, CSP (`default-src 'self'`, `frame-ancestors 'none'`),
   `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy: no-referrer`
   (`src/lib/ov_io/src/ov_io_http.c`). A WebSocket `Origin` header, if present, must
-  match the domain; `require_origin` (default off) also rejects a missing one.
+  match the domain; `require_origin` (default on, off for clients which are no browser) also rejects a missing one.
 
 ### 3.2 WebRTC media (`ov_cc_ice_proxy`)
 
@@ -241,9 +261,9 @@ networks protected otherwise. `ov_config.sh` uses 127.0.0.1.
   `<end>:<user>` and the credential `base64(HMAC-SHA1(secret, username))`, valid
   for `turn/ttl` seconds (default 86400, 60 to 30 days), as `ov_turn_server`
   verifies them (`src/lib/ov_vocs/src/ov_vocs_turn.c`). The secret is read from
-  its file for each request (first line, a group/world readable file is warned
-  about) and wiped afterwards. Without `"turn"` (error 1003) the web client uses
-  `ICE_SERVERS` of `default_config.js`, which anybody who loads the page can read.
+  its file for each request (first line; a regular file, or a link to one; one which
+  others may access is warned about) and wiped afterwards. Without `"turn"` (error 1003) the web client uses
+  `ICE_SERVERS` of `config_vocs.js` (default none), which anybody who loads the page can read.
 - An SSRC in use within an ICE session (sent by one of its streams, or the peer
   SSRC of another stream) is never given the SRTP keys of another stream, in
   `ov_ice` and `ov_ice_proxy`: an `a=ssrc` with such an SSRC is ignored, and
@@ -310,27 +330,33 @@ networks protected otherwise. `ov_config.sh` uses 127.0.0.1.
 ### 3.4 Plain transports
 
 - RTP inside the multicast loop groups and between mixer and ICE proxy.
-- Worker connections 11601-11603 at 127.0.0.1 (`"type": "TCP"` in
-  `ov_config.sh`); other hosts need TLS or `"plaintext": true` (see 2.7).
+- Worker connections 11601-11603 and 11614 at 127.0.0.1 (`"type": "TCP"` in
+  `ov_config.sh`); between hosts in a protected network or tunnel, with
+  `plaintext` at both sides (see 2.7).
 - LDAP with `tls.mode = "none"` (warning logged).
 
 ## 4. Secrets and key material
 
 | Secret | Location (package) | Protection |
 |---|---|---|
-| TLS keys of the web domains | `/etc/openvocs/certificate/<ip>.key` | 0600, RSA-4096 (default), P-384 or ML-DSA-65 (`OV_KEY_TYPE`) |
-| Control / service keys | `/etc/openvocs/services/{control,services}.key` | 0600, P-384 |
-| Service passwords | `/etc/openvocs/services/password{,_vocs,_media}` | 0600, 32 random bytes |
+| TLS keys of the web domains | `/etc/openvocs/certificate/<ip>.key` | root:openvocs 0640, RSA-4096 (default), P-384 or ML-DSA-65 (`OV_KEY_TYPE`) |
+| Control / service keys | `/etc/openvocs/services/{control,services}.key` | root:openvocs 0640, P-384 |
+| Service passwords | `/etc/openvocs/services/password{,_vocs,_media}` | root:openvocs 0640, 32 random bytes |
 | Password hashes | `auth/` below `db/path` of `ov_cc` and each vocs | owner `openvocs`, `ov_config.sh` sets 0600 |
 | Session hashes | `/var/lib/openvocs/sessions` | dir 0700 |
 | Log encryption key | `/var/lib/openvocs/ov_cc/log.key` | created by `ov_cc` with `O_EXCL\|O_NOFOLLOW`, 0600, 64 hex digits (`ov_core_log.c`) |
 | Interconnect peer passwords | files named by `peers/<name>/password/path` of the interconnect | first line of the file, no symbolic link; set by `ov_cc` only below `/etc/openvocs/services/`; keep 0600 |
 | Interconnect command password | file named by `command/password/path` of the interconnect | as the peer passwords; given to `ov_interconnect_command -f` |
 | Interconnect password (deprecated) | config of the interconnect | clear text in config and process memory; one secret for all peers and the command socket |
-| TURN shared secret | file named by `turn/secret/path` of `ov_cc_vocs` (e.g. `/etc/openvocs/ov_turn_server/secret` of `ov_turn_server`) | 0600, owner `openvocs`; read per request, wiped after use; mints TURN credentials for any name |
+| TURN shared secret | file named by `turn/secret/path` of `ov_cc_vocs` (e.g. `/etc/openvocs/ov_turn_server/secret` of `ov_turn_server`) | 0600, owner `openvocs`, or root:openvocs 0640; read per request, wiped after use; mints TURN credentials for any name |
 | License public key | `/etc/openvocs/license/public.pem` | public |
 
-- `ov_io` warns (does not refuse) when a private key file is group/world accessible.
+- A private key (TLS and DTLS, `ov_dtls_private_key_open`) is refused if others
+  may access it in any way or its group may write it (mode & 0027; 0640
+  `root:openvocs`, as packaged, is fine), if it is neither of root nor of the
+  effective user, or if an ACL lets another user or group read or write it (on
+  Linux a read entry for a group of the service is fine). A key which its group
+  may read is warned about if it is not of root.
 - Passwords read from files and temporary buffers are wiped with
   `ov_arch_explicit_bzero` (peer login, dummy hash, log key).
 - The admin user shipped with the example DB has the public password `admin`;
@@ -352,7 +378,7 @@ networks protected otherwise. `ov_config.sh` uses 127.0.0.1.
 ## 5. Input handling and robustness
 
 - Limits in `ov_io` (`src/lib/ov_io/include/ov_io.h`): 4 MiB receive buffer and
-  WebSocket message, 16 MiB send queue, 256 MiB of send queues in total, 4096
+  WebSocket message, 16 MiB send queue (`ov_cc`: 80 MiB), 256 MiB of send queues in total, 4096
   connections; slow incomplete messages and idle unauthenticated connections are
   closed. What is received is limited per connection, not in total: a WebSocket
   connection which is not logged in (and has no client certificate) holds at most
@@ -371,22 +397,23 @@ networks protected otherwise. `ov_config.sh` uses 127.0.0.1.
 - Plugin paths of `ov_cc_vocs` are not taken from the configuration sent by `ov_cc`
   (`src/lib/ov_vocs/include/ov_vocs_api.h`): a config change can only select among
   installed plugins. Plugins are loaded with `dlopen(RTLD_NOW|RTLD_LOCAL)`.
-- Fuzzing: `test/fuzz/` has 86 libFuzzer targets for the parsers and
+- Fuzzing: `test/fuzz/` has more than 90 libFuzzer targets for the parsers and
   protocol handlers (JSON/YAML/TOML/CBOR, HTTP, WebSocket, SDP, STUN/ICE/TURN, RTP,
   DTLS, SDES-SRTP, SIP, LDAP DN, WebAuthn, passwords, throttle, licenses, WORM,
   the vocs/mixer/ICE proxy/interconnect messages, codecs and file formats).
   `scripts/ci.sh fuzz` runs the seeds and fuzzes each target (default 60 s); the
-  `fuzz` job of `.gitlab-ci.yml` runs it in six shards.
+  `fuzz` job of `.gitlab-ci.yml` runs it in seven shards.
 - `scripts/ci.sh` steps run in CI: `asan` (AddressSanitizer + UBSan), `tsan`
   (ThreadSanitizer for 30+ libraries), `lint` (clang-tidy/cppcheck against a list
   of known findings), `coverage`, `fault` (allocation failure injection),
   `nullargs` (NULL arguments to all public functions), `smoke`, `e2e`,
   `conformance`.
 - Release builds use `-D_FORTIFY_SOURCE=3 -fstack-protector-strong
-  -fstack-clash-protection -fcf-protection=full`, `-Wformat-security -Werror` (in
+  -fstack-clash-protection -fcf-protection=full` (x86_64; aarch64 has
+  `-mbranch-protection=standard` instead of the last one), `-Wformat-security -Werror` (in
   package builds, `OV_BUILD_MODE=STRIP`, only format-security, implicit declarations
   and return types are errors),
-  PIE and full RELRO (`makefiles/makefile_const.mk`).
+  PIE and full RELRO (`makefiles/makefile_flags.mk`).
 
 ## 6. Licensing (`ov_license`)
 
@@ -409,8 +436,10 @@ on expiry should keep NTP enabled and protect the system clock and
 
 - Packages create the system user and group `openvocs` without home and shell
   (`resources/debian/software/postinst`). All services run as this user.
-- `/etc/openvocs` is `root:openvocs` mode 1775; `ov_config.sh` is `root:root`;
-  `/var/lib/openvocs` 0750, sessions 0700, `/var/log/openvocs` 0750.
+- `/etc/openvocs` is `root:openvocs` mode 0755, what is below it `root:openvocs`
+  0750/0640 (read by the services, written by none); `ov_config.sh` is
+  `root:root`; `/var/lib/openvocs` 0750, sessions 0700, `/var/log/openvocs`
+  0750, written by ov_cc and ov_cc_vocs only.
 - systemd units (`resources/systemd/global/*.service`) set `NoNewPrivileges`,
   `PrivateTmp`, `PrivateDevices`, `ProtectSystem=strict`, `ProtectHome`,
   `ProtectKernelTunables`, `ProtectKernelModules`, `ProtectControlGroups`,
@@ -420,9 +449,10 @@ on expiry should keep NTP enabled and protect the system clock and
   (run as root by the maintainer scripts) runs only an
   `/etc/openvocs/ov_config.sh` owned by root, not a link, not group/other
   writable, in a root-owned directory.
-- Firewall: expose 443 (clients), the ICE proxy UDP range, and 11606/11607 for an
+- Firewall: expose 443 (clients), 30001/UDP of the ICE proxy (with `multiplexing`
+  false the range `proxy/dynamic/port` instead: make it narrow), and 11606/11607 for an
   interconnect peer. Restrict 1445 to admins, 11600 to service hosts, and
-  11601-11603 to the vocs host. Keep the multicast network separate.
+  11601-11603 and 11614 to the vocs host. Keep the multicast network separate.
 
 ## 8. Logging and audit
 
@@ -446,11 +476,11 @@ on expiry should keep NTP enabled and protect the system clock and
 1. **Loop audio is unencrypted and unauthenticated** in the multicast network.
    Run it on a dedicated, isolated network segment/VLAN. On a host with several
    networks set `multicast/interface` in `/etc/openvocs/config.yaml` (mixer, VAD,
-   interconnect): else the groups are joined on the interface the routing table
-   has for them, maybe not the one of the loops.
-2. Worker connections (11601-11603) are plain TCP at loopback by default. Over
-   other hosts they are refused unless TLS is configured or `"plaintext": true`
-   is set; with `plaintext` the shared password travels in the clear.
+   merge service, interconnect, ICE proxy): else the groups are joined on the
+   interface the routing table has for them, maybe not the one of the loops.
+2. Worker connections (11601-11603, 11614) are plain TCP, TLS cannot be used for them.
+   Between hosts they are refused unless `plaintext` is set at both sides (2.7);
+   the shared password travels in the clear then: use a protected network or a tunnel.
 3. **Interconnect signaling may be plain TCP** (warning only). Then the password
    and the DTLS fingerprints are exposed; an attacker on the path could replace
    the fingerprints and intercept the media. Use TLS for 11606.
@@ -473,17 +503,26 @@ on expiry should keep NTP enabled and protect the system clock and
    `password_vocs` protected. Without `control/daemon_identities` a user of
    `daemon_users` registers as any service but a vocs, and gets its
    configuration.
-8. Private key files with loose permissions are only warned about, not refused.
-9. All services share the single OS user `openvocs`; a compromised worker can read
-   the secrets of `ov_cc` on the same host. Consider separate users per service.
-10. The systemd units set `SystemCallFilter`, `RestrictAddressFamilies`,
-    `MemoryDenyWriteExecute`, `ProtectProc`/`ProcSubset` and
-    `RestrictNamespaces`; all services still share one user (9).
+8. A private key file of the service's own user which its group may read (0640)
+   is only warned about, not refused; looser ones are refused.
+9. All services share the single OS user `openvocs`. The units hide the secrets
+   of `ov_cc` from the workers (`InaccessiblePaths`), and every service makes
+   itself not dumpable at its start (`PR_SET_DUMPABLE` 0), which keeps the
+   others out of its memory and its `/proc/<pid>/root`. A kernel bug, or a
+   build with a sanitizer, undoes that: separate users per service would be a
+   real boundary.
+10. The systemd units set `SystemCallFilter` (`@system-service` without
+    `@privileged` and `@resources`, filtered calls fail with `EPERM`),
+    `RestrictAddressFamilies`, `MemoryDenyWriteExecute`,
+    `ProtectProc=invisible`, `PrivateIPC`, `RemoveIPC` and
+    `RestrictNamespaces` (no `ProcSubset`); all services still share one user
+    (9).
 11. `ov_io` limits connections per address (`max_connections_per_ip`, off by
     default) but bans nobody: IP banning, of failed logins and of floods of
     connections, requires the fail2ban plugin of `pro`. A flood of many addresses
     (botnet) is logged, not banned as a whole: it needs filtering upstream.
-    `require_origin` is off by default.
+    A WebSocket upgrade without `Origin` is refused by default
+    (`require_origin`, set it false for clients which are no browser).
 12. Plugins run in-process with full rights of the service.
 13. `ov_worm` detects tampering but deletes old files by design; the log key lives
     on the same host as the logs. Forward logs off-host for long-term retention.
@@ -497,7 +536,7 @@ on expiry should keep NTP enabled and protect the system clock and
     voice client uses a fixed TURN password from `ICE_SERVERS` of its page,
     readable by anybody who can load it. Configure `"turn"` (event
     `get_ice_servers`, section 3.2) and remove the password from
-    `default_config.js`. Credentials handed out stay valid until their end
+    `config_vocs.js`. Credentials handed out stay valid until their end
     (`turn/ttl`, default one day) after a logout, and an allocation made with
     one goes on as long as it is refreshed: keep `ttl` short where this matters.
 

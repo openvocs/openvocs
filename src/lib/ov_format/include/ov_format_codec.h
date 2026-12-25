@@ -58,7 +58,9 @@
         chunk is valid until the next read only.
 
         WRITE: Returns the octets of the input written (all of the chunk), or
-        -1 if the encoded chunk could not be written entirely.
+        -1 if the encoded chunk could not be written entirely. Samples the
+        codec holds back until its frame is complete are lost at the close:
+        write whole frames, or fill up the last one with silence.
 
         ------------------------------------------------------------------------
 */
@@ -67,6 +69,10 @@
 /*----------------------------------------------------------------------------*/
 
 #include "ov_format_registry.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -81,6 +87,11 @@ bool ov_format_codec_install(ov_format_registry *registry);
 /*----------------------------------------------------------------------------*/
 #ifdef __cplusplus
 }
+#endif
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
 #endif
 
 #endif

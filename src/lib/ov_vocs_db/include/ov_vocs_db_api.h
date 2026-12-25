@@ -52,6 +52,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** One event of a user logged in. */
 typedef struct ov_vocs_db_api_call {
 
@@ -62,7 +66,8 @@ typedef struct ov_vocs_db_api_call {
     const ov_value *input; /**< Parameter of the event, or NULL. */
 
     /** Response, an object to be filled. It may be replaced by some other
-     * value, and is sent with an error as well. */
+     * value, and is sent with an error as well. A change which is done, but
+     * could not be written to the disk, is no error: "errors" has "db" then. */
     ov_value *out;
 
     /** Optional check of whoever has the connections, in addition to the
@@ -96,6 +101,9 @@ typedef struct ov_vocs_db_api_call {
      * is not saved). Freed by the caller. */
     ov_value *users;
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
+
 } ov_vocs_db_api_call;
 
 /** Who offers an event, see above. */
@@ -107,7 +115,8 @@ typedef enum ov_vocs_db_api_kind {
 
 } ov_vocs_db_api_kind;
 
-/** Event and its function, which returns 0 or an error code */
+/** Event and its function, which returns 0 or an error code.
+ * The layout is frozen: ov_vocs_db_api_events returns an array of them. */
 typedef struct ov_vocs_db_api_event {
 
     const char *name;         /**< Name of the event. */
@@ -164,7 +173,8 @@ uint64_t ov_vocs_db_api_check_password(ov_vocs_db_api_call *call,
     @param users    set to the ids of the users to be logged out, optional
     @returns 0 or an error code, nothing was changed then.
              OV_ERROR_CODE_PROCESSING_ERROR: not possible now (the DB is in use
-             for too long, no memory), the same changes may be sent again
+             for too long, no memory), the same changes may be sent again.
+             See ov_vocs_db_refused for the reason of a change refused.
 */
 uint64_t ov_vocs_db_api_apply_changes(ov_vocs_db *db, bool trusted,
                                       const char *user,
@@ -173,5 +183,10 @@ uint64_t ov_vocs_db_api_apply_changes(ov_vocs_db *db, bool trusted,
 
 /** Description of the error codes used by the API. */
 const char *ov_vocs_db_api_error_desc(uint64_t code);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_vocs_db_api_h */

@@ -43,6 +43,7 @@
 #include <getopt.h>
 #include <ifaddrs.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <netdb.h>
 #include <ov_arch/ov_arch_compile.h>
 #include <ov_arch/ov_arch_socket.h>
@@ -334,8 +335,9 @@ int ov_socket_close_local(int socket) {
     if (r < 0)
         goto close_anyway;
 
+    // (no local socket: closed as well, nothing to unlink)
     if (addr.sun_family != AF_UNIX)
-        goto error;
+        goto close_anyway;
 
     /* The path belongs to the socket which listens at it. The name of a
      * connection accepted there is the same path: closing one connection
@@ -579,12 +581,27 @@ int ov_socket_create(ov_socket_configuration config, bool as_client,
         // ov_socket_dump_addrinfo(stdout, current);
 
         if (as_client) {
-            // connect a client socket
+            // connect a client socket (POSIX: do not re-call connect() on EINTR)
 
-            int rc = 0;
-            do {
-                rc = connect(fd, current->ai_addr, current->ai_addrlen);
-            } while ((0 != rc) && (EINTR == errno));
+            int rc = connect(fd, current->ai_addr, current->ai_addrlen);
+            if ((0 != rc) && (EINTR == errno)) {
+                struct pollfd pfd = {.fd = fd, .events = POLLOUT};
+                int pr = -1;
+                do {
+                    pr = poll(&pfd, 1, -1);
+                } while ((pr < 0) && (EINTR == errno));
+                if (pr > 0) {
+                    int so_err = 0;
+                    socklen_t so_len = sizeof(so_err);
+                    if ((0 == getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err,
+                                         &so_len)) &&
+                        (0 == so_err)) {
+                        rc = 0;
+                    } else {
+                        errno = (so_err > 0) ? so_err : errno;
+                    }
+                }
+            }
 
             if (0 != rc) {
                 e.err = errno;
@@ -853,11 +870,17 @@ bool ov_socket_set_keepalive(int socket, int idle_sec, int interval_sec,
      * for about 15 minutes */
 
 #if defined(TCP_USER_TIMEOUT)
-    return set_tcp(socket, TCP_USER_TIMEOUT,
-                   1000 * (idle_sec + interval_sec * count));
+    int64_t total_ms =
+        ((int64_t)idle_sec + (int64_t)interval_sec * (int64_t)count) * 1000LL;
+    if ((total_ms <= 0) || (total_ms > INT_MAX))
+        return false;
+    return set_tcp(socket, TCP_USER_TIMEOUT, (int)total_ms);
 #elif defined(TCP_RXT_CONNDROPTIME)
-    return set_tcp(socket, TCP_RXT_CONNDROPTIME,
-                   idle_sec + interval_sec * count);
+    int64_t total_sec =
+        (int64_t)idle_sec + (int64_t)interval_sec * (int64_t)count;
+    if ((total_sec <= 0) || (total_sec > INT_MAX))
+        return false;
+    return set_tcp(socket, TCP_RXT_CONNDROPTIME, (int)total_sec);
 #else
     return true;
 #endif
@@ -949,8 +972,27 @@ error:
 
 /*---------------------------------------------------------------------------*/
 
+/* Length of an AF_UNIX address: the path with its NUL; an abstract name
+ * (Linux, sun_path[0] is 0) is matched with its exact length, which ends
+ * with the first NUL after the leading one (the rest of sun_path would be
+ * part of the name else). */
+static socklen_t unix_address_length(const struct sockaddr_un *un) {
+
+    const size_t max = sizeof(un->sun_path);
+    size_t len = 0;
+
+    if (0 == un->sun_path[0]) {
+        len = 1 + strnlen(un->sun_path + 1, max - 1);
+    } else {
+        len = strnlen(un->sun_path, max);
+        if (len < max) len++;
+    }
+
+    return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len);
+}
+
 bool ov_socket_connect(int fd, const struct sockaddr_storage *remote) {
-    if (fd < 1 || !remote)
+    if (fd < 0 || !remote)
         goto error;
 
     ov_socket_data local = {0};
@@ -961,11 +1003,22 @@ bool ov_socket_connect(int fd, const struct sockaddr_storage *remote) {
     if (local.sa.ss_family != remote->ss_family)
         goto error;
 
-    size_t len = sizeof(struct sockaddr_in);
-    if (local.sa.ss_family == AF_INET6)
-        len = sizeof(struct sockaddr_in6);
+    socklen_t len = 0;
+    switch (local.sa.ss_family) {
+    case AF_INET:
+        len = (socklen_t)sizeof(struct sockaddr_in);
+        break;
+    case AF_INET6:
+        len = (socklen_t)sizeof(struct sockaddr_in6);
+        break;
+    case AF_UNIX:
+        len = unix_address_length((const struct sockaddr_un *)remote);
+        break;
+    default:
+        goto error;
+    }
 
-    if (0 != connect(fd, (struct sockaddr *)remote, (socklen_t)len))
+    if (0 != connect(fd, (const struct sockaddr *)remote, len))
         goto error;
 
     return true;

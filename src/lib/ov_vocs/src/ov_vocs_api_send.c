@@ -125,6 +125,28 @@ bool ov_vocs_api_i_set_loop_interest_unlocked(ov_vocs_api *self, Conn *conn,
 
 /*----------------------------------------------------------------------------*/
 
+/* What conn did, par is taken. The clients tell by client what they did
+ * themselves: NULL is something nobody asked for. */
+static ov_value *message_of(const Conn *conn, const char *client,
+                            const char *event, const char *type,
+                            ov_value *par) {
+
+    ov_value *msg = ov_value_api_message_create(event, NULL, 0);
+    ov_value_api_set_type(msg, type);
+
+    bool ok = ov_vocs_api_i_set(par, OV_KEY_USER, ov_value_string(conn->user));
+
+    if (client)
+        ok = ov_vocs_api_i_set(par, OV_KEY_CLIENT, ov_value_string(client)) &&
+             ok;
+    if (conn->role)
+        ok = ov_vocs_api_i_set(par, OV_KEY_ROLE, ov_value_string(conn->role)) &&
+             ok;
+
+    ok = ov_vocs_api_i_set(msg, OV_VALUE_API_KEY_PARAMETER, par) && ok;
+    return ok ? msg : ov_value_free(msg);
+}
+
 /* Tell all who are interested what conn did, par is taken */
 void ov_vocs_api_i_broadcast_unlocked(ov_vocs_api *self, const Conn *conn,
                                       const char *event, const char *type,
@@ -132,27 +154,112 @@ void ov_vocs_api_i_broadcast_unlocked(ov_vocs_api *self, const Conn *conn,
                                       ov_value *par) {
 
     char *interest = interest_of(prefix, id);
-    ov_value *msg = ov_value_api_message_create(event, NULL, 0);
-    ov_value_api_set_type(msg, type);
+    ov_value *msg = message_of(conn, conn->client, event, type, par);
 
-    bool ok = ov_vocs_api_i_set(par, OV_KEY_USER, ov_value_string(conn->user));
-
-    // the clients tell by it what they did themselves
-    if (conn->client)
-        ok = ov_vocs_api_i_set(par, OV_KEY_CLIENT,
-                               ov_value_string(conn->client)) &&
-             ok;
-    if (conn->role)
-        ok = ov_vocs_api_i_set(par, OV_KEY_ROLE, ov_value_string(conn->role)) &&
-             ok;
-
-    ok = ov_vocs_api_i_set(msg, OV_VALUE_API_KEY_PARAMETER, par) && ok;
-
-    if (!ok || !interest || !ov_app_broadcast_loop(self->app, msg, interest))
+    if (!msg || !interest || !ov_app_broadcast_loop(self->app, msg, interest))
         ov_log_error("failed to broadcast %s", event);
 
     ov_value_free(msg);
     free(interest);
+}
+
+/* Tell conn what was done without a request of it, par is taken. Another
+ * connection of the user is told what was done with its own loops. */
+void ov_vocs_api_i_tell_unlocked(ov_vocs_api *self, const Conn *conn,
+                                 const char *event, ov_value *par) {
+
+    ov_value *msg =
+        message_of(conn, NULL, event, OV_BROADCAST_KEY_USER_BROADCAST, par);
+
+    if (!msg || !ov_app_send(self->app, conn->socket, msg))
+        ov_log_error("failed to send %s to %i", event, conn->socket);
+
+    ov_value_free(msg);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static ov_value *talking_of(const char *loop, bool on) {
+
+    ov_value *par = ov_value_object();
+    ov_vocs_api_i_set(par, OV_KEY_LOOP, ov_value_string(loop));
+    ov_vocs_api_i_set(par, OV_KEY_STATE, ov_value_bool(on));
+    return par;
+}
+
+/* Tell all who are interested that conn talks in the loop, or not any more */
+void ov_vocs_api_i_tell_talking_unlocked(ov_vocs_api *self, const Conn *conn,
+                                         const char *loop, bool on) {
+
+    ov_vocs_api_i_broadcast_unlocked(
+        self, conn, OV_VALUE_API_TALKING, OV_BROADCAST_KEY_LOOP_BROADCAST,
+        INTEREST_LOOP, loop, talking_of(loop, on));
+}
+
+/*----------------------------------------------------------------------------*/
+
+struct activity {
+
+    ov_vocs_api *self;
+    const Conn *to;
+    const char *loop;
+};
+
+static bool tell_talker(const void *key, void *value, void *data) {
+
+    if (!key) return true;
+
+    const Conn *conn = value;
+    const struct activity *activity = data;
+    const Conn *to = activity->to;
+    const Loop *loop = ov_dict_get(conn->loops, activity->loop);
+
+    if ((conn == to) || !loop || !loop->talking) return true;
+
+    // the former connection of the client, which is not noticed as lost yet
+    if (conn->client && to->client && (0 == strcmp(conn->client, to->client)))
+        return true;
+
+    ov_value *msg = message_of(conn, conn->client, OV_VALUE_API_TALKING,
+                               OV_BROADCAST_KEY_LOOP_BROADCAST,
+                               talking_of(loop->name, true));
+
+    if (!msg || !ov_app_send(activity->self->app, to->socket, msg))
+        ov_log_error("failed to tell %i who talks in loop %s", to->socket,
+                     loop->name);
+
+    ov_value_free(msg);
+    return true;
+}
+
+static ov_value *voice_of(const char *loop, bool on) {
+
+    ov_value *par = ov_value_object();
+    ov_value *msg = ov_value_api_message_create(OV_KEY_VAD, NULL, 0);
+    ov_value_api_set_type(msg, OV_BROADCAST_KEY_LOOP_BROADCAST);
+
+    bool ok = ov_vocs_api_i_set(par, OV_KEY_LOOP, ov_value_string(loop));
+    ok = ov_vocs_api_i_set(par, OV_KEY_ON, ov_value_bool(on)) && ok;
+    ok = ov_vocs_api_i_set(msg, OV_VALUE_API_KEY_PARAMETER, par) && ok;
+    return ok ? msg : ov_value_free(msg);
+}
+
+/* Tell conn who talks in the loop it came to: this is told once, to whoever is
+ * there when it begins. That there is no voice as well: conn may not have been
+ * told the end of the last one. By the thread of the event loop only. */
+void ov_vocs_api_i_tell_activity_unlocked(ov_vocs_api *self, const Conn *conn,
+                                          const char *loop) {
+
+    struct activity activity = {.self = self, .to = conn, .loop = loop};
+    ov_dict_for_each(self->conns, &activity, tell_talker);
+
+    ov_value *msg = voice_of(loop, ov_dict_is_set(self->voices, loop));
+
+    if (!msg || !ov_app_send(self->app, conn->socket, msg))
+        ov_log_error("failed to tell %i the voice in loop %s", conn->socket,
+                     loop);
+
+    ov_value_free(msg);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -163,20 +270,46 @@ void ov_vocs_api_i_cb_vad(void *userdata, const char *loop, bool on) {
     ov_vocs_api *self = ov_vocs_api_cast(userdata);
     if (!ov_vocs_api_i_enter(self)) return;
 
+    // for whoever joins later on
+    if (!on)
+        ov_dict_del(self->voices, loop);
+    else if (!ov_vocs_api_i_set_by_string(self->voices, loop, self))
+        ov_log_error("voice in loop %s is not told to who joins it", loop);
+
     char *interest = interest_of(INTEREST_LOOP, loop);
-    ov_value *par = ov_value_object();
-    ov_value *msg = ov_value_api_message_create(OV_KEY_VAD, NULL, 0);
-    ov_value_api_set_type(msg, OV_BROADCAST_KEY_LOOP_BROADCAST);
+    ov_value *msg = voice_of(loop, on);
 
-    bool ok = ov_vocs_api_i_set(par, OV_KEY_LOOP, ov_value_string(loop));
-    ok = ov_vocs_api_i_set(par, OV_KEY_ON, ov_value_bool(on)) && ok;
-    ok = ov_vocs_api_i_set(msg, OV_VALUE_API_KEY_PARAMETER, par) && ok;
-
-    if (!ok || !interest || !ov_app_broadcast_loop(self->app, msg, interest))
+    if (!msg || !interest || !ov_app_broadcast_loop(self->app, msg, interest))
         ov_log_error("failed to tell the voice in loop %s", loop);
 
     ov_value_free(msg);
     free(interest);
+    ov_vocs_api_i_unlock(self);
+}
+
+/*----------------------------------------------------------------------------*/
+
+void ov_vocs_api_i_broadcast_merges_unlocked(ov_vocs_api *self) {
+
+    ov_value *msg =
+        ov_value_api_message_create(OV_VALUE_API_LOOP_MERGES, NULL, 0);
+    ov_value_api_set_type(msg, OV_BROADCAST_KEY_SYSTEM_BROADCAST);
+
+    if (!ov_vocs_api_i_set(msg, OV_VALUE_API_KEY_PARAMETER,
+                           ov_vocs_merge_to_value(self->merge)) ||
+        !ov_app_broadcast_loop(self->app, msg, INTEREST_MERGES))
+        ov_log_error("failed to tell the merges of the loops");
+
+    ov_value_free(msg);
+}
+
+/* The manager of the merges: something was changed */
+void ov_vocs_api_i_cb_merges(void *userdata) {
+
+    ov_vocs_api *self = ov_vocs_api_cast(userdata);
+    if (!ov_vocs_api_i_enter(self)) return;
+
+    ov_vocs_api_i_broadcast_merges_unlocked(self);
     ov_vocs_api_i_unlock(self);
 }
 

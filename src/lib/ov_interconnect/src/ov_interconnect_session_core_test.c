@@ -73,7 +73,7 @@ int test_ov_interconnect_session_create(void) {
 
     // defaults
     testrun(100000 == session->config.reconnect_interval_usecs);
-    testrun(300000000 == session->config.keepalive_trigger_usec);
+    testrun(30000000 == session->config.keepalive_trigger_usec);
     testrun(OV_TIMER_INVALID != session->timer.keepalive);
     testrun(OV_TIMER_INVALID == session->timer.handshake);
     testrun(!session->dtls.ssl);
@@ -163,10 +163,22 @@ int test_ov_interconnect_session_add(void) {
     testrun(0 == strcmp("loop0", ov_dict_get(session->ssrcs, (void *)1999)));
     testrun(1999 == (uintptr_t)ov_dict_get(session->loops, "loop0"));
 
-    // the SSRC given up is free for another loop
+    /* The SSRCs given up are not used again with these keys, by no loop:
+     * a new stream of them would take their frames recorded before. */
+    testrun(1000 == ov_dict_count(session->retired));
+    testrun(!ov_interconnect_session_add(session, "loop0", 1));
+    testrun(!ov_interconnect_session_add(session, "loop0", 1500));
+    testrun(!ov_interconnect_session_add(session, "loop1", 1));
+    testrun(1999 == (uintptr_t)ov_dict_get(session->loops, "loop0"));
+    testrun(2 == (uintptr_t)ov_dict_get(session->loops, "loop1"));
+
+    // ... until the next keys
+    ov_interconnect_session_i_srtp_reset(session);
+    testrun(0 == ov_dict_count(session->retired));
     testrun(ov_interconnect_session_add(session, "loop1", 1));
     testrun(0 == strcmp("loop1", ov_dict_get(session->ssrcs, (void *)1)));
     testrun(!ov_dict_is_set(session->ssrcs, (void *)2));
+    testrun(ov_dict_is_set(session->retired, (void *)2));
 
     /* Loops the interconnect does not have are kept by name (the caller
      * is expected not to add them), up to the limit. */
@@ -189,6 +201,45 @@ int test_ov_interconnect_session_add(void) {
     testrun(ov_interconnect_session_add(session, "loop0", 5));
     testrun(OV_INTERCONNECT_SESSION_LOOPS_MAX == ov_dict_count(session->loops));
     testrun(OV_INTERCONNECT_SESSION_LOOPS_MAX == ov_dict_count(session->ssrcs));
+
+    testrun(NULL == ov_interconnect_session_free(session));
+    testrun(NULL == ov_event_loop_free(loop));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A remote replacing SSRCs without end is stopped, not kept in memory */
+int test_session_retired_ssrcs_max(void) {
+
+    ov_event_loop *loop = test_loop_create();
+    testrun(loop);
+
+    struct test_base test = {.socket = -1};
+    strcpy(test.loops[0].name, "loop0");
+    test.loops[0].ssrc = 100;
+
+    ov_interconnect_session *session =
+        ov_interconnect_session_create((ov_interconnect_session_config){
+            .base = (ov_interconnect *)&test, .loop = loop});
+    testrun(session);
+
+    uint32_t ssrc = 1000;
+    testrun(ov_interconnect_session_add(session, "loop0", ssrc));
+
+    for (size_t i = 0; i < OV_INTERCONNECT_SESSION_RETIRED_SSRCS_MAX; i++)
+        testrun(ov_interconnect_session_add(session, "loop0", ++ssrc));
+
+    testrun(OV_INTERCONNECT_SESSION_RETIRED_SSRCS_MAX ==
+            ov_dict_count(session->retired));
+    testrun(!ov_interconnect_session_add(session, "loop0", ssrc + 1));
+    testrun(ssrc == (uintptr_t)ov_dict_get(session->loops, "loop0"));
+
+    // a new loop is no replacement
+    testrun(ov_interconnect_session_add(session, "loop1", ssrc + 1));
+
+    ov_interconnect_session_i_srtp_reset(session);
+    testrun(ov_interconnect_session_add(session, "loop0", ssrc + 2));
 
     testrun(NULL == ov_interconnect_session_free(session));
     testrun(NULL == ov_event_loop_free(loop));
@@ -336,7 +387,7 @@ int test_session_probe(void) {
 
     /* A peer whose connection dropped without a close connected again and
      * claims the media address of its old session: the address was taken
-     * until KEEPALIVE_OPEN_MAX keepalive intervals (25 minutes) were over.
+     * until KEEPALIVE_OPEN_MAX keepalive intervals were over.
      * The old session is probed, a dead one is reset within
      * KEEPALIVE_OPEN_MAX probe intervals. The keepalives are sent by the
      * test (keepalive_now), not by the timer. */
@@ -528,6 +579,19 @@ int test_ov_interconnect_session_keepalive(void) {
 
     ov_interconnect_session *session = ov_interconnect_session_create(config);
     testrun(session);
+
+    testrun(4 == keepalive_open_max(session));
+    session->keepalive.probing = true;
+    testrun(5 == keepalive_open_max(session));
+    session->keepalive.probing = false;
+
+    // the default: a dead path is found within minutes
+    ov_interconnect_session_config defaults = config;
+    defaults.keepalive_trigger_usec = 0;
+    ov_interconnect_session *other = ov_interconnect_session_create(defaults);
+    testrun(other);
+    testrun(30 * 1000 * 1000 == keepalive_interval(other));
+    testrun(NULL == ov_interconnect_session_free(other));
 
     testrun(!ov_interconnect_session_set_keepalive_response(NULL));
     testrun(!ov_interconnect_session_set_keepalive_error(NULL, 1));
@@ -755,16 +819,16 @@ int test_session_keepalive_and_send(void) {
     // too many without response: the session is reset, nothing is sent
     testrun(ov_event_loop_timer_unset(loop, session->timer.keepalive, NULL));
     testrun(ov_interconnect_session_set_keepalive_error(session,
-                                                        KEEPALIVE_OPEN_MAX - 1));
+                                                        KEEPALIVE_OPEN_NORMAL - 1));
     testrun(send_keepalive(0, session));
-    testrun(KEEPALIVE_OPEN_MAX == session->keepalive.open);
+    testrun(KEEPALIVE_OPEN_NORMAL == session->keepalive.open);
     testrun(1 == one.base.count.reset);
     testrun(OV_TIMER_INVALID != session->timer.keepalive);
 
     testrun(ov_event_loop_timer_unset(loop, session->timer.keepalive, NULL));
     testrun(send_keepalive(0, session));
     testrun(2 == one.base.count.reset);
-    testrun(KEEPALIVE_OPEN_MAX == session->keepalive.open);
+    testrun(KEEPALIVE_OPEN_NORMAL == session->keepalive.open);
     testrun(OV_TIMER_INVALID == session->timer.keepalive);
 
     run(loop, 3);
@@ -1145,13 +1209,32 @@ int test_session_media(void) {
     ov_interconnect_session_i_base.loop_send = test_loop_send;
     testrun(6 == passive.base.loops[0].sent);
 
+    // more than OV_UDP_PAYLOAD_OCTETS is not forwarded to a loop
+    {
+        uint8_t big[OV_UDP_PAYLOAD_OCTETS + 1] = {0};
+        test_rtp(big, 10, 100);
+        // counts any size handed to it
+        ov_interconnect_session_i_base.loop_send = loop_send_fails;
+        testrun(ov_interconnect_session_media_io_external(
+            p, big, sizeof(big), &active.local));
+        ov_interconnect_session_i_base.loop_send = test_loop_send;
+        testrun(6 == passive.base.loops[0].sent);
+
+        // exactly OV_UDP_PAYLOAD_OCTETS is
+        test_rtp(big, 11, 100);
+        testrun(ov_interconnect_session_media_io_external(
+            p, big, OV_UDP_PAYLOAD_OCTETS, &active.local));
+        testrun(7 == passive.base.loops[0].sent);
+        testrun(OV_UDP_PAYLOAD_OCTETS == passive.base.loops[0].length);
+    }
+
     // (4) with encryption plain RTP is not accepted
 
     passive.base.encrypted = true;
     length = test_rtp(frame, 9, 100);
     testrun(ov_interconnect_session_media_io_external(p, frame, length,
                                                       &active.local));
-    testrun(6 == passive.base.loops[0].sent);
+    testrun(7 == passive.base.loops[0].sent);
     passive.base.encrypted = false;
 
     test_peer_clear(&active);
@@ -1260,6 +1343,12 @@ int test_session_lost_rollover(void) {
             srtp_get_stream_roc(p->srtp.in.session, 100, &rollover));
     testrun(1 == rollover);
 
+    /* Replay of a legitimate frame from the CURRENT epoch (ROC == 1) must be
+     * dropped as a replay, never trigger rollover recovery / session reset. */
+    p->srtp.rollover_check_usec = 0;
+    testrun(!receive_frame(&passive, &active, frame, length));
+    testrun(0 == passive.base.count.reset);
+
     for (size_t i = 0; i < 3000; i++) {
 
         size_t size = test_rtp(junk, (uint16_t)(i * 37), 100);
@@ -1342,6 +1431,73 @@ int test_session_lost_rollover(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* A loop announced with another SSRC and then with its former one again
+ * (A, B, A) would get a new stream of A with a new replay window: frames of
+ * A recorded before would be taken again. */
+int test_session_ssrc_reannounced_replay(void) {
+
+    testrun(srtp_err_status_ok == srtp_init());
+    testrun(ov_interconnect_dtls_filter_init());
+
+    ov_event_loop *loop = test_loop_create();
+    testrun(loop);
+
+    struct test_peer active = {0};
+    struct test_peer passive = {0};
+
+    testrun(test_peer_init(&active, loop, OV_TEST_CERT_ONE,
+                           OV_TEST_CERT_ONE_KEY, OV_TEST_CERT_TWO, 100));
+    testrun(test_peer_init(&passive, loop, OV_TEST_CERT_TWO,
+                           OV_TEST_CERT_TWO_KEY, OV_TEST_CERT_ONE, 200));
+
+    ov_interconnect_session *a = test_peer_session(&active, &passive);
+    ov_interconnect_session *p = test_peer_session(&passive, &active);
+    testrun(a && p);
+
+    testrun(ov_interconnect_session_add(p, "loop0", 100));
+    testrun(ov_interconnect_session_add(a, "loop0", 200));
+
+    testrun(ov_interconnect_session_set_remote_fingerprint(
+        p, ov_dtls_get_fingerprint(active.dtls)));
+    testrun(ov_interconnect_session_handshake_active(
+        a, ov_dtls_get_fingerprint(passive.dtls)));
+    testrun(run_handshake(loop, &active, &passive));
+
+    uint8_t recorded[OV_UDP_PAYLOAD_OCTETS] = {0};
+
+    int length = protect_frame(&active, 1, recorded);
+    testrun(0 < length);
+    testrun(receive_frame(&passive, &active, recorded, length));
+
+    // replayed: refused by the replay window of the stream
+    testrun(!receive_frame(&passive, &active, recorded, length));
+
+    // A, B, and A again: refused, the recorded frame as well
+    testrun(ov_interconnect_session_add(p, "loop0", 300));
+    testrun(!ov_interconnect_session_add(p, "loop0", 100));
+    testrun(
+        !ov_interconnect_session_i_srtp_has_stream(p->srtp.in.session, 100));
+    testrun(!receive_frame(&passive, &active, recorded, length));
+
+    // nor is A taken by another loop
+    testrun(!ov_interconnect_session_add(p, "loop1", 100));
+    testrun(!receive_frame(&passive, &active, recorded, length));
+
+    testrun(0 == passive.base.count.reset);
+
+    test_peer_clear(&active);
+    test_peer_clear(&passive);
+
+    testrun(NULL == ov_event_loop_free(loop));
+
+    ov_interconnect_dtls_filter_deinit();
+    testrun(srtp_err_status_ok == srtp_shutdown());
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 /* Protect some RTP with the policies of a profile and unprotect it with a
  * second session. Returns the bytes the profile added to the RTP, -1 on
  * error. */
@@ -1362,6 +1518,7 @@ int all_tests(void) {
 
     testrun_test(test_ov_interconnect_session_create);
     testrun_test(test_ov_interconnect_session_add);
+    testrun_test(test_session_retired_ssrcs_max);
     testrun_test(test_ov_interconnect_session_no_media_before_handshake);
     testrun_test(test_ov_interconnect_session_keepalive);
     testrun_test(test_session_probe);
@@ -1370,6 +1527,7 @@ int all_tests(void) {
     testrun_test(test_session_without_timer);
     testrun_test(test_session_media);
     testrun_test(test_session_lost_rollover);
+    testrun_test(test_session_ssrc_reannounced_replay);
 
     return testrun_counter;
 }

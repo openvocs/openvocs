@@ -32,6 +32,7 @@ import Loop_List from "./loop_list.js";
 import * as CSS from "/css/css.js";
 
 import create_uuid from "/lib/ov_utils/ov_uuid.js";
+import { config } from "../../../lib/ov_config.js";
 
 export default class ov_Loop_Pages extends HTMLElement {
     #loop_elements;
@@ -48,6 +49,8 @@ export default class ov_Loop_Pages extends HTMLElement {
     #loops;
     #settings;
     #current_page_index;
+    #drawings = 0;
+    #ready; // rendered: ends once loops can be drawn
 
     constructor() {
         super();
@@ -76,7 +79,8 @@ export default class ov_Loop_Pages extends HTMLElement {
     set layout(layout) {
         if (layout === undefined)
             this.removeAttribute("layout");
-        this.setAttribute("layout", layout);
+        else
+            this.setAttribute("layout", layout);
     }
 
     get layout() {
@@ -112,14 +116,21 @@ export default class ov_Loop_Pages extends HTMLElement {
     }
 
     async connectedCallback() {
-        await this.#render();
-        this.#loop_elements = this.shadowRoot.getElementById("loops");
+        this.#ready = this.#render().then(() => {
+            this.#loop_elements = this.shadowRoot.getElementById("loops");
+        });
+        await this.#ready;
 
         if (this.#loops && this.#settings)
             await this.draw(this.#loops, this.#settings);
     }
 
     async draw(loops_data, settings) {
+        // (else there were no pages after it)
+        if (this.isConnected && !this.#loop_elements && this.#ready)
+            await this.#ready;
+
+        const present = ++this.#drawings;
         this.#loops = loops_data;
         this.#settings = settings;
 
@@ -135,14 +146,16 @@ export default class ov_Loop_Pages extends HTMLElement {
             this.set_layout(settings);
 
             this.setup_pages(this.pages.length);
-            if (!this.#current_page_index)
+            // (there may be less pages than before)
+            if (!this.#current_page_index || !this.pages[this.#current_page_index])
                 this.reset_page_index();
-            this.show_page(this.#current_page_index);
 
             for (let page of this.pages) {
                 page.sort();
                 for (let loop of page.values) {
                     await this.#loop_elements.appendChild(loop);
+                    if (present !== this.#drawings)
+                        return; // (drawn once more meanwhile, without this one)
                     loop.id = "loop_" + create_uuid();
                     loop.addEventListener("click", () => {
                         let style = window.getComputedStyle(loop);
@@ -156,6 +169,9 @@ export default class ov_Loop_Pages extends HTMLElement {
                     });
                 }
             }
+
+            // after the loops: the empty cells are the last ones of the grid
+            this.show_page(this.#current_page_index);
         }
     }
 
@@ -210,19 +226,28 @@ export default class ov_Loop_Pages extends HTMLElement {
     }
 
     set_layout(settings) {
+        if (!settings || typeof settings !== "object")
+            settings = {};
         this.#settings = settings;
         settings.grid_rows = settings.grid_rows ? settings.grid_rows : 5;
         settings.grid_columns = settings.grid_columns ? settings.grid_columns : 6;
         this.reset_grid();
         this.rows = settings.grid_rows > this.rows ? settings.grid_rows : this.rows;
         this.columns = settings.grid_columns > this.columns ? settings.grid_columns : this.columns;
+        // loops without a position need a cell as well
+        for (let page of this.pages)
+            if (page.length > this.rows * this.columns)
+                this.rows = Math.ceil(page.length / this.columns);
         if (this.shadowRoot.host)
             this.#format_grid(this.columns, this.rows);
 
         for (let page of this.pages) {
             for (let loop of page.values) {
-                loop.style.gridColumn = loop.layout_pos.column;
-                loop.style.gridRow = loop.layout_pos.row;
+                // (no number is the next free cell, NaN would be the name of a line)
+                const { column, row } = loop.layout_pos;
+                const placed = column >= 1 && row >= 1;
+                loop.style.gridColumn = placed ? column : "";
+                loop.style.gridRow = placed ? row : "";
             }
         }
 
@@ -235,7 +260,7 @@ export default class ov_Loop_Pages extends HTMLElement {
 
     setup_pages(number) {
         if (number > this.pages.length) {
-            for (let index = this.pages.length - 1; index < number; index++)
+            for (let index = this.pages.length; index < number; index++)
                 this.pages.push(new Loop_List());
         }
     }
@@ -281,14 +306,14 @@ export default class ov_Loop_Pages extends HTMLElement {
         * Updates loop grid values by writing preset row and column values inline 
         * into the loop grid DOM element.
         **/
-        if (columns < LOOP_GRID_MIN_COLUMNS) {
+        if (columns < config.LOOP_GRID_MIN_COLUMNS) {
             this.#log_grid_layout_error(columns, rows);
-            columns = LOOP_GRID_MIN_COLUMNS;
+            columns = config.LOOP_GRID_MIN_COLUMNS;
         }
 
-        if (rows < LOOP_GRID_MIN_ROWS) {
+        if (rows < config.LOOP_GRID_MIN_ROWS) {
             this.#log_grid_layout_error(columns, rows);
-            rows = LOOP_GRID_MIN_ROWS;
+            rows = config.LOOP_GRID_MIN_ROWS;
         }
 
         this.shadowRoot.host.style.setProperty("--rows", rows);
@@ -307,11 +332,7 @@ export default class ov_Loop_Pages extends HTMLElement {
     }
 
     static style_sheet = CSS.fetch_style_sheet("/components/loops/pages/loop_pages.css");
-    static template = async function () {
-        const response = await fetch('/components/loops/pages/loop_pages.html');
-        let dom = new DOMParser().parseFromString(await response.text(), 'text/html');
-        return dom.querySelector('template');
-    }();
+    static template = CSS.fetch_template('/components/loops/pages/loop_pages.html');
 }
 
 customElements.define('ov-loop-pages', ov_Loop_Pages);

@@ -21,7 +21,7 @@
 *//**
         @file           ov_e2e_password_dir.c
 
-        ov_cc_mixer, ov_cc_ice_proxy and ov_cc_vad send the password of a
+        ov_cc_mixer, ov_cc_ice_proxy, ov_cc_vad and ov_cc_merge send the password of a
         file named by ov_cc to their manager, and take a file below
         /etc/openvocs/services/ only (OV_MIXER_DAEMON_PASSWORD_DIR and the
         like, constants of the build). A test which starts the services as

@@ -35,6 +35,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Upper bound on keys per bank in bank-rotation mode. */
 #define OV_DTLS_COOKIE_KEYS_MAX 1000
 /** Upper bound on secret generations in generation-rotation mode. */
@@ -200,5 +204,10 @@ int ov_dtls_cookie_stateless_generate(SSL *ssl, unsigned char *cookie,
 /** OpenSSL SSL_CTX_set_stateless_cookie_verify_cb callback. */
 int ov_dtls_cookie_stateless_verify(SSL *ssl, const unsigned char *cookie,
                                     size_t cookie_len);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_dtls_cookie_h */

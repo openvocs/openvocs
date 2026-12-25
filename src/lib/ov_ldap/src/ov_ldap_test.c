@@ -37,6 +37,10 @@
 
 #include <ov_base/ov_time.h>
 
+/* What only has to happen gets 10 s, counted by the clock: the turns of a loop
+ * are no time, there are many of them while a thread waits for a processor */
+#define WAIT_USEC (10ULL * 1000 * 1000)
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -171,6 +175,8 @@ static void *fake_server_run(void *arg) {
 
 /*----------------------------------------------------------------------------*/
 
+/* server: static. A check which fails leaves the function of its test, while the
+ * thread goes on: it wrote to the stack of the tests which followed. */
 static bool fake_server_start(struct fake_server *server) {
 
     *server = (struct fake_server){.listener = -1};
@@ -648,7 +654,7 @@ int test_ov_ldap_connect(void) {
 
 int test_ov_ldap_authenticate_password(void) {
 
-    struct fake_server server = {0};
+    static struct fake_server server;
     testrun(fake_server_start(&server));
 
     struct result res = {0};
@@ -727,9 +733,9 @@ int test_ov_ldap_authenticate_password(void) {
     testrun(1 == ov_ldap_cancel_userdata(ldap, NULL));
 
     // (its bind reaches the server anyway, wait until it did)
-    for (int i = 0; (i < 300) && (0 != atomic_load(&AS_DEFAULT_LDAP(ldap)
-                                                        ->in_flight));
-         i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (0 != atomic_load(&AS_DEFAULT_LDAP(ldap) ->in_flight)) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         loop->run(loop, 10 * 1000);
 
     testrun(0 == atomic_load(&AS_DEFAULT_LDAP(ldap)->in_flight));
@@ -774,6 +780,26 @@ int test_ov_ldap_authenticate_password(void) {
     testrun(OV_LDAP_AUTH_ERROR == res.result);
     testrun(0 == strcmp(res.uuid, "5"));
     testrun(ov_time_get_current_time_usecs() - start >= 400 * 1000);
+
+    /* (5b) a server which stops within its answer: the thread stayed in recv
+     * for good. The BindResponse is one of success, but for its end. */
+
+    const uint8_t cut[] = {0x30, 0x0c, 0x02, 0x01, 0x01, 0x61, 0x07, 0x0a};
+
+    for (size_t length = 1; length <= sizeof(cut); length += 7) {
+
+        fake_server_set_raw(&server, cut, length, false);
+        start = ov_time_get_current_time_usecs();
+
+        testrun(
+            ov_ldap_authenticate_password(ldap, "john", "p", "5b", callback));
+        testrun(wait_for_result(loop, &res, 2500 * 1000));
+        testrun(OV_LDAP_AUTH_ERROR == res.result);
+        testrun(0 == strcmp(res.uuid, "5b"));
+        testrun(ov_time_get_current_time_usecs() - start >= 400 * 1000);
+    }
+
+    fake_server_set_raw(&server, NULL, 0, false);
 
     // (6) two requests with the same uuid
 
@@ -829,7 +855,7 @@ int check_no_password_without_tls(void) {
      * a TLS session nothing is bound: the server of this test knows no
      * StartTLS, it answers each request with success. */
 
-    struct fake_server server = {0};
+    static struct fake_server server;
     testrun(fake_server_start(&server));
     fake_server_set(&server, 0);
 
@@ -887,7 +913,7 @@ int check_no_password_without_tls(void) {
 
 int test_ov_ldap_cancel_userdata(void) {
 
-    struct fake_server server = {0};
+    static struct fake_server server;
     testrun(fake_server_start(&server));
 
     // no answer: the requests are pending for the timeout
@@ -952,7 +978,7 @@ int check_queue_full(void) {
      * that request never got a result and its callback was kept for ever.
      * No more requests are accepted than the queue is able to keep. */
 
-    struct fake_server server = {0};
+    static struct fake_server server;
     testrun(fake_server_start(&server));
     fake_server_set(&server, -1);
 
@@ -1243,7 +1269,7 @@ int check_reconfigure_with_pending_request(void) {
     /* The config is read by the threads: it is not changed while a
      * request is with them. */
 
-    struct fake_server server = {0};
+    static struct fake_server server;
     testrun(fake_server_start(&server));
     fake_server_set(&server, -1);
 
@@ -1319,7 +1345,7 @@ int check_loop_thread_only(void) {
      * and the change of the config, the timer of the loop). Refused once
      * the loop thread is known: when a callback of the loop ran. */
 
-    struct fake_server server = {0};
+    static struct fake_server server;
     testrun(fake_server_start(&server));
     fake_server_set(&server, 0);
 
@@ -1377,7 +1403,7 @@ int check_loop_thread_from_create(void) {
      * threads are refused from the first call on. They were let through
      * until a callback of the loop had run, the first request of all. */
 
-    struct fake_server server = {0};
+    static struct fake_server server;
     testrun(fake_server_start(&server));
     fake_server_set(&server, 0);
 
@@ -1493,7 +1519,7 @@ int check_result_with_full_queue_to_loop(void) {
      * called, though each accepted request gets one. It is kept now and
      * sent as soon as the loop takes messages again. */
 
-    struct fake_server server = {0};
+    static struct fake_server server;
     testrun(fake_server_start(&server));
     fake_server_set(&server, 0);
 
@@ -1575,7 +1601,7 @@ int check_parked_result_without_message(void) {
      * it by itself now - with a timer which is set while requests are in
      * flight only: it fired twice a second for the lifetime. */
 
-    struct fake_server server = {0};
+    static struct fake_server server;
     testrun(fake_server_start(&server));
     fake_server_set(&server, 0);
 
@@ -1695,6 +1721,89 @@ int check_parked_result_without_message(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Set once, before a thread waits for a timer: it reads loop->timer.set */
+static atomic_bool no_timers = false;
+static uint32_t (*timer_set_of_loop)(ov_event_loop *, uint64_t, void *,
+                                     bool (*)(uint32_t, void *)) = NULL;
+
+static uint32_t timer_or_none(ov_event_loop *self, uint64_t usec, void *data,
+                              bool (*callback)(uint32_t id, void *data)) {
+
+    if (atomic_load(&no_timers))
+        return OV_TIMER_INVALID;
+
+    return timer_set_of_loop(self, usec, data, callback);
+}
+
+int check_parked_result_without_timer(void) {
+
+    /* The loop has no timer when the request is made: its result was parked
+     * until the next request. The timer is set as soon as there is one. */
+
+    static struct fake_server server;
+    testrun(fake_server_start(&server));
+    fake_server_set(&server, 0);
+
+    struct result res = {0};
+
+    ov_event_loop *loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 100, .max.timers = 100});
+    testrun(loop);
+    timer_set_of_loop = loop->timer.set;
+    loop->timer.set = timer_or_none;
+
+    ov_ldap_config config = test_config(loop, &server);
+    config.threads.num_threads = 1;
+
+    ov_ldap *ldap = ov_ldap_create(config);
+    testrun(ldap);
+
+    Ldap *impl = AS_DEFAULT_LDAP(ldap);
+    testrun(impl);
+
+    AuthMessage *auth = pending_request(impl, "parked", 7, &res);
+    testrun(auth);
+    auth->result = OV_LDAP_AUTH_GRANTED;
+
+    atomic_store(&no_timers, true);
+    parked_retry_arm(impl);
+    testrun(OV_TIMER_INVALID == impl->parked_retry_timer);
+    result_keep(impl, NULL, auth);
+    testrun(auth == impl->parked.first);
+
+    // no further request
+    atomic_store(&no_timers, false);
+    testrun(wait_for_result(loop, &res, 10000 * 1000));
+    testrun(1 == res.calls);
+    testrun(OV_LDAP_AUTH_GRANTED == res.result);
+    testrun(0 == strcmp("parked", res.uuid));
+
+    // freed while the timer waits for the loop: it is not called any more
+    ov_event_loop_timer_unset(loop, impl->parked_retry_timer, NULL);
+    impl->parked_retry_timer = OV_TIMER_INVALID;
+
+    auth = pending_request(impl, "never", 8, &res);
+    testrun(auth);
+    atomic_store(&no_timers, true);
+    parked_retry_arm(impl);
+    testrun(OV_TIMER_INVALID == impl->parked_retry_timer);
+    result_keep(impl, NULL, auth);
+    testrun(NULL == ov_ldap_free(ldap));
+    atomic_store(&no_timers, false);
+
+    for (size_t i = 0; i < 3; i++)
+        loop->run(loop, IMPL_PARKED_RETRY_USEC / 2);
+
+    testrun(1 == res.calls);
+
+    testrun(NULL == ov_event_loop_free(loop));
+
+    fake_server_stop(&server);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool start_threads_fails(ov_thread_loop *thread_loop) {
 
     UNUSED(thread_loop);
@@ -1708,7 +1817,7 @@ int check_reconfigure_threads_do_not_start(void) {
      * called. It is refused now, and the threads are tried again with
      * each request. */
 
-    struct fake_server server = {0};
+    static struct fake_server server;
     testrun(fake_server_start(&server));
     fake_server_set(&server, 0);
 
@@ -1931,7 +2040,7 @@ int check_password_answers(void) {
     /* Whatever is no BindResponse with success is no password which was
      * checked. */
 
-    struct fake_server server = {0};
+    static struct fake_server server;
     testrun(fake_server_start(&server));
 
     ov_ldap_config config = test_config(NULL, &server);
@@ -2110,6 +2219,7 @@ int all_tests(void) {
     testrun_test(check_messages);
     testrun_test(check_result_with_full_queue_to_loop);
     testrun_test(check_parked_result_without_message);
+    testrun_test(check_parked_result_without_timer);
     testrun_test(check_reconfigure_threads_do_not_start);
     testrun_test(check_password_answers);
     testrun_test(check_connect_ca_path);

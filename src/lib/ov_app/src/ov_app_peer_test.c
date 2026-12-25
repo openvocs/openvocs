@@ -34,6 +34,11 @@
 
 #include <stdio.h>
 #include <sys/stat.h>
+#include <ov_base/ov_time.h>
+
+/* What only has to happen gets 10 s, counted by the clock: the turns of a loop
+ * are no time, there are many of them while a thread waits for a processor */
+#define WAIT_USEC (10ULL * 1000 * 1000)
 
 /*----------------------------------------------------------------------------*/
 
@@ -120,7 +125,9 @@ static void env_clear(Env *env) {
 
 #define WAIT(env, condition)                                                   \
     do {                                                                       \
-        for (int i_ = 0; (i_ < 500) && !(condition); i_++) RUN(env, 10000);    \
+        for (uint64_t start_ = ov_time_get_current_time_usecs();               \
+             !(condition) && \
+             (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);) RUN(env, 10000);\
         testrun(condition);                                                    \
     } while (0)
 
@@ -229,7 +236,9 @@ static bool side_connect(Side *side, Env *env) {
                 side->app, (ov_io_socket_config){.socket = env->address}))
         return false;
 
-    for (int i = 0; (i < 500) && (connected == side->connected); i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (connected == side->connected) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         RUN(env, 10000);
 
     return connected < side->connected;

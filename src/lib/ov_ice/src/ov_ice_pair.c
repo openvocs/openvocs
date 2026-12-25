@@ -130,6 +130,32 @@ static bool create_turn_permission(ov_ice_pair *pair);
 
 /*----------------------------------------------------------------------------*/
 
+static bool renew_permission(uint32_t timer, void *data);
+
+/* (Again) after usec. One which could not be set was never set again, and the
+ * permission ended after 5 minutes: it is tried again later. */
+static bool permission_timer_set(ov_ice_pair *pair, uint64_t usec) {
+
+    ov_ice *ice = pair->local->base->stream->session->ice;
+    ov_event_loop *loop = ov_ice_get_event_loop(ice);
+    if (!loop)
+        return false;
+
+    if (OV_TIMER_INVALID != pair->timer.permission_renew)
+        loop->timer.unset(loop, pair->timer.permission_renew, NULL);
+
+    pair->timer.permission_renew =
+        loop->timer.set(loop, usec, pair, renew_permission);
+
+    if (OV_TIMER_INVALID != pair->timer.permission_renew)
+        return true;
+
+    ov_ice_i_timer_lost(ice);
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool renew_permission(uint32_t timer, void *data) {
 
     UNUSED(timer);
@@ -151,15 +177,7 @@ static bool renew_permission(uint32_t timer, void *data) {
         !pair->local->base)
         return false;
 
-    ov_event_loop *loop =
-        ov_ice_get_event_loop(pair->local->base->stream->session->ice);
-    if (!loop)
-        return false;
-
-    pair->timer.permission_renew = loop->timer.set(
-        loop, OV_ICE_PAIR_PERMISSION_RETRY_USEC, pair, renew_permission);
-
-    return (OV_TIMER_INVALID != pair->timer.permission_renew);
+    return permission_timer_set(pair, OV_ICE_PAIR_PERMISSION_RETRY_USEC);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -186,7 +204,6 @@ static bool create_turn_permission(ov_ice_pair *pair) {
         goto error;
 
     ov_ice *ice = local->base->stream->session->ice;
-    ov_event_loop *loop = ov_ice_get_event_loop(ice);
 
     if (!local->turn.key_valid || !local->turn.nonce || !local->turn.realm)
         goto error;
@@ -235,13 +252,7 @@ static bool create_turn_permission(ov_ice_pair *pair) {
      * (ov_ice_pair_turn_permission_confirmed): a request which was not
      * sent, or not answered, is no permission for 4 minutes. */
 
-    if (OV_TIMER_INVALID != pair->timer.permission_renew)
-        loop->timer.unset(loop, pair->timer.permission_renew, NULL);
-
-    pair->timer.permission_renew = loop->timer.set(
-        loop, OV_ICE_PAIR_PERMISSION_RETRY_USEC, pair, renew_permission);
-
-    return (OV_TIMER_INVALID != pair->timer.permission_renew);
+    return permission_timer_set(pair, OV_ICE_PAIR_PERMISSION_RETRY_USEC);
 error:
     return false;
 }
@@ -702,13 +713,13 @@ static bool handshake_timer_set(ov_ice_pair *pair) {
 
     ov_ice *ice = pair->stream->session->ice;
     ov_event_loop *loop = ov_ice_get_event_loop(ice);
-    ov_ice_config config = ov_ice_get_config(ice);
+    const ov_ice_config *config = ov_ice_config_of(ice);
 
     if (OV_TIMER_INVALID != pair->timer.handshake)
         return true;
 
     pair->timer.handshake = loop->timer.set(
-        loop, config.dtls.reconnect_interval_usec, pair, handshake_timer);
+        loop, config->dtls.reconnect_interval_usec, pair, handshake_timer);
 
     return (OV_TIMER_INVALID != pair->timer.handshake);
 }
@@ -726,6 +737,10 @@ static void handshake_timer_set_or_reset(ov_ice_pair *pair) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Deadline of an association which is done and waits for the answer: none but
+ * the one of the session */
+#define DEADLINE_OF_SESSION UINT64_MAX
+
 static bool handshake_done(ov_ice_pair *pair) {
 
     ov_ice_stream *stream = pair->stream;
@@ -734,8 +749,11 @@ static bool handshake_done(ov_ice_pair *pair) {
 
         /* The peer was faster than its answer: nothing to check the
          * certificate with yet. The association is kept unverified until then
-         * (ov_ice_pair_fingerprint_known), no longer than its deadline. It was
-         * dropped, while the peer was done: there was no audio. */
+         * (ov_ice_pair_fingerprint_known), as long as the session waits to be
+         * completed: the peer does not start again. It was dropped, while the
+         * peer was done: there was no audio. */
+
+        pair->dtls.handshake_deadline_usec = DEADLINE_OF_SESSION;
 
         return true;
     }
@@ -841,6 +859,10 @@ static bool handshake_continue(ov_ice_pair *pair) {
     if (pair->dtls.verified)
         return true;
 
+    // done, see handshake_done
+    if (DEADLINE_OF_SESSION == pair->dtls.handshake_deadline_usec)
+        return handshake_done(pair);
+
     ERR_clear_error();
 
     int r = SSL_do_handshake(pair->dtls.ssl);
@@ -915,7 +937,12 @@ static bool handshake_timer(uint32_t id, void *userdata) {
 
         dtls_reset(pair);
 
-    } else if (0 > DTLSv1_handle_timeout(pair->dtls.ssl)) {
+    } else if ((0 > DTLSv1_handle_timeout(pair->dtls.ssl)) &&
+               (DEADLINE_OF_SESSION != pair->dtls.handshake_deadline_usec)) {
+
+        /* (one which is done and waits for the SDP answer has the deadline of
+         * the session only: a last flight which cannot be sent again is no
+         * reason to drop it) */
 
         log_ssl_error(pair, "retransmission");
         dtls_reset(pair);
@@ -1038,9 +1065,10 @@ bool ov_ice_pair_handshake_passive(ov_ice_pair *pair, const uint8_t *buffer,
              * bounds how long it is kept. */
             pair->dtls.handshaked = true;
             if (!pair->dtls.verified) {
-                pair->dtls.handshake_deadline_usec =
-                    ov_time_get_current_time_usecs() +
-                    OV_ICE_PAIR_HANDSHAKE_USEC;
+                if (DEADLINE_OF_SESSION != pair->dtls.handshake_deadline_usec)
+                    pair->dtls.handshake_deadline_usec =
+                        ov_time_get_current_time_usecs() +
+                        OV_ICE_PAIR_HANDSHAKE_USEC;
                 handshake_timer_set_or_reset(pair);
             }
         }
@@ -1083,8 +1111,9 @@ bool ov_ice_pair_handshake_passive(ov_ice_pair *pair, const uint8_t *buffer,
          * again. It is given the same time, then the association of this
          * pair is dropped (handshake_timer). */
 
-        pair->dtls.handshake_deadline_usec =
-            ov_time_get_current_time_usecs() + OV_ICE_PAIR_HANDSHAKE_USEC;
+        if (DEADLINE_OF_SESSION != pair->dtls.handshake_deadline_usec)
+            pair->dtls.handshake_deadline_usec =
+                ov_time_get_current_time_usecs() + OV_ICE_PAIR_HANDSHAKE_USEC;
 
         handshake_timer_set_or_reset(pair);
     }
@@ -1118,7 +1147,13 @@ bool ov_ice_pair_dtls_io(ov_ice_pair *pair, const uint8_t *buffer,
     if (0 >= BIO_write(pair->dtls.read, buffer, (int)size))
         goto error;
 
-    if (!pair->dtls.verified) {
+    /* One which is done and waits for the SDP answer is read below: what was
+     * left unread filled the BIO until the association was dropped, and the
+     * last flight, if lost, was not sent again */
+    const bool waits = !pair->dtls.verified &&
+                       (DEADLINE_OF_SESSION == pair->dtls.handshake_deadline_usec);
+
+    if (!pair->dtls.verified && !waits) {
 
         handshake_continue(pair);
 
@@ -1162,9 +1197,20 @@ bool ov_ice_pair_dtls_io(ov_ice_pair *pair, const uint8_t *buffer,
         if (SSL_ERROR_WANT_READ == err || SSL_ERROR_WANT_WRITE == err)
             break;
 
+        if ((SSL_ERROR_SSL == err) &&
+            (0 == (SSL_RECEIVED_SHUTDOWN & SSL_get_shutdown(pair->dtls.ssl)))) {
+
+            /* No alert of the peer: a record OpenSSL cannot read is no reason
+             * to end the media either, as in ov_ice_proxy */
+            (void)BIO_reset(pair->dtls.read);
+            break;
+        }
+
         if (SSL_ERROR_ZERO_RETURN == err || SSL_ERROR_SSL == err ||
             SSL_ERROR_SYSCALL == err) {
             dtls_reset(pair);
+            if (waits)
+                handshake_active_retry(pair);
             goto error;
         }
         break;
@@ -1294,7 +1340,8 @@ error:
 void ov_ice_pair_fingerprint_known(ov_ice_pair *pair) {
 
     if (!pair || !pair->dtls.ssl || pair->dtls.verified ||
-        !SSL_is_init_finished(pair->dtls.ssl))
+        ((DEADLINE_OF_SESSION != pair->dtls.handshake_deadline_usec) &&
+         !SSL_is_init_finished(pair->dtls.ssl)))
         return;
 
     /* Not at once: the answer is still processed, and whoever is told that
@@ -1474,10 +1521,9 @@ static bool consent_check(uint32_t id, void *userdata) {
      * its timeout, not by one lost datagram */
     ov_ice_pair_send_stun_binding_request(pair);
 
-    if (!consent_set_timer(pair)) {
-        stream->state = OV_ICE_FAILED;
-        ov_ice_session_i_fail(session);
-    }
+    // (set again later, the session goes on)
+    if (!consent_set_timer(pair))
+        ov_ice_i_timer_lost(session->ice);
 
     return true;
 }
@@ -1509,28 +1555,139 @@ bool ov_ice_pair_keepalive_start(ov_ice_pair *pair) {
     if (!pair || !pair->stream || !pair->stream->session)
         return false;
 
-    if (!consent_start(pair))
+    ov_ice *ice = pair->stream->session->ice;
+
+    if (!consent_start(pair)) {
         ov_log_error("ICE %s|%i no consent checks at the pair selected",
                      pair->stream->session->uuid, pair->stream->index);
+        ov_ice_i_timer_lost(ice);
+    }
 
     if (OV_TIMER_INVALID != pair->timer.keepalive)
         return true;
 
-    ov_ice *ice = pair->stream->session->ice;
     ov_event_loop *loop = ov_ice_get_event_loop(ice);
-    ov_ice_config config = ov_ice_get_config(ice);
+    const ov_ice_config *config = ov_ice_config_of(ice);
 
     if (!loop)
         return false;
 
-    uint64_t interval = config.limits.stun.keepalive_usecs;
+    uint64_t interval = config->limits.stun.keepalive_usecs;
     if (0 == interval)
         interval = OV_ICE_DEFAULT_KEEPALIVE_USECS;
 
     pair->timer.keepalive =
         loop->timer.set(loop, interval, pair, send_keepalive);
 
-    return (OV_TIMER_INVALID != pair->timer.keepalive);
+    if (OV_TIMER_INVALID != pair->timer.keepalive)
+        return true;
+
+    ov_ice_i_timer_lost(ice);
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_ice_pair_i_timers_ensure(ov_ice_pair *pair) {
+
+    if (!pair || !pair->stream || !pair->stream->session || !pair->local)
+        return true;
+
+    bool ok = true;
+
+    if ((OV_ICE_RELAYED == pair->local->type) && pair->local->base &&
+        (OV_ICE_PAIR_FAILED != pair->state) &&
+        (OV_TIMER_INVALID == pair->timer.permission_renew) &&
+        !permission_timer_set(pair, OV_ICE_PAIR_PERMISSION_RETRY_USEC))
+        ok = false;
+
+    // the pair of the media, once its checks were started
+    if ((pair->stream->selected != pair) || (0 == pair->consent.last_usec))
+        return ok;
+
+    if (OV_TIMER_INVALID == pair->consent.timer) {
+
+        uint64_t min = 0;
+        uint64_t max = 0;
+        uint64_t timeout = 0;
+        const uint64_t now = ov_time_get_current_time_usecs();
+
+        /* The peer was not asked meanwhile, its consent is not lost: it has
+         * half of the timeout to answer the checks which are sent again */
+        if (ov_ice_i_consent(pair->stream->session->ice, &min, &max,
+                             &timeout) &&
+            (now > timeout / 2) &&
+            (pair->consent.last_usec < now - timeout / 2))
+            pair->consent.last_usec = now - timeout / 2;
+
+        if (!consent_set_timer(pair))
+            return false;
+    }
+
+    return ov_ice_pair_keepalive_start(pair) && ok;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Whether a check which could not be sent is like one which got lost: no
+ * room right now, or no way to the peer right now (an interface goes down
+ * and comes up, a route or an address changes). Others say that the
+ * address cannot be sent to at all. */
+static bool send_error_is_loss(int err) {
+
+    switch (err) {
+
+    case EAGAIN:
+#if EWOULDBLOCK != EAGAIN
+    case EWOULDBLOCK:
+#endif
+    case ENOBUFS:
+    case EINTR:
+    case ENETUNREACH:
+    case EHOSTUNREACH:
+    case ENETDOWN:
+    case EHOSTDOWN:
+    case EADDRNOTAVAIL:
+    case EPERM: // dropped by a rule of the local firewall
+        return true;
+
+    default:
+        return false;
+    }
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A pair whose checks cannot be sent (no route to the candidate) took the turn
+ * of the others up to 100 times. After some errors in a row it waits, longer
+ * each time, up to the maximum, and is given up after some 28 seconds: about
+ * as long as the consent of a session which runs lasts, so a network which is
+ * gone for a while during the setup does not end all pairs. */
+#define SEND_ERRORS_AT_ONCE 3
+#define SEND_ERRORS_MAX 60
+#define SEND_ERROR_WAIT_MIN_USECS (100 * 1000)
+#define SEND_ERROR_WAIT_MAX_USECS (500 * 1000)
+
+static void check_not_sent(ov_ice_pair *pair, uint64_t now) {
+
+    if (pair->send.errors < UINT16_MAX)
+        pair->send.errors++;
+
+    pair->send.not_before_usec = 0;
+
+    if (pair->send.errors < SEND_ERRORS_AT_ONCE)
+        return;
+
+    uint64_t wait = SEND_ERROR_WAIT_MIN_USECS;
+
+    for (uint16_t i = SEND_ERRORS_AT_ONCE;
+         (i < pair->send.errors) && (wait < SEND_ERROR_WAIT_MAX_USECS); i++)
+        wait *= 2;
+
+    if (wait > SEND_ERROR_WAIT_MAX_USECS)
+        wait = SEND_ERROR_WAIT_MAX_USECS;
+
+    pair->send.not_before_usec = now + wait;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -1545,6 +1702,7 @@ bool ov_ice_pair_send_stun_binding_request(ov_ice_pair *pair) {
     ov_ice_base *base = pair->local->base;
     ov_ice_stream *stream = base->stream;
     ov_ice_session *session = stream->session;
+    bool lost = false;
 
     /* A check of the peer may be faster than its credentials: the pair failed
      * for good. It is checked once they are there. */
@@ -1556,9 +1714,13 @@ bool ov_ice_pair_send_stun_binding_request(ov_ice_pair *pair) {
         return true;
     }
 
+    /* No memory for it right now: a check which got lost, as one which cannot
+     * be sent */
     if (!ov_ice_transaction_create(session->ice, pair->transaction_id, 13,
-                                   pair))
-        goto error;
+                                   pair)) {
+        lost = true;
+        goto sent;
+    }
 
     // a 487 to the request switches to the opposite of this role
     ov_ice_transaction_set_controlling(session->ice, pair->transaction_id,
@@ -1585,10 +1747,10 @@ bool ov_ice_pair_send_stun_binding_request(ov_ice_pair *pair) {
     errno = 0;
     ssize_t out = ov_ice_pair_send(pair, buffer, encoded);
 
-    /* No room right now is a check which got lost: it is repeated. The pair
-     * failed for good with it. */
-    const bool lost = (out < 0) && ((EAGAIN == errno) || (EWOULDBLOCK == errno) ||
-                                    (ENOBUFS == errno) || (EINTR == errno));
+    /* A check which got lost is repeated, until the pair has had its number
+     * of checks (or the consent of the peer is lost). The pair failed for
+     * good with it, also the selected one of a session. */
+    lost = (out < 0) && send_error_is_loss(errno);
 
     if ((out < 0) && !lost) {
 
@@ -1596,18 +1758,36 @@ bool ov_ice_pair_send_stun_binding_request(ov_ice_pair *pair) {
         goto error;
     }
 
+    // no answer to it is awaited
+    if (lost)
+        ov_ice_transaction_unset(session->ice, pair->transaction_id);
+
     if (ov_ice_debug_stun(session->ice))
         ov_log_debug("STUN send binding request from %s:%i to %s:%i",
                      base->local.data.host, base->local.data.port,
                      pair->remote->addr, pair->remote->port);
 
+sent:
     pair->progress_count++;
     pair->last_check_usec = ov_time_get_current_time_usecs();
+
+    if (lost) {
+        check_not_sent(pair, pair->last_check_usec);
+    } else {
+        pair->send.errors = 0;
+        pair->send.not_before_usec = 0;
+    }
 
     if (pair->state != OV_ICE_PAIR_SUCCESS)
         pair->state = OV_ICE_PAIR_PROGRESS;
 
     if (pair->progress_count > 100)
+        goto error;
+
+    /* (one which succeeded before is given up by its number of checks, or by
+     * the consent of the peer) */
+    if ((OV_ICE_PAIR_PROGRESS == pair->state) &&
+        (pair->send.errors >= SEND_ERRORS_MAX))
         goto error;
 
     return true;
@@ -1628,18 +1808,7 @@ bool ov_ice_pair_turn_permission_confirmed(ov_ice_pair *pair) {
         !pair->local->base)
         return false;
 
-    ov_event_loop *loop =
-        ov_ice_get_event_loop(pair->local->base->stream->session->ice);
-    if (!loop)
-        return false;
-
-    if (OV_TIMER_INVALID != pair->timer.permission_renew)
-        loop->timer.unset(loop, pair->timer.permission_renew, NULL);
-
-    pair->timer.permission_renew = loop->timer.set(
-        loop, OV_ICE_PAIR_PERMISSION_RENEW_USEC, pair, renew_permission);
-
-    return (OV_TIMER_INVALID != pair->timer.permission_renew);
+    return permission_timer_set(pair, OV_ICE_PAIR_PERMISSION_RENEW_USEC);
 }
 
 /*----------------------------------------------------------------------------*/

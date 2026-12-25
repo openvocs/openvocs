@@ -92,17 +92,23 @@ static bool is_inf_or_nan(const char *s, size_t len) {
 }
 
 /* Characters of more than one byte a YAML stream MUST NOT have as they are
- * (YAML 1.2.2 5.1): the controls U+0080 - U+009F but U+0085, U+FFFE, U+FFFF.
+ * (YAML 1.2.2 5.1): the controls U+0080 - U+009F, U+FFFE, U+FFFF. U+0085,
+ * U+2028 and U+2029 may be, but are line breaks to a YAML 1.1 reader.
  *
  * @returns the bytes of the one at s, 0 if it is another one */
 static size_t not_printable(const char *s, size_t len, uint32_t *code) {
 
     const uint8_t *c = (const uint8_t *)s;
 
-    if ((2 <= len) && (0xC2 == c[0]) && (0x80 <= c[1]) && (0x9F >= c[1]) &&
-        (0x85 != c[1])) {
+    if ((2 <= len) && (0xC2 == c[0]) && (0x80 <= c[1]) && (0x9F >= c[1])) {
         *code = c[1];
         return 2;
+    }
+
+    if ((3 <= len) && (0xE2 == c[0]) && (0x80 == c[1]) &&
+        ((0xA8 == c[2]) || (0xA9 == c[2]))) {
+        *code = 0x1F80u + c[2];
+        return 3;
     }
 
     if ((3 <= len) && (0xEF == c[0]) && (0xBF == c[1]) &&
@@ -156,10 +162,44 @@ static bool looks_like_number(const char *s, size_t len) {
     return i == len;
 }
 
+/* Whether a YAML 1.1 reader takes it for a number or a date, which is a string
+ * in YAML 1.2: 0b101, 1_000, 1,000, 1_0.5e+3, 12:30 (base 60), 2020-01-01 */
+static bool is_yaml11_number(const char *s, size_t len) {
+
+    size_t i = ('-' == s[0] || '+' == s[0]) ? 1 : 0;
+
+    // (after a sign some readers skip ',' and '_': +,950)
+    if (i >= len || (!isdigit((unsigned char)s[i]) && '.' != s[i] &&
+                     (0 == i || (',' != s[i] && '_' != s[i]))))
+        return false;
+
+    if ('0' == s[i] && i + 2 < len && ('b' == s[i + 1] || 'x' == s[i + 1]))
+        return strspn(s + i + 2, "0123456789abcdefABCDEF_,") >= len - i - 2;
+
+    bool special = false;
+
+    for (size_t n = i; n < len; n++) {
+
+        const char c = s[n];
+
+        if ('_' == c || ',' == c || ':' == c || (4 == n && 0 == i && '-' == c))
+            special = true;
+        else if (!isdigit((unsigned char)c) && !strchr("-+. TtZzeE", c))
+            return false;
+    }
+
+    return special;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool yaml_needs_quoting(const char *s, size_t len, bool is_key,
                                bool in_flow) {
 
     if (!s || 0 == len)
+        return true;
+    // (the value of a mapping to a YAML 1.1 reader)
+    if (1 == len && '=' == s[0])
         return true;
     if ((uint8_t)s[0] <= 0x20 || (uint8_t)s[len - 1] <= 0x20)
         return true;
@@ -205,7 +245,7 @@ static bool yaml_needs_quoting(const char *s, size_t len, bool is_key,
         ov_value_yaml_is_yaml11_bool(s, len) ||
         ov_value_yaml_parse_int(s, len, NULL) ||
         ov_value_yaml_parse_double(s, len, NULL) || is_inf_or_nan(s, len) ||
-        looks_like_number(s, len))
+        looks_like_number(s, len) || is_yaml11_number(s, len))
         return true;
 
     uint32_t code = 0;
@@ -217,7 +257,10 @@ static bool yaml_needs_quoting(const char *s, size_t len, bool is_key,
         if (c >= 0x80 && 0 != not_printable(s + i, len - i, &code))
             return true;
         if (c == ':' && (i + 1 == len || (uint8_t)s[i + 1] <= 0x20 ||
-                         (in_flow && is_flow_ind((uint8_t)s[i + 1]))))
+                         in_flow))
+            return true;
+        // (refused within a flow by older versions of libyaml, as ':' is)
+        if (c == '?' && in_flow)
             return true;
         if (c == '#' && i > 0 && (s[i - 1] == ' ' || s[i - 1] == '\t'))
             return true;
@@ -348,18 +391,12 @@ static bool encode_yaml_scalar(const ov_value *v, ov_buffer *buf,
         if (n <= 0)
             return false;
         /* Ensure double stays typed as float on YAML round-trip */
-        bool has_dot_or_e = false;
-        for (int i = 0; i < n; i++) {
-            if (num[i] == '.' || num[i] == 'e' || num[i] == 'E') {
-                has_dot_or_e = true;
-                break;
-            }
-        }
-        if (!ybuf_push(buf, num, (size_t)n))
-            return false;
-        if (!has_dot_or_e && !ybuf_push(buf, ".0", 2))
-            return false;
-        return true;
+        const size_t digits = strcspn(num, ".eE");
+        if ('.' == num[digits])
+            return ybuf_push(buf, num, (size_t)n);
+        /* 8.0e+17: without the dot it is a string to a YAML 1.1 reader */
+        return ybuf_push(buf, num, digits) && ybuf_push(buf, ".0", 2) &&
+               ybuf_push(buf, num + digits, (size_t)n - digits);
     }
     case OV_VALUE_STRING:
         return encode_yaml_string(buf, ov_value_get_string(v), v->size, false,

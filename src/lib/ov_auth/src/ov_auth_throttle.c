@@ -31,6 +31,8 @@
 */
 #include "../include/ov_auth_throttle.h"
 #include "../include/ov_password.h"
+#include "ov_auth_throttle_fold.h"
+#include "ov_auth_throttle_fold_compat.h"
 
 #include <arpa/inet.h>
 #include <openssl/crypto.h>
@@ -41,6 +43,7 @@
 
 #include <ov_base/ov_config_keys.h>
 #include <ov_base/ov_dict.h>
+#include <ov_base/ov_hash_functions.h>
 #include <ov_base/ov_string.h>
 #include <ov_base/ov_time.h>
 
@@ -160,9 +163,27 @@ static void partition_remove(ThrottlePartition *p, ThrottleEntry *e) {
     ov_dict_del(p->map, e->key);
 }
 
+/* The keys come from whoever logs in: hashed with the seeded SipHash of
+ * ov_base, so they cannot be chosen to fall into one slot, with some
+ * entries per slot at a full table */
+#define PARTITION_SLOTS_MIN 256
+#define PARTITION_SLOTS_MAX 16384
+
+static size_t partition_slots(size_t max_entries) {
+
+    size_t slots = max_entries / 4;
+    if (slots < PARTITION_SLOTS_MIN)
+        return PARTITION_SLOTS_MIN;
+    if (slots > PARTITION_SLOTS_MAX)
+        return PARTITION_SLOTS_MAX;
+    return slots;
+}
+
 static bool partition_init(ThrottlePartition *p, size_t max_entries) {
 
-    ov_dict_config cfg = ov_dict_string_key_config(255);
+    ov_dict_config cfg =
+        ov_dict_string_key_config(partition_slots(max_entries));
+    cfg.key.hash = ov_hash_c_string_64;
     cfg.value.data_function.free = entry_free;
 
     p->map = ov_dict_create(cfg);
@@ -422,15 +443,28 @@ static size_t partition_count(const ThrottlePartition *p) {
     return (n > 0) ? (size_t)n : 0;
 }
 
+/* The entry to evict for a new one: of those within their free failures
+ * and without a check in work, the one of the fewest failures, the oldest
+ * of them. An entry close to its backoff is evicted last: else a table
+ * filled with new keys reset it each time. */
 static ThrottleEntry *partition_evictable(ThrottlePartition *p,
                                           uint32_t free_failures) {
 
+    ThrottleEntry *best = NULL;
+
     for (ThrottleEntry *cur = p->head; cur; cur = cur->next) {
-        if ((cur->failures < free_failures) && (0 == cur->pending))
+
+        if ((cur->failures >= free_failures) || (0 != cur->pending))
+            continue;
+
+        if (0 == cur->failures)
             return cur;
+
+        if (!best || (cur->failures < best->failures))
+            best = cur;
     }
 
-    return NULL;
+    return best;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -474,8 +508,9 @@ static ThrottleEntry *partition_get_or_create(ThrottlePartition *p,
     if (partition_count(p) >= p->max_entries) {
 
         /* Only an entry still within its free failures is evicted (the
-         * oldest): one which reached the backoff is kept until it is
-         * forgotten. Else whoever filled the table with keys of their own
+         * one of the fewest failures, the oldest of them, see
+         * partition_evictable): one which reached the backoff is kept until it
+         * is forgotten. Else whoever filled the table with keys of their own
          * evicted (and reset) the entry of an account the moment its
          * backoff was over. A table full of such entries takes no new key,
          * see partition_saturated. */
@@ -620,33 +655,288 @@ static ov_auth_throttle_config net_config(const ov_auth_throttle_config *cfg) {
 /*----------------------------------------------------------------------------*/
 
 /* The key of a user name: a directory (LDAP) compares names without regard
- * to case and ignores leading and trailing spaces, so "alice", "Alice" and
- * " ALICE " are one account and must share one bucket. Otherwise each
- * variant of a name gets its own free failures. A name longer than the
+ * to case and of spaces (caseIgnoreMatch, RFC 4518: leading and trailing
+ * ones ignored, inner runs as one), so "alice", "Alice", " ALICE " and
+ * "Alice  Smith" / "alice smith" are one account each and must share one
+ * bucket. Otherwise each variant of a name gets its own free failures.
+ *
+ * The key is no exact RFC 4518 preparation, it is coarser on purpose: two
+ * names a directory might take as one must share a key, two which share a
+ * key only share a bucket (stricter throttling). By tables of its own,
+ * independent of the locale:
+ *
+ *  - default ignorable code points (soft hyphen, zero width space / joiners,
+ *    bidi marks and controls, word joiner, variation selectors, BOM, tags,
+ *    Hangul fillers) and control characters are dropped,
+ *  - white space (space, tab, line breaks, no-break space, the spaces of
+ *    U+2000 .. U+200A, ideographic space, ...) is a space: leading and
+ *    trailing ones are dropped, inner runs are one space,
+ *  - combining marks (U+0300 .. U+036F, Cyrillic U+0483 .. U+0489,
+ *    U+1AB0 .. U+1AFF, U+1DC0 .. U+1DFF, U+20D0 .. U+20FF, U+FE20 .. U+FE2F)
+ *    are dropped: "e" + U+0301 is "e",
+ *  - letters of Latin (with the extended blocks), Greek (with Greek
+ *    Extended), Cyrillic, the Latin ligatures and fullwidth ASCII are mapped
+ *    by ov_auth_throttle_fold.h (scripts/gen_auth_fold_table.py): accents
+ *    dropped, full case folding, compatibility forms as their base ("É" "é"
+ *    "e\u0301" are "e", final sigma is sigma, "ß" is "ss", fullwidth "Ａ" is
+ *    "a"),
+ *  - look-alikes of other blocks whose key is of those letters, digits or
+ *    ASCII are mapped the same way by ov_auth_throttle_fold_compat.h
+ *    (src/lib/ov_auth/tools/gen_auth_fold_compat.py): KELVIN SIGN is "k",
+ *    the mathematical alphanumerics (bold "𝐤", ...) and enclosed ones
+ *    (circled "ⓚ") are their letter or digit, "ª" "º" are "a" "o", the
+ *    micro sign is mu, superscript digits are digits, Roman numerals their
+ *    letters ("Ⅷ" is "viii").
+ *
+ * Bytes which are no UTF-8 are kept as they are. A name longer than the
  * buffer is cut: variants of the same long name still share their key. */
 
 #define USER_KEY_MAX 256
+
+/* Code points one is mapped to at most, by either table */
+#define FOLD_KEY_MAX                                                           \
+    ((FOLD_OUT_MAX > FOLD_COMPAT_OUT_MAX) ? FOLD_OUT_MAX : FOLD_COMPAT_OUT_MAX)
+
+/* The code point at *s (advanced past it), or -1 for a byte which does not
+ * start a valid sequence (*s advanced by one byte) */
+static int32_t utf8_next(const unsigned char **s, const unsigned char *end) {
+
+    const unsigned char *p = *s;
+    unsigned char c = p[0];
+    int32_t cp = -1;
+    size_t n = 0;
+
+    if (c < 0x80) {
+        cp = c;
+        n = 1;
+    } else if ((c >= 0xC2) && (c <= 0xDF)) {
+        cp = c & 0x1F;
+        n = 2;
+    } else if ((c >= 0xE0) && (c <= 0xEF)) {
+        cp = c & 0x0F;
+        n = 3;
+    } else if ((c >= 0xF0) && (c <= 0xF4)) {
+        cp = c & 0x07;
+        n = 4;
+    }
+
+    if ((0 == n) || ((size_t)(end - p) < n)) {
+        *s = p + 1;
+        return -1;
+    }
+
+    for (size_t i = 1; i < n; ++i) {
+        if (0x80 != (p[i] & 0xC0)) {
+            *s = p + 1;
+            return -1;
+        }
+        cp = (cp << 6) | (p[i] & 0x3F);
+    }
+
+    // overlong, surrogates, beyond Unicode
+    if (((3 == n) && (cp < 0x800)) || ((4 == n) && (cp < 0x10000)) ||
+        ((cp >= 0xD800) && (cp <= 0xDFFF)) || (cp > 0x10FFFF)) {
+        *s = p + 1;
+        return -1;
+    }
+
+    *s = p + n;
+    return cp;
+}
+
+typedef struct {
+    int32_t lo;
+    int32_t hi;
+} CodeRange;
+
+static bool in_ranges(int32_t cp, const CodeRange *r, size_t n) {
+
+    size_t lo = 0;
+    size_t hi = n;
+
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (cp < r[mid].lo) {
+            hi = mid;
+        } else if (cp > r[mid].hi) {
+            lo = mid + 1;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Default_Ignorable_Code_Point (Unicode DerivedCoreProperties) and the
+ * control characters which are no white space (sorted) */
+static const CodeRange IGNORABLE[] = {
+    {0x0000, 0x0008}, {0x000E, 0x001F},   {0x007F, 0x0084},
+    {0x0086, 0x009F}, {0x00AD, 0x00AD},   {0x034F, 0x034F},
+    {0x061C, 0x061C}, {0x115F, 0x1160},   {0x17B4, 0x17B5},
+    {0x180B, 0x180F}, {0x200B, 0x200F},   {0x202A, 0x202E},
+    {0x2060, 0x206F}, {0x3164, 0x3164},   {0xFE00, 0xFE0F},
+    {0xFEFF, 0xFEFF}, {0xFFA0, 0xFFA0},   {0xFFF0, 0xFFF8},
+    {0x1BCA0, 0x1BCA3}, {0x1D173, 0x1D17A}, {0xE0000, 0xE0FFF},
+};
+
+/* White space (sorted) */
+static const CodeRange SPACE[] = {
+    {0x0009, 0x000D}, {0x0020, 0x0020}, {0x0085, 0x0085}, {0x00A0, 0x00A0},
+    {0x1680, 0x1680}, {0x2000, 0x200A}, {0x2028, 0x2029}, {0x202F, 0x202F},
+    {0x205F, 0x205F}, {0x3000, 0x3000},
+};
+
+/* Combining marks (sorted) */
+static const CodeRange COMBINING[] = {
+    {0x0300, 0x036F}, {0x0483, 0x0489}, {0x1AB0, 0x1AFF},
+    {0x1DC0, 0x1DFF}, {0x20D0, 0x20FF}, {0xFE20, 0xFE2F},
+};
+
+#define RANGES(r) (r), (sizeof(r) / sizeof((r)[0]))
+
+static bool is_ignorable(int32_t cp) {
+    return in_ranges(cp, RANGES(IGNORABLE));
+}
+
+static bool is_space(int32_t cp) { return in_ranges(cp, RANGES(SPACE)); }
+
+static bool is_combining(int32_t cp) {
+    return in_ranges(cp, RANGES(COMBINING));
+}
+
+/* The key of a code point (not ignorable, no space, no combining mark):
+ * written to out, the number of code points returned (1 .. FOLD_KEY_MAX) */
+static size_t fold_cp(int32_t cp, int32_t out[FOLD_KEY_MAX]) {
+
+    if ((cp >= 'A') && (cp <= 'Z')) {
+        out[0] = cp + 0x20;
+        return 1;
+    }
+
+    out[0] = cp;
+    if (cp < 0xA0)
+        return 1;
+
+    if ((cp >= 0xC0) && (cp <= 0xFFFF)) {
+
+        size_t lo = 0;
+        size_t hi = sizeof(FOLD_TABLE) / sizeof(FOLD_TABLE[0]);
+
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (cp < FOLD_TABLE[mid].cp) {
+                hi = mid;
+            } else if (cp > FOLD_TABLE[mid].cp) {
+                lo = mid + 1;
+            } else {
+                size_t n = 0;
+                while ((n < FOLD_OUT_MAX) && (0 != FOLD_TABLE[mid].out[n])) {
+                    out[n] = FOLD_TABLE[mid].out[n];
+                    ++n;
+                }
+                return n;
+            }
+        }
+    }
+
+    /* Look-alikes outside of those blocks: KELVIN SIGN, mathematical and
+     * enclosed alphanumerics, ordinal indicators, ... */
+
+    size_t lo = 0;
+    size_t hi = sizeof(FOLD_COMPAT_TABLE) / sizeof(FOLD_COMPAT_TABLE[0]);
+
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if ((uint32_t)cp < FOLD_COMPAT_TABLE[mid].cp) {
+            hi = mid;
+        } else if ((uint32_t)cp > FOLD_COMPAT_TABLE[mid].cp) {
+            lo = mid + 1;
+        } else {
+            size_t n = 0;
+            while ((n < FOLD_COMPAT_OUT_MAX) &&
+                   (0 != FOLD_COMPAT_TABLE[mid].out[n])) {
+                out[n] = FOLD_COMPAT_TABLE[mid].out[n];
+                ++n;
+            }
+            return n;
+        }
+    }
+    return 1;
+}
+
+static size_t utf8_put(int32_t cp, char *out) {
+
+    if (cp < 0x80) {
+        out[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (cp >> 18));
+    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
 
 static const char *user_key(const char *user, char out[USER_KEY_MAX]) {
 
     if (!user)
         return NULL;
 
-    while (' ' == *user || '\t' == *user)
-        ++user;
+    const unsigned char *s = (const unsigned char *)user;
+    const unsigned char *end = s + strlen(user);
 
-    size_t len = strlen(user);
-    while ((len > 0) && (' ' == user[len - 1] || '\t' == user[len - 1]))
-        --len;
+    size_t len = 0;
+    bool space = false;
 
-    if (len >= USER_KEY_MAX)
-        len = USER_KEY_MAX - 1;
+    while (s < end) {
 
-    for (size_t i = 0; i < len; ++i) {
-        unsigned char c = (unsigned char)user[i];
-        out[i] = ((c >= 'A') && (c <= 'Z')) ? (char)(c - 'A' + 'a') : (char)c;
+        const unsigned char *start = s;
+        int32_t cp = utf8_next(&s, end);
+
+        if ((cp >= 0) && (is_ignorable(cp) || is_combining(cp)))
+            continue;
+
+        if ((cp >= 0) && is_space(cp)) {
+            space = (len > 0); // leading ones are dropped
+            continue;
+        }
+
+        char buf[1 + 4 * FOLD_KEY_MAX] = {0};
+        size_t n = 0;
+
+        if (space)
+            buf[n++] = ' ';
+
+        if (cp < 0) {
+            buf[n++] = (char)*start;
+        } else {
+            int32_t folded[FOLD_KEY_MAX] = {0};
+            size_t count = fold_cp(cp, folded);
+            for (size_t i = 0; i < count; ++i) {
+                n += utf8_put(folded[i], buf + n);
+            }
+        }
+
+        if (len + n > USER_KEY_MAX - 1)
+            break;
+
+        memcpy(out + len, buf, n);
+        len += n;
+        space = false;
     }
 
+    // (trailing spaces were never written)
     out[len] = 0;
     return out[0] ? out : NULL;
 }

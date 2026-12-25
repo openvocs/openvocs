@@ -15,21 +15,20 @@
 <body>
     <div class="container" id="view_container"></div>
 
-    <script type="text/javascript" src="./js/default_config.js"></script>
     <script type="module">
         //import ov_Websocket from "/lib/ov_websocket.js";
         import ov_Websocket from "/lib/test/ov_websocket_dummy.js";
-        import * as ov_Websockets from "/lib/ov_websocket_list.js";
+        import * as ov_Connection from "/lib/ov_connection.js";
         import * as Auth_View from "./js/auth.js";
-        
+
         document.addEventListener("DOMContentLoaded", async function () {
             let view_container = document.getElementById("view_container");
             view_container.addEventListener("switch_view", (event) => {
                 if (event.detail.origin === Auth_View.VIEW_ID)
                     console.log("Finished login view!");
             });
-            
-            await ov_Websockets.setup_connections(ov_Websocket);
+
+            ov_Connection.setup_connection(ov_Websocket);
             await Auth_View.render(view_container);
         });
     </script>

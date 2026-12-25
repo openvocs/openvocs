@@ -26,10 +26,18 @@
 #
 #       scripts/ci_packages.sh build   to build openvocs and its package, and to
 #                                      run the steps plain and smoke of ci.sh
+#       scripts/ci_packages.sh conformance
+#                                      build, and lame, mpg123 and the AMR-WB
+#                                      libraries of the step conformance
+#                                      (Debian and Ubuntu only)
 #       scripts/ci_packages.sh all     for the other steps as well (clang,
 #                                      cppcheck, doxygen, lame, mpg123 and
 #                                      the AMR-WB libraries of the step
 #                                      conformance, ... not for SUSE)
+#       scripts/ci_packages.sh units   systemd-analyze, which checks the units of the
+#                                      packages. Of no other list: systemctl would
+#                                      be there, and what the packages need would be
+#                                      installed with it
 #       scripts/ci_packages.sh remove  removes the compiler and the development
 #                                      packages: are the dependencies of a
 #                                      package complete?
@@ -44,22 +52,23 @@ set -eu
 # libc6-dev is only recommended by gcc: with --no-install-recommends it came
 # by chance with another package (libsasl2-dev, clang), named here
 TOOLS_DEB=(ca-certificates gcc libc6-dev make pkg-config git dpkg-dev
-    lsb-release util-linux findutils procps python3)
+    lsb-release util-linux findutils procps python3 gnupg)
 
 DEV_DEB=(libssl-dev libopus-dev
     libsystemd-dev libldap2-dev libsrtp2-dev)
 
-CHECK_DEB=(clang clang-tidy cppcheck libclang-rt-dev gcovr doxygen)
+CHECK_DEB=(clang clang-tidy cppcheck libclang-rt-dev gcovr doxygen shellcheck
+    abigail-tools gnupg apt-utils openssh-client)
 
 # The other implementations ov_mp3 and ov_amr_wb are tested against
 # (test/conformance): the tests only, openvocs neither builds nor runs with them
 CODEC_DEB=(lame mpg123 libopencore-amrwb-dev libvo-amrwbenc-dev)
 
 TOOLS_SUSE=(gcc make pkg-config git rpm-build gzip tar findutils util-linux
-    gawk procps python3)
+    gawk procps python3 gpg2 createrepo_c)
 
 DEV_SUSE=(libopenssl-devel libopus-devel systemd-devel
-    libsrtp2-devel)
+    libsrtp2-devel openldap2_6-devel)
 
 case "$ID" in
 
@@ -72,6 +81,11 @@ case "$ID" in
                 apt-get update -qq
                 apt-get install -y -qq --no-install-recommends \
                     "${TOOLS_DEB[@]}" "${DEV_DEB[@]}"
+                ;;
+            conformance)
+                apt-get update -qq
+                apt-get install -y -qq --no-install-recommends \
+                    "${TOOLS_DEB[@]}" "${DEV_DEB[@]}" "${CODEC_DEB[@]}"
                 ;;
             all)
                 apt-get update -qq
@@ -86,8 +100,12 @@ case "$ID" in
                     sed -nE 's/^ii +(gcc|clang|pkg-config|lib.*-dev)$/\1/p')
                 apt-get purge -y -qq --autoremove "${installed[@]}"
                 ;;
+            units)
+                apt-get update -qq
+                apt-get install -y -qq --no-install-recommends systemd
+                ;;
             *)
-                echo "usage: $0 build|all|remove"
+                echo "usage: $0 build|conformance|all|units|remove"
                 exit 1
                 ;;
         esac
@@ -95,32 +113,25 @@ case "$ID" in
 
     opensuse-leap)
 
-        # gcc of Leap 15 is version 7, which lacks options of the build
-        case "$VERSION_ID" in
-            15.*)
-                DEV_SUSE+=(openldap2-devel gcc13)
-                mkdir -p /usr/local/bin
-                ln -sf /usr/bin/gcc-13 /usr/local/bin/gcc
-                ;;
-            *) DEV_SUSE+=(openldap2_6-devel) ;;
-        esac
-
         case "${1:-}" in
             build)
                 zypper --non-interactive --quiet refresh
                 zypper --non-interactive --quiet install --no-recommends \
                     "${TOOLS_SUSE[@]}" "${DEV_SUSE[@]}"
                 ;;
-            all)
-                echo "$PRETTY_NAME: plain, smoke and the package only"
+            all | conformance)
+                echo "$PRETTY_NAME: plain, smoke, e2e and the package only"
                 exit 1
                 ;;
             remove)
                 zypper --non-interactive --quiet remove --clean-deps \
                     gcc pkg-config rpm-build "${DEV_SUSE[@]}"
                 ;;
+            units)
+                zypper --non-interactive --quiet install --no-recommends systemd
+                ;;
             *)
-                echo "usage: $0 build|all|remove"
+                echo "usage: $0 build|conformance|all|units|remove"
                 exit 1
                 ;;
         esac

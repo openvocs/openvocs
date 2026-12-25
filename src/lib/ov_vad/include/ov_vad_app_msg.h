@@ -32,10 +32,19 @@
 
 #include <ov_value/ov_value.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Build a VAD service registration event message for the manager. */
 ov_value *ov_vad_app_msg_register(void);
 
 /** Build a request event message querying active loops from the manager. */
 ov_value *ov_vad_app_msg_loops(void);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_vad_app_msg_h */

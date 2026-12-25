@@ -34,6 +34,10 @@
 #define ov_codec_amr_wb_h
 #include "ov_codec_factory.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /******************************************************************************
  *  FUNCTIONS
  ******************************************************************************/
@@ -81,5 +85,10 @@ const char *ov_codec_amr_wb_id(void);
  * installed generator under that ID.
  */
 ov_codec_generator ov_codec_amr_wb_install(ov_codec_factory *factory);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_codec_amr_wb_h */

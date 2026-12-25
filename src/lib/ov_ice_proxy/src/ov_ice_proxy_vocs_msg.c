@@ -29,6 +29,7 @@
 */
 #include "../include/ov_ice_proxy_vocs_msg.h"
 
+#include <ov_app/ov_app_protocol.h>
 #include <ov_base/ov_config_keys.h>
 #include <ov_base/ov_id.h>
 #include <ov_value/ov_value_api.h>
@@ -260,8 +261,9 @@ ov_value *ov_ice_proxy_vocs_msg_register(const char *uuid) {
         {
             "event" : "register",
             "uuid" : "<uuid of request>",
-            "request" : {
-                "uuid" : "<input uuid>"
+            "parameter" : {
+                "uuid" : "<input uuid>",
+                "protocol_version" : "<see ov_app_protocol.h>"
             }
         }
     */
@@ -277,6 +279,9 @@ ov_value *ov_ice_proxy_vocs_msg_register(const char *uuid) {
 
     if (!ov_value_api_set_uuid(params, uuid))
         goto error;
+
+    // (an optional one)
+    (void)ov_app_protocol_set(params);
 
     return out;
 error:

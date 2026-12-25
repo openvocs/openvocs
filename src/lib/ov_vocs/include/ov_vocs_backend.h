@@ -87,6 +87,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Opaque backend instance. */
 typedef struct ov_vocs_backend ov_vocs_backend;
 
@@ -105,7 +109,9 @@ typedef enum {
 
 } ov_vocs_backend_request;
 
-/** Answer to a request, valid during the callback only. */
+/** Answer to a request, valid during the callback only.
+ * Allocated by the library only: members are
+ * appended in later versions. */
 typedef struct ov_vocs_backend_response {
 
     ov_vocs_backend_request request; /**< Kind of the request. */
@@ -188,6 +194,9 @@ typedef struct ov_vocs_backend_config {
                          const ov_vocs_backend_response *response);
 
     } callback; /**< Callbacks of the backend. */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_vocs_backend_config;
 
@@ -289,5 +298,10 @@ bool ov_vocs_backend_volume(ov_vocs_backend *self, const char *uuid,
 /** Ask the mixer of the user for its state (debugging). */
 bool ov_vocs_backend_state(ov_vocs_backend *self, const char *uuid,
                            const char *user);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_vocs_backend_h */

@@ -31,6 +31,11 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <ov_base/ov_time.h>
+
+/* What only has to happen gets 10 s, counted by the clock: the turns of a loop
+ * are no time, there are many of them while a thread waits for a processor */
+#define WAIT_USEC (10ULL * 1000 * 1000)
 
 /* what ov_core_free gives back: the bind password of LDAP is wiped */
 static size_t freed_controls = 0;
@@ -71,6 +76,25 @@ static ov_value *fake_eject(ov_vocs_db *db, ov_vocs_db_type type) {
 }
 #define ov_vocs_db_eject fake_eject
 
+/* Whatever sets no path writes to the state directory of the installation as
+ * root: accepted.json and the sessions of a real one were overwritten. The
+ * defaults of all of this file are within a directory of its own. */
+#include <ov_core/ov_core_config_store.h>
+static const char installed_path[] = OV_CORE_CONFIG_STORE_PATH;
+static char g_state[] = "/tmp/ov_core_test_state_XXXXXX";
+#undef OV_CORE_CONFIG_STORE_PATH
+#define OV_CORE_CONFIG_STORE_PATH g_state
+
+#include <ov_vocs_db/ov_vocs_db_persistance.h>
+static ov_vocs_db_persistance *persistance_create(
+    ov_vocs_db_persistance_config config) {
+
+    if (0 == config.path[0])
+        snprintf(config.path, sizeof(config.path), "%s/db", g_state);
+    return ov_vocs_db_persistance_create(config);
+}
+#define ov_vocs_db_persistance_create persistance_create
+
 #include "ov_core.c"
 #undef ov_vocs_db_eject
 #undef ov_app_get_connection_id
@@ -86,7 +110,62 @@ static ov_value *fake_eject(ov_vocs_db *db, ov_vocs_db_type type) {
 #include <ov_base/ov_file.h>
 #include <ov_log/ov_log_forward.h>
 #include <ov_worm/ov_worm.h>
+#include <ftw.h>
 #include <ov_base/ov_string.h>
+
+#include "../../ov_app/test_plugin/ov_app_test_plugin_trust.h"
+
+// the names an LDAP import does not take (ov_vocs_db_set_ldap_reserved_users,
+// whose use by the import is tested with ov_vocs_db)
+#include "../../ov_vocs_db/src/ov_vocs_db_internal.h"
+
+/* Marks user (of a domain or a project) "ldap" : true or local, as an import
+ * of LDAP before its name was reserved left it */
+static bool user_of(const char *key, ov_value *val, void *data);
+
+struct user_flag {
+    const char *id;
+    bool ldap;
+    bool done;
+};
+
+static bool flag_in(ov_value *container, struct user_flag *f) {
+
+    ov_value *user =
+        ov_value_object_get(ov_value_object_get(container, "users"), f->id);
+
+    if (user) {
+        f->done = ov_value_object_set(
+            user, "ldap", f->ldap ? ov_value_true() : ov_value_false());
+        return false;
+    }
+
+    ov_value_object_for_each(ov_value_object_get(container, "projects"), f,
+                             user_of);
+    return !f->done;
+}
+
+static bool user_of(const char *key, ov_value *val, void *data) {
+
+    (void)key;
+    return flag_in(val, data);
+}
+
+static bool set_user_ldap(ov_vocs_db *db, const char *id, bool ldap) {
+
+    struct user_flag f = {.id = id, .ldap = ldap};
+    ov_value *all = ov_vocs_db_eject(db, OV_VOCS_DB_TYPE_AUTH);
+    ov_value_object_for_each(all, &f, user_of);
+
+    if (f.done && ov_vocs_db_inject(db, OV_VOCS_DB_TYPE_AUTH, all))
+        return ov_vocs_db_user_is_ldap(db, id) == ldap;
+
+    ov_value_free(all);
+    return false;
+}
+
+// built by the makefiles of ov_app and ov_vocs
+#define TEST_PLUGINS OPENVOCS_ROOT "/build/test/ov_app/plugins"
 
 // the connection of each socket, 0: the one of the app
 static uint64_t connection_id = 0;
@@ -175,9 +254,28 @@ static bool keep_sent(int socket, const ov_value *msg) {
     return ov_value_copy((void **)&web_sent, msg);
 }
 
+/* A port which is free, and none of the last ones: they may not be in use yet,
+ * and the listeners of one test got the same one now and then */
 static ov_socket_configuration free_socket(void) {
-    return ov_socket_load_dynamic_port(
-        (ov_socket_configuration){.type = TCP, .host = "127.0.0.1"});
+
+    static uint16_t last[8] = {0};
+    static size_t pos = 0;
+
+    ov_socket_configuration out = {0};
+    bool again = true;
+
+    while (again) {
+
+        out = ov_socket_load_dynamic_port(
+            (ov_socket_configuration){.type = TCP, .host = "127.0.0.1"});
+
+        again = false;
+        for (size_t i = 0; (0 != out.port) && (i < 8); i++)
+            again = again || (out.port == last[i]);
+    }
+
+    last[pos++ % 8] = out.port;
+    return out;
 }
 
 static void *capture_control_free(void *self) {
@@ -244,6 +342,7 @@ int test_ov_core_lifecycle(void) {
     testrun(10000 == c->config.limits.message_queue_capacity);
     testrun(3600000000ULL == c->config.limits.max_lifetime_usec);
     testrun(0 == strcmp(OV_CORE_CONFIG_STORE_PATH, c->config.path));
+    testrun(0 == strcmp("/var/lib/openvocs/ov_cc", installed_path));
 
     /* the socket for daemons is open */
     testrun(-1 != c->socket);
@@ -391,6 +490,30 @@ int test_ov_core_config_from_value(void) {
     testrun(4 == cfg.limits.threads);
     testrun(!cfg.webauthn.require_user_verification);
 
+    val = ov_value_free(val);
+
+    /* The bind password of LDAP is wiped from the config read */
+    const char *secret_json =
+        "{\"control\":{\"ldap\":{\"enabled\":true,\"password\":\"s1\","
+        "\"host\":\"h\"}},\"central\":{\"ldap\":{\"password\":\"s2\"}},"
+        "\"ldap\":{\"password\":\"s3\"},\"db\":{\"password\":{\"length\":32}}}";
+    val = ov_value_json_parse(secret_json, strlen(secret_json),
+                              ov_value_config_default(), NULL);
+    testrun(val);
+    cfg = ov_core_config_from_value(val);
+    testrun(0 == strcmp("s1", cfg.ldap.config.pass));
+    const char *pass =
+        ov_value_get_string(ov_value_pointer_get(val, "/control/ldap/password"));
+    testrun(pass);
+    testrun(3 == ov_core_config_wipe_secrets(val));
+    testrun(!ov_value_pointer_get(val, "/control/ldap/password"));
+    testrun(!ov_value_pointer_get(val, "/central/ldap/password"));
+    testrun(!ov_value_pointer_get(val, "/ldap/password"));
+    // the rest is kept
+    testrun(ov_value_pointer_get(val, "/control/ldap/host"));
+    testrun(ov_value_pointer_get(val, "/db/password/length"));
+    testrun(0 == ov_core_config_wipe_secrets(val));
+    testrun(0 == ov_core_config_wipe_secrets(NULL));
     val = ov_value_free(val);
 
     /* Invalid / negative / out-of-range numbers map safely to 0 */
@@ -857,7 +980,10 @@ int test_ov_core_config_kept(void) {
  * password of each is its name. */
 static ov_vocs_db *test_db_create(void) {
 
-    ov_vocs_db *db = ov_vocs_db_create((ov_vocs_db_config){0});
+    /* A cheap hash: with the one of today, made to be slow, the logins of the
+     * tests take longer than they wait for on a host with some load */
+    ov_vocs_db *db = ov_vocs_db_create((ov_vocs_db_config){
+        .password.params = {.workfactor = 1024, .blocksize = 8, .parallel = 1}});
     if (!db) return NULL;
 
     if (!ov_vocs_db_create_entity(db, OV_VOCS_DB_DOMAIN, "localhost",
@@ -893,7 +1019,8 @@ static bool wait_answer(ov_event_loop *loop, int client, const char *text) {
     char buf[8192] = {0};
     size_t used = 0;
 
-    for (size_t i = 0; i < 1000; i++) {
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         ov_time_get_current_time_usecs() - start_ < WAIT_USEC;) {
 
         ov_event_loop_run(loop, 10000);
 
@@ -921,7 +1048,8 @@ static ssize_t count_daemons(ov_core *control) {
 static bool wait_daemons(ov_event_loop *loop, ov_core *control,
                          ssize_t count) {
 
-    for (size_t i = 0; i < 500; i++) {
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         ov_time_get_current_time_usecs() - start_ < WAIT_USEC;) {
         if (count == count_daemons(control)) return true;
         ov_event_loop_run(loop, 10000);
     }
@@ -932,7 +1060,8 @@ static bool wait_daemons(ov_event_loop *loop, ov_core *control,
 /* An answer which fake_send got */
 static bool wait_sent(ov_event_loop *loop, const char *uuid) {
 
-    for (size_t i = 0; i < 500; i++) {
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         ov_time_get_current_time_usecs() - start_ < WAIT_USEC;) {
 
         pthread_mutex_lock(&sent_lock);
         const char *sent = ov_value_api_get_uuid(web_sent);
@@ -958,7 +1087,7 @@ int test_daemon_register(void) {
     ov_vocs_db *db = test_db_create();
     testrun(db);
 
-    ov_core_config cfg = {.loop = loop, .io = io, .db = db,
+    ov_core_config cfg = {.loop = loop, .io = io, .db = db, .admins = {"user1"},
                              .daemon_users = {"user3"},
                              .socket = free_socket()};
     ov_core *c = ov_core_create(cfg);
@@ -1016,7 +1145,9 @@ int test_daemon_register(void) {
     // a change of somebody else
     testrun(ov_vocs_db_delete_entity(db, OV_VOCS_DB_USER, "user2"));
     atomic_store(&c->db.changed, true);
-    for (int i = 0; atomic_load(&c->db.changed) && (i < 500); i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         atomic_load(&c->db.changed) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         loop->run(loop, 10000);
     testrun(!atomic_load(&c->db.changed));
     testrun(1 == count_daemons(c));
@@ -1117,6 +1248,70 @@ int test_daemon_register(void) {
     testrun(wait_daemons(loop, c, 1));
     ov_socket_json_drop(c->daemon.sockets, 1);
 
+    /* a vocs stays as long as its user is one of vocs_users: being one of
+     * daemon_users only is not enough (it gets the password hashes) */
+    testrun(ov_vocs_db_create_entity(db, OV_VOCS_DB_USER, "user4",
+                                     OV_VOCS_DB_SCOPE_PROJECT, "project"));
+    snprintf(c->config.vocs_users[0], sizeof(c->config.vocs_users[0]),
+             "user4");
+    snprintf(c->config.daemon_users[1], sizeof(c->config.daemon_users[1]),
+             "user4");
+    web_user = "user4";
+    connection_id = 7;
+    ov_value *as_vocs = ov_value_json_decode(
+        "{\"event\":\"register\",\"uuid\":\"r-v\",\"parameter\":"
+        "{\"type\":\"vocs\",\"name\":\"v\"}}");
+    testrun(as_vocs);
+    daemon_register(c, "register", 1, as_vocs);
+    testrun(1 == count_daemons(c));
+    testrun(may_stay(c, 1));
+    c->config.vocs_users[0][0] = 0;
+    testrun(!may_stay(c, 1));
+    // a mixer of the same user stays
+    ov_socket_json_drop(c->daemon.sockets, 1);
+    daemon_register(c, "register", 1, input);
+    testrun(1 == count_daemons(c));
+    testrun(may_stay(c, 1));
+    ov_socket_json_drop(c->daemon.sockets, 1);
+    as_vocs = ov_value_free(as_vocs);
+    c->config.daemon_users[1][0] = 0;
+    connection_id = 0;
+    web_user = "user2";
+
+    /* one of LDAP with the name of an admin (imported before the name was
+     * reserved, its owner logs in with LDAP) is neither an admin of the
+     * control nor a user of the daemons. The DB drops one injected while
+     * the names are reserved: without them for the check. */
+    web_user = "user1";
+    testrun(is_control_admin(c, "user1"));
+    testrun(is_daemon_user(c, 1, false));
+    testrun(ov_vocs_db_set_ldap_reserved_users(db, NULL));
+    testrun(set_user_ldap(db, "user1", true));
+    testrun(!is_control_admin(c, "user1"));
+    testrun(!is_daemon_user(c, 1, false));
+    testrun(!is_daemon_user(c, 1, true));
+    testrun(set_user_ldap(db, "user1", false));
+    testrun(reserve_config_users(c));
+    testrun(is_daemon_user(c, 1, false));
+
+    // injected while reserved: dropped
+    ov_value *before = ov_vocs_db_eject(db, OV_VOCS_DB_TYPE_AUTH);
+    testrun(before);
+    testrun(!set_user_ldap(db, "user1", true));
+    testrun(!ov_vocs_db_entity_exists(db, OV_VOCS_DB_USER, "user1"));
+    testrun(!is_control_admin(c, "user1"));
+    testrun(ov_vocs_db_inject(db, OV_VOCS_DB_TYPE_AUTH, before));
+    testrun(is_control_admin(c, "user1"));
+    web_user = "user2";
+
+    /* without "admins" the admin of a domain is no admin of the control */
+    testrun(is_control_admin(c, "user1"));
+    testrun(!is_control_admin(c, "user2"));
+    c->config.admins[0][0] = 0;
+    c->config.admins_set = false;
+    testrun(!is_control_admin(c, "user1"));
+    snprintf(c->config.admins[0], sizeof(c->config.admins[0]), "user1");
+
     // non-loopback plain TCP control socket requires plaintext: true
     ov_core_config plain_remote = {
         .loop = loop,
@@ -1143,9 +1338,9 @@ int test_daemon_register(void) {
     daemon_register(c, "register", 1, input);
     testrun(1 == count_daemons(c));
 
-    // not stored (socket 0): nothing is lost
+    // socket 0 is a socket as any other: stored as well
     daemon_register(c, "register", 0, input);
-    testrun(1 == count_daemons(c));
+    testrun(2 == count_daemons(c));
     input = ov_value_free(input);
     web_user = NULL;
 
@@ -1188,7 +1383,7 @@ int test_daemon_identities(void) {
     ov_vocs_db *db = test_db_create();
     testrun(io && db);
 
-    ov_core_config cfg = {.loop = loop, .io = io, .db = db,
+    ov_core_config cfg = {.loop = loop, .io = io, .db = db, .admins = {"user1"},
                           .daemon_users = {"user3", "user2"},
                           .vocs_users = {"user3"},
                           .socket = free_socket()};
@@ -1289,7 +1484,7 @@ int test_daemon_identities(void) {
 
 /*----------------------------------------------------------------------------*/
 
-#define CERT(name) OPENVOCS_ROOT "/resources/certificate/" name
+#define CERT(name) OV_TEST_CERT_DIR "/" name
 
 typedef struct {
     ov_io *io;
@@ -1388,6 +1583,7 @@ int test_daemon_certificate(void) {
     cfg.loop = loop;
     cfg.io = io;
     cfg.db = db;
+    snprintf(cfg.admins[0], sizeof(cfg.admins[0]), "user1");
     cfg.socket = free_socket();
     snprintf(cfg.daemon_users[0], sizeof(cfg.daemon_users[0]), "%s", "user3");
     snprintf(cfg.vocs_users[0], sizeof(cfg.vocs_users[0]), "%s", "user3");
@@ -1422,7 +1618,9 @@ int test_daemon_certificate(void) {
 
     for (size_t i = 0; i < 2; i++) {
         daemon_connect(&daemon, io, cfg.socket, refused[i]);
-        for (size_t k = 0; (k < 500) && !daemon.closed; k++)
+        for (uint64_t start_ = ov_time_get_current_time_usecs();
+             !daemon.closed &&
+             (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
             ov_event_loop_run(loop, 10000);
         testrun(daemon.closed);
         testrun(0 == count_daemons(c));
@@ -1610,7 +1808,8 @@ int test_daemon_get_configuration(void) {
     testrun(io);
 
     ov_core_config cfg = {.loop = loop, .io = io, .socket = free_socket(),
-                             .daemon_users = {"user1"}};
+                             .daemon_users = {"user1"},
+                             .vocs_users = {"user1"}};
     snprintf(cfg.path, sizeof(cfg.path), "%s", dir);
 
     ov_core *c = ov_core_create(cfg);
@@ -1674,7 +1873,7 @@ int test_daemon_update_configuration(void) {
     ov_vocs_db *db = test_db_create();
     testrun(db);
 
-    ov_core_config cfg = {.loop = loop, .io = io, .db = db,
+    ov_core_config cfg = {.loop = loop, .io = io, .db = db, .admins = {"user1"},
                              .daemon_users = {"user4"},
                              .socket = free_socket()};
     ov_core *c = ov_core_create(cfg);
@@ -1792,6 +1991,40 @@ int test_daemon_update_configuration(void) {
                                                            "parameter")));
     auth = ov_value_free(auth);
 
+    /* More than a vocs takes: not sent, nor tried again each second. It would
+     * close the connection, register, and be sent it once more */
+    const size_t max = update_max;
+    char *json = ov_value_json_encode(update);
+    testrun(json);
+    update_max = strlen(json);
+    free(json);
+    update_count = 0;
+    testrun(send_auth(c, &(int){1}, 1));
+    testrun(1 == update_count);
+    update_max--;
+    testrun(send_auth(c, &(int){1}, 1));
+    testrun(1 == update_count);
+    update_max = max;
+
+    /* Of other versions: fields which are not known are ignored, none is
+     * refused for its version */
+    const char *versions[] = {"1.0", "1.7", "2.0", "x"};
+    for (size_t i = 0; i < 4; i++) {
+        char text[300] = {0};
+        snprintf(text, sizeof(text),
+                 "{\"event\":\"register\",\"uuid\":\"r\",\"later\":[1],"
+                 "\"parameter\":{\"name\":\"host1\",\"type\":\"vocs\","
+                 "\"protocol_version\":\"%s\",\"later\":{\"x\":1}}}",
+                 versions[i]);
+        ov_value *input = ov_value_json_decode(text);
+        testrun(input);
+        web_sent = ov_value_free(web_sent);
+        daemon_register(c, "register", 1, input);
+        testrun(web_sent);
+        testrun(0 == ov_value_api_get_error_code(web_sent));
+        input = ov_value_free(input);
+    }
+
     web_user = NULL;
     web_sent = ov_value_free(web_sent);
     update = ov_value_free(update);
@@ -1858,7 +2091,7 @@ int test_web_db_events(void) {
     ov_vocs_db_persistance *persistance = ov_vocs_db_persistance_create(store);
     testrun(persistance);
 
-    ov_core_config cfg = {.loop = loop, .io = io, .db = db,
+    ov_core_config cfg = {.loop = loop, .io = io, .db = db, .admins = {"user1"},
                              .persistance = persistance,
                              .socket = free_socket()};
     snprintf(cfg.path, sizeof(cfg.path), "%s", dir);
@@ -1898,7 +2131,9 @@ int test_web_db_events(void) {
     testrun(0 == update_count);
 
     web_user = "user1";
-    for (size_t i = 0; (i < 200) && (2 > update_count); i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (2 > update_count) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         ov_event_loop_run(loop, 10000);
     testrun(2 == update_count);
 
@@ -2021,7 +2256,8 @@ int test_web_db_events(void) {
                           "{'user':'user3','password':'changed password'}"));
 
     // saved, the loop created as well
-    ov_vocs_db *copy = ov_vocs_db_create((ov_vocs_db_config){0});
+    ov_vocs_db *copy = ov_vocs_db_create((ov_vocs_db_config){
+        .password.params = {.workfactor = 1024, .blocksize = 8, .parallel = 1}});
     testrun(NULL == ov_core_free(c));
     testrun(NULL == ov_vocs_db_persistance_free(persistance));
     store.db = copy;
@@ -2076,7 +2312,7 @@ int test_ldap_import(void) {
         (ov_vocs_db_persistance_config){.loop = loop, .db = db});
     testrun(persistance);
 
-    ov_core_config cfg = {.loop = loop, .io = io, .db = db,
+    ov_core_config cfg = {.loop = loop, .io = io, .db = db, .admins = {"user1"},
                              .persistance = persistance,
                              .socket = free_socket(), .ldap.enabled = true};
     ov_ldap_config *ldap = &cfg.ldap.config;
@@ -2104,7 +2340,9 @@ int test_ldap_import(void) {
     update_count = 0;
     c->config.loop->timer.unset(loop, c->db.timer, NULL);
     c->db.timer = OV_TIMER_INVALID;
-    for (size_t i = 0; (i < 1000) && !atomic_load(&c->db.changed); i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         !atomic_load(&c->db.changed) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         ov_event_loop_run(loop, 10000);
     testrun(atomic_load(&c->db.changed));
     testrun(ov_vocs_db_entity_exists(db, OV_VOCS_DB_USER, "user3"));
@@ -2115,6 +2353,60 @@ int test_ldap_import(void) {
                      "{'user':'user3','password':'changed'}"));
     testrun(OV_ERROR_CODE_AUTH ==
             db_event(c, "user3", "db_ldap_import", "{'domain':'localhost'}"));
+
+    /* By an admin: refused is no change. If it failed it may be done but not
+     * saved, each vocs is told then as well. */
+    atomic_store(&c->db.changed, false);
+    testrun(OV_ERROR_CODE_AUTH ==
+            db_event(c, "user1", "db_ldap_import", "{'domain':'other'}"));
+    testrun(!atomic_load(&c->db.changed));
+    testrun(OV_ERROR_CODE_PROCESSING_ERROR ==
+            db_event(c, "user1", "db_ldap_import", "{'domain':'localhost'}"));
+    testrun(atomic_load(&c->db.changed));
+
+    /* It failed: tried again in an hour, not with the next day only */
+    time_t failed = next + 60;
+    testrun(atomic_load(&c->db.import_failed));
+    atomic_store(&c->db.changed, false);
+    next = c->db.next_import;
+    import_if_due(c, failed);
+    testrun(failed + IMPORT_FAILED_SECS == c->db.retry_import);
+    import_if_due(c, failed + IMPORT_FAILED_SECS - 1);
+    testrun(!atomic_load(&c->db.changed));
+    import_if_due(c, failed + IMPORT_FAILED_SECS);
+    testrun(0 == c->db.retry_import);
+    testrun(next == c->db.next_import);
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         !atomic_load(&c->db.changed) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
+        ov_event_loop_run(loop, 10000);
+    testrun(atomic_load(&c->db.changed));
+
+    /* The clock was ahead by a year when the time was found: found again, no
+     * import before it is due */
+    atomic_store(&c->db.import_failed, false);
+    atomic_store(&c->db.changed, false);
+    time_t right = local(5, 12, 0, 0);
+    import_if_due(c, right);
+    testrun(local(6, 3, 0, 0) == c->db.next_import);
+    testrun(0 == c->db.retry_import);
+    c->db.retry_import = right + 100 * IMPORT_FAILED_SECS;
+    import_if_due(c, right);
+    testrun(right + IMPORT_FAILED_SECS == c->db.retry_import);
+    c->db.retry_import = 0;
+
+    /* No next time found: tried again in a day, the import is not off */
+    snprintf(c->config.ldap.config.time, sizeof(c->config.ldap.config.time),
+             "%s", "99:99:99");
+    atomic_store(&c->db.changed, false);
+    time_t due = c->db.next_import;
+    import_if_due(c, due);
+    testrun(due + IMPORT_RETRY_SECS == c->db.next_import);
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         !atomic_load(&c->db.changed) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
+        ov_event_loop_run(loop, 10000);
+    testrun(atomic_load(&c->db.changed));
 
     web_sent = ov_value_free(web_sent);
     testrun(NULL == ov_core_free(c));
@@ -2162,7 +2454,7 @@ int test_web_set_configuration(void) {
     ov_vocs_db *db = test_db_create();
     testrun(db);
 
-    ov_core_config cfg = {.loop = loop, .io = io, .db = db,
+    ov_core_config cfg = {.loop = loop, .io = io, .db = db, .admins = {"user1"},
                              .socket = free_socket()};
     snprintf(cfg.path, sizeof(cfg.path), "%s", dir);
     ov_core *c = ov_core_create(cfg);
@@ -2266,7 +2558,7 @@ int test_web_get_daemons(void) {
     ov_vocs_db *db = test_db_create();
     testrun(db);
 
-    ov_core_config cfg = {.loop = loop, .io = io, .db = db,
+    ov_core_config cfg = {.loop = loop, .io = io, .db = db, .admins = {"user1"},
                              .socket = free_socket()};
     ov_core *c = ov_core_create(cfg);
     testrun(c);
@@ -2312,6 +2604,7 @@ int test_web_get_daemons(void) {
     testrun(is_authorized_admin(c, 7));
 
     /* with "admins" these only, as long as they exist */
+    c->config.admins[0][0] = 0;
     c->config.admins_set = true;
     testrun(!is_authorized_admin(c, 7));
     snprintf(c->config.admins[0], sizeof(c->config.admins[0]), "user3");
@@ -2403,7 +2696,7 @@ int test_reset_mfa_by_file(void) {
     testrun(OV_FILE_SUCCESS ==
             ov_file_write(path, (const uint8_t *)text, strlen(text), "w"));
 
-    ov_core_config cfg = {.loop = loop, .io = io, .db = db,
+    ov_core_config cfg = {.loop = loop, .io = io, .db = db, .admins = {"user1"},
                           .socket = free_socket()};
     snprintf(cfg.path, sizeof(cfg.path), "%s", dir);
 
@@ -2469,8 +2762,10 @@ int test_web_reset_mfa(void) {
     testrun(!has_authenticator(db, "user3"));
     testrun(has_authenticator(db, "user1"));
 
-    // with "admins": each user, and nobody else who is no admin of the user
-    c->config.admins_set = true;
+    /* with "admins": each user, and nobody else who is no admin of the user.
+     * The names count, admins_set is not consulted (as by an API user which
+     * fills admins only) */
+    c->config.admins_set = false;
     snprintf(c->config.admins[0], sizeof(c->config.admins[0]), "user3");
     testrun(OV_ERROR_CODE_AUTH == reset_mfa(c, "user2", "user1"));
     testrun(0 == reset_mfa(c, "user3", "user1"));
@@ -2501,7 +2796,7 @@ int test_web_reset_own_mfa(void) {
     testrun(db);
     testrun(set_authenticator(db, "user3"));
 
-    ov_core_config cfg = {.loop = loop, .io = io, .db = db,
+    ov_core_config cfg = {.loop = loop, .io = io, .db = db, .admins = {"user1"},
                           .socket = free_socket()};
     ov_core *c = ov_core_create(cfg);
     testrun(c);
@@ -2561,7 +2856,7 @@ int test_web_config_users(void) {
     testrun(set_authenticator(db, "user2"));
     testrun(set_authenticator(db, "user3"));
 
-    ov_core_config cfg = {.loop = loop, .io = io, .db = db,
+    ov_core_config cfg = {.loop = loop, .io = io, .db = db, .admins = {"user1"},
                           .socket = free_socket()};
     ov_core *c = ov_core_create(cfg);
     testrun(c);
@@ -2640,6 +2935,18 @@ int test_web_config_users(void) {
  *      ------------------------------------------------------------------------
  */
 
+/* Set once, before a thread waits for a timer: it reads loop->timer.set */
+static atomic_bool no_timers = false;
+static uint32_t (*timer_set_of_loop)(ov_event_loop *, uint64_t, void *,
+                                     bool (*)(uint32_t, void *)) = NULL;
+
+static uint32_t timer_or_none(ov_event_loop *self, uint64_t usec, void *data,
+                              bool (*callback)(uint32_t id, void *data)) {
+
+    if (atomic_load(&no_timers)) return OV_TIMER_INVALID;
+    return timer_set_of_loop(self, usec, data, callback);
+}
+
 static uint32_t refuse_timer(ov_event_loop *self, uint64_t relative_usec,
                              void *data,
                              bool (*callback)(uint32_t id, void *data)) {
@@ -2670,7 +2977,7 @@ int test_distribute_fails(void) {
     ov_vocs_db_persistance *persistance = ov_vocs_db_persistance_create(store);
     testrun(persistance);
 
-    ov_core_config cfg = {.loop = loop, .io = io, .db = db,
+    ov_core_config cfg = {.loop = loop, .io = io, .db = db, .admins = {"user1"},
                              .persistance = persistance,
                              .socket = free_socket()};
     snprintf(cfg.path, sizeof(cfg.path), "%s", dir);
@@ -2738,14 +3045,14 @@ int test_distribute_fails(void) {
     testrun(atomic_exchange(&c->db.changed, false));
 
     // without timer nothing is left which refers to the control
-    uint32_t (*timer)(ov_event_loop *, uint64_t, void *,
-                      bool (*)(uint32_t, void *)) = loop->timer.set;
     testrun(loop->timer.unset(loop, c->db.timer, NULL));
-    loop->timer.set = refuse_timer;
+    timer_set_of_loop = loop->timer.set;
+    loop->timer.set = timer_or_none;
+    atomic_store(&no_timers, true);
     testrun(cb_check(1, c));
     testrun(!cb_check(1, NULL));
     testrun(OV_TIMER_INVALID == c->db.timer);
-    loop->timer.set = timer;
+    atomic_store(&no_timers, false);
 
     update = ov_value_free(update);
     web_sent = ov_value_free(web_sent);
@@ -2825,7 +3132,8 @@ int test_db_changed_at_once(void) {
     testrun(io && db);
 
     ov_core *c = ov_core_create((ov_core_config){
-        .loop = loop, .io = io, .db = db, .socket = free_socket()});
+        .loop = loop, .io = io, .db = db, .admins = {"user1"},
+        .socket = free_socket()});
     testrun(c);
     testrun(fake_socket_daemon(c, 1, "one"));
     web_user = "user1";
@@ -2878,7 +3186,7 @@ int test_daemon_db_changed(void) {
     ov_vocs_db_persistance *persistance = ov_vocs_db_persistance_create(store);
     testrun(persistance);
 
-    ov_core_config cfg = {.loop = loop, .io = io, .db = db,
+    ov_core_config cfg = {.loop = loop, .io = io, .db = db, .admins = {"user1"},
                              .persistance = persistance,
                              .socket = free_socket()};
     snprintf(cfg.path, sizeof(cfg.path), "%s", dir);
@@ -2899,6 +3207,13 @@ int test_daemon_db_changed(void) {
     testrun(OV_ERROR_CODE_AUTH == daemon_change(c, "user2", 101, change));
     testrun(OV_ERROR_CODE_PARAMETER_ERROR ==
             daemon_change(c, "user1", 101, "1"));
+
+    // refused by the DB: with its reason
+    testrun(OV_ERROR_CODE_PARAMETER_ERROR ==
+            daemon_change(c, "user1", 101,
+                          "[{'path':['localhost','projects',"
+                          "'PROJECT'],'value':{}}]"));
+    testrun(strstr(ov_value_api_get_error_desc(web_sent), "only in case"));
     testrun(!atomic_load(&c->db.changed));
     testrun(!ov_vocs_db_check_id_exists(db, "new"));
     daemon_db_changed(c, "db_changed", 101, NULL);
@@ -2988,7 +3303,9 @@ int test_daemon_db_changed(void) {
 
     char path[200] = {0};
     snprintf(path, sizeof(path), "%s/auth/localhost/config.json", dir);
-    for (size_t i = 0; (i < 500) && (0 != access(path, F_OK)); i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (0 != access(path, F_OK)) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         ov_event_loop_run(loop, 10000);
     testrun(0 == access(path, F_OK));
 
@@ -3023,6 +3340,21 @@ int test_daemon_db_changed(void) {
     testrun(write_private_atomic(dir, accepted, "[\"u-3\",{\"uuid\":\"u-4\"},"
                                  "{\"uuid\":\"u-5\",\"user\":\"user1\","
                                  "\"name\":\"one\"}]"));
+
+    /* With files of a later version there the control does not start: nothing
+     * of them is removed, they were gone for the later version as well */
+    char format[PATH_MAX] = {0};
+    char reset[PATH_MAX] = {0};
+    snprintf(format, sizeof(format), "%s/" OV_DISK_FORMAT_FILE, dir);
+    snprintf(reset, sizeof(reset), "%s/" RESET_MFA_FILE, dir);
+    testrun(write_private_atomic(dir, reset, "nobody\n"));
+    testrun(write_private_atomic(dir, format, "{\"format\":2}"));
+    testrun(!ov_core_create(cfg));
+    testrun(0 == access(accepted, F_OK));
+    testrun(0 == access(reset, F_OK));
+    testrun(0 == unlink(format));
+    testrun(0 == unlink(reset));
+
     c = ov_core_create(cfg);
     testrun(c);
     testrun(0 != access(accepted, F_OK));
@@ -3032,6 +3364,31 @@ int test_daemon_db_changed(void) {
     testrun(0 == check_accepted(c, "u-4", "", "", false));
     testrun(1 == check_accepted(c, "u-5", "user1", "one", false));
 
+    /* A domain is created by an admin of the control only, as at the web:
+     * not by the admin of some domain who is the user of the vocs */
+    testrun(NULL == ov_core_free(c));
+    ov_core_config with_vocs = cfg;
+    snprintf(with_vocs.vocs_users[0], sizeof(with_vocs.vocs_users[0]), "%s",
+             "user2");
+    c = ov_core_create(with_vocs);
+    testrun(c);
+    testrun(fake_socket_daemon(c, 101, "one"));
+    testrun(ov_vocs_db_add_domain_admin(db, "localhost", "user2"));
+    testrun(ov_vocs_db_authorize_domain_admin(db, "user2", "localhost"));
+    testrun(OV_ERROR_CODE_AUTH ==
+            daemon_change(c, "user2", 101,
+                          "[{'path':['tenant'],'value':{'id':'tenant'}}]"));
+    testrun(!ov_vocs_db_check_id_exists(db, "tenant"));
+    // within its domain it changes what it may
+    testrun(0 == daemon_change(c, "user2", 101,
+                               "[{'path':['localhost','loops','of2'],"
+                               "'value':{'id':'of2'}}]"));
+    testrun(ov_vocs_db_check_id_exists(db, "of2"));
+    testrun(0 == daemon_change(c, "user1", 101,
+                               "[{'path':['tenant'],"
+                               "'value':{'id':'tenant'}}]"));
+    testrun(ov_vocs_db_check_id_exists(db, "tenant"));
+
     connection_id = 0;
     update = ov_value_free(update);
     web_sent = ov_value_free(web_sent);
@@ -3039,7 +3396,8 @@ int test_daemon_db_changed(void) {
     testrun(NULL == ov_vocs_db_persistance_free(persistance));
     testrun(NULL == ov_vocs_db_free(db));
 
-    store.db = ov_vocs_db_create((ov_vocs_db_config){0});
+    store.db = ov_vocs_db_create((ov_vocs_db_config){
+        .password.params = {.workfactor = 1024, .blocksize = 8, .parallel = 1}});
     persistance = ov_vocs_db_persistance_create(store);
     testrun(OV_VOCS_DB_LOAD_FAILED != ov_vocs_db_persistance_load(persistance));
     testrun(ov_vocs_db_check_id_exists(store.db, "last"));
@@ -3054,11 +3412,58 @@ int test_daemon_db_changed(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The users of the config are never taken by an LDAP import: the owner of
+ * a uid of the directory with such a name got their rights otherwise */
+int test_ldap_reserved_users(void) {
+
+    ov_event_loop *loop =
+        ov_event_loop_default(ov_event_loop_config_default());
+    ov_io *io = ov_io_create((ov_io_config){.loop = loop});
+    ov_vocs_db *db = test_db_create();
+    testrun(loop && io && db);
+
+    ov_value *input = ov_value_json_decode(
+        "{\"control\":{\"path\":\"/tmp/ov_core_test_reserved\","
+        "\"admins\":[\"ctl_admin\"],\"daemon_users\":[\"svc\"],"
+        "\"vocs_users\":[\"vx\"]}}");
+    testrun(input);
+    ov_core_config cfg = ov_core_config_from_value(input);
+    input = ov_value_free(input);
+    cfg.loop = loop;
+    cfg.io = io;
+    cfg.db = db;
+    cfg.socket = free_socket();
+
+    ov_core *c = ov_core_create(cfg);
+    testrun(c);
+
+    testrun(ov_vocs_db_lock(db));
+    char *reserved = ov_value_json_encode(db->ldap_reserved);
+    ov_vocs_db_unlock(db);
+    testrun(reserved);
+    testrun(0 == strcmp("[\"ctl_admin\",\"svc\",\"vx\"]", reserved));
+    reserved = ov_data_pointer_free(reserved);
+
+    testrun(NULL == ov_core_free(c));
+    testrun(NULL == ov_vocs_db_free(db));
+    testrun(NULL == ov_io_free(io));
+    testrun(NULL == ov_event_loop_free(loop));
+    ov_dir_tree_remove("/tmp/ov_core_test_reserved");
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 /* A plugin adds events for the web clients, and tells of changes of the DB */
 int test_plugins(void) {
 
     // plugins are refused then, and the tests have no license
     if (ov_license_is_key_embedded()) return testrun_log_success();
+
+    // a build tree others may write to (e.g. umask 002): refused as well
+    if (!ov_app_test_plugin_loadable(TEST_PLUGINS, "ov_app_test_plugin",
+                                     __func__))
+        return testrun_log_success();
 
     ov_event_loop *loop =
         ov_event_loop_default(ov_event_loop_config_default());
@@ -3078,6 +3483,7 @@ int test_plugins(void) {
     cfg.loop = loop;
     cfg.io = io;
     cfg.db = db;
+    snprintf(cfg.admins[0], sizeof(cfg.admins[0]), "user1");
     cfg.socket = free_socket();
     ov_core *c = ov_core_create(cfg);
     input = ov_value_free(input);
@@ -3140,7 +3546,7 @@ int test_create_fails(void) {
     ov_vocs_db *db = test_db_create();
     testrun(io && db);
 
-    ov_core_config cfg = {.loop = loop, .io = io, .db = db,
+    ov_core_config cfg = {.loop = loop, .io = io, .db = db, .admins = {"user1"},
                              .path = "/tmp/ov_core_test_create",
                              .socket = free_socket()};
 
@@ -3229,6 +3635,23 @@ int test_create_fails(void) {
 /*----------------------------------------------------------------------------*/
 
 /* The messages of a daemon, and the ones of the control itself */
+/* As root the files of ov_worm are append-only on Linux (FS_APPEND_FL): they
+ * are removed by ov_worm_remove_file only, a tree with them was not removed */
+static int remove_tree_entry(const char *path, const struct stat *st, int type,
+                             struct FTW *ftw) {
+
+    (void)type;
+    (void)ftw;
+    if (S_ISREG(st->st_mode))
+        return ov_worm_remove_file(path) ? 0 : -1;
+    return remove(path);
+}
+
+static bool remove_tree(const char *path) {
+
+    return 0 == nftw(path, remove_tree_entry, 16, FTW_DEPTH | FTW_PHYS);
+}
+
 int test_daemon_log(void) {
 
     char dir[] = "/tmp/ov_core_test_XXXXXX";
@@ -3240,7 +3663,8 @@ int test_daemon_log(void) {
     testrun(io);
 
     ov_core_config cfg = {.loop = loop, .io = io, .socket = free_socket(),
-                             .daemon_users = {"user1"}};
+                             .daemon_users = {"user1"},
+                             .vocs_users = {"user1"}};
     snprintf(cfg.path, sizeof(cfg.path), "%s", dir);
 
     testrun(ov_log_forward_start("control"));
@@ -3330,7 +3754,7 @@ int test_daemon_log(void) {
 
     testrun(NULL == ov_io_free(io));
     testrun(NULL == ov_event_loop_free(loop));
-    testrun(ov_dir_tree_remove(dir));
+    testrun(remove_tree(dir));
 
     return testrun_log_success();
 }
@@ -3379,11 +3803,15 @@ int test_licensing(void) {
     cfg.loop = loop;
     cfg.io = io;
     cfg.db = db;
+    snprintf(cfg.admins[0], sizeof(cfg.admins[0]), "user1");
     cfg.socket = free_socket();
     ov_core *c = ov_core_create(cfg);
     input = ov_value_free(input);
     testrun(c);
     testrun(NULL != c->license.store);
+    testrun(12 == next_reload(5, 7));
+    testrun(UINT64_MAX == next_reload(5, UINT64_MAX - 5));
+    testrun(UINT64_MAX == next_reload(5, UINT64_MAX - 4));
 
     // 1. Unlicensed plugin blocked before dlopen!
     testrun(0 == ov_app_plugins_count(c->web.plugins));
@@ -3485,15 +3913,25 @@ int test_licensing(void) {
     cfg.loop = loop;
     cfg.io = io;
     cfg.db = db;
+    snprintf(cfg.admins[0], sizeof(cfg.admins[0]), "user1");
     cfg.socket = free_socket();
     c = ov_core_create(cfg);
     input = ov_value_free(input);
-    testrun(c);
-    testrun(1 == ov_app_plugins_count(c->web.plugins));
-    testrun(ov_app_is_registered(c->web.app, "lic_plugin_ev"));
+
+    /* (a build tree others may write to, e.g. umask 002: the plugin is
+     * refused for that, the license is not what is tested then) */
+    const bool loadable = ov_app_test_plugin_loadable(
+        TEST_PLUGINS, "ov_app_test_plugin", __func__);
+    const bool loaded = c && (1 == ov_app_plugins_count(c->web.plugins)) &&
+                        ov_app_is_registered(c->web.app, "lic_plugin_ev");
 
     free(signed_lic);
-    testrun(NULL == ov_core_free(c));
+    const bool created = (NULL != c);
+    c = ov_core_free(c);
+    testrun(created);
+    testrun(loaded || !loadable);
+
+    testrun(NULL == c);
     testrun(NULL == ov_vocs_db_free(db));
     testrun(NULL == ov_io_free(io));
     testrun(NULL == ov_event_loop_free(loop));
@@ -3822,12 +4260,13 @@ int test_web_admin(void) {
     testrun(sent == ov_value_array_count(admin_sent));
     admin_finish(c, ov_time_get_current_time_usecs());
     testrun(web_sent);
-    testrun(!told_of("v1"));
+    testrun(0 == strcmp(OV_CORE_ADMIN_ERROR, status_of("v1")));
     testrun(0 == strcmp(OV_CORE_ADMIN_NOT_SUPPORTED, status_of("v2")));
     connection_id = 7;
 
-    /* An admin of control/admins reaches each client, of each domain */
-    c->config.admins_set = true;
+    /* An admin of control/admins reaches each client, of each domain: the
+     * names count, admins_set is not consulted */
+    c->config.admins_set = false;
     snprintf(c->config.admins[0], sizeof(c->config.admins[0]), "user3");
     admin_forget(c);
     testrun(-1 == web_admin(c, "user3", "admin_broadcast",
@@ -3875,7 +4314,7 @@ int test_daemon_admin_version(void) {
     ov_vocs_db *db = test_db_create();
     testrun(db);
 
-    ov_core_config cfg = {.loop = loop, .io = io, .db = db,
+    ov_core_config cfg = {.loop = loop, .io = io, .db = db, .admins = {"user1"},
                           .socket = free_socket()};
     ov_core *c = ov_core_create(cfg);
     testrun(c);
@@ -3927,10 +4366,135 @@ int test_daemon_admin_version(void) {
 }
 /*----------------------------------------------------------------------------*/
 
+/* A file which is there but not read is told as such, whatever failed before:
+ * it was taken for a missing one, without any message */
+int test_read_regular_file_errno(void) {
+
+    char dir[] = "/tmp/ov_core_test_XXXXXX";
+    testrun(mkdtemp(dir));
+    char path[sizeof(dir) + 10] = {0};
+    snprintf(path, sizeof(path), "%s/file", dir);
+
+    uint8_t *text = NULL;
+    size_t length = 0;
+
+    errno = 0;
+    testrun(!read_regular_file_limited(path, 3, &text, &length));
+    testrun(ENOENT == errno);
+
+    // no regular file
+    testrun(!read_regular_file_limited(dir, 3, &text, &length));
+    testrun(EINVAL == errno);
+
+    FILE *file = fopen(path, "w");
+    testrun(file);
+    testrun(0 <= fputs("1234", file));
+    testrun(0 == fclose(file));
+
+    // too large
+    errno = ENOENT;
+    testrun(!read_regular_file_limited(path, 3, &text, &length));
+    testrun(EINVAL == errno);
+
+    testrun(read_regular_file_limited(path, 4, &text, &length));
+    testrun(4 == length);
+    free(text);
+
+    testrun(0 == unlink(path));
+    testrun(0 == rmdir(dir));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool cb_queue_accept(void *userdata, int listener, int connection) {
+
+    UNUSED(listener);
+    *(int *)userdata = connection;
+    return true;
+}
+
+static bool cb_queue_io(void *userdata, int connection,
+                        const char *domain, const ov_memory_pointer data) {
+
+    UNUSED(userdata);
+    UNUSED(connection);
+    UNUSED(domain);
+    UNUSED(data);
+    return true;
+}
+
+/* Whether two updates of size bytes can wait for a vocs which does not read */
+static bool two_updates_wait(ov_io_config config, size_t size) {
+
+    ov_event_loop *loop =
+        ov_event_loop_default(ov_event_loop_config_default());
+    config.loop = loop;
+    ov_io *io = ov_io_create(config);
+
+    int vocs = -1;
+    ov_socket_configuration local = free_socket();
+    ov_io_socket_config listener = {.socket = local,
+                                    .callbacks.userdata = &vocs,
+                                    .callbacks.accept = cb_queue_accept,
+                                    .callbacks.io = cb_queue_io};
+    char *update = calloc(1, size);
+    if (!io || !update || (-1 == ov_io_open_listener(io, listener))) abort();
+
+    int client = ov_socket_create(local, true, NULL);
+    if (-1 == client) abort();
+
+    // the connection is of the io with its first input
+    if (1 != send(client, "x", 1, 0)) abort();
+
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (-1 == vocs) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
+        ov_event_loop_run(loop, 10000);
+    if (-1 == vocs) abort();
+
+    const ov_memory_pointer data = {.start = (uint8_t *)update, .length = size};
+    if (!ov_io_send(io, vocs, data)) abort();
+    const bool ok = ov_io_send(io, vocs, data);
+
+    close(client);
+    free(update);
+    ov_io_free(io);
+    ov_event_loop_free(loop);
+    return ok;
+}
+
+/* A second update closed the connection to the vocs if both were more than the
+ * default of ov_io */
+int test_ov_core_io_config(void) {
+
+    const size_t size = OV_IO_DEFAULT_MAX_SEND_QUEUE_BYTES + 1000;
+
+    ov_io_config config = ov_core_io_config((ov_io_config){0});
+    testrun(OV_CORE_CLIENT_MESSAGE_MAX + OV_IO_DEFAULT_MAX_SEND_QUEUE_BYTES ==
+            config.limits.max_send_queue_bytes);
+
+    testrun(!two_updates_wait((ov_io_config){0}, size));
+    testrun(two_updates_wait(config, size));
+
+    // as configured
+    config = ov_core_io_config((ov_io_config){
+        .limits.max_send_queue_bytes = 1000, .limits.max_connections = 7});
+    testrun(1000 == config.limits.max_send_queue_bytes);
+    testrun(7 == config.limits.max_connections);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int all_tests(void) {
 
     testrun_init();
+    testrun(mkdtemp(g_state));
+    testrun_test(test_read_regular_file_errno);
     testrun_test(test_ov_core_lifecycle);
+    testrun_test(test_ov_core_io_config);
     testrun_test(test_ov_core_free_wipes_password);
     testrun_test(test_ov_core_config_from_value);
     testrun_test(check_config_from_value_keys);
@@ -3954,10 +4518,12 @@ int all_tests(void) {
     testrun_test(test_distribute_fails);
     testrun_test(test_db_changed_at_once);
     testrun_test(test_daemon_db_changed);
+    testrun_test(test_ldap_reserved_users);
     testrun_test(test_plugins);
     testrun_test(test_licensing);
     testrun_test(test_create_fails);
 
+    testrun(ov_dir_tree_remove(g_state));
     return testrun_counter;
 }
 

@@ -43,6 +43,10 @@
 #include "ov_format.h"
 #include "ov_format_registry.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -66,6 +70,7 @@ typedef struct {
     uint16_t checksum;      /**< UDP checksum field from the datagram header. */
 
 } ov_format_udp_header;
+/* The layout is frozen: no member is added to it. */
 
 /*****************************************************************************
                     INSTALL function for the format registry
@@ -88,6 +93,9 @@ bool ov_format_udp_get_header(ov_format const *f, ov_format_udp_header *ext);
 /**
  * Checks the checksum of the datagram read last, with the pseudo header of
  * the IPv4 / IPv6 packet it came in.
+ * The octets are the ones when the datagram was read: its buffer is not used
+ * here (it may be freed, changed, or replaced by ov_format_buffered_update by
+ * now).
  * Over IPv4 a checksum of 0 means "none" and is valid, over IPv6 it is not.
  * @return true if it is right, false if not, no datagram was read or the
  * layer below is no IP
@@ -97,6 +105,11 @@ bool ov_format_udp_checksum_valid(ov_format const *f);
 /*----------------------------------------------------------------------------*/
 #ifdef __cplusplus
 }
+#endif
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
 #endif
 
 #endif

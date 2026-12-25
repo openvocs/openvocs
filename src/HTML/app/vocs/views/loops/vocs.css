@@ -16,41 +16,6 @@
     width: 6rem;
 }
 
-#menu_warnings {
-    padding-left: 0.5rem;
-    border-left: solid 0.1rem var(--element_art_color);
-}
-
-#menu_warnings {
-    display: none;
-}
-
-#login_dialog {
-    height: 26.5rem;
-    width: 22rem;
-}
-
-#login_dialog ov-login-form {
-    margin-top: 1rem;
-    display: block;
-}
-
-#login_dialog>div:last-child {
-    color: var(--red);
-}
-
-.sip_dialog::backdrop {
-    background-color: var(--black_transparent_36);
-}
-
-.sip_dialog {
-    background-color: var(--secondary_background_color);
-    padding: 0;
-    border-style: solid;
-    border-width: 0.06rem;
-    border-color: var(--element_border_color);
-}
-
 :root {
     --default_slider_width: 15.6rem;
 }
@@ -64,7 +29,7 @@
 
 #menu_slider div[slot="dialog-content"] {
     display: grid;
-    grid-template-rows: minmax(0, auto) 8.5rem 14rem;
+    grid-template-rows: minmax(0, auto) minmax(0, auto) 8.5rem 14rem;
     height: calc(100% - 3rem);
     padding-top: 0.5rem;
 }
@@ -116,31 +81,25 @@
     margin-bottom: 1rem;
 }
 
-#server_list {
+#server_status_box {
     padding: 0;
     margin: 0.5em 0;
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    grid-template-rows: 2rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
     overflow: hidden;
 }
 
-#server_list .server_button {
-    width: 6rem;
-    height: 6rem;
-    display: grid;
-    grid-template-rows: 1.5rem 1fr 1.5rem;
+#server_status {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.5rem 0.7rem;
+    border-radius: 0.3rem;
+    background-color: var(--element_background_color);
 }
 
-#server_list .server_button.lead_server {
-    background-color: var(--blue);
-    background-image: inherit;
-    cursor: pointer;
-}
-
-#server_list .server_button .server_name {
-    align-self: center;
-    grid-row: 2;
+#server_status .server_name {
     overflow: clip;
     overflow-wrap: break-word;
     hyphens: auto;
@@ -148,28 +107,146 @@
     text-transform: uppercase;
 }
 
-#server_list .server_button .server_sync_level {
+#server_status .server_sync_level {
     width: 1.2rem;
     height: 1.2rem;
-    grid-row: 3;
-    justify-self: end;
-    margin-right: 0.3rem;
-    line-height: 1.2rem;
+    flex: 0 0 auto;
+    margin-left: 0.5rem;
     border-radius: 50%;
 
     background-color: var(--green);
     box-shadow: var(--black_transparent_92) 0 0 0.3rem 0, inset var(--black_transparent_75) 0 0 0.3rem, var(--green) 0 0 0.1rem;
 }
 
-#server_list .server_button.working .server_sync_level {
+#server_status.working .server_sync_level {
     color: var(--black_transparent_22);
     background-color: var(--yellow);
     box-shadow: var(--black_transparent_92) 0 0 0.3rem 0, inset var(--black_transparent_75) 0 0 0.3rem, var(--yellow) 0 0 0.1rem;
 }
 
-#server_list .server_button.disconnected .server_sync_level {
+#server_status.disconnected .server_sync_level {
     background-color: var(--red);
     box-shadow: var(--black_transparent_92) 0 0 0.3rem 0, inset var(--black_transparent_75) 0 0 0.3rem, var(--red) 0 0 0.1rem;
+}
+
+/* audio options (menu slider) ------------------------------------------- */
+#audio_options {
+    margin: 0.5em 0;
+    padding: 0 0.7rem;
+    overflow-y: auto;
+    overflow-x: clip;
+}
+
+#audio_options summary {
+    line-height: 3rem;
+    cursor: pointer;
+}
+
+#audio_options[open] summary {
+    border-bottom: 1px solid;
+    border-color: var(--element_art_color);
+}
+
+#audio_options>label {
+    display: block;
+    margin-top: 0.5rem;
+}
+
+#menu_slider #speaker_test {
+    display: block;
+    width: 3rem;
+    height: 3rem;
+    margin: 0.25rem 0;
+}
+
+#menu_slider #speaker_choose {
+    width: auto;
+    height: auto;
+    min-height: 3rem;
+    padding: 0.5rem 1rem;
+}
+
+#speaker_hint {
+    margin: 0.5rem 0;
+}
+
+#speaker_hint:empty {
+    display: none;
+}
+
+#speaker_test::before {
+    content: "\ee48";
+    font-size: 2rem;
+}
+
+#speaker_test.play::before {
+    content: "\ed18";
+}
+
+#speaker_list,
+#microphone_list {
+    display: flex;
+    flex-direction: column;
+    margin: 0.5rem 0;
+    gap: 0.5rem;
+}
+
+#microphone_list.working {
+    opacity: 0.5;
+    pointer-events: none;
+}
+
+#audio_options input[type="radio"] {
+    display: none;
+}
+
+#audio_options input[type="radio"]+label {
+    display: block;
+    margin: 0;
+    padding: 0 0.5rem;
+    line-height: calc(2.5rem + (var(--touch) * 1.5rem));
+    text-align: center;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+#audio_options input[type="radio"]:checked+label {
+    cursor: default;
+    background-color: var(--blue) !important;
+    box-shadow: var(--element_inset_box_shadow) !important;
+    color: var(--white) !important;
+    border: var(--black_transparent_75) solid 0.1rem;
+}
+
+#microphone_test {
+    width: 100%;
+    height: 4.5rem;
+    background-color: var(--input_background_color);
+}
+
+#microphone_test canvas {
+    width: 100%;
+    height: 100%;
+}
+
+/* above the menu bar; the loops below can be used */
+#microphone_warning {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: var(--menu_bar_height);
+    margin: 0;
+    padding: 0.5rem 1rem;
+    text-align: center;
+    font-weight: bold;
+    color: var(--white);
+    background-color: var(--red);
+    pointer-events: none;
+}
+
+#microphone_warning:empty {
+    display: none;
 }
 
 /* settings slider --------------------------------------------------------- */
@@ -180,7 +257,6 @@
     /* font-size: 1.1rem; */
 }
 
-#settings_slider #audio_options,
 #settings_slider #ptt_options {
     flex: 1 1;
 }
@@ -222,63 +298,85 @@
     border-color: var(--element_art_color);
 }
 
-#speaker_test {
-    display: block;
-    margin: 0;
+/* merged loops ------------------------------------------------------------ */
+#open_merges_button {
+    padding: 0 0.75rem;
+    white-space: nowrap;
 }
 
-#speaker_test::before {
-    content: "\ee48";
-    font-size: 2rem;
-}
-
-#speaker_test.play::before {
-    content: "\ed18";
-}
-
-#speaker_list,
-#microphone_list {
-    display: flex;
-    margin: 0.5rem 0;
-    gap: 0.5rem;
-    flex-wrap: wrap;
-}
-
-#settings_slider input[type="radio"] {
+#open_merges_button[hidden] {
     display: none;
 }
 
-#settings_slider input[type="radio"]+label {
-    padding: calc(0rem + (var(--touch) * 0.7rem)) 0.5rem;
-    margin: 0px;
-    height: calc(2.5rem + (var(--touch) * 1.5rem));
+#open_merges_button .fluentui_icon::before,
+.merge_icon::before {
+    content: "\e16b";
+    font-size: 1.5rem;
+}
+
+/* some loops are merged: seen by everybody, on each page */
+#open_merges_button.merged {
+    color: var(--black);
+    background-color: var(--yellow);
+}
+
+#open_merges_button.inactive {
+    color: var(--white);
+    background-color: var(--red);
+}
+
+#merges_dialog {
+    width: min(40rem, 95vw);
+    height: min(35rem, 85vh);
+}
+
+#merges_list {
+    list-style: none;
+    margin: 0 0 1rem 0;
+    padding: 0;
+}
+
+#merges_list li {
     display: flex;
     align-items: center;
-    justify-content: center;
-    flex: 1;
-    min-width: 15rem;
-    max-width: 20rem;
-
+    gap: 0.5rem;
+    padding: 0.5rem;
+    border-bottom: 1px solid var(--element_art_color);
 }
 
-#settings_slider input[type="radio"]:checked+label {
-    cursor: default;
-    background-color: var(--blue) !important;
-    box-shadow: var(--element_inset_box_shadow) !important;
-    color: var(--white) !important;
-    border: var(--black_transparent_75) solid 0.1rem;
+#merges_list .merge_text {
+    flex: 1 1;
+    overflow-wrap: anywhere;
 }
 
-#microphone_test {
-    width: 100%;
-    height: 4.5rem;
-    background-color: var(--input_background_color);
-    max-width: 20rem;
+#merges_list .merge_loops {
+    font-size: 1.2rem;
 }
 
-#microphone_test canvas {
-    width: 100%;
-    height: 100%;
+#merge_form_loops {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin: 0.5rem 0;
+}
+
+#merge_form_loops select {
+    flex: 1 1;
+    min-width: 0;
+    margin: 0;
+}
+
+#merge_form[hidden] {
+    display: none;
+}
+
+#merge_error {
+    font-weight: bold;
+}
+
+#merge_error:empty,
+#merges_hint:empty {
+    display: none;
 }
 
 #talk_options {
@@ -361,25 +459,6 @@
 @media(max-width: 28.75rem) {
     #audio_input_indicator {
         display: none;
-    }
-}
-
-#open_login {
-    font-size: 2.5rem;
-    animation-duration: 2s;
-    animation-name: blinking;
-    animation-iteration-count: infinite;
-}
-
-@keyframes blinking {
-
-    0%,
-    100% {
-        background-color: var(--element_background_color);
-    }
-
-    50% {
-        background-color: var(--element_hover_border_color);
     }
 }
 

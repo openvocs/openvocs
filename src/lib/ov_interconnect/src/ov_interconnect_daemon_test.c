@@ -34,6 +34,7 @@
 #include <ov_app/ov_app.h>
 #include <ov_value/ov_value_api.h>
 
+#include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <sys/stat.h>
@@ -48,9 +49,26 @@ typedef struct Control {
     _Atomic int daemons; // registered as interconnect
     _Atomic int asked;   // for the configuration
     _Atomic int socket;  // of the last daemon
+
+    // asked for by the threads of the app, see control_assign
+    pthread_mutex_t lock;
     ov_value *config;
 
 } Control;
+
+/* A copy of config (NULL: none) is what the daemon is told from now on */
+static bool control_assign(Control *control, const ov_value *config) {
+
+    ov_value *copy = config ? ov_value_clone(config) : NULL;
+
+    pthread_mutex_lock(&control->lock);
+    ov_value *former = control->config;
+    control->config = copy;
+    pthread_mutex_unlock(&control->lock);
+
+    ov_value_free(former);
+    return !config || copy;
+}
 
 static void answer(Control *control, int socket, const ov_value *input,
                    ov_value *response) {
@@ -85,9 +103,13 @@ static void control_get_configuration(void *userdata, const char *name,
     UNUSED(name);
 
     Control *control = userdata;
-    answer(control, socket, input,
-           control->config ? ov_value_clone(control->config)
-                           : ov_value_object());
+
+    pthread_mutex_lock(&control->lock);
+    ov_value *config =
+        control->config ? ov_value_clone(control->config) : ov_value_object();
+    pthread_mutex_unlock(&control->lock);
+
+    answer(control, socket, input, config);
     control->asked++;
 }
 
@@ -198,8 +220,15 @@ int test_ov_interconnect_daemon_config_from_value(void) {
         testrun(10020 == config.control.connection.socket.port);
         testrun(0 == strcmp("/opt/local/mixer", config.mixer_process.binary));
         testrun(0 == config.path[0]);
+        testrun(!config.plaintext);
     }
 
+    val = ov_value_free(val);
+
+    val = ov_value_json_decode(
+        "{\"control\":{\"service\":{\"plaintext\":true}}}");
+    testrun(val);
+    testrun(ov_interconnect_daemon_config_from_value(val).plaintext);
     val = ov_value_free(val);
     return testrun_log_success();
 }
@@ -233,6 +262,7 @@ int test_configuration(void) {
         (ov_socket_configuration){.type = TCP, .host = "127.0.0.1"});
 
     Control control = {0};
+    testrun(0 == pthread_mutex_init(&control.lock, NULL));
     control.app = ov_app_create(
         (ov_app_config){.loop = loop, .io = io, .name = "control"});
     testrun(control.app);
@@ -279,12 +309,15 @@ int test_configuration(void) {
     // nor with one which cannot be used, nothing is left of it
     ov_value *config = create_configuration(evil_binary);
     testrun(config);
-    control.config = ov_value_json_decode("{\"interconnect\":{}}");
+    ov_value *empty = ov_value_json_decode("{\"interconnect\":{}}");
+    testrun(empty);
+    testrun(control_assign(&control, empty));
+    empty = ov_value_free(empty);
     int asked = control.asked;
     WAIT(asked + 2 < control.asked);
     testrun(NULL == self->interconnect);
     testrun(NULL == self->io);
-    ov_value_free(control.config);
+    testrun(control_assign(&control, NULL));
 
     // remote password path outside allowed dir or via symlink is refused
     const char *bad_pw[] = {"/etc/passwd", "/tmp/../etc/passwd", link_pw};
@@ -294,14 +327,14 @@ int test_configuration(void) {
         testrun(set_text(ov_value_pointer_get(
                              bad_cfg, "/interconnect/mixer_process/password"),
                          "path", bad_pw[i]));
-        control.config = bad_cfg;
+        testrun(control_assign(&control, bad_cfg));
         asked = control.asked;
         testrun(tell_changed(&control));
         WAIT(asked < control.asked);
         run_loop(loop, 100000);
         testrun(NULL == self->interconnect);
         testrun(NULL == self->io);
-        control.config = NULL;
+        testrun(control_assign(&control, NULL));
         ov_value_free(bad_cfg);
     }
 
@@ -326,20 +359,38 @@ int test_configuration(void) {
             ov_value_object_remove(add, key)));
         add = ov_value_free(add);
 
-        control.config = bad_cfg;
+        testrun(control_assign(&control, bad_cfg));
         asked = control.asked;
         testrun(tell_changed(&control));
         WAIT(asked < control.asked);
         run_loop(loop, 100000);
         testrun(NULL == self->interconnect);
         testrun(NULL == self->io);
-        control.config = NULL;
+        testrun(control_assign(&control, NULL));
         ov_value_free(bad_cfg);
     }
 
+    /* plaintext of the control is ignored: no password over TCP at an
+     * address which is no loopback one (0.0.0.0 for the mixers) */
+    ov_value *plain_cfg = create_configuration(evil_binary);
+    testrun(plain_cfg);
+    ov_value *ic = ov_value_object_get(plain_cfg, "interconnect");
+    testrun(ov_value_object_set(ic, "plaintext", ov_value_true()));
+    testrun(set_text(ov_value_pointer_get(ic, "/socket/mixer"), "host",
+                     "0.0.0.0"));
+    testrun(control_assign(&control, plain_cfg));
+    asked = control.asked;
+    testrun(tell_changed(&control));
+    WAIT(asked < control.asked);
+    run_loop(loop, 100000);
+    testrun(NULL == self->interconnect);
+    testrun(NULL == self->io);
+    testrun(control_assign(&control, NULL));
+    ov_value_free(plain_cfg);
+
     // started once it is assigned, with its loops and LOCAL mixer binary
     // (remote evil_binary in config MUST be ignored)
-    control.config = config;
+    testrun(control_assign(&control, config));
     WAIT(self->interconnect);
     testrun(self->io);
     testrun(1 == ov_dict_count(self->interconnect->loops));
@@ -368,7 +419,7 @@ int test_configuration(void) {
     asked = control.asked;
     testrun(tell_changed(&control));
     WAIT(asked < control.asked);
-    control.config = NULL;
+    testrun(control_assign(&control, NULL));
     testrun(tell_changed(&control));
     WAIT(asked + 1 < control.asked);
     testrun(ov_app_close(control.app, control.socket));
@@ -376,12 +427,75 @@ int test_configuration(void) {
     run_loop(loop, 200000);
     testrun(interconnect == self->interconnect);
 
+    /* One which cannot be used: what runs is kept, with its sessions (it was
+     * stopped before the new one was looked at) */
+    for (int which = 0; which < 5; which++) {
+
+        ov_value *bad_cfg = NULL;
+        testrun(ov_value_copy((void **)&bad_cfg, config));
+        ov_value *part = ov_value_object_get(bad_cfg, "interconnect");
+
+        switch (which) {
+        case 0:
+            testrun(set_text(ov_value_pointer_get(part,
+                                                  "/mixer_process/password"),
+                             "path", "/etc/passwd"));
+            break;
+        case 1:
+            testrun(set_text(ov_value_pointer_get(part,
+                                                  "/mixer_process/password"),
+                             "path", "/tmp/ov_ic_daemon_no_such_file"));
+            break;
+        case 2:
+            testrun(ov_value_object_set(
+                part, "mixer", ov_value_json_decode("{\"noise\":5}")));
+            break;
+        case 3:
+            testrun(set_text(ov_value_object_get(part, "tls"), "domains",
+                             "/tmp/ov_ic_daemon_no_such_dir"));
+            break;
+        default:
+            testrun(ov_value_object_set(part, "peers", ov_value_int(1)));
+            break;
+        }
+
+        testrun(control_assign(&control, bad_cfg));
+        asked = control.asked;
+        testrun(tell_changed(&control));
+        WAIT(asked < control.asked);
+        run_loop(loop, 100000);
+        testrun(interconnect == self->interconnect);
+        testrun(self->io);
+        testrun(control_assign(&control, NULL));
+        ov_value_free(bad_cfg);
+    }
+
+    /* One whose mistake is seen with the sockets only: the one before is started
+     * again */
+    {
+        ov_value *bad_cfg = NULL;
+        testrun(ov_value_copy((void **)&bad_cfg, config));
+        testrun(set_text(ov_value_pointer_get(bad_cfg,
+                                              "/interconnect/socket/signaling"),
+                         "host", "192.0.2.1"));
+        testrun(control_assign(&control, bad_cfg));
+        asked = control.asked;
+        testrun(tell_changed(&control));
+        WAIT(asked < control.asked);
+        WAIT(self->interconnect);
+        testrun(self->io);
+        testrun(ov_value_equals(self->configuration, config));
+        testrun(1 == ov_dict_count(self->interconnect->loops));
+        testrun(control_assign(&control, NULL));
+        ov_value_free(bad_cfg);
+    }
+
     // another one at the same sockets, and back
     for (int round = 0; round < 3; round++) {
 
         pid_t pid = self->interconnect->spawned_mixers.pids[0];
         testrun(set_volume(config, 10 + round));
-        control.config = config;
+        testrun(control_assign(&control, config));
         testrun(tell_changed(&control));
         WAIT(self->interconnect &&
              ((uint64_t)(10 + round) == self->interconnect->config.volume));
@@ -394,11 +508,14 @@ int test_configuration(void) {
     // settings for all mixers
     testrun(ov_value_object_set(ov_value_object_get(config, "interconnect"),
                                 "mixer", ov_value_object()));
+    testrun(control_assign(&control, config));
     testrun(tell_changed(&control));
     WAIT(self->interconnect && self->interconnect->config.mixer_configure);
 
     testrun(NULL == ov_interconnect_daemon_free(self));
     testrun(NULL == ov_app_free(control.app));
+    testrun(control_assign(&control, NULL));
+    pthread_mutex_destroy(&control.lock);
     testrun(NULL == ov_io_free(io));
     testrun(NULL == ov_event_loop_free(loop));
     ov_value_free(config);

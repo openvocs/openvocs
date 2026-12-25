@@ -27,7 +27,25 @@
 
         ------------------------------------------------------------------------
 */
+#include <stdlib.h>
+
+/* The next allocations of ov_io.c fail */
+static int calloc_failures = 0;
+
+static void *test_calloc(size_t count, size_t size) {
+
+    if (calloc_failures > 0) {
+        calloc_failures--;
+        return NULL;
+    }
+
+    return calloc(count, size);
+}
+
+#define calloc(count, size) test_calloc(count, size)
 #include "ov_io.c"
+#undef calloc
+
 #include <ov_test/testrun.h>
 
 #include <ov_test/ov_test.h>
@@ -182,9 +200,14 @@ static bool write_certificate(const char *name, const char *cert_path,
         goto done;
     fclose(fp);
 
-    fp = fopen(key_path, "w");
-    if (!fp)
+    // a private key others may read is refused (ov_io)
+    int key_fd = open(key_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    fp = (0 <= key_fd) ? fdopen(key_fd, "w") : NULL;
+    if (!fp) {
+        if (0 <= key_fd)
+            close(key_fd);
         goto done;
+    }
     if (1 != PEM_write_PrivateKey(fp, pkey, NULL, NULL, 0, NULL, NULL))
         goto done;
 
@@ -1030,6 +1053,19 @@ static void run_loop(ov_event_loop *loop, uint64_t usecs) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Run the loop until condition is true, for 20 seconds at most: a host busy with
+ * other tests may stand still for longer than any time between two checks */
+#define RUN_UNTIL(loop, condition)                                             \
+    do {                                                                       \
+        const uint64_t begin = ov_time_get_current_time_usecs();               \
+        while (!(condition) && (ov_time_get_current_time_usecs() - begin <     \
+                                20 * 1000 * 1000))                             \
+            loop->run(loop, 10 * 1000);                                        \
+        testrun(condition);                                                    \
+    } while (0)
+
+/*----------------------------------------------------------------------------*/
+
 /* true if the peer closed the connection of the (nonblocking) socket */
 static bool peer_closed(int socket) {
 
@@ -1128,9 +1164,9 @@ int test_connection_timeout(void) {
         (ov_event_loop_config){.max.sockets = 200, .max.timers = 100});
     testrun(loop);
 
-    /* 500 ms: the 30 connections and the handshake below are done well
+    /* 2 s: the 30 connections and the handshake below are done well
      * within it, also on a host busy with other tests */
-    ov_io_config config = {.loop = loop, .limits.timeout_usec = 500 * 1000};
+    ov_io_config config = {.loop = loop, .limits.timeout_usec = 2000 * 1000};
     strncpy(config.domain.path, test_resource_dir, PATH_MAX - 1);
 
     ov_io *io = ov_io_create(config);
@@ -1166,9 +1202,7 @@ int test_connection_timeout(void) {
     // header of a handshake record of 512 bytes, which never come
     testrun(5 == send(stalled, "\x16\x03\x01\x02\x00", 5, 0));
 
-    run_loop(loop, 100 * 1000);
-
-    testrun(31 + 1 == data.accepted);
+    RUN_UNTIL(loop, (31 + 1 == data.accepted) && (1 == data.io_calls));
     testrun(0 == data.closed);
     testrun(1 == data.io_calls);
 
@@ -1178,7 +1212,7 @@ int test_connection_timeout(void) {
     testrun(!peer_closed(stalled));
 
     // closed between 1 and 2 times the timeout
-    run_loop(loop, 1100 * 1000);
+    RUN_UNTIL(loop, 31 == data.closed);
 
     for (size_t i = 0; i < 30; i++) {
         testrun(peer_closed_wait(idle[i]));
@@ -1276,6 +1310,8 @@ static Connection *websocket_connection(ov_io *io, int *peer) {
     conn->type = OV_IO_WEBSOCKET_CONNECTION;
     strcat(conn->domain, TEST_DOMAIN_NAME);
     strcat(conn->uri, "/events");
+    // (a client without Origin, as the tests send most upgrades)
+    conn->https.allow_missing_origin = true;
 
     *peer = sp[1];
     return conn;
@@ -1558,13 +1594,16 @@ int test_websocket_input(void) {
 
         len = websocket_frame(frame, 0x00, "0123456789012345678901234");
 
-        if (!process_https_io(io, socket, id, frame, len)) {
+        testrun(process_https_io(io, socket, id, frame, len));
+        if (conn->lingering) {
             closed = true;
             break;
         }
     }
 
     testrun(closed);
+    // (the peer has time to read why)
+    testrun(ov_io_close(io, socket));
     testrun(NULL == ov_dict_get(io->connections, (void *)(intptr_t)socket));
     close(peer);
 
@@ -1589,7 +1628,8 @@ int test_websocket_input(void) {
 
     for (size_t i = 0; i < 100; i++) {
 
-        if (!process_https_io(io, socket, id, frame, 100)) {
+        testrun(process_https_io(io, socket, id, frame, 100));
+        if (conn->lingering) {
             closed = true;
             break;
         }
@@ -1598,6 +1638,8 @@ int test_websocket_input(void) {
     }
 
     testrun(closed);
+    // (the peer has time to read why)
+    testrun(ov_io_close(io, socket));
     testrun(NULL == ov_dict_get(io->connections, (void *)(intptr_t)socket));
     close(peer);
 
@@ -1748,7 +1790,11 @@ int test_incomplete_message_timeout(void) {
 
     uint64_t start = ov_time_get_current_time_usecs();
 
-    while (ov_time_get_current_time_usecs() - start < 700 * 1000) {
+    // (as long as it takes on a host busy with other tests)
+    while ((ov_time_get_current_time_usecs() - start < 700 * 1000) ||
+           ((ov_time_get_current_time_usecs() - start < 20 * 1000 * 1000) &&
+            ((data.json <= 10) || connection_get(io, socket[0], id[0]) ||
+             connection_get(io, socket[1], id[1])))) {
 
         // (1) a byte of the value (a blank within it) now and then
         len = websocket_frame(frame, 0x81, " ");
@@ -1826,9 +1872,7 @@ int test_no_limit_per_ip(void) {
         run_loop(loop, 5 * 1000);
     }
 
-    run_loop(loop, 50 * 1000);
-
-    testrun(CLIENTS == data.accepted);
+    RUN_UNTIL(loop, CLIENTS == data.accepted);
     testrun(CLIENTS == io->accepted_connections);
     testrun(CLIENTS == ip_bucket_count(io, "127.0.0.1"));
 
@@ -2172,8 +2216,8 @@ static int test_peer_events(void) {
     testrun(loop);
 
     ov_io_config config = {.loop = loop,
-                           .limits.timeout_usec = 200 * 1000,
-                           .limits.auth_timeout_usec = 300 * 1000,
+                           .limits.timeout_usec = 1000 * 1000,
+                           .limits.auth_timeout_usec = 2000 * 1000,
                            .limits.max_connections_per_ip = 1};
     strncpy(config.domain.path, test_resource_dir, PATH_MAX - 1);
 
@@ -2199,8 +2243,7 @@ static int test_peer_events(void) {
     int first = ov_socket_create(tcp.socket, true, NULL);
     testrun(-1 != first);
     testrun(1 == send(first, "x", 1, 0));
-    run_loop(loop, 50 * 1000);
-    testrun(1 == peers.count);
+    RUN_UNTIL(loop, 1 == peers.count);
     testrun(OV_IO_PEER_ACCEPTED == peers.event[0].type);
     testrun(OV_IO_PEER_REASON_NONE == peers.event[0].reason);
     testrun(0 == strcmp("127.0.0.1", peers.event[0].host));
@@ -2210,38 +2253,31 @@ static int test_peer_events(void) {
     // refused: one of the address is there
     int second = ov_socket_create(tcp.socket, true, NULL);
     testrun(-1 != second);
-    run_loop(loop, 50 * 1000);
+    RUN_UNTIL(loop, 2 == peers.count);
     testrun(peer_closed_wait(second));
     close(second);
-    testrun(2 == peers.count);
     testrun(OV_IO_PEER_REFUSED == peers.event[1].type);
     testrun(OV_IO_PEER_REASON_IP_LIMIT == peers.event[1].reason);
     testrun(-1 == peers.event[1].socket);
     testrun(0 == strcmp("127.0.0.1", peers.event[1].host));
 
     // closed: not logged in in time
-    for (size_t i = 0; (i < 12) && (2 == peers.count); i++)
-        run_loop(loop, 100 * 1000);
-
+    RUN_UNTIL(loop, 3 == peers.count);
     testrun(peer_closed_wait(first));
     close(first);
-    testrun(3 == peers.count);
     testrun(OV_IO_PEER_CLOSED == peers.event[2].type);
     testrun(OV_IO_PEER_REASON_AUTH_TIMEOUT == peers.event[2].reason);
     testrun(!peers.event[2].authenticated);
-    testrun(peers.event[2].duration_usec >= 300 * 1000);
+    testrun(peers.event[2].duration_usec >= 2000 * 1000);
 
     // closed by the peer: no reason of the io
     first = ov_socket_create(tcp.socket, true, NULL);
     testrun(-1 != first);
     testrun(1 == send(first, "x", 1, 0));
-    run_loop(loop, 50 * 1000);
-    testrun(4 == peers.count);
+    RUN_UNTIL(loop, 4 == peers.count);
     testrun(OV_IO_PEER_ACCEPTED == peers.event[3].type);
     close(first);
-    for (size_t i = 0; (i < 10) && (4 == peers.count); i++)
-        run_loop(loop, 20 * 1000);
-    testrun(5 == peers.count);
+    RUN_UNTIL(loop, 5 == peers.count);
     testrun(OV_IO_PEER_CLOSED == peers.event[4].type);
     testrun(OV_IO_PEER_REASON_NONE == peers.event[4].reason);
 
@@ -2274,8 +2310,8 @@ static int test_auth_timeout(void) {
     testrun(loop);
 
     ov_io_config config = {.loop = loop,
-                           .limits.timeout_usec = 200 * 1000,
-                           .limits.auth_timeout_usec = 300 * 1000};
+                           .limits.timeout_usec = 1000 * 1000,
+                           .limits.auth_timeout_usec = 2000 * 1000};
     strncpy(config.domain.path, test_resource_dir, PATH_MAX - 1);
 
     ov_io *io = ov_io_create(config);
@@ -2288,7 +2324,7 @@ static int test_auth_timeout(void) {
     int logged_in = ov_socket_create(tcp.socket, true, NULL);
     testrun(-1 != logged_in);
     testrun(1 == send(logged_in, "x", 1, 0));
-    run_loop(loop, 50 * 1000);
+    RUN_UNTIL(loop, (1 == data.accepted) && (1 == data.io_calls));
 
     bool done = false;
     ov_dict_for_each(io->connections, &done, authenticate_first);
@@ -2297,11 +2333,10 @@ static int test_auth_timeout(void) {
     int anonymous = ov_socket_create(tcp.socket, true, NULL);
     testrun(-1 != anonymous);
     testrun(1 == send(anonymous, "x", 1, 0));
-    run_loop(loop, 50 * 1000);
-    testrun(2 == data.accepted);
+    RUN_UNTIL(loop, 2 == data.accepted);
 
     // established both, the one not authenticated is closed in time
-    for (size_t i = 0; i < 12; i++) {
+    for (size_t i = 0; (i < 200) && !peer_closed(anonymous); i++) {
         testrun(1 == send(logged_in, "y", 1, 0));
         run_loop(loop, 100 * 1000);
     }
@@ -3091,7 +3126,6 @@ int test_close_userdata_cancels_reconnect_in_flight(void) {
     // closed with its userdata, nothing is queued by the close
     testrun(1 == ov_io_close_userdata(io, &data));
     testrun(ov_list_is_empty(io->reconnects.list));
-    testrun(ov_list_is_empty(io->reconnects.cancelled));
     run_loop(loop, 50 * 1000);
     testrun(1 == ov_dict_count(io->connections));
 
@@ -3104,8 +3138,10 @@ int test_close_userdata_cancels_reconnect_in_flight(void) {
     msg = thread_message_reconnect(io);
     testrun(msg);
 
+    testrun(io->reconnects.flights && !io->reconnects.flights->next);
+    testrun(!atomic_load(&io->reconnects.flights->cancelled));
     testrun(0 == ov_io_close_userdata(io, &data));
-    testrun(1 == ov_list_count(io->reconnects.cancelled));
+    testrun(atomic_load(&io->reconnects.flights->cancelled));
 
     testrun(handle_in_thread(io->tloop, msg));
     run_loop(loop, 100 * 1000);
@@ -3128,7 +3164,8 @@ int test_close_userdata_cancels_reconnect_in_flight(void) {
     testrun(msg);
 
     // nothing was in flight: the former cancellation is gone
-    testrun(ov_list_is_empty(io->reconnects.cancelled));
+    testrun(io->reconnects.flights && !io->reconnects.flights->next);
+    testrun(!atomic_load(&io->reconnects.flights->cancelled));
 
     testrun(0 == ov_io_close_userdata(io, &data));
     testrun(handle_in_thread(io->tloop, msg));
@@ -3146,6 +3183,238 @@ int test_close_userdata_cancels_reconnect_in_flight(void) {
     // failed, to be tried again
     testrun(1 == ov_list_count(io->reconnects.list));
     testrun(0 == atomic_load(&io->reconnects.in_flight));
+
+    testrun(NULL == ov_io_free(io));
+    testrun(NULL == ov_event_loop_free(loop));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The userdata of an auto_reconnect client torn down within its own close
+ * callback: nothing was found, and the reconnect queued afterwards used the
+ * userdata freed. */
+enum teardown_mode {
+    TEARDOWN_USERDATA,
+    TEARDOWN_PERMANENT,
+    TEARDOWN_CONNECT_AGAIN,
+    TEARDOWN_IO
+};
+
+struct teardown {
+
+    ov_io *io;
+    enum teardown_mode mode;
+    ov_io_socket_config config;
+};
+
+static int teardown_closes = 0;
+static int teardown_connected = 0;
+static ssize_t teardown_result = 0;
+
+static void teardown_close(void *userdata, int socket) {
+
+    struct teardown *self = userdata;
+    teardown_closes++;
+
+    switch (self->mode) {
+
+    case TEARDOWN_USERDATA:
+        teardown_result = ov_io_close_userdata(self->io, self);
+        break;
+
+    case TEARDOWN_PERMANENT:
+        teardown_result = ov_io_close_permanent(self->io, socket);
+        // (there is no other one of this socket)
+        if (ov_io_close_permanent(self->io, socket + 1000))
+            teardown_result = -1;
+        break;
+
+    case TEARDOWN_CONNECT_AGAIN:
+        // as ov_event_cc_connect does
+        self->mode = TEARDOWN_USERDATA;
+        ov_io_close_permanent(self->io, socket);
+        teardown_result = ov_io_open_connection(self->io, self->config);
+        return;
+
+    case TEARDOWN_IO:
+        ov_io_free(self->io);
+        break;
+    }
+
+    // ASan reports whoever uses it from here on
+    free(self);
+}
+
+static void teardown_is_connected(void *userdata, int socket) {
+
+    struct teardown *self = userdata;
+    (void)socket;
+    teardown_connected += (NULL != self->io);
+}
+
+int test_teardown_in_close_callback(void) {
+
+    ov_event_loop *loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 100, .max.timers = 100});
+    testrun(loop);
+
+    for (int mode = TEARDOWN_USERDATA; mode <= TEARDOWN_IO; mode++) {
+
+        counter_userdata server = {0};
+        ov_io *listener = ov_io_create((ov_io_config){.loop = loop});
+        testrun(listener);
+        ov_io_socket_config tcp = counter_config(&server, TCP);
+        testrun(-1 != ov_io_open_listener(listener, tcp));
+
+        // (the reconnects are looked at, not run)
+        ov_io *io = ov_io_create((ov_io_config){
+            .loop = loop, .limits.reconnect_interval_usec = 3600000000});
+        testrun(io);
+
+        struct teardown *user = calloc(1, sizeof(struct teardown));
+        testrun(user);
+        user->io = io;
+        user->mode = mode;
+        user->config = (ov_io_socket_config){
+            .socket = tcp.socket,
+            .auto_reconnect = true,
+            .callbacks = {.userdata = user,
+                          .io = counter_io,
+                          .close = teardown_close,
+                          .connected = teardown_is_connected}};
+
+        teardown_closes = 0;
+        teardown_connected = 0;
+        teardown_result = 0;
+
+        int client = ov_io_open_connection(io, user->config);
+        testrun(-1 < client);
+        run_loop(loop, 20 * 1000);
+        testrun(1 == teardown_connected);
+
+        testrun(ov_io_close(io, client));
+        testrun(1 == teardown_closes);
+
+        switch (mode) {
+
+        case TEARDOWN_USERDATA:
+            testrun(0 == teardown_result);
+            break;
+
+        case TEARDOWN_PERMANENT:
+            testrun(1 == teardown_result);
+            break;
+
+        case TEARDOWN_CONNECT_AGAIN:
+            // the new one only
+            testrun(-1 < teardown_result);
+            testrun(1 == ov_dict_count(io->connections));
+            testrun(ov_list_is_empty(io->reconnects.list));
+            testrun(NULL == io->in_close);
+
+            // which has its userdata torn down as well
+            testrun(ov_io_close(io, (int)teardown_result));
+            testrun(2 == teardown_closes);
+            break;
+
+        case TEARDOWN_IO:
+            io = NULL;
+            break;
+        }
+
+        if (io) {
+            testrun(NULL == io->in_close);
+            testrun(ov_list_is_empty(io->reconnects.list));
+            testrun(0 == ov_dict_count(io->connections));
+            run_reconnect(io->timer.reconnects, io);
+            run_loop(loop, 20 * 1000);
+            testrun(NULL == ov_io_free(io));
+        }
+
+        testrun(NULL == ov_io_free(listener));
+    }
+
+    testrun(NULL == ov_event_loop_free(loop));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The first callback tears down what the second one is called with */
+static void teardown_https_close(void *userdata, int socket) {
+
+    struct teardown *self = userdata;
+    (void)socket;
+    teardown_closes++;
+    ov_io_close_userdata(self->io, self);
+    free(self);
+}
+
+int test_teardown_in_https_close_callback(void) {
+
+    ov_event_loop *loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 100, .max.timers = 100});
+    testrun(loop);
+    ov_io *io = ov_io_create((ov_io_config){.loop = loop});
+    testrun(io);
+
+    int peer = -1;
+    Connection *conn = websocket_connection(io, &peer);
+    testrun(conn);
+
+    struct teardown *user = calloc(1, sizeof(struct teardown));
+    testrun(user);
+    user->io = io;
+
+    conn->config.callbacks = (ov_io_callback){
+        .userdata = user, .close = teardown_https_close};
+    conn->https.callbacks.userdata = user;
+    conn->https.callbacks.close = teardown_https_close;
+
+    teardown_closes = 0;
+    testrun(ov_io_close(io, conn->socket));
+    testrun(1 == teardown_closes);
+
+    close(peer);
+    testrun(NULL == ov_io_free(io));
+    testrun(NULL == ov_event_loop_free(loop));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A connection may have fd 0 (a service without stdin): it was taken for none,
+ * and kept its userdata */
+int test_close_userdata_of_fd_0(void) {
+
+    counter_userdata data = {0};
+
+    ov_event_loop *loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 100, .max.timers = 100});
+    testrun(loop);
+    ov_io *io = ov_io_create((ov_io_config){.loop = loop});
+    testrun(io);
+
+    int saved = dup(0);
+    close(0);
+
+    int listener = ov_io_open_listener(io, counter_config(&data, TCP));
+    ssize_t closed = ov_io_close_userdata(io, &data);
+    int left = (int)ov_dict_count(io->connections);
+
+    // (before the checks: the other tests need it)
+    if (-1 != saved) {
+        dup2(saved, 0);
+        close(saved);
+    }
+
+    testrun(0 == listener);
+    testrun(1 == closed);
+    testrun(0 == left);
 
     testrun(NULL == ov_io_free(io));
     testrun(NULL == ov_event_loop_free(loop));
@@ -3255,9 +3524,9 @@ int test_https_timeout_and_get(void) {
         (ov_event_loop_config){.max.sockets = 100, .max.timers = 100});
     testrun(loop);
 
-    /* 500 ms: the handshakes below are done well within it, also on a
+    /* 2 s: the handshakes below are done well within it, also on a
      * host busy with other tests */
-    ov_io_config config = {.loop = loop, .limits.timeout_usec = 500 * 1000};
+    ov_io_config config = {.loop = loop, .limits.timeout_usec = 2000 * 1000};
     strncpy(config.domain.path, test_resource_dir, PATH_MAX - 1);
 
     ov_io *io = ov_io_create(config);
@@ -3297,18 +3566,24 @@ int test_https_timeout_and_get(void) {
                             TEST_DOMAIN_NAME, &ctx3, &fd3);
     testrun(plain);
 
-    run_loop(loop, 1200 * 1000);
+    // nothing but the end for the silent one
+    int bytes = 0;
+    for (size_t i = 0; i < 200; i++) {
+        run_loop(loop, 100 * 1000);
+        bytes = SSL_read(silent, buf, sizeof(buf));
+        if ((bytes > 0) ||
+            (SSL_ERROR_WANT_READ != SSL_get_error(silent, bytes)))
+            break;
+    }
+    testrun(bytes <= 0);
+    testrun(SSL_ERROR_WANT_READ != SSL_get_error(silent, bytes));
+    ERR_clear_error();
 
     // the response
-    int bytes = SSL_read(active, buf, sizeof(buf) - 1);
+    bytes = SSL_read(active, buf, sizeof(buf) - 1);
     testrun(bytes > 0);
     testrun(0 == strncmp(buf, "HTTP/1.1 200", 12));
     testrun(NULL != strstr(buf, TEST_DOMAIN_NAME));
-
-    // nothing but the end for the silent one
-    bytes = SSL_read(silent, buf, sizeof(buf));
-    testrun(bytes <= 0);
-    testrun(SSL_ERROR_WANT_READ != SSL_get_error(silent, bytes));
 
     // the others are not closed
     bytes = SSL_read(active, buf, sizeof(buf));
@@ -3618,7 +3893,7 @@ int test_ov_io_config_from_value(void) {
     conf = ov_value_object();
     testrun(ov_value_object_set(conf, "require_origin", ov_value_true()));
     ov_io_https_config https_cfg = ov_io_https_config_from_value(conf);
-    testrun(https_cfg.require_origin);
+    testrun(!https_cfg.allow_missing_origin);
     conf = ov_value_free(conf);
 
     return testrun_log_success();
@@ -4231,7 +4506,7 @@ static int test_security_hardening_http_ws(void) {
             Connection *conn = websocket_connection(io, &peer);
             testrun(conn);
             conn->type = OV_IO_WEB_CONNECTION;
-            conn->https.require_origin = true;
+            conn->https.allow_missing_origin = false;
             int sock = conn->socket;
             uint64_t id = conn->id;
 
@@ -4258,7 +4533,7 @@ static int test_security_hardening_http_ws(void) {
             Connection *conn = websocket_connection(io, &peer);
             testrun(conn);
             conn->type = OV_IO_WEB_CONNECTION;
-            conn->https.require_origin = true;
+            conn->https.allow_missing_origin = false;
             int sock = conn->socket;
             uint64_t id = conn->id;
 
@@ -4281,7 +4556,7 @@ static int test_security_hardening_http_ws(void) {
         }
     }
 
-    // 6. Early oversized WS frame header (10 bytes claiming 100 MiB) closes immediately
+    // 6. Early oversized WS frame header (10 bytes claiming 100 MiB) ends the connection at once
     {
         int peer = -1;
         Connection *conn = websocket_connection(io, &peer);
@@ -4291,7 +4566,9 @@ static int test_security_hardening_http_ws(void) {
 
         uint8_t huge_hdr[10] = {0x81, 0x80 | 127, 0x00, 0x00, 0x00,
                                 0x00, 0x06,       0x40, 0x00, 0x00};
-        testrun(!process_https_io(io, sock, id, huge_hdr, sizeof(huge_hdr)));
+        testrun(process_https_io(io, sock, id, huge_hdr, sizeof(huge_hdr)));
+        testrun(conn->lingering);
+        testrun(ov_io_close(io, sock));
         testrun(NULL == ov_dict_get(io->connections, (void *)(intptr_t)sock));
         close(peer);
     }
@@ -4490,12 +4767,14 @@ static int test_security_hardening_http_ws(void) {
         bool dropped = false;
         for (size_t i = 0; i < 1100; i++) {
             len = websocket_frame(f, 0x00, "");
-            if (!process_https_io(io, sock, id, f, len)) {
+            testrun(process_https_io(io, sock, id, f, len));
+            if (conn->lingering) {
                 dropped = true;
                 break;
             }
         }
         testrun(dropped);
+        testrun(ov_io_close(io, sock));
         testrun(NULL == ov_dict_get(io->connections, (void *)(intptr_t)sock));
         close(peer);
     }
@@ -4935,6 +5214,62 @@ int test_init_config_and_create_failures(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* A timer which could not be set once was lost for good: no reconnects, or no
+ * timeouts any more */
+int test_timers_fail(void) {
+
+    counter_userdata data = {0};
+
+    ov_event_loop *loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 100, .max.timers = 100});
+    testrun(loop);
+    ov_io *io = ov_io_create((ov_io_config){.loop = loop});
+    testrun(io);
+
+    timer_set_original = loop->timer.set;
+    loop->timer.set = timer_set_spy;
+
+    // the reconnects: set again with the timeouts
+    timer_set_calls = 0;
+    timer_set_fail_at = 1;
+    uint32_t timer = io->timer.reconnects;
+    testrun(loop->timer.unset(loop, timer, NULL));
+    testrun(run_reconnect(timer, io));
+    testrun(OV_TIMER_INVALID == io->timer.reconnects);
+    testrun(0 != io->timer.lost_usec);
+
+    timer = io->timer.timeouts;
+    testrun(loop->timer.unset(loop, timer, NULL));
+    testrun(run_timeout_check(timer, io));
+    testrun(OV_TIMER_INVALID != io->timer.reconnects);
+    testrun(OV_TIMER_INVALID != io->timer.timeouts);
+    testrun(0 == io->timer.lost_usec);
+
+    // the timeouts: set again with whatever happens, though not each time
+    timer_set_calls = 0;
+    timer = io->timer.timeouts;
+    testrun(loop->timer.unset(loop, timer, NULL));
+    testrun(run_timeout_check(timer, io));
+    testrun(OV_TIMER_INVALID == io->timer.timeouts);
+
+    io->timer.lost_usec = ov_time_get_current_time_usecs();
+    testrun(-1 != ov_io_open_listener(io, counter_config(&data, TCP)));
+    testrun(OV_TIMER_INVALID == io->timer.timeouts);
+
+    io->timer.lost_usec = 1;
+    testrun(-1 != ov_io_open_listener(io, counter_config(&data, TCP)));
+    testrun(OV_TIMER_INVALID != io->timer.timeouts);
+    testrun(0 == io->timer.lost_usec);
+
+    loop->timer.set = timer_set_original;
+    testrun(NULL == ov_io_free(io));
+    testrun(NULL == ov_event_loop_free(loop));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_io_json_buffer_arguments(void) {
 
     json_record r = {0};
@@ -5179,25 +5514,28 @@ int test_ov_io_register_owner_and_close_userdata(void) {
 
     testrun(4 == ov_dict_count(io->connections));
 
-    // the callback of the collection, called as ov_dict_for_each does
-    DropTarget targets[4] = {0};
-    struct sockets_of_userdata found = {.userdata = &other,
-                                        .entries = targets};
-    testrun(collect_sockets_of_userdata(NULL, kept, &found));
-    testrun(0 == found.count);
-    testrun(!collect_sockets_of_userdata((void *)(intptr_t)socket_other, NULL,
-                                         &found));
-    testrun(!collect_sockets_of_userdata((void *)(intptr_t)socket_other, kept,
-                                         NULL));
-    testrun(collect_sockets_of_userdata((void *)(intptr_t)socket, conn,
-                                        &found));
-    testrun(0 == found.count);
-    testrun(conn->config.auto_reconnect);
-    testrun(collect_sockets_of_userdata((void *)(intptr_t)socket_other, kept,
-                                        &found));
+    // the callbacks of the close, called as ov_dict_for_each does
+    struct sockets_of_userdata found = {.userdata = &other, .mark = 1000};
+
+    // (NULL is fd 0)
+    testrun(mark_sockets_of_userdata(NULL, kept, &found));
     testrun(1 == found.count);
-    testrun(socket_other == targets[0].socket);
-    testrun(kept->id == targets[0].id);
+    testrun(1000 == kept->close_mark);
+    kept->close_mark = 0;
+    found.count = 0;
+    testrun(mark_sockets_of_userdata((void *)(intptr_t)socket_other, NULL,
+                                     &found));
+    testrun(mark_sockets_of_userdata((void *)(intptr_t)socket_other, kept,
+                                     NULL));
+    testrun(mark_sockets_of_userdata((void *)(intptr_t)socket, conn, &found));
+    testrun(0 == found.count);
+    testrun(0 == conn->close_mark);
+    testrun(conn->config.auto_reconnect);
+
+    // (nothing has the mark)
+    testrun(close_marked_socket((void *)(intptr_t)socket, NULL, &found));
+    testrun(close_marked_socket((void *)(intptr_t)socket, conn, &found));
+    testrun(4 == ov_dict_count(io->connections));
 
     testrun(3 == ov_io_close_userdata(io, &data));
 
@@ -5223,8 +5561,8 @@ int test_ov_io_register_owner_and_close_userdata(void) {
     testrun(1 == ov_dict_count(io->connections));
     testrun(1 == ov_list_count(io->owners));
 
-    /* An entry without connection: the close fails, but callbacks and
-     * owner of the userdata are removed anyway. */
+    /* An entry without connection is none of the userdata, callbacks and
+     * owner of which are removed. */
 
     testrun(ov_io_register_owner(io, &data, owner_freed));
     testrun(ov_io_enable_websocket_events(io, TEST_DOMAIN_NAME, "/data",
@@ -5233,7 +5571,7 @@ int test_ov_io_register_owner_and_close_userdata(void) {
 
     void *bad_key = (void *)(intptr_t)100000;
     testrun(ov_dict_set(io->connections, bad_key, NULL, NULL));
-    testrun(-1 == ov_io_close_userdata(io, &data));
+    testrun(0 == ov_io_close_userdata(io, &data));
     testrun(1 == ov_list_count(io->owners));
     testrun(!ov_dict_get(domain->event_handler.uri, "/data"));
     testrun(ov_dict_get(domain->event_handler.uri, "/other"));
@@ -5588,21 +5926,25 @@ int test_ov_io_config_from_value_nested(void) {
     testrun(TLS == https.socket.type);
     testrun(8443 == https.socket.port);
     testrun(0 == strcmp(https.socket.host, "0.0.0.0"));
-    testrun(https.require_origin);
+    testrun(!https.allow_missing_origin);
 
     https = ov_io_https_config_from_value(webserver);
     testrun(8443 == https.socket.port);
-    testrun(https.require_origin);
+    testrun(!https.allow_missing_origin);
 
-    // false and missing are false
+    // false only is false, missing is true
     testrun(
         ov_value_object_set(webserver, "require_origin", ov_value_false()));
     https = ov_io_https_config_from_value(root);
-    testrun(!https.require_origin);
+    testrun(https.allow_missing_origin);
     testrun(8443 == https.socket.port);
 
+    testrun(ov_value_object_del(webserver, "require_origin"));
+    https = ov_io_https_config_from_value(root);
+    testrun(!https.allow_missing_origin);
+
     https = ov_io_https_config_from_value(NULL);
-    testrun(!https.require_origin);
+    testrun(!https.allow_missing_origin);
     testrun(0 == https.socket.port);
     testrun(0 == https.socket.host[0]);
 
@@ -6111,6 +6453,248 @@ static int test_track_b_public_api_and_config(void) {
 
 /*----------------------------------------------------------------------------*/
 
+int test_close_userdata_without_memory(void) {
+
+    /* ov_io_close_userdata needed memory: without it nothing was closed, and
+     * the connections and reconnects used the userdata, which was freed. */
+
+    counter_userdata server = {0};
+    counter_userdata data = {0};
+
+    ov_event_loop *loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 100, .max.timers = 100});
+    testrun(loop);
+
+    ov_io *io = ov_io_create((ov_io_config){
+        .loop = loop, .limits.reconnect_interval_usec = 3600000000});
+    testrun(ov_io_cast(io));
+
+    ov_io_socket_config tcp = counter_config(&server, TCP);
+    testrun(-1 != ov_io_open_listener(io, tcp));
+
+    ov_io_socket_config client = counter_config(&data, TCP);
+    client.socket = tcp.socket;
+    client.auto_reconnect = true;
+
+    testrun(-1 != ov_io_open_connection(io, client));
+    testrun(-1 != ov_io_open_connection(io, client));
+    testrun(queue_reconnect(io, &client));
+
+    const uint64_t deadline = ov_time_get_current_time_usecs() + 10000000;
+    while (((2 > data.connected) || (2 > server.accepted)) &&
+           (ov_time_get_current_time_usecs() < deadline))
+        run_loop(loop, 10 * 1000);
+
+    testrun(2 == data.connected);
+    testrun(1 == ov_list_count(io->reconnects.list));
+
+    calloc_failures = 1000;
+    const ssize_t closed = ov_io_close_userdata(io, &data);
+    const int calls = 1000 - calloc_failures;
+    calloc_failures = 0;
+
+    testrun(2 == closed);
+    testrun(0 == calls);
+    testrun(2 == data.closed);
+    testrun(ov_list_is_empty(io->reconnects.list));
+
+    // nobody calls back with it any more
+    run_loop(loop, 50 * 1000);
+    testrun(2 == data.closed);
+    testrun(2 == data.connected);
+    testrun(0 == ov_io_close_userdata(io, &data));
+
+    testrun(NULL == ov_io_free(io));
+    testrun(2 == data.closed);
+    testrun(NULL == ov_event_loop_free(loop));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_open_connection_calls_nobody(void) {
+
+    /* The close callback of a connection which failed ran within
+     * ov_io_open_connection: before the caller knew that it failed, and with
+     * whatever the caller had locked. It is called by the loop. */
+
+    counter_userdata server = {0};
+    counter_userdata data = {0};
+
+    ov_event_loop *loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 100, .max.timers = 100});
+    testrun(loop);
+
+    ov_io *io = ov_io_create((ov_io_config){
+        .loop = loop, .limits.reconnect_interval_usec = 3600000000});
+    testrun(ov_io_cast(io));
+
+    ov_io_socket_config tcp = counter_config(&server, TCP);
+    testrun(-1 != ov_io_open_listener(io, tcp));
+
+    ov_io_socket_config client = counter_config(&data, TLS);
+    client.socket = tcp.socket;
+    client.socket.type = TLS;
+    client.auto_reconnect = true;
+    strcpy(client.ssl.ca.file, "/nonexistent/ca.pem");
+
+    testrun(-1 == ov_io_open_connection(io, client));
+    testrun(0 == data.closed);
+
+    const uint64_t deadline = ov_time_get_current_time_usecs() + 10000000;
+    while ((0 == data.closed) &&
+           (ov_time_get_current_time_usecs() < deadline))
+        run_loop(loop, 10 * 1000);
+
+    testrun(1 == data.closed);
+    testrun(0 == data.connected);
+
+    // tried again later, once
+    testrun(1 == ov_list_count(io->reconnects.list));
+
+    testrun(0 == ov_io_close_userdata(io, &data));
+    testrun(ov_list_is_empty(io->reconnects.list));
+
+    // closed right after the failure: nobody uses the userdata later on
+    data.closed = 0;
+    client.auto_reconnect = false;
+    testrun(-1 == ov_io_open_connection(io, client));
+    testrun(0 == data.closed);
+    ov_io_close_userdata(io, &data);
+    const int closed = data.closed;
+    run_loop(loop, 50 * 1000);
+    testrun(closed == data.closed);
+    testrun(ov_list_is_empty(io->reconnects.list));
+
+    testrun(NULL == ov_io_free(io));
+    testrun(closed == data.closed);
+    testrun(NULL == ov_event_loop_free(loop));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_reconnect_interval(void) {
+
+    /* The clients of a server which went down did not come back at the same
+     * time, but with the same interval: they are spread. */
+
+    ov_io io = {0};
+    testrun(0 == reconnect_interval(&io));
+
+    io.config.limits.reconnect_interval_usec = 3000000;
+
+    uint64_t min = UINT64_MAX;
+    uint64_t max = 0;
+
+    for (int i = 0; i < 1000; i++) {
+
+        const uint64_t usec = reconnect_interval(&io);
+        testrun(3000000 <= usec);
+        testrun(3000000 + 3000000 / 8 >= usec);
+        if (usec < min) min = usec;
+        if (usec > max) max = usec;
+    }
+
+    testrun(max - min > 100000);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_certificates_check(void) {
+
+    ov_event_loop *loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 100, .max.timers = 100});
+    testrun(loop);
+
+    ov_io *io = ov_io_create((ov_io_config){.loop = loop});
+    testrun(ov_io_cast(io));
+
+    counter_userdata data = {0};
+    ov_io_socket_config tls = counter_config(&data, TLS);
+    strcpy(tls.ssl.certificate.cert, test_cert_one);
+    strcpy(tls.ssl.certificate.key, test_cert_one_key);
+    strcpy(tls.ssl.ca.file, test_cert_one);
+    testrun(-1 != ov_io_open_listener(io, tls));
+
+    const uint64_t day = 24ULL * 3600 * 1000 * 1000;
+
+    // not at the start, each one was logged when it was loaded
+    io->certificates.all_usec = 0;
+    io_certificates_check(io);
+    const uint64_t first = io->certificates.all_usec;
+    testrun(0 != first);
+    io_certificates_check(io);
+    testrun(first == io->certificates.all_usec);
+
+    // a day later
+    io->certificates.all_usec = first - day;
+    io_certificates_check(io);
+    testrun(first <= io->certificates.all_usec);
+
+    // a client: once a day, and for each other certificate
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    testrun(1 == SSL_CTX_use_certificate_chain_file(ctx, test_cert_one));
+
+    io_client_certificate_log(io, ctx, "one");
+    const uint64_t logged = io->certificates.client[0].usec;
+    testrun(0 != logged);
+
+    // neither with each connection, nor with clients of others in between
+    io->certificates.client[0].usec = logged - 1000;
+    for (size_t i = 0; i < 3; i++) {
+        io_client_certificate_log(io, ctx, "one");
+        testrun(logged - 1000 == io->certificates.client[0].usec);
+        io_client_certificate_log(io, ctx, "two");
+        testrun(logged <= io->certificates.client[1].usec);
+        testrun(0 == io->certificates.client[2].usec);
+        if (0 == i) io->certificates.client[1].usec = logged;
+        testrun(logged == io->certificates.client[1].usec);
+    }
+
+    // a day later
+    io->certificates.client[0].usec = logged - day;
+    io_client_certificate_log(io, ctx, "one");
+    testrun(logged <= io->certificates.client[0].usec);
+
+    // without a certificate nothing is logged, and no place taken
+    SSL_CTX *none = SSL_CTX_new(TLS_client_method());
+    io_client_certificate_log(io, none, "none");
+    testrun(0 == io->certificates.client[2].usec);
+    SSL_CTX_free(none);
+
+    // more than there is room for: the place of the one logged first
+    for (size_t i = 2; i < OV_IO_CLIENT_CERTIFICATES; i++) {
+        char name[20] = {0};
+        snprintf(name, sizeof(name), "%zu", i);
+        io_client_certificate_log(io, ctx, name);
+        testrun(0 != io->certificates.client[i].usec);
+    }
+    const uint64_t second = io->certificates.client[1].path;
+    const uint64_t third = io->certificates.client[2].path;
+    io->certificates.client[1].usec = 1;
+    io_client_certificate_log(io, ctx, "another");
+    testrun(second != io->certificates.client[1].path);
+    testrun(logged <= io->certificates.client[1].usec);
+    testrun(third == io->certificates.client[2].path);
+
+    io_certificates_check(NULL);
+    io_client_certificate_log(NULL, ctx, "one");
+    io_client_certificate_log(io, ctx, NULL);
+    SSL_CTX_free(ctx);
+
+    testrun(NULL == ov_io_free(io));
+    testrun(NULL == ov_event_loop_free(loop));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -6140,7 +6724,15 @@ OV_TEST_RUN("ov_io", domains_init, test_security_regressions,
             test_ov_io_poll,
             test_tls_client_certificate,
             test_tls_client_verifies_peer_name, test_tls_read_pending, test_accept,
-            test_ov_io_open_connection_thread, test_close_userdata_cancels_reconnect_in_flight,
+            test_ov_io_open_connection_thread,
+            test_close_userdata_cancels_reconnect_in_flight,
+            test_close_userdata_without_memory,
+            test_open_connection_calls_nobody,
+            test_reconnect_interval,
+            test_certificates_check,
+            test_teardown_in_close_callback,
+            test_teardown_in_https_close_callback,
+            test_close_userdata_of_fd_0, test_timers_fail,
             test_ov_io_enable_domain,
             test_https_timeout_and_get, test_process_get_index_path,
             test_process_get_range, test_process_get_symlink_escape,

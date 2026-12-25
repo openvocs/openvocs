@@ -252,7 +252,7 @@ void *ov_hashtable_remove(ov_hashtable *table, const void *key) {
 
     struct table_entry *to_del = entry->next;
 
-    table->funcs.key_free(to_del->key);
+    void *old_key = to_del->key;
     void *original_value = to_del->value;
 
     if (0 < atomic_load_explicit(&table->iterating, memory_order_acquire)) {
@@ -260,10 +260,12 @@ void *ov_hashtable_remove(ov_hashtable *table, const void *key) {
         to_del->value = 0;
         to_del->removed = true;
         table->removed++;
+        table->funcs.key_free(old_key);
         return original_value;
     }
 
     entry->next = to_del->next;
+    table->funcs.key_free(old_key);
 
     /* TODO: Cache? */
     free(to_del);
@@ -478,8 +480,8 @@ static void purge_removed(ov_hashtable *table) {
 /*----------------------------------------------------------------------------*/
 
 void ov_hashtable_enable_caching(size_t capacity) {
+    /* Caching is intentionally a no-op; symbol kept for ABI compatibility. */
     UNUSED(capacity);
-    TODO("IMPLEMENT CACHING");
 }
 
 /******************************************************************************

@@ -222,6 +222,13 @@ static void exit_hook(void) { ++g_exit_hook_calls; }
 
 /*----------------------------------------------------------------------------*/
 
+static int test_skips(void) {
+    ++g_runs;
+    return testrun_log_skipped("on purpose, %i", 1);
+}
+
+/*----------------------------------------------------------------------------*/
+
 /* Runs tests which fail on purpose - with the output silenced */
 static int run_tests_checks(void) {
 
@@ -263,9 +270,22 @@ static int run_tests_checks(void) {
     testrun(4 == g_runs);
     testrun(4 == g_exit_hook_calls);
 
-    testrun(EXIT_SUCCESS ==
+    // No test at all is no success: all were left out by mistake
+    testrun(EXIT_FAILURE ==
             ov_test_run_tests("x", "./x", (int (*[])(void)){0}));
-    testrun(EXIT_SUCCESS == ov_test_run_tests("x", "./x", 0));
+    testrun(EXIT_FAILURE == ov_test_run_tests("x", "./x", 0));
+
+    // Skipped is no failure
+    g_runs = 0;
+    testrun(EXIT_SUCCESS ==
+            ov_test_run_tests("x", "./x",
+                              (int (*[])(void)){test_skips, test_passes, 0}));
+    testrun(2 == g_runs);
+    testrun(EXIT_SUCCESS ==
+            ov_test_run_tests("x", "./x", (int (*[])(void)){test_skips, 0}));
+    testrun(EXIT_FAILURE ==
+            ov_test_run_tests("x", "./x",
+                              (int (*[])(void)){test_skips, test_fails, 0}));
 
     ov_test_set_exit_hook(0);
 
@@ -283,6 +303,184 @@ static int test_run_tests(void) {
 
     ov_test_set_exit_hook(0);
     testrun(0 < result);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* What run_action prints and returns, in a child */
+static int output_of(int (*run_action)(void), char *out, size_t size) {
+
+    int fds[2] = {-1, -1};
+    if (0 != pipe(fds))
+        return -1;
+
+    fflush(0);
+    pid_t pid = fork();
+
+    if (0 == pid) {
+        dup2(fds[1], STDOUT_FILENO);
+        dup2(fds[1], STDERR_FILENO);
+        close(fds[0]);
+        close(fds[1]);
+        int result = run_action();
+        fflush(0);
+        _exit(result);
+    }
+
+    close(fds[1]);
+
+    size_t length = 0;
+    ssize_t bytes = 0;
+    while ((length + 1 < size) &&
+           (0 < (bytes = read(fds[0], out + length, size - 1 - length))))
+        length += (size_t)bytes;
+    out[length] = 0;
+    close(fds[0]);
+
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static int run_mixed(void) {
+
+    return ov_test_run_tests(
+        "x", "./x",
+        (int (*[])(void)){test_passes, test_skips, test_fails, test_passes,
+                          0});
+}
+
+static int run_none(void) { return ov_test_run_tests("x", "./x", 0); }
+
+// RUN_TESTS and testrun_run define a main(), and exit
+#define main main_of_run_tests
+RUN_TESTS("x", test_passes, test_skips)
+#undef main
+#define main main_of_no_tests
+RUN_TESTS("x", 0)
+#undef main
+
+static int cluster_with_skipped(void) {
+
+    testrun_init();
+    testrun_test(test_passes);
+    testrun_test(test_skips);
+    return testrun_counter;
+}
+
+#define main main_of_testrun
+testrun_run(cluster_with_skipped)
+#undef main
+
+static char *g_no_args[] = {"x", 0};
+
+static int run_main_of_run_tests(void) {
+    return main_of_run_tests(1, g_no_args);
+}
+
+static int run_main_of_no_tests(void) {
+    return main_of_no_tests(1, g_no_args);
+}
+
+static int run_main_of_testrun(void) { return main_of_testrun(1, g_no_args); }
+
+/*----------------------------------------------------------------------------*/
+
+/* The files of an installation: tests run as root overwrote them */
+
+static char g_installation[] = "/tmp/ov_test_impl_XXXXXX";
+static char g_installed[sizeof(g_installation) + 10];
+
+static int test_writes(void) {
+
+    FILE *file = fopen(g_installed, "w");
+    if (!file || (0 != fclose(file)))
+        return -1;
+    return test_passes();
+}
+
+static int run_writes(void) {
+
+    return ov_test_run_tests("x", "./x", (int (*[])(void)){test_writes, 0});
+}
+
+#define main main_of_writes
+testrun_run(test_writes)
+#undef main
+#define main main_of_run_writes
+RUN_TESTS("x", test_writes)
+#undef main
+
+static int run_main_of_writes(void) { return main_of_writes(1, g_no_args); }
+
+static int run_main_of_run_writes(void) {
+    return main_of_run_writes(1, g_no_args);
+}
+
+static int test_installation(void) {
+
+    char out[2000] = {0};
+    int (*runs[])(void) = {run_writes, run_main_of_writes,
+                           run_main_of_run_writes};
+
+    testrun(0 != mkdtemp(g_installation));
+    snprintf(g_installed, sizeof(g_installed), "%s/file", g_installation);
+
+    const char *former = testrun_installation_path;
+    testrun_installation_path = g_installation;
+
+    for (size_t i = 0; i < 3; i++) {
+
+        // left by a test: fails
+        testrun(EXIT_FAILURE == output_of(runs[i], out, sizeof(out)));
+        testrun(0 != strstr(out, "A TEST USED THE PATHS OF AN INSTALLATION"));
+
+        // there before: nothing is run
+        testrun(EXIT_FAILURE == output_of(runs[i], out, sizeof(out)));
+        testrun(0 != strstr(out, "NO TEST RUN: files of an installation"));
+        testrun(0 == unlink(g_installed));
+    }
+
+    // empty, or not there
+    testrun(!testrun_installation());
+    testrun(EXIT_SUCCESS ==
+            output_of(run_main_of_run_tests, out, sizeof(out)));
+    testrun(0 == rmdir(g_installation));
+    testrun(!testrun_installation());
+
+    testrun_installation_path = former;
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A skipped test was counted as passed */
+static int test_summary(void) {
+
+    char out[2000] = {0};
+
+    testrun(EXIT_FAILURE == output_of(run_mixed, out, sizeof(out)));
+    testrun(0 != strstr(out, "ALL TESTS RUN - 2/4 succeeded, 1 failed, "
+                             "1 skipped"));
+    testrun(0 != strstr(out, "[SKIP] \ttest_skips on purpose, 1\n"));
+
+    testrun(EXIT_FAILURE == output_of(run_none, out, sizeof(out)));
+    testrun(0 != strstr(out, "NO TEST RUN"));
+
+    testrun(EXIT_SUCCESS ==
+            output_of(run_main_of_run_tests, out, sizeof(out)));
+    testrun(0 != strstr(out, "ALL TESTS RUN - 1/2 succeeded, 1 skipped"));
+
+    testrun(EXIT_FAILURE == output_of(run_main_of_no_tests, out, sizeof(out)));
+    testrun(0 != strstr(out, "NO TEST RUN"));
+
+    testrun(EXIT_SUCCESS == output_of(run_main_of_testrun, out, sizeof(out)));
+    testrun(0 != strstr(out, "SUCCESSFUL (1/2 tests, 1 skipped)"));
+
+    // what testrun_log_success returns is no skipped test
+    testrun(TESTRUN_SKIPPED != test_passes());
 
     return testrun_log_success();
 }
@@ -429,4 +627,5 @@ static int test_signals(void) {
 /*----------------------------------------------------------------------------*/
 
 OV_TEST_RUN("ov_test_impl", test_directory_of_binary, test_random_seed,
-            test_run_tests, test_testrun_macros, test_signals);
+            test_run_tests, test_summary, test_installation,
+            test_testrun_macros, test_signals);

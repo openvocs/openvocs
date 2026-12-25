@@ -372,6 +372,15 @@ ov_ice_proxy_dynamic_create(ov_ice_proxy_generic_config config) {
         goto error;
     self->public.config = config;
 
+    if (!config.config.limits.deny_private_candidates) {
+
+        ov_log_warning("ICE proxy %s: limits/deny_private_candidates is false, "
+                       "remote candidates of private, loopback and link-local "
+                       "addresses are taken - set it true for a proxy facing "
+                       "the internet",
+                       config.external.host);
+    }
+
     ov_ice_config core_config = ov_ice_config_from_generic(config);
     core_config.callbacks.userdata = self;
     core_config.callbacks.session.drop = core_cb_session_drop;

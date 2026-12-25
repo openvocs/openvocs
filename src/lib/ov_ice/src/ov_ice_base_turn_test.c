@@ -1715,6 +1715,8 @@ static uint32_t record_timer(ov_event_loop *loop, uint64_t usec, void *data,
     return g_timer_set(loop, usec, data, callback);
 }
 
+static bool refresh_sent(struct fixture *f, uint8_t tid[12]);
+
 /* A Refresh without answer is sent again long before the allocation expires:
  * the next one was sent when it did */
 int test_turn_refresh_lost(void) {
@@ -1758,6 +1760,22 @@ int test_turn_refresh_lost(void) {
                     f.port));
     testrun(0 == c->turn.refresh_unanswered);
     testrun(300 * second == g_refresh_usec);
+
+    /* The timer could not be set (all of the loop are taken): set with the
+     * answer, though its lifetime is the same. The allocation expired. */
+    testrun(refresh_sent(&f, r.tid));
+    timer_drop(&f, &c->turn.timer_refresh);
+    testrun(OV_TIMER_INVALID == c->turn.timer_refresh);
+    testrun(0 == c->turn.refresh_unanswered);
+    testrun(deliver(f.base, ov_ice_base_i_turn_process_refresh,
+                    (struct response){.class = SUCCESS,
+                                      .method = TURN_REFRESH,
+                                      .tid = r.tid,
+                                      .has_lifetime = true,
+                                      .lifetime = 600,
+                                      .key = f.key},
+                    f.port));
+    testrun(OV_TIMER_INVALID != c->turn.timer_refresh);
 
     // expired for sure
     c->turn.refresh_unanswered = 300;

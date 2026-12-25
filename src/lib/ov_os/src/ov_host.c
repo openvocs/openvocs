@@ -1034,17 +1034,20 @@ bool ov_host_run(const char *const argv[], const char *input) {
 
         /* child */
 
-        /* An ignored signal stays ignored behind exec, and we ignore
-         * SIGPIPE as each daemon does: the command gets the default action
-         * and SIGPIPE unblocked using async-signal-safe calls only. */
+        /* An ignored signal stays ignored behind exec and the mask is
+         * inherited: the command gets the default action of each signal
+         * (not only of SIGPIPE, which the daemons ignore) and none blocked,
+         * as ov_os_spawn does (child_run). Async-signal-safe calls only. */
         struct sigaction dfl;
         memset(&dfl, 0, sizeof(dfl));
         dfl.sa_handler = SIG_DFL;
         sigemptyset(&dfl.sa_mask);
-        sigaction(SIGPIPE, &dfl, NULL);
+        for (int sig = 1; sig < NSIG; sig++)
+            (void)sigaction(sig, &dfl, NULL);
 
-        sigdelset(&old_set, SIGPIPE);
-        sigprocmask(SIG_SETMASK, &old_set, NULL);
+        sigset_t none;
+        sigemptyset(&none);
+        sigprocmask(SIG_SETMASK, &none, NULL);
 
         /* A process group of its own: a command which hangs is ended with
          * all it started (see below), not its first process only. */

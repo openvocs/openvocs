@@ -35,6 +35,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -64,5 +68,10 @@
  */
 bool ov_https_get(const char *ssl_authority, const char *url_string,
                   const char *dest_path);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_https_h */

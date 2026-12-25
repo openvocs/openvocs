@@ -375,8 +375,11 @@ static bool environment_allowed(char const *entry) {
     static char const *const names[] = {
         "PATH",          "HOME",   "USER",           "LOGNAME",
         "SHELL",         "LANG",   "TZ",             "TMPDIR",
-        "XDG_RUNTIME_DIR", "NOTIFY_SOCKET",
-        "JOURNAL_STREAM", "INVOCATION_ID", 0};
+        "XDG_RUNTIME_DIR", "JOURNAL_STREAM", "INVOCATION_ID", 0};
+
+    /* NOTIFY_SOCKET is not handed on: a child (e.g. a mixer of the
+     * interconnect) calling ov_os_systemd_ready / _stopping sent the state
+     * of the unit of its parent. */
 
     static char const *const prefixes[] = {"LC_", "OPENVOCS_", "OV_", 0};
 
@@ -776,3 +779,344 @@ bool ov_os_terminate(int pid, int sig) {
 }
 
 #endif
+
+/*----------------------------------------------------------------------------*/
+
+#if defined(__linux__)
+#include <errno.h>
+#include <string.h>
+#include <sys/prctl.h>
+#endif
+
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(leak_sanitizer)
+#define OV_OS_SANITIZED 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__)
+#define OV_OS_SANITIZED 1
+#endif
+
+bool ov_os_protect_process(void) {
+
+#if defined(__linux__) && !defined(OV_OS_SANITIZED)
+
+    if (0 != prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)) {
+        char errbuf[128] = {0};
+        ov_log_error("process stays dumpable: %s",
+                     ov_arch_strerror(errno, errbuf, sizeof(errbuf)));
+        return false;
+    }
+
+#endif
+
+    return true;
+}
+
+/*
+ *      ------------------------------------------------------------------------
+ *
+ *      SYSTEMD NOTIFY & WATCHDOG
+ *
+ *      ------------------------------------------------------------------------
+ */
+
+#include <limits.h>
+#include <stddef.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+
+#define OV_SYSTEMD_WATCHDOG_MIN_USEC 10000ULL /* 10 ms floor */
+
+typedef struct {
+    ov_event_loop *loop;
+    uint32_t timer_id;
+    uint64_t interval_usec;
+    uint64_t generation;
+} ov_systemd_watchdog_state;
+
+static pthread_mutex_t g_systemd_watchdog_lock = PTHREAD_MUTEX_INITIALIZER;
+static ov_systemd_watchdog_state g_systemd_watchdog = {
+    .loop = NULL,
+    .timer_id = OV_TIMER_INVALID,
+    .interval_usec = 0,
+    .generation = 0,
+};
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_os_systemd_notify(const char *state) {
+
+    if ((NULL == state) || ('\0' == state[0]))
+        return false;
+
+    const char *notify_socket = getenv("NOTIFY_SOCKET");
+    if ((NULL == notify_socket) || ('\0' == notify_socket[0]))
+        return true;
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+
+    size_t path_len = strlen(notify_socket);
+    socklen_t addr_len = 0;
+
+    if ('/' == notify_socket[0]) {
+        if (path_len >= sizeof(addr.sun_path))
+            return false;
+        memcpy(addr.sun_path, notify_socket, path_len + 1);
+        addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) +
+                               path_len + 1);
+    } else if ('@' == notify_socket[0]) {
+#if defined(__linux__)
+        if ((path_len < 2) || (path_len > sizeof(addr.sun_path)))
+            return false;
+        addr.sun_path[0] = '\0';
+        memcpy(addr.sun_path + 1, notify_socket + 1, path_len - 1);
+        addr_len =
+            (socklen_t)(offsetof(struct sockaddr_un, sun_path) + path_len);
+#else
+        return false;
+#endif
+    } else {
+        return false;
+    }
+
+    int fd = -1;
+#if defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK)
+    fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+#else
+    fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (fd >= 0) {
+        int flags = fcntl(fd, F_GETFD, 0);
+        if ((flags < 0) || (0 != fcntl(fd, F_SETFD, flags | FD_CLOEXEC))) {
+            close(fd);
+            return false;
+        }
+        int fl = fcntl(fd, F_GETFL, 0);
+        if ((fl < 0) || (0 != fcntl(fd, F_SETFL, fl | O_NONBLOCK))) {
+            close(fd);
+            return false;
+        }
+    }
+#endif
+    if (fd < 0)
+        return false;
+
+#if defined(SO_NOSIGPIPE)
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+
+    int send_flags = MSG_DONTWAIT;
+#if defined(MSG_NOSIGNAL)
+    send_flags |= MSG_NOSIGNAL;
+#endif
+
+    size_t state_len = strlen(state);
+    ssize_t sent = -1;
+    do {
+        sent = sendto(fd, state, state_len, send_flags,
+                      (const struct sockaddr *)&addr, addr_len);
+    } while ((-1 == sent) && (EINTR == errno));
+
+    int saved_errno = errno;
+    close(fd);
+    errno = saved_errno;
+
+    return (sent >= 0) && ((size_t)sent == state_len);
+}
+
+/*----------------------------------------------------------------------------*/
+
+uint64_t ov_os_systemd_watchdog_usec(void) {
+
+    const char *usec_str = getenv("WATCHDOG_USEC");
+    if ((NULL == usec_str) || ('\0' == usec_str[0]))
+        return 0;
+
+    if ((usec_str[0] < '0') || (usec_str[0] > '9'))
+        return 0;
+
+    errno = 0;
+    char *end = NULL;
+    unsigned long long usec = strtoull(usec_str, &end, 10);
+    if ((0 != errno) || (NULL == end) || ('\0' != *end) || (0 == usec))
+        return 0;
+
+    const char *pid_str = getenv("WATCHDOG_PID");
+    if ((NULL != pid_str) && ('\0' != pid_str[0])) {
+        if ((pid_str[0] < '0') || (pid_str[0] > '9'))
+            return 0;
+
+        errno = 0;
+        char *pid_end = NULL;
+        unsigned long long pid_val = strtoull(pid_str, &pid_end, 10);
+        if ((0 != errno) || (NULL == pid_end) || ('\0' != *pid_end) ||
+            (0 == pid_val) || (pid_val > (unsigned long long)INT_MAX))
+            return 0;
+
+        if ((pid_t)pid_val != getpid())
+            return 0;
+    }
+
+    return (uint64_t)usec;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* How often the timer of the heartbeat is tried to be set */
+#define OV_SYSTEMD_WATCHDOG_ARM_TRIES 3
+
+/* When a heartbeat which could not be sent is tried again */
+#define OV_SYSTEMD_WATCHDOG_RETRY_USEC 1000000ULL
+
+static bool systemd_watchdog_tick(uint32_t id, void *data);
+
+/* Nothing else ever arms the heartbeat again: with one timer which could not
+ * be set systemd killed a service which works. It is tried again at once, with
+ * half of the time each (which is what the loop may refuse, or another
+ * thread had taken the last timer). */
+static uint32_t systemd_watchdog_arm(ov_event_loop *loop, uint64_t interval,
+                                     uint64_t gen) {
+
+    for (int i = 0; i < OV_SYSTEMD_WATCHDOG_ARM_TRIES; i++) {
+
+        uint32_t id = loop->timer.set(loop, interval, (void *)(uintptr_t)gen,
+                                      systemd_watchdog_tick);
+
+        if (OV_TIMER_INVALID != id)
+            return id;
+
+        if (interval / 2 >= OV_SYSTEMD_WATCHDOG_MIN_USEC)
+            interval /= 2;
+    }
+
+    ov_log_error("Failed to set the timer of the systemd watchdog, there is "
+                 "no heartbeat any more");
+
+    return OV_TIMER_INVALID;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool systemd_watchdog_tick(uint32_t id, void *data) {
+
+    const uint64_t gen = (uint64_t)(uintptr_t)data;
+
+    ov_event_loop *loop = NULL;
+    uint64_t interval = 0;
+
+    pthread_mutex_lock(&g_systemd_watchdog_lock);
+
+    if ((NULL != g_systemd_watchdog.loop) &&
+        (g_systemd_watchdog.generation == gen) &&
+        (g_systemd_watchdog.interval_usec > 0)) {
+        loop = g_systemd_watchdog.loop;
+        interval = g_systemd_watchdog.interval_usec;
+        if (g_systemd_watchdog.timer_id == id)
+            g_systemd_watchdog.timer_id = OV_TIMER_INVALID;
+    }
+
+    pthread_mutex_unlock(&g_systemd_watchdog_lock);
+
+    /* A stale tick (stopped, or armed again since) is no heartbeat: the
+     * service may hang in the loop of the current registration. */
+    if ((NULL != loop) && (interval > 0)) {
+
+        /* Not sent (the queue of systemd is full): not left to the next one,
+         * which comes when the time of systemd is over already */
+        if (!ov_os_systemd_notify("WATCHDOG=1") &&
+            (interval > OV_SYSTEMD_WATCHDOG_RETRY_USEC))
+            interval = OV_SYSTEMD_WATCHDOG_RETRY_USEC;
+
+        uint32_t next_id = systemd_watchdog_arm(loop, interval, gen);
+
+        pthread_mutex_lock(&g_systemd_watchdog_lock);
+        if ((g_systemd_watchdog.loop == loop) &&
+            (g_systemd_watchdog.generation == gen)) {
+            g_systemd_watchdog.timer_id = next_id;
+            next_id = OV_TIMER_INVALID;
+        }
+        pthread_mutex_unlock(&g_systemd_watchdog_lock);
+
+        if (OV_TIMER_INVALID != next_id) {
+            loop->timer.unset(loop, next_id, NULL);
+        }
+    }
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_os_systemd_ready(ov_event_loop *loop) {
+
+    bool ok = ov_os_systemd_notify("READY=1");
+
+    uint64_t usec = ov_os_systemd_watchdog_usec();
+    if ((NULL != loop) && (usec > 0)) {
+
+        uint64_t interval = usec / 2;
+        if (interval < OV_SYSTEMD_WATCHDOG_MIN_USEC)
+            interval = OV_SYSTEMD_WATCHDOG_MIN_USEC;
+
+        uint64_t gen = 0;
+
+        /* The timer of an earlier call is never unset, not even on a loop
+         * at the same address: that loop may have been freed since (without
+         * ov_os_systemd_stopping) and another one created there, whose timer
+         * of the same id is one of the application (ABA). The registration
+         * is forgotten: a tick of it, if its loop still runs, is stale by
+         * the generation and neither sends nor re-arms (one-shot, it is gone
+         * after at most one interval). */
+        pthread_mutex_lock(&g_systemd_watchdog_lock);
+        g_systemd_watchdog.timer_id = OV_TIMER_INVALID;
+        gen = ++g_systemd_watchdog.generation;
+        g_systemd_watchdog.loop = loop;
+        g_systemd_watchdog.interval_usec = interval;
+        pthread_mutex_unlock(&g_systemd_watchdog_lock);
+
+        uint32_t new_id = systemd_watchdog_arm(loop, interval, gen);
+
+        pthread_mutex_lock(&g_systemd_watchdog_lock);
+        if (OV_TIMER_INVALID == new_id) {
+            if ((g_systemd_watchdog.loop == loop) &&
+                (g_systemd_watchdog.generation == gen)) {
+                g_systemd_watchdog.loop = NULL;
+                g_systemd_watchdog.interval_usec = 0;
+            }
+        } else if ((g_systemd_watchdog.loop == loop) &&
+                   (g_systemd_watchdog.generation == gen)) {
+            g_systemd_watchdog.timer_id = new_id;
+            new_id = OV_TIMER_INVALID;
+        }
+        pthread_mutex_unlock(&g_systemd_watchdog_lock);
+
+        if (OV_TIMER_INVALID != new_id)
+            loop->timer.unset(loop, new_id, NULL);
+    }
+
+    return ok;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_os_systemd_stopping(ov_event_loop *loop) {
+
+    /* The timer is not unset (see ov_os_systemd_ready): @p loop may be
+     * another one at the address of a freed one. A tick of it is stale
+     * by the generation, sends nothing and is not armed again. */
+    pthread_mutex_lock(&g_systemd_watchdog_lock);
+
+    if ((NULL == loop) || (g_systemd_watchdog.loop == loop)) {
+        g_systemd_watchdog.generation++;
+        g_systemd_watchdog.loop = NULL;
+        g_systemd_watchdog.timer_id = OV_TIMER_INVALID;
+        g_systemd_watchdog.interval_usec = 0;
+    }
+
+    pthread_mutex_unlock(&g_systemd_watchdog_lock);
+
+    return ov_os_systemd_notify("STOPPING=1");
+}

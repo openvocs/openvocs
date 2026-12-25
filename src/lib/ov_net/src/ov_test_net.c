@@ -41,32 +41,37 @@
 bool ov_test_send_msg_to(int fd, ov_value *jmsg) {
 
     char *smsg = ov_value_json_encode(jmsg);
-    OV_ASSERT(0 != smsg);
+    if (!smsg)
+        goto error;
 
     size_t len = strlen(smsg);
+    size_t total = 0;
 
-    ssize_t written = 0;
+    while (total < len) {
 
-    while ((size_t)written < len) {
-
-        written = write(fd, smsg + written, len - (size_t)written);
-
-        free(smsg);
-        smsg = 0;
+        ssize_t written = write(fd, smsg + total, len - total);
 
         if (0 > written) {
+            if (EINTR == errno)
+                continue;
             char errbuf[128] = {0};
             ov_log_error("Could not write message: %s",
                          ov_arch_strerror(errno, errbuf, sizeof(errbuf)));
             goto error;
         }
+        if (0 == written)
+            goto error;
+
+        total += (size_t)written;
     }
 
+    free(smsg);
     jmsg = ov_value_free(jmsg);
     return true;
 
 error:
 
+    free(smsg);
     jmsg = ov_value_free(jmsg);
     return false;
 }
@@ -129,7 +134,7 @@ ssize_t ov_test_message_ok(char const *msg, size_t msglen, char const *event,
             }
 
             if (0 == event[rt_pos]) {
-                ov_log_info("Found event: %s", msg + pos - rt_pos);
+                ov_log_info("Found event: %s", event);
 
                 required_token_found = true;
             }

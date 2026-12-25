@@ -241,6 +241,11 @@ ov_sip_message *ov_sip_message_create_response(const ov_sip_message *request,
     if (!request || ov_sip_message_is_response(request))
         goto error;
 
+    /* Only a request has a method: anything else (e.g. a message which is
+     * neither parsed request nor response) is not answered */
+    if (!request->request.method.start || (0 == request->request.method.length))
+        goto error;
+
     if ((code < 100) || (code > 699))
         goto error;
 

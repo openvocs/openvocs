@@ -48,6 +48,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Most messages kept. */
 #define OV_LOG_FORWARD_MAX_ENTRIES 10000
 
@@ -81,7 +85,12 @@ typedef struct ov_log_entry {
 
     size_t bytes; /**< Memory used by the entry. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[4];
+
 } ov_log_entry;
+/* The layout is frozen within version 4; reserved[] is for later versions
+ * (callers pass stack-allocated ov_log_entry instances to ov_log_forward_add). */
 
 /**
  * Start to queue each message logged. To be called first in main(): what was
@@ -146,5 +155,10 @@ ov_log_entry *ov_log_entry_free(ov_log_entry *list);
  * was something to send again, forever.
  */
 void ov_log_forward_pause(bool pause);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_log_forward_h */

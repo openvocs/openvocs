@@ -139,10 +139,17 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         memcpy(&wobble_period, data + 10, sizeof(double));
     }
 
+    /* The displacement of the wobble: small, or any double (with flag 32,
+     * of the octets the payload of 3. starts with as well) */
+    double disp = (double)(data[1] % 200);
+    if ((data[0] & 32) && (size >= 24)) {
+        memcpy(&disp, data + 16, sizeof(double));
+    }
+
     ov_pcm_gen_sinusoids sin_cfg = {
         .frequency_hertz = freq,
         .wobble.period_secs = wobble_period,
-        .wobble.frequency_disp_hertz = (double)(data[1] % 200),
+        .wobble.frequency_disp_hertz = disp,
     };
 
     ov_pcm_gen *gen = ov_pcm_gen_create(OV_SINUSOIDS, cfg, &sin_cfg);

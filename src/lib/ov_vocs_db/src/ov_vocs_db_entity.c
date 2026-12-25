@@ -31,6 +31,8 @@
 */
 #include "ov_vocs_db_internal.h"
 
+#include <ov_ldap/ov_ldap_import.h>
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -98,6 +100,28 @@ done:
 
 error:
     return NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+
+ov_value *ov_vocs_db_i_get_entity_without(ov_vocs_db *self,
+                                          ov_vocs_db_entity entity,
+                                          const char *id,
+                                          const char *const *keys) {
+
+    DB_LOCK(self);
+
+    if (!self || !id || !keys)
+        return NULL;
+
+    const ov_value *src =
+        ov_dict_get(ov_vocs_db_get_index_dict(self, entity), id);
+    if (!src)
+        return NULL;
+
+    ov_value *copy = ov_vocs_db_copy_without(src, keys);
+    strip_passwords(copy);
+    return copy;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -267,6 +291,113 @@ bool ov_vocs_db_user_is_ldap(ov_vocs_db *self, const char *user) {
 
 /*----------------------------------------------------------------------------*/
 
+static bool is_string(size_t index, ov_value *value, void *data) {
+
+    (void)index;
+    (void)data;
+    return NULL != ov_value_get_string(value);
+}
+
+struct collect_reserved {
+    ov_vocs_db *self;
+    ov_value *drop;
+};
+
+/* With the DB locked: the ids of users of LDAP with a reserved name */
+static bool collect_ldap_reserved(const void *key, void *value, void *data) {
+
+    struct collect_reserved *c = data;
+    const char *id = key;
+
+    if (!id || !ov_value_is_true(ov_value_object_get(value, OV_KEY_LDAP)) ||
+        !ov_vocs_db_i_is_ldap_reserved(c->self, id))
+        return true;
+
+    ov_value *str = ov_value_string(id);
+    if (!str || !ov_value_array_push(c->drop, str)) {
+        ov_value_free(str);
+        return false;
+    }
+
+    return true;
+}
+
+bool ov_vocs_db_set_ldap_reserved_users(ov_vocs_db *self,
+                                        const ov_value *names) {
+
+    if (!ov_vocs_db_cast(self)) return false;
+
+    if (names && (!ov_value_is_array(names) ||
+                  !ov_value_array_for_each(names, NULL, is_string)))
+        return false;
+
+    ov_value *copy = NULL;
+    if ((0 < ov_value_array_count(names)) &&
+        !ov_value_copy((void **)&copy, names))
+        return false;
+
+    ov_value *drop = ov_value_array();
+    if (!drop) {
+        ov_value_free(copy);
+        return false;
+    }
+
+    if (!ov_vocs_db_lock(self)) {
+        ov_value_free(copy);
+        ov_value_free(drop);
+        return false;
+    }
+
+    ov_value *former = self->ldap_reserved;
+    self->ldap_reserved = copy;
+
+    /* A user LDAP imported before with one of the names stayed until the
+     * next import (with ldap/update_time up to a day, without forever): its
+     * owner in the directory logged in with LDAP and had the rights of the
+     * user of the config of that name. Dropped now, not demoted to a local
+     * user: that one kept what the import gave it (the roles of LDAP) and
+     * was the user of the config. A local user of the name is kept. */
+    struct collect_reserved collect = {.self = self, .drop = drop};
+    ov_dict_for_each(self->index.users, &collect, collect_ldap_reserved);
+
+    size_t dropped = 0;
+
+    for (size_t i = 0; i < ov_value_array_count(drop); ++i) {
+
+        const char *id = ov_value_get_string(ov_value_array_get(drop, i));
+
+        ov_log_error("LDAP: user %s imported before is reserved (a user of "
+                     "the config of the service), dropped",
+                     ov_string_sanitize(id));
+
+        if (ov_vocs_db_i_delete_entity(self, OV_VOCS_DB_USER, id))
+            ++dropped;
+    }
+
+    ov_vocs_db_unlock(self);
+
+    if (0 < dropped)
+        ov_vocs_db_i_save_auth(self);
+
+    ov_value_free(former);
+    ov_value_free(drop);
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_vocs_db_user_is_ldap_reserved(ov_vocs_db *self, const char *user) {
+
+    DB_LOCK(self);
+
+    if (!ov_vocs_db_cast(self) || !user)
+        return false;
+
+    return ov_vocs_db_i_is_ldap_reserved(self, user);
+}
+
+/*----------------------------------------------------------------------------*/
+
 ov_value *ov_vocs_db_get_entity_domain(ov_vocs_db *self,
                                             ov_vocs_db_entity entity,
                                             const char *id) {
@@ -411,7 +542,8 @@ bool ov_vocs_db_i_delete_entity(ov_vocs_db *self, ov_vocs_db_entity entity,
         goto error;
 
     /* The state of a deleted user, its credentials of WebAuthn too, went to
-     * a new user of its id */
+     * a new user of its id. (Also dropped by ov_vocs_db_txn_end, as the one of
+     * a role or loop, and of what was within a domain or project.) */
     if (OV_VOCS_DB_USER == entity)
         ov_value_object_del(self->data.state, id);
 
@@ -564,8 +696,13 @@ bool ov_vocs_db_create_entity(ov_vocs_db *self, ov_vocs_db_entity entity,
     txn t = {0};
     ov_value *out = NULL;
 
-    if (!self || !id || !ov_vocs_db_get_index_dict(self, entity) || !ov_vocs_db_valid_id(id))
+    if (!self || !id || !ov_vocs_db_get_index_dict(self, entity))
         goto error;
+
+    if (!ov_vocs_db_valid_id(id)) {
+        self->refused = OV_VOCS_DB_REFUSED_ID;
+        goto error;
+    }
 
     // ids in use are refused by ov_vocs_db_txn_end
 
@@ -573,12 +710,14 @@ bool ov_vocs_db_create_entity(ov_vocs_db *self, ov_vocs_db_entity entity,
         goto error;
 
     bool ok = false;
+    bool exists = false;
 
     ov_value *parent = get_parent(self, entity, scope, scope_id);
 
     /* A role "admin" replaced the existing one, which removed all admins of
      * the domain or project */
-    if (!parent || ov_value_object_get(parent, id))
+    exists = parent && ov_value_object_get(parent, id);
+    if (!parent || exists)
         goto done;
 
     out = ov_value_object();
@@ -599,7 +738,12 @@ bool ov_vocs_db_create_entity(ov_vocs_db *self, ov_vocs_db_entity entity,
 
 done:
     out = ov_value_free(out);
-    return ov_vocs_db_txn_end(self, &t, ok);
+    ok = ov_vocs_db_txn_end(self, &t, ok);
+
+    // (after txn_end, which sets it)
+    if (exists)
+        self->refused = OV_VOCS_DB_REFUSED_EXISTS;
+    return ok;
 
 error:
     return false;
@@ -779,12 +923,58 @@ bool ov_vocs_db_replace_copy(ov_value *parent, const char *key,
 
 /*----------------------------------------------------------------------------*/
 
+/* The members LDAP gave a role ("ldap_users") are set by the import only:
+ * who sets them chooses the members the next import removes. Those of the
+ * stored role are kept, whatever is given. */
+static bool preserve_role_ldap_users(const char *key, ov_value *val,
+                                     void *data) {
+
+    if (!key || !ov_value_is_object(val))
+        return true;
+
+    const ov_value *old_roles = data;
+    const ov_value *old = ov_value_object_get(
+        ov_value_object_get(old_roles, key), OV_LDAP_IMPORT_KEY_LDAP_USERS);
+
+    ov_value_object_del(val, OV_LDAP_IMPORT_KEY_LDAP_USERS);
+
+    if (!old)
+        return true;
+
+    ov_value *copy = ov_value_clone(old);
+    if (copy && ov_value_object_set(val, OV_LDAP_IMPORT_KEY_LDAP_USERS, copy))
+        return true;
+
+    ov_value_free(copy);
+    return false;
+}
+
+/* roles (a copy, changed) with the ldap_users of old_roles */
+static bool keep_ldap_users_of_roles(ov_value *roles,
+                                     const ov_value *old_roles) {
+
+    return !ov_value_is_object(roles) ||
+           (0 == ov_value_object_count(roles)) ||
+           ov_value_object_for_each(roles, (void *)old_roles,
+                                    preserve_role_ldap_users);
+}
+
 static bool update_roles(ov_value *parent, const ov_value *roles) {
 
     if (!ov_value_is_object(roles))
         return false;
 
-    return ov_vocs_db_replace_copy(parent, OV_KEY_ROLES, roles);
+    ov_value *copy = ov_value_clone(roles);
+
+    if (!copy ||
+        !keep_ldap_users_of_roles(copy,
+                                  ov_value_object_get(parent, OV_KEY_ROLES)) ||
+        !ov_value_object_set(parent, OV_KEY_ROLES, copy)) {
+        ov_value_free(copy);
+        return false;
+    }
+
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -847,11 +1037,17 @@ static bool preserve_project_passwords(const char *key, ov_value *val,
     // Projects cannot have nested projects
     ov_value_object_del(new_project, OV_KEY_PROJECTS);
 
+    const ov_value *old_project = ov_value_object_get(old_projects, key);
+
+    if (!keep_ldap_users_of_roles(
+            ov_value_object_get(new_project, OV_KEY_ROLES),
+            ov_value_object_get(old_project, OV_KEY_ROLES)))
+        return false;
+
     ov_value *new_users = ov_value_object_get(new_project, OV_KEY_USERS);
     if (!ov_value_is_object(new_users))
         return true;
 
-    const ov_value *old_project = ov_value_object_get(old_projects, key);
     struct preserve_pw_ctx ctx = {
         .old_users = ov_value_object_get(old_project, OV_KEY_USERS),
     };
@@ -944,8 +1140,10 @@ static bool update_entity(ov_vocs_db *self, ov_value *data, const char *id,
 
     /* The LDAP flag is set by the import only: who sets it on a local user
      * has it deleted by the next import, whatever his rights to delete it.
-     * Kept as is, as an item read before is sent back with it. */
-    if (0 == strcmp(key, OV_KEY_LDAP))
+     * Kept as is, as an item read before is sent back with it. The same for
+     * the members LDAP gave a role (see preserve_role_ldap_users). */
+    if ((0 == strcmp(key, OV_KEY_LDAP)) ||
+        (0 == strcmp(key, OV_LDAP_IMPORT_KEY_LDAP_USERS)))
         return true;
 
     // Passwords are set with ov_vocs_db_set_password only
@@ -1008,6 +1206,10 @@ static bool key_changeable(ov_vocs_db_entity entity, const char *key) {
         return false;
 
     if ((OV_VOCS_DB_USER == entity) && (0 == strcmp(key, OV_KEY_LDAP)))
+        return false;
+
+    if ((OV_VOCS_DB_ROLE == entity) &&
+        (0 == strcmp(key, OV_LDAP_IMPORT_KEY_LDAP_USERS)))
         return false;
 
     return (0 != strcmp(key, OV_KEY_ID)) && (0 != strcmp(key, OV_KEY_PASSWORD));
@@ -1203,8 +1405,13 @@ static bool verify_id(struct container_verify *container, const char *key,
         return true;
 
     /* 2 check if id is in use somewhere else */
-    if (ov_dict_is_set(index, key) || !ov_vocs_db_valid_id(key))
+    if (ov_dict_is_set(index, key)) {
+        container->db->id_collisions++;
         return id_error(&container->err, key, error_msg);
+    }
+
+    if (!ov_vocs_db_valid_id(key))
+        return id_error(&container->err, key, OV_VOCS_DB_REFUSED_ID);
 
     return true;
 }
@@ -1365,6 +1572,22 @@ static bool verify_domain(ov_vocs_db *self, const char *id,
                   verify_scope(&container, domain, value) &&
                   verify_section(&container, value, domain, OV_KEY_PROJECTS,
                                  verify_project_id);
+
+    // refused by ov_vocs_db_txn_end
+    char project[IMPL_ID_MAX + 1] = {0};
+
+    if (result && !domain && ov_vocs_db_i_domain_differs_in_case(self, id)) {
+
+        self->id_collisions++;
+        result = id_error(&container.err, id, OV_VOCS_DB_REFUSED_CASE);
+
+    } else if (result && ov_vocs_db_i_projects_differ_in_case(
+                             self, id,
+                             ov_value_object_get(value, OV_KEY_PROJECTS),
+                             project, sizeof(project))) {
+
+        result = id_error(&container.err, project, OV_VOCS_DB_REFUSED_CASE);
+    }
 
     if (errors) {
         ov_value_free(*errors);

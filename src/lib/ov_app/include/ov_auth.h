@@ -35,6 +35,12 @@
 #include <ov_ldap/ov_ldap.h>
 #include <ov_value/ov_value.h>
 
+#include <stdint.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /**
@@ -71,6 +77,9 @@ typedef struct ov_auth_config {
         bool require_user_verification;
 
     } webauthn; /**< Optional WebAuthn MFA verification policy */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_auth_config;
 
@@ -109,7 +118,20 @@ ov_auth_config ov_auth_config_from_value(const ov_value *input);
  */
 bool ov_auth_uses_ldap(const ov_auth *self, const char *user);
 
-/** Authenticate a user password via LDAP (if enabled) or the VOCS DB and invoke callback. */
+/**
+ * Authenticate a user password via LDAP (if enabled) or the VOCS DB and
+ * invoke callback.
+ *
+ * The backend is chosen at the time of the call (ov_auth_uses_ldap).
+ * Call it from the thread of the event loop of the auth (config.loop): LDAP
+ * runs there only and refuses other threads (false, no callback). The DB
+ * check is synchronous with a slow hash, which stalls the loop: a service
+ * with many logins checks the users of the DB within a worker and the ones
+ * of LDAP within the loop. A user an LDAP import changes meanwhile may move
+ * from one backend to the other between ov_auth_uses_ldap and this call.
+ *
+ * @returns false if not checked (no callback will come)
+ */
 bool ov_auth_authenticate_password(ov_auth *self, 
     const char *uuid,
     const char *user,
@@ -120,6 +142,13 @@ bool ov_auth_authenticate_password(ov_auth *self,
 
 /** Return true if the user has at least one registered WebAuthn MFA credential. */
 bool ov_auth_user_has_mfa(ov_auth *self, const char *user);
+
+/*---------------------------------------------------------------------------*/
+
+/** Optional relying party of the WebAuthn MFA ("webauthn"/"rp_id",
+ * "allowed_origins" of config), see ov_webauthn_set_relying_party. true
+ * without MFA (no db). */
+bool ov_auth_set_webauthn_relying_party(ov_auth *self, const ov_value *config);
 
 /*---------------------------------------------------------------------------*/
 
@@ -177,5 +206,10 @@ bool ov_auth_register_mfa_first(ov_auth *self, const char *user,
  */
 bool ov_auth_authenticate_mfa(ov_auth *self, const char *user,
                                   const ov_value *data);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_auth_h */

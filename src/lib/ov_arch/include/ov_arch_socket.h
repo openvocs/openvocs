@@ -37,6 +37,10 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /**
@@ -97,5 +101,10 @@ static inline int ov_arch_socketpair_cloexec(int domain, int type,
 
 #endif
 }
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* OV_ARCH_SOCKET_H */

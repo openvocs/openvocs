@@ -172,6 +172,26 @@ int test_ov_turn_create_send_input(void) {
     in->sin_port = htons(4444);
     testrun(1 == inet_pton(AF_INET, "192.0.2.7", &in->sin_addr));
 
+    /* The length of the header has 16 bit: a frame longer than 65535 + 20
+     * bytes is refused, its length was cut */
+
+    size_t big_size = 70000;
+    uint8_t *big = calloc(1, big_size + 100);
+    uint8_t *big_data = calloc(1, big_size);
+    testrun(big && big_data);
+    next = big;
+    testrun(!ov_turn_create_send(big, big_size + 100, &next, tid, &sa, big_data,
+                                 big_size, false));
+    // 12 of the peer, 4 of the header of the data, 65520
+    testrun(!ov_turn_create_send(big, big_size + 100, &next, tid, &sa, big_data,
+                                 65520, false));
+    // the largest one which fits
+    testrun(ov_turn_create_send(big, big_size + 100, &next, tid, &sa, big_data,
+                                65516, false));
+    testrun(65532 == ((big[2] << 8) | big[3]));
+    free(big);
+    free(big_data);
+
     /* No frame without a header of 20 bytes, a peer or data */
 
     next = buffer;

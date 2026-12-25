@@ -286,3 +286,17 @@ var ov_mfa = {
 };
 
 ov_mfa.init();
+
+/* the buttons of index.html (no inline handlers: the CSP of the server) */
+document.addEventListener("DOMContentLoaded", function () {
+
+    document.getElementById("register").addEventListener("click", function () {
+        ov_mfa.register();
+    });
+
+    document.getElementById("login").addEventListener("click", function () {
+        let pw = document.getElementById("password");
+        ov_mfa.login(document.getElementById("username").value, pw.value);
+        pw.value = "";
+    });
+});

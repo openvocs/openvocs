@@ -636,6 +636,11 @@ char *ov_value_yaml_i_parse_block_scalar(YamlParser *p, int parent_indent,
     if (!at_end(p))
         advance(p);
 
+    /* YAML 1.2.2, 8.1.1.1: n + the indicator, n is the indentation of the
+     * parent node, which is -1 for the root ([211] l-bare-document): "|2" at the
+     * root is an indentation of 1, and "  ab" below it is " ab". (libyaml
+     * takes n as 0 there. An encoder which wants to be read the same by all
+     * of them writes no indicator at the root, as this one.) */
     int content_indent =
         (explicit_indent > 0) ? (parent_indent + explicit_indent) : -1;
 

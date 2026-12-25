@@ -37,6 +37,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Supported cryptographic hash algorithms (no OpenSSL header dependency). */
 typedef enum ov_crypto_hash_alg {
 
@@ -150,5 +154,10 @@ const char *ov_crypto_default_ca_file(void);
  * Return the default TLS CA directory path configured in the crypto library.
  */
 const char *ov_crypto_default_ca_dir(void);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_crypto_util_h */

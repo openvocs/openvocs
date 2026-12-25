@@ -36,6 +36,7 @@ Requires:       openvocs-vocs = %{version}-%{release}
 Requires:       openvocs-ice-proxy = %{version}-%{release}
 Requires:       openvocs-mixer = %{version}-%{release}
 Requires:       openvocs-vad = %{version}-%{release}
+Requires:       openvocs-merge = %{version}-%{release}
 Requires:       openvocs-interconnect = %{version}-%{release}
 Requires(pre):  gawk
 # Up to 4.4.2: the units of systemd and the configuration
@@ -55,7 +56,7 @@ Summary:        Common part of openvocs: libraries, tools and ov_config.sh
 # have other names in each version of Leap. What is listed here is what
 # ov_config.sh and the scripts below run.
 Requires:       /usr/bin/openssl, bash, coreutils, diffutils, findutils, grep, sed
-Requires:       util-linux
+Requires:       util-linux, gawk
 Requires(pre):  shadow
 # created by %%pre: rpm of Leap 16 asks for them, for a package with a file of them
 Provides:       user(openvocs)
@@ -115,6 +116,14 @@ Conflicts:      openvocs-services < %{version}-%{release}
 %description vad
 ov_cc_vad, voice activity of the loops.
 
+%package merge
+Summary:        ov_cc_merge of openvocs
+Requires:       openvocs-common = %{version}-%{release}
+Requires(post): openvocs-common = %{version}-%{release}
+
+%description merge
+ov_cc_merge, merges of two loops.
+
 %package interconnect
 Summary:        ov_cc_interconnect of openvocs
 Requires:       openvocs-common = %{version}-%{release}
@@ -165,23 +174,52 @@ getent passwd openvocs >/dev/null 2>&1 || \
     --home-dir /nonexistent --shell /usr/sbin/nologin openvocs
 
 %post common
-if [ ! -L /var/lib/openvocs ]; then
+# A link instead of the directory is one of root (/var/lib is root's): what
+# it leads to is used as it is (as ov_config.sh does, see real_dir), the
+# directories below are created there
+if [ -L /var/lib/openvocs ]; then
+    [ -d /var/lib/openvocs ] || echo "/var/lib/openvocs is a link to no" \
+        "directory: create it, and run ov_config.sh" >&2
+else
     install -d -m 0750 -o openvocs -g openvocs /var/lib/openvocs
-    # the directory is the one of openvocs: whatever is at ./sessions may be
-    # swapped for a link meanwhile, so it is changed to and set as "."
+fi
+if [ -d /var/lib/openvocs ]; then
+    # the directory is the one of openvocs: whatever is at ./NAME may be
+    # swapped for a link meanwhile, so it is changed to and set as ".". The
+    # units hide some of them from other services (InaccessiblePaths=-,
+    # which skips a missing one): they are there before. recorder and
+    # recordings (of ov_recorder) as ov_config.sh creates them, 0700.
+    for d in sessions license recorder recordings; do
+        (
+            cd -P -- /var/lib/openvocs &&
+            BASE="$(pwd -P)" &&
+            { mkdir "./$d" 2>/dev/null || true; } &&
+            cd -P -- "./$d" &&
+            [ "$(pwd -P)" = "$BASE/$d" ] &&
+            chown openvocs:openvocs . &&
+            chmod 0700 .
+        ) || echo "/var/lib/openvocs/$d is no directory of its own" \
+            "(a link?), it is left as it is" >&2
+    done
+fi
+if [ -L /var/log/openvocs ]; then
+    [ -d /var/log/openvocs ] || echo "/var/log/openvocs is a link to no" \
+        "directory: create it, and run ov_config.sh" >&2
+else
+    install -d -m 0750 -o openvocs -g openvocs /var/log/openvocs
+fi
+if [ -d /var/log/openvocs ]; then
+    # the messages of ov_cc (ov_cc_vocs writes to /var/log/openvocs as well)
     (
-        cd -P -- /var/lib/openvocs &&
+        cd -P -- /var/log/openvocs &&
         BASE="$(pwd -P)" &&
-        { mkdir ./sessions 2>/dev/null || true; } &&
-        cd -P -- ./sessions &&
-        [ "$(pwd -P)" = "$BASE/sessions" ] &&
+        { mkdir ./messages 2>/dev/null || true; } &&
+        cd -P -- ./messages &&
+        [ "$(pwd -P)" = "$BASE/messages" ] &&
         chown openvocs:openvocs . &&
         chmod 0700 .
-    ) || echo "/var/lib/openvocs/sessions is no directory of its own" \
+    ) || echo "/var/log/openvocs/messages is no directory of its own" \
         "(a link?), it is left as it is" >&2
-fi
-if [ ! -L /var/log/openvocs ]; then
-    install -d -m 0750 -o openvocs -g openvocs /var/log/openvocs
 fi
 # up to 4.0.3 it was config.json, the units name config.yaml (JSON is YAML)
 # root runs ov_config.sh, the services must not be able to replace it (see
@@ -194,7 +232,7 @@ if [ -d /etc/openvocs ] && [ ! -L /etc/openvocs ]; then
             mv -T ./config.json ./config.yaml
         fi
         chown -h root:openvocs .
-        chmod 1775 .
+        chmod 0755 .
         if [ -f ./ov_config.sh ] && [ ! -L ./ov_config.sh ]; then
             chown -h root:root ./ov_config.sh
         fi
@@ -212,6 +250,9 @@ fi
 
 %postun common
 /sbin/ldconfig
+if [ -d /run/systemd/system ] && [ -x /usr/bin/systemctl ]; then
+    /usr/bin/systemctl daemon-reload || true
+fi
 
 # The DB of ov_cc: of openvocs-config up to 4.4.2, of openvocs-cc of former
 # builds of 4.5.0 (of openvocs up to 4.0.3, the DB of ov_cc_vocs was at
@@ -225,14 +266,17 @@ fi
 # one point there. After the transaction only: the former file is removed
 # after %%post (enabled again then, the links would point to it again).
 %posttrans cc
+# The DB is at /var/lib/openvocs/ov_cc/db now: %%post moved the one of
+# 4.5.7 (ov_config.sh). The copy of %%pre is not put back to /etc then, a
+# former DB with the password hashes of that time.
+if [ -d /var/lib/openvocs/ov_cc/db/auth ] && [ ! -L /var/lib/openvocs/ov_cc/db ]; then
+    rm -rf /var/lib/rpm-state/openvocs-cc/etc/openvocs/ov_cc/auth \
+        /var/lib/rpm-state/openvocs-cc/etc/openvocs/ov_mc_vocs/auth
+fi
 %{ov_config_restore openvocs-cc}
 /usr/lib/openvocs/ov_relink_units.sh ov_cc.service || true
 
-%pre vocs
-%{ov_config_keep_existing openvocs-vocs /srv/openvocs/HTML/config_vocs.js}
-
 %posttrans vocs
-%{ov_config_restore openvocs-vocs}
 /usr/lib/openvocs/ov_relink_units.sh ov_cc_vocs.service || true
 
 %posttrans common
@@ -344,6 +388,23 @@ if [ -d /run/systemd/system ] && [ -x /usr/bin/systemctl ]; then
     /usr/bin/systemctl daemon-reload || true
 fi
 
+%post merge
+if [ -d /run/systemd/system ] && [ -x /usr/bin/systemctl ]; then
+    /usr/bin/systemctl daemon-reload || true
+fi
+# the default configuration, only if there is none (it does not fail)
+/usr/lib/openvocs/ov_config_service.sh merge || true
+
+%preun merge
+if [ "$1" -eq 0 ] && [ -d /run/systemd/system ] && [ -x /usr/bin/systemctl ]; then
+    /usr/bin/systemctl stop ov_cc_merge.service >/dev/null 2>&1 || true
+fi
+
+%postun merge
+if [ -d /run/systemd/system ] && [ -x /usr/bin/systemctl ]; then
+    /usr/bin/systemctl daemon-reload || true
+fi
+
 %post interconnect
 if [ -d /run/systemd/system ] && [ -x /usr/bin/systemctl ]; then
     /usr/bin/systemctl daemon-reload || true
@@ -385,6 +446,10 @@ rm -rf $RPM_BUILD_ROOT
 /usr/bin/ov_stun_server
 /usr/bin/ov_mc_socket_debug
 /usr/bin/ov_interconnect_command
+# (of scripts/copyright.sh. Each other package needs this one. Not in
+# /usr/share/doc: an installation without documentation would not have it)
+%dir /usr/share/licenses/openvocs-common
+%license /usr/share/licenses/openvocs-common/copyright
 /usr/lib/libov_*.so*
 %dir /usr/lib/openvocs
 /usr/lib/openvocs/ov_cc_modules.sh
@@ -393,8 +458,8 @@ rm -rf $RPM_BUILD_ROOT
 %{_unitdir}/openvocs.target
 # The owners ov_config.sh gives them: rpm sets them again at an update, an
 # existing configuration is not changed by that (see fix_ownership there).
-%dir %attr(1775,root,openvocs) /etc/openvocs
-/etc/openvocs/ov_config.sh
+%dir %attr(0755,root,openvocs) /etc/openvocs
+%attr(0755,root,root) /etc/openvocs/ov_config.sh
 %dir %attr(0750,root,openvocs) /etc/openvocs/services
 %dir %attr(0750,root,openvocs) /etc/openvocs/certificate
 %dir /srv/openvocs
@@ -435,6 +500,10 @@ rm -rf $RPM_BUILD_ROOT
 %files vad
 /usr/bin/ov_cc_vad
 %{_unitdir}/ov_cc_vad.service
+
+%files merge
+/usr/bin/ov_cc_merge
+%{_unitdir}/ov_cc_merge.service
 
 %files interconnect
 /usr/bin/ov_cc_interconnect

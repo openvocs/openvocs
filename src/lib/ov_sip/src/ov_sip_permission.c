@@ -92,7 +92,11 @@ ov_value *ov_sip_permission_to_value(ov_sip_permission self) {
     struct put_return rv_until =
         put(permission, OV_KEY_VALID_UNTIL, ov_value_number((double)self.until_epoch));
 
-    if ((rv_caller.ok || rv_callee.ok) && rv_loop.ok && rv_from.ok &&
+    // one which is given but not stored would mean: anyone
+    const bool stored = (rv_caller.ok || !self.caller) &&
+                        (rv_callee.ok || !self.callee);
+
+    if (stored && (rv_caller.ok || rv_callee.ok) && rv_loop.ok && rv_from.ok &&
         rv_until.ok) {
 
         rv_caller.value = ov_value_free(rv_caller.value);

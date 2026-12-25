@@ -44,6 +44,10 @@
 #ifndef ov_stun_message_integrity_h
 #define ov_stun_message_integrity_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define STUN_MESSAGE_INTEGRITY 0x0008 /**< STUN MESSAGE-INTEGRITY attribute type (RFC 5389). */
 
 #include <ov_encryption/ov_hmac.h>
@@ -124,5 +128,10 @@ bool ov_stun_check_message_integrity(uint8_t *head, size_t length,
                                      uint8_t *attr[], size_t attr_size,
                                      uint8_t *key, size_t keylen,
                                      bool must_be_set);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_stun_message_integrity_h */

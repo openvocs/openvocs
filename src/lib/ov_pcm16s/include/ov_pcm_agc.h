@@ -34,6 +34,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Default target RMS level in dBFS relative to 16-bit full scale. */
@@ -119,11 +123,14 @@ typedef struct {
     double release_ms;
 
     /**
-     * Enable soft-knee peak limiting (matching ov_pcm_32_compress_to_16) on
-     * 16-bit output conversion instead of hard clipping.
+     * Enable soft-knee peak limiting (matching ov_pcm_32_compress_to_16):
+     * of ov_pcm_agc_process_16 instead of hard clipping, and of
+     * ov_pcm_agc_process_32, whose samples fit 16 bit then.
+     * ov_pcm_agc_process_16_to_32 never limits.
      */
     bool soft_limiter;
 
+    uint64_t reserved[8]; /**< For later versions, MUST be 0. */
 } ov_pcm_agc_config;
 
 /*----------------------------------------------------------------------------*/
@@ -188,7 +195,8 @@ bool ov_pcm_agc_process_16_to_32(ov_pcm_agc *self, size_t number_of_samples,
 /**
  * Process a frame of 32-bit signed PCM samples in-place with click-free gain
  * ramping (stereo-linked when channels == 2). Full scale (0 dBFS) is referenced
- * to 16-bit PCM (32768.0), matching ov_pcm16_mod.
+ * to 16-bit PCM (32768.0), matching ov_pcm16_mod. With `cfg.soft_limiter` the
+ * samples are limited to 16 bit, without it they are clipped at 32 bit only.
  *
  * @param self              AGC processor instance.
  * @param number_of_samples Total samples across all channels (must be a
@@ -215,4 +223,9 @@ bool ov_pcm_agc_process_16(ov_pcm_agc *self, size_t number_of_samples,
                            int16_t const *in, int16_t *out);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif /* OV_PCM_AGC_H */

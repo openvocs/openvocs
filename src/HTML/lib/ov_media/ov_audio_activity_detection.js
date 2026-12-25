@@ -24,20 +24,23 @@
     @ingroup        ov_lib/ov_media
 
     @brief          detect if audio stream is muted
-    	
+
     ------------------------------------------------------------------------
 */
 
 // ACTIVITY DETECTION with POWERLEVEL CALC for AUDIO DATA FRAME
 export function process_audio_buffer(audio_frame) {
-    // CALCULATION OF THE POWER OF THE FRAME
-    var power_level = audio_frame.map(item => (item * item / audio_frame.length));
+    if (!audio_frame || audio_frame.length === 0)
+        return false;
 
-    var sum_power_level = power_level.reduce((res, val) => {
-        return res + val;
-    });
-    
-    // 0.0000001 seems to be a good threshold to determine if we have activity 
-    // in the frame or not. There is no scientific basis for this value!
-    return sum_power_level > 0.0000001;
+    let sum_sq = 0;
+    for (let i = 0; i < audio_frame.length; i++) {
+        const s = audio_frame[i];
+        sum_sq += s * s;
+    }
+    const mean_power = sum_sq / audio_frame.length;
+
+    // 0.0000001 seems to be a good threshold to determine if we have activity
+    // in the frame or not.
+    return mean_power > 0.0000001;
 }

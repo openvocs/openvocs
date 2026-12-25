@@ -520,19 +520,34 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+#if defined(__APPLE__)
+#include <sys/acl.h>
+#elif defined(__linux__)
+#include <sys/xattr.h>
+#endif
+
+/*----------------------------------------------------------------------------*/
+
+/* write and fsync, variables for the tests only */
+static ssize_t (*g_write)(int fd, const void *data, size_t size) = write;
+static int (*g_fsync)(int fd) = fsync;
+
 static bool write_fd_all(int fd, const uint8_t *buffer, size_t size) {
 
     size_t written = 0;
 
     while (written < size) {
 
-        ssize_t n = write(fd, buffer + written, size - written);
+        ssize_t n = g_write(fd, buffer + written, size - written);
 
         if (0 < n) {
             written += (size_t)n;
         } else if ((0 > n) && (EINTR == errno)) {
             continue;
         } else {
+            // nothing written, and no error said: errno was the one before
+            if (0 == n)
+                errno = EIO;
             return false;
         }
     }
@@ -542,8 +557,146 @@ static bool write_fd_all(int fd, const uint8_t *buffer, size_t size) {
 
 /*----------------------------------------------------------------------------*/
 
+/* A file system without fsync (EINVAL, ENOTSUP) is no error: with the file next
+ * to it the content was not written at all there, in place there is no other
+ * one left which could be kept instead */
+static int sync_file(int fd) {
+
+    if (0 == g_fsync(fd))
+        return 0;
+
+    return ((EINVAL == errno) || (ENOTSUP == errno) || (EOPNOTSUPP == errno))
+               ? 0
+               : -1;
+}
+
+/*----------------------------------------------------------------------------*/
+
 /* Names of the files next to the ones replaced, unique within the process */
 static atomic_uint g_write_atomic_counter = 0;
+
+/* If not 0 the file next to the one written cannot be created, with this
+ * errno (for the tests only) */
+static int g_test_open_error = 0;
+
+/* Whether no file next to the one written can be created, whatever is freed
+ * or tried again: then the file itself may be writable still. Any other error
+ * (ENOSPC, EDQUOT, EMFILE, ENFILE, ENOMEM, EIO) says nothing of the kind: the
+ * file was truncated, and its content was lost if there was no space. */
+static bool no_file_next_to(int error) {
+
+    return (EACCES == error) || (EPERM == error) || (EROFS == error) ||
+           (ENAMETOOLONG == error);
+}
+
+/* The same for the owner or mode of the one next to it: also a file system
+ * without them, or an owner unknown to the user namespace (EINVAL) */
+static bool not_to_be_kept(int error) {
+
+    return no_file_next_to(error) || (EINVAL == error) || (ENOSYS == error) ||
+           (ENOTSUP == error) || (EOPNOTSUPP == error);
+}
+
+/* If not 0 the ACL cannot be copied, with this errno (for the tests only) */
+static int g_test_acl_error = 0;
+
+/* Give the file fd, which is not renamed to path yet, the access ACL of path,
+ * and none if path has none: fd may have got one of the default ACL of the
+ * directory. Without it the users of the ACL were lost, and the group got the
+ * rights of the mask of the ACL, which is what the mode of path shows for it.
+ *
+ * Linux: the ACL is an extended attribute, copied as it is (no libacl).
+ * macOS: part of the system library. Elsewhere there is nothing to be done.
+ *
+ * @returns 0, or the errno */
+static int copy_acl(const char *path, int fd) {
+
+    if (0 != g_test_acl_error)
+        return g_test_acl_error;
+
+#if defined(__linux__)
+
+    static const char name[] = "system.posix_acl_access";
+
+    // the size, then the value: tried again if it grew meanwhile
+    for (size_t i = 0; i < 10; i++) {
+
+        ssize_t size = lgetxattr(path, name, NULL, 0);
+
+        if (0 > size) {
+
+            if ((ENODATA != errno) && (ENOTSUP != errno))
+                return errno;
+
+            // none, or no ACLs at all there
+            if ((0 == fremovexattr(fd, name)) || (ENODATA == errno) ||
+                (ENOTSUP == errno))
+                return 0;
+
+            return errno;
+        }
+
+        uint8_t *acl = malloc((size_t)size + 1);
+        if (!acl)
+            return ENOMEM;
+
+        size = lgetxattr(path, name, acl, (size_t)size);
+        int error = (0 > size) ? errno : 0;
+
+        if ((0 == error) && (0 != fsetxattr(fd, name, acl, (size_t)size, 0)))
+            error = errno;
+
+        free(acl);
+
+        if ((ERANGE != error) && (ENODATA != error))
+            return error;
+    }
+
+    return EAGAIN;
+
+#elif defined(__APPLE__)
+
+    errno = 0;
+    acl_t acl = acl_get_link_np(path, ACL_TYPE_EXTENDED);
+
+    if (!acl) {
+
+        if ((ENOENT != errno) && (ENOTSUP != errno))
+            return errno;
+
+        // none: neither has the file next to it, unless it inherited one
+        acl_t inherited = acl_get_fd(fd);
+        if (!inherited)
+            return 0;
+        acl_free(inherited);
+
+        acl = acl_init(1);
+        if (!acl)
+            return errno;
+    }
+
+    int error = (0 == acl_set_fd(fd, acl)) ? 0 : errno;
+    acl_free(acl);
+    return error;
+
+#else
+
+    (void)path;
+    (void)fd;
+    return 0;
+
+#endif
+}
+
+/* Nothing was changed: the content of path is the one before */
+static ov_file_handle_state write_atomic_failed(const char *path, int error) {
+
+    char errbuf[128] = {0};
+    ov_log_error("WRITE, file (%s), could not write: %s - it is left as it was",
+                 path, ov_arch_strerror(error, errbuf, sizeof(errbuf)));
+    errno = error;
+    return OV_FILE_FAILURE;
+}
 
 /* The fallback of ov_file_write_atomic: not atomic, and said so */
 static ov_file_handle_state write_in_place(const char *path,
@@ -552,7 +705,43 @@ static ov_file_handle_state write_in_place(const char *path,
 
     ov_log_warning("WRITE, file (%s) written in place, not atomically: %s",
                    path, reason);
-    return ov_file_write(path, buffer, size, "w");
+
+    // opened as ov_file_write does, but synced as the file next to it is
+    int fd = open(path,
+                  O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC |
+                      O_NONBLOCK,
+                  0644);
+    struct stat st = {0};
+    int error = 0;
+
+    if ((0 > fd) || (0 != fstat(fd, &st)))
+        error = errno;
+    else if (!S_ISREG(st.st_mode))
+        error = EPERM;
+
+    if (0 == error) {
+
+        int flags = fcntl(fd, F_GETFL, 0);
+        if ((0 <= flags) && (0 != (flags & O_NONBLOCK)))
+            (void)fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+
+        if (!write_fd_all(fd, buffer, size))
+            error = errno;
+        else if (0 != sync_file(fd))
+            error = errno;
+    }
+
+    if ((0 <= fd) && (0 != close(fd)) && (0 == error))
+        error = errno;
+
+    if (0 == error)
+        return OV_FILE_SUCCESS;
+
+    char errbuf[128] = {0};
+    ov_log_error("WRITE, file (%s), could not write in place: %s", path,
+                 ov_arch_strerror(error, errbuf, sizeof(errbuf)));
+    errno = error;
+    return OV_FILE_FAILURE;
 }
 
 ov_file_handle_state ov_file_write_atomic(const char *path,
@@ -590,6 +779,7 @@ ov_file_handle_state ov_file_write_atomic(const char *path,
 
     char tmp[PATH_MAX] = {0};
     int fd = -1;
+    int error = ENAMETOOLONG;
     mode_t create_mode = exists ? 0600 : 0644;
 
     for (size_t i = 0; (0 < n) && ((size_t)n < sizeof(dir)) && (i < 100);
@@ -598,36 +788,49 @@ ov_file_handle_state ov_file_write_atomic(const char *path,
         unsigned count = atomic_fetch_add(&g_write_atomic_counter, 1);
         int m = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld.%u", path,
                          (long)getpid(), count);
-        if ((0 >= m) || ((size_t)m >= sizeof(tmp)))
+        if ((0 >= m) || ((size_t)m >= sizeof(tmp))) {
+            error = ENAMETOOLONG;
             break;
+        }
 
-        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
-                  create_mode);
-        if ((0 <= fd) || (EEXIST != errno))
+        errno = g_test_open_error;
+        if (0 == errno)
+            fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                      create_mode);
+        error = errno;
+        if ((0 <= fd) || (EEXIST != error))
             break;
+    }
+
+    if (0 > fd) {
+
+        // the file may be writable where its directory is not
+        if (no_file_next_to(error))
+            return write_in_place(path, buffer, size, "no file next to it");
+
+        return write_atomic_failed(path, error);
+    }
+
+    struct stat st = {0};
+
+    if (0 != fstat(fd, &st)) {
+        error = errno;
+        close(fd);
+        unlink(tmp);
+        return write_atomic_failed(path, error);
     }
 
     /* A file of more links is one file: a new one had the content for this
      * link only */
-    struct stat st = {0};
-    bool keep = (0 <= fd) && (0 == fstat(fd, &st)) &&
-                (!exists || (1 >= old.st_nlink));
-
-    if (!keep) {
-
-        const char *reason = "no file next to it";
-
-        if (0 <= fd) {
-            close(fd);
-            unlink(tmp);
-            reason = "more links to it";
-        }
-
-        // the file may be writable where its directory is not
-        return write_in_place(path, buffer, size, reason);
+    if (exists && (1 < old.st_nlink)) {
+        close(fd);
+        unlink(tmp);
+        return write_in_place(path, buffer, size, "more links to it");
     }
 
-    bool ok = write_fd_all(fd, buffer, size) && (0 == fsync(fd));
+    errno = 0;
+    bool ok = write_fd_all(fd, buffer, size) && (0 == sync_file(fd));
+    error = errno;
 
     /* Owner first: a change of it may clear bits of the mode. Mode is
      * restored only after writing so an existing private file (e.g. 0600) is
@@ -636,31 +839,53 @@ ov_file_handle_state ov_file_write_atomic(const char *path,
         ((st.st_uid != old.st_uid) || (st.st_gid != old.st_gid))) {
 
         if (0 != fchown(fd, old.st_uid, old.st_gid)) {
+            error = errno;
             close(fd);
             unlink(tmp);
+            if (!not_to_be_kept(error))
+                return write_atomic_failed(path, error);
             return write_in_place(path, buffer, size,
                                   "owner or group not to be kept");
         }
     }
 
+    /* Before the mode: until then the file is one of its owner only, and with
+     * an ACL the mode of the group is its mask */
+    if (ok && exists) {
+
+        error = copy_acl(path, fd);
+
+        if (0 != error) {
+            close(fd);
+            unlink(tmp);
+            if (!not_to_be_kept(error))
+                return write_atomic_failed(path, error);
+            return write_in_place(path, buffer, size, "ACL not to be kept");
+        }
+    }
+
     if (ok && exists && (0 != fchmod(fd, old.st_mode & 07777))) {
+        error = errno;
         close(fd);
         unlink(tmp);
+        if (!not_to_be_kept(error))
+            return write_atomic_failed(path, error);
         return write_in_place(path, buffer, size, "mode not to be kept");
     }
 
-    if (0 != close(fd))
+    if ((0 != close(fd)) && ok) {
+        error = errno;
         ok = false;
+    }
 
-    if (ok && (0 != rename(tmp, path)))
+    if (ok && (0 != rename(tmp, path))) {
+        error = errno;
         ok = false;
+    }
 
     if (!ok) {
-        char errbuf[128] = {0};
-        ov_log_error("WRITE, file (%s), could not write: %s", path,
-                     ov_arch_strerror(errno, errbuf, sizeof(errbuf)));
         unlink(tmp);
-        return OV_FILE_FAILURE;
+        return write_atomic_failed(path, error);
     }
 
     // the rename is durable with the directory only

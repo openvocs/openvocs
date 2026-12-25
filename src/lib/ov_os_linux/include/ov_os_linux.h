@@ -32,6 +32,10 @@
 #include <stdbool.h>
 #include <sys/types.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -48,5 +52,10 @@ void ov_os_linux_child_close_fds(int first, int keep, long max_fd);
 
 /** Arrange for the calling child process to terminate if parent exits. */
 bool ov_os_linux_child_end_with_parent(pid_t parent);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_os_linux_h */

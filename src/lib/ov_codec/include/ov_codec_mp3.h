@@ -34,6 +34,10 @@
 #define ov_codec_mp3_h
 #include "ov_codec_factory.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /******************************************************************************
  *  FUNCTIONS
  ******************************************************************************/
@@ -91,5 +95,10 @@ const char *ov_codec_mp3_id(void);
  * NULL) and return any previously installed generator under that ID.
  */
 ov_codec_generator ov_codec_mp3_install(ov_codec_factory *factory);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_codec_mp3_h */

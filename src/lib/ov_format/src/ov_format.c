@@ -249,7 +249,8 @@ OV_FORMAT_INTERNAL ov_format *ov_format_i_publish(internal *f) {
  ****************************************************************************/
 
 /* Closes the format and the formats below it. *ok is set to false (never to
- * true) if a format of the stack could not be readied. */
+ * true) if a format of the stack could not be readied, or its file not be
+ * closed. */
 static ov_format *close_stack(ov_format *f, bool *ok) {
 
     internal *intformat = ov_format_i_internal(f);
@@ -283,6 +284,13 @@ static ov_format *close_stack(ov_format *f, bool *ok) {
         if (0 != ok) {
             *ok = false;
         }
+    }
+
+    // (logged there)
+    if ((0 != intformat->close_data) &&
+        (!intformat->close_data(intformat->data)) && (0 != ok)) {
+
+        *ok = false;
     }
 
     if (0 != intformat->free_data) {
@@ -362,6 +370,11 @@ ov_format *ov_format_close_non_recursive(ov_format *f) {
 
         ov_log_error("While closing format: Could not ready its content for "
                      "usage");
+    }
+
+    if (0 != intformat->close_data) {
+
+        (void)intformat->close_data(intformat->data);
     }
 
     if (0 != intformat->free_data) {

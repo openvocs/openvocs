@@ -30,15 +30,17 @@
 #include <ov_arch/ov_arch_memory.h>
 #include <ov_base/ov_base64.h>
 #include <ov_base/ov_config_keys.h>
-#include <ov_base/ov_file.h>
 #include <ov_encryption/ov_crypto_util.h>
 #include <ov_log/ov_log.h>
 
+#include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 /* Of the buffer: files with up to 2045 bytes are read, longer ones are no
  * secret (as ov_peer_login) */
@@ -165,8 +167,19 @@ void ov_vocs_turn_check(const ov_vocs_turn_config *config) {
         return;
     }
 
-    if (st.st_mode & (S_IRGRP | S_IROTH | S_IWGRP | S_IWOTH))
-        ov_log_warning("TURN: secret %s is accessible by others (chmod 600)",
+    if (!S_ISREG(st.st_mode)) {
+        ov_log_error("TURN: the secret %s is no regular file, no TURN "
+                     "credentials are handed out",
+                     config->secret.path);
+        return;
+    }
+
+    /* root:openvocs 0640 is as the files of ov_config.sh are, see
+     * ov_peer_login_check_file */
+    if ((st.st_mode & (S_IROTH | S_IWOTH | S_IXOTH | S_IWGRP | S_IXGRP)) ||
+        ((st.st_mode & S_IRGRP) && (0 != st.st_uid)))
+        ov_log_warning("TURN: secret %s is accessible by others (chmod 600, "
+                       "or root:openvocs 0640)",
                        config->secret.path);
 }
 
@@ -222,21 +235,40 @@ bool ov_vocs_turn_credential(const char *secret, const char *user, uint64_t end,
 
 /*----------------------------------------------------------------------------*/
 
-/* The first line of the file. buffer is to be wiped by the caller.
+/* The first line of the file. buffer is to be wiped by the caller. A
+ * regular file, or a link to one (as up to 4.7.0, and as mounted secrets are).
+ * Read for a request of a client, a FIFO at its place stopped the service.
  * @returns length of the secret, 0 if there is none */
 static size_t read_secret(const char *path, char buffer[SECRET_MAX]) {
 
-    size_t size = SECRET_MAX - 3;
-    uint8_t *ptr = (uint8_t *)buffer;
-
     memset(buffer, 0, SECRET_MAX);
 
-    if (OV_FILE_SUCCESS != ov_file_read(path, &ptr, &size)) {
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (0 > fd) return 0;
+
+    struct stat st = {0};
+    bool ok = (0 == fstat(fd, &st)) && S_ISREG(st.st_mode);
+
+    size_t total = 0;
+
+    // one more than allowed is read: a longer file is refused, not cut
+    while (ok && (total < SECRET_MAX - 2)) {
+
+        const ssize_t got = read(fd, buffer + total, SECRET_MAX - 2 - total);
+
+        if (0 == got) break;
+        if (0 < got) total += (size_t)got;
+        if ((0 > got) && (EINTR != errno)) ok = false;
+    }
+
+    close(fd);
+
+    if (!ok || (total > SECRET_MAX - 3)) {
         ov_arch_explicit_bzero(buffer, SECRET_MAX);
         return 0;
     }
 
-    buffer[SECRET_MAX - 1] = 0;
+    buffer[total] = 0;
     buffer[strcspn(buffer, "\r\n")] = 0;
     return strlen(buffer);
 }

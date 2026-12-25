@@ -71,7 +71,8 @@ include $(OPENVOCS_ROOT)/makefiles/makefile_targets.mk
 # A plugin in a shared object - the tests of the plugins load it.
 # It is built for the tests only and never installed.
 
-OV_APP_TEST_PLUGIN = $(OV_TESTDIR)/$(OV_DIRNAME)/plugins/ov_app_test_plugin.so
+OV_APP_TEST_PLUGIN = $(OV_TESTDIR)/$(OV_DIRNAME)/plugins/ov_app_test_plugin.so \
+	$(OV_TESTDIR)/$(OV_DIRNAME)/plugins/ov_app_test_plugin_v4.so
 
 # the functions of the libraries are the ones of the process
 ifeq ($(OV_UNAME), Darwin)
@@ -82,9 +83,14 @@ endif
 
 target_test         : $(OV_APP_TEST_PLUGIN)
 
-$(OV_APP_TEST_PLUGIN): test_plugin/ov_app_test_plugin.c include/ov_app_plugin.h
+$(OV_APP_TEST_PLUGIN): test_plugin/ov_app_test_plugin.c include/ov_app_plugin.h \
+	test_plugin/ov_app_plugin_v4.h
+
+$(OV_APP_TEST_PLUGIN): $(OV_TESTDIR)/$(OV_DIRNAME)/plugins/%.so: test_plugin/%.c
 	@echo "[CC     ] $<"
 	$(OV_QUIET)$(OV_MKDIR) $(dir $@)
 	$(OV_QUIET)$(CC) $(BUILD_DEFINITIONS) $(CFLAGS) $(OV_FLAGS) -shared \
 		$(OV_APP_TEST_PLUGIN_FLAGS) -o $@ $<
+	@# loaded only if nobody but this user may write to it (umask 002)
+	$(OV_QUIET)chmod 0755 $(dir $@) $@
 	@echo "[PLUGIN ] $(notdir $@) created"

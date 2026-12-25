@@ -28,7 +28,7 @@
     ---------------------------------------------------------------------------
 */
 
-import ov_Domain from "/lib/ov_object_model/ov_domain_model.js";
+import ov_Domain from "../ov_object_model/ov_domain_model.js";
 
 export default class ov_Domain_Map extends Map {
     constructor() {
@@ -40,8 +40,11 @@ export default class ov_Domain_Map extends Map {
     }
 
     sort() {
-        let sorted_list = [...this].sort(
-            (a, b) => (a[1].id > b[1].id) ? 1 : ((b[1].id > a[1].id) ? -1 : 0));
+        let sorted_list = [...this].sort((a, b) => {
+            const ia = String(a[1].id ?? "");
+            const ib = String(b[1].id ?? "");
+            return ia > ib ? 1 : (ib > ia ? -1 : 0);
+        });
         this.clear();
         for (let entry of sorted_list)
             super.set(entry[0], entry[1]);
@@ -52,16 +55,10 @@ export default class ov_Domain_Map extends Map {
     }
 
     static parse(json) {
-       
-        /*let domains = new this();
-        for (let id of Object.keys(json)) {
-            domains.set(ov_Domain.parse(json[id]));
-            //domains.add({id: json[id]});
-        }
-        return domains;*/
-
         let domains = new this();
-        for (let id of json) { // json = array
+        if (!Array.isArray(json))
+            return domains;
+        for (let id of json) {
             domains.set(ov_Domain.parse(id));
         }
         return domains;

@@ -37,6 +37,10 @@
 #include <ov_base/ov_memory_pointer.h>
 #include <ov_net/ov_socket.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Opaque I/O manager handling sockets, TLS, HTTPS, and WebSockets. */
@@ -87,7 +91,10 @@ typedef struct ov_io_config {
     /** Connection timeouts, buffer bounds, and rate limits. */
     struct {
 
-        uint64_t reconnect_interval_usec; /**< Interval in microseconds between client reconnect attempts. */
+        /** Interval in microseconds between client reconnect attempts. Up to
+         * an eighth is added at random: the clients of a server which was
+         * restarted do not come back all at the same time. */
+        uint64_t reconnect_interval_usec;
 
         /** Time an outgoing connection is waited for, per address of the
          * host (default OV_IO_DEFAULT_CONNECT_TIMEOUT_USEC). It has to cover
@@ -112,7 +119,8 @@ typedef struct ov_io_config {
         /** ov_io_send fails and the connection is closed, once more than
          * this is waiting to be sent to a peer which does not read
          * (default OV_IO_DEFAULT_MAX_SEND_QUEUE_BYTES). A single send
-         * MAY be larger. */
+         * MAY be larger. For a connection this side opened, it is the only
+         * limit: the time a slow reader is given is for accepted ones. */
         uint64_t max_send_queue_bytes;
 
         /** Max size of a HTTP message or websocket frame which is not
@@ -190,6 +198,8 @@ typedef struct ov_io_config {
     ov_http_message_config http_message; /**< HTTP message parser configuration. */
     ov_websocket_frame_config frame;     /**< WebSocket frame parser configuration. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 } ov_io_config;
 
 /*
@@ -244,11 +254,28 @@ struct ov_io_callback {
                const char *optional_domain,
                const ov_memory_pointer data);
 
-    /** Invoked when a connection is closed. */
+    /** Invoked when a connection is closed.
+     *
+     * The socket is closed already: connection tells which one it was, it
+     * MUST NOT be used as a socket (read, shutdown, close) any more. The
+     * number may be the one of another connection as soon as something is
+     * opened, by the callback too.
+     *
+     * An outgoing connection which could not be set up is told by this as
+     * well, without a connected callback before; see
+     * ov_io_open_connection. */
     void (*close)(void *userdata, int connection);
 
-    /** Invoked when an outgoing client connection becomes established. */
+    /** Invoked when an outgoing client connection is connected.
+     *
+     * With TLS this is BEFORE the handshake: the peer is not verified yet. What
+     * is sent by ov_io_send is queued, and sent once the peer is verified. If
+     * the handshake fails the connection is closed (close callback), nothing
+     * was sent. */
     void (*connected)(void *userdata, int connection);
+
+    /** For later versions, MUST be NULL. */
+    void (*reserved[4])(void);
 };
 
 /*----------------------------------------------------------------------------*/
@@ -308,6 +335,9 @@ struct ov_io_ssl_config {
      *  Allows opening a TLS listener without ca.file/ca.path when client certs
      *  are not used (incompatible with ca.client_ca). */
     bool no_client_cert;
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 };
 
 /** ov_io_ssl_config has the member no_client_cert, for the modules */
@@ -327,6 +357,9 @@ struct ov_io_socket_config {
     ov_io_callback callbacks; /**< I/O event callbacks for the socket. */
 
     ov_io_ssl_config ssl; /**< Optional TLS configuration for the socket. */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 };
 
 /*----------------------------------------------------------------------------*/
@@ -392,14 +425,24 @@ typedef enum ov_io_peer_reason {
 
 } ov_io_peer_reason;
 
-/** An event of a peer. Valid within the callback only. */
+/**
+ * An event of a peer. Valid within the callback only.
+ *
+ * Allocated by the library only: members are appended in later versions,
+ * sizeof is no contract.
+ */
 typedef struct ov_io_peer_event {
 
+    /** what happened */
     ov_io_peer_event_type type;
+
+    /** why the peer was refused or closed, OV_IO_PEER_REASON_NONE if not */
     ov_io_peer_reason reason;
 
-    /** address of the peer, numeric, and port */
+    /** address of the peer, numeric */
     const char *host;
+
+    /** port of the peer */
     uint16_t port;
 
     /** socket of the connection, -1 if refused */
@@ -457,6 +500,9 @@ ov_value *ov_io_socket_config_to_value(ov_io_socket_config config);
  *  of the common SNI based Domain authentication configured.
  *
  *  Must be called from the thread of the event loop.
+ *
+ *  @returns the socket of the listener, -1 if it could not be opened: no
+ *  callback is called for it then
  */
 int ov_io_open_listener(ov_io *self, ov_io_socket_config config);
 
@@ -468,8 +514,11 @@ int ov_io_open_listener(ov_io *self, ov_io_socket_config config);
  *  This function does not wait for the peer. A LOCAL socket and a loopback
  *  address are connected at once. Any other host is connected in the
  *  background, starting at once, for limits.connect_timeout_usec per address
- *  of the host. The connected callback is NOT called from within this
- *  function, but by the event loop afterwards.
+ *  of the host. No callback is called from within this function, neither
+ *  connected nor close, but by the event loop afterwards: a connection which
+ *  fails while it is set up (e.g. a CA file which cannot be read) returns -1,
+ *  and its close callback is called later on, unless its userdata was closed
+ *  by ov_io_close_userdata.
  *
  *  If the connection is not opened it is tried again in the background
  *  (once if it was tried at once before, or each reconnect interval if
@@ -486,6 +535,9 @@ int ov_io_open_connection(ov_io *self, ov_io_socket_config config);
 /*----------------------------------------------------------------------------*/
 
 /** Close a socket managed by ov_io and invoke its close callback.
+ *  A client connection opened with auto_reconnect is connected AGAIN
+ *  afterwards: use ov_io_close_permanent, or ov_io_close_userdata, to get rid
+ *  of it.
  *  Must be called from the thread of the event loop. */
 bool ov_io_close(ov_io *self, int socket);
 
@@ -495,7 +547,10 @@ bool ov_io_close(ov_io *self, int socket);
 bool ov_io_close_if(ov_io *self, int socket, uint64_t id);
 
 /** Close a socket managed by ov_io permanently, clearing auto_reconnect so a
- *  client connection is not queued to reconnect afterwards.
+ *  client connection is not queued to reconnect afterwards. Called by the
+ *  close callback of the connection it does the latter, and returns true.
+ *  Once the close callback returned the reconnect is queued, only
+ *  ov_io_close_userdata finds it.
  *  Must be called from the thread of the event loop. */
 bool ov_io_close_permanent(ov_io *self, int socket);
 
@@ -512,6 +567,14 @@ bool ov_io_close_permanent(ov_io *self, int socket);
 
     The close callbacks of the sockets are called. The userdata is no owner
     any more (see ov_io_register_owner).
+
+    It MAY be called by a close callback, the one of a socket of userdata
+    included: this socket is closed already (not called back nor counted
+    again), its reconnect is forgotten. A connection opened with userdata
+    afterwards, by the callback too, is a new one.
+
+    It needs no memory: also without any left userdata is not used any more
+    once this returned.
 
     Must be called from the thread of the event loop.
 
@@ -553,7 +616,8 @@ bool ov_io_send_to(ov_io *self, int socket, uint64_t id,
 /*----------------------------------------------------------------------------*/
 
 /** Look up a configured ov_domain by name. @returns NULL if there is none, or
-    without name: there is no fallback to the default domain.
+    without name: there is no fallback to the default domain. Valid until the
+    next ov_io_enable_domain or ov_io_free: not to be kept.
     Must be called from the thread of the event loop. */
 ov_domain *ov_io_get_domain(ov_io *self, const char *name);
 
@@ -656,11 +720,14 @@ struct ov_io_https_config {
 
     } callbacks; /**< Optional HTTPS request and connection close callbacks. */
 
-    /** If true, reject WebSocket upgrade requests that omit the Origin header.
-     * When false (default), absent Origin is allowed for non-browser clients,
-     * while any present Origin header is strictly validated against the domain. */
-    bool require_origin;
+    /** WebSocket upgrade requests without an Origin header are refused,
+     * unless this is true (non-browser clients; "require_origin" false of
+     * ov_io_https_config_from_value). A configuration of zeros refuses them.
+     * Any present Origin header is strictly validated against the domain. */
+    bool allow_missing_origin;
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 };
 
 /*----------------------------------------------------------------------------*/
@@ -752,6 +819,8 @@ bool ov_io_debug_ssl(ov_io *self, bool on);
 
 /**
  * Dynamically add and enable a TLS/HTTPS domain at runtime.
+ * On success each ov_domain got from ov_io_get_domain before is invalid: the
+ * domains are moved, with their callbacks and TLS contexts.
  * Must be called from the thread of the event loop.
  */
 bool ov_io_enable_domain(ov_io *self,
@@ -761,5 +830,10 @@ bool ov_io_enable_domain(ov_io *self,
     const char *path,
     const char *ca_file,
     const char *ca_path);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_io_h */

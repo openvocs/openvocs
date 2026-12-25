@@ -38,6 +38,10 @@
 #include <ov_loop/ov_mixer_msg.h>
 #include <ov_value/ov_value.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** A mixer for one user: receives the loops (multicast, RTP with Opus) joined,
@@ -90,11 +94,19 @@ typedef struct ov_mixer_core ov_mixer_core;
  *                  lock out the others. The ice proxy sends the streams of
  *                  all its clients from one address: a share below the
  *                  speakers it carries silences some of them.
+ *
+ *  Whatever the limits, at most 32 new streams a second are taken, 16 of them
+ *  of one sender address: each costs a decoder. If more than 16 clients of one
+ *  ice proxy talk at once when a mixer joins a loop, some are heard a second
+ *  later.
  */
 typedef struct ov_mixer_core_config {
 
     ov_event_loop *loop;   /**< Event loop, left to the caller (required). */
     ov_mixer_config mixer; /**< Audio and buffer settings. */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_mixer_core_config;
 
@@ -150,6 +162,18 @@ bool ov_mixer_core_set_forward(ov_mixer_core *self,
 bool ov_mixer_core_set_filter(ov_mixer_core *self,
                               bool (*accept)(void *userdata, uint32_t ssrc),
                               void *userdata);
+
+/**
+ *  Frames of the loops with one of these SSRCs are not mixed, as the ones with
+ *  the SSRC of the forward. They replace the former ones, 0 SSRCs drop them.
+ *  Kept by ov_mixer_core_set_forward and ov_mixer_core_reconfigure, dropped by
+ *  ov_mixer_core_release. Independent of ov_mixer_core_set_filter.
+ *
+ *  @returns false with more than OV_MIXER_MSG_IGNORE_MAX, with a SSRC which
+ *           is 0, or out of memory: the former ones are kept then
+ */
+bool ov_mixer_core_set_ignored(ov_mixer_core *self, const uint32_t *ssrcs,
+                               size_t count);
 
 /** Receives the mix of each 20 ms as PCM (see ov_mixer_core_set_pcm).
  *
@@ -228,7 +252,13 @@ uint8_t ov_mixer_core_get_volume(const ov_mixer_core *self,
 
 /*----------------------------------------------------------------------------*/
 
-/** State for debugging: pid, forward, loops and output. */
+/** State for debugging: pid, forward, loops, output, and how many SSRCs are
+ * ignored (ov_mixer_core_set_ignored). */
 ov_value *ov_mixer_core_state(ov_mixer_core *self);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_mixer_core_h */

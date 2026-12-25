@@ -6,8 +6,9 @@ Each tool is a folder of its own, all of them are built with make
 Linux only. ov_source_file is no tool but the
 library of ov_source (build/lib).
 
-The tools of the next two sections exit with 0 on success (and for -h or
--v), with 1 otherwise.
+The tools of the next two sections exit with 0 on success (and for -v, or
+-h of ov_interconnect_command), with 1 otherwise. Those with a config have no
+-h: they print their usage and exit with 1.
 
 Tools with a config (-c <config file>, -v prints the version)
 
@@ -34,11 +35,13 @@ Tools which connect to a service
     anybody listing the processes of the host, use -f. The connection is
     plain TCP: use the tools at the host of the service.
 
-Other tools (see -h of each)
+Other tools (see -h of each; ov_ldap_role_import and ov_ldap_user_import
+have -c and -v only)
 
     ov_bin_to_csv, ov_cc_log (prints the log messages ov_cc
     stored), ov_jitter, ov_ldap_role_import,
-    ov_ldap_user_import, ov_mc_cli,
+    ov_ldap_user_import, ov_license_tool (keys, licenses and revocation
+    lists of modules, not part of the packages), ov_mc_cli,
     ov_mc_socket_debug (prints the RTP frames of a multicast group:
     -i <group> -p <port>), ov_ogg, ov_password, ov_pcap_analyser,
     ov_resample, ov_rtp_cli, ov_sip_replay, ov_source,

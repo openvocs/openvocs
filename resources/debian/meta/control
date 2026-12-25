@@ -7,4 +7,5 @@ Description: The Openvocs Audio Conferencing Core: all services.
  installed on its own as well.
 Depends: openvocs-common (= @OV_VERSION@-@OV_BUILD_ID@), openvocs-cc (= @OV_VERSION@-@OV_BUILD_ID@), openvocs-vocs (= @OV_VERSION@-@OV_BUILD_ID@),
  openvocs-ice-proxy (= @OV_VERSION@-@OV_BUILD_ID@), openvocs-mixer (= @OV_VERSION@-@OV_BUILD_ID@), openvocs-vad (= @OV_VERSION@-@OV_BUILD_ID@),
+ openvocs-merge (= @OV_VERSION@-@OV_BUILD_ID@),
  openvocs-interconnect (= @OV_VERSION@-@OV_BUILD_ID@)

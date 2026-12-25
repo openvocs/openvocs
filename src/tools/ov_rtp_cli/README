@@ -1,3 +1,3 @@
-ov_rtp_client
+ov_rtp_cli
 
 Command line tool that generates RTP streams for testing purposes.

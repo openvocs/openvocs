@@ -33,6 +33,11 @@
 */
 #include "ov_sip_transaction.c"
 #include <ov_test/testrun.h>
+#include <ov_base/ov_time.h>
+
+/* What only has to happen gets 10 s, counted by the clock: the turns of a loop
+ * are no time, there are many of them while a thread waits for a processor */
+#define WAIT_USEC (10ULL * 1000 * 1000)
 
 #define T1 (5 * 1000)
 #define T2 (20 * 1000)
@@ -49,6 +54,7 @@ static struct {
     /* transport */
 
     size_t sent;
+    uint64_t sent_at[64]; // of each one sent (now_usec), the first 64
     size_t sent_requests;
     size_t sent_responses;
     uint32_t last_code;
@@ -69,6 +75,7 @@ static struct {
     void *response_context;
 
     size_t errors;
+    uint64_t error_at; // time of the last one
     uint64_t error_id;
     void *error_context;
     bool error_client;
@@ -95,6 +102,9 @@ static bool mock_send(void *userdata, const ov_sip_message *msg,
 
     if (mock.fail)
         return false;
+
+    if (mock.sent < sizeof(mock.sent_at) / sizeof(mock.sent_at[0]))
+        mock.sent_at[mock.sent] = now_usec();
 
     mock.sent++;
     mock.last_peer = *peer;
@@ -171,6 +181,7 @@ static void mock_error(void *userdata, uint64_t transaction, void *context,
     UNUSED(userdata);
 
     mock.errors++;
+    mock.error_at = now_usec();
     mock.error_id = transaction;
     mock.error_context = context;
     mock.error_client = client;
@@ -233,6 +244,56 @@ static ov_sip_transactions *layer(size_t max) {
 /*----------------------------------------------------------------------------*/
 
 static void run(uint64_t usec) { ov_event_loop_run(loop, usec); }
+
+/* Run until count errors were told, by timers which may be late */
+static bool run_until_errors(size_t count) {
+
+    const uint64_t begin = now_usec();
+
+    while ((mock.errors < count) && (now_usec() - begin < WAIT_USEC))
+        run(T1);
+
+    return count == mock.errors;
+}
+
+/* Run until mock.sent is at least count, LONG at most: the timers of the
+ * layer are real ones, a machine under load fires them late (never
+ * early). Whether they are the ones of the RFC is told by the times of
+ * what was sent (mock.sent_at), not by the number within some time. */
+static bool run_until_sent(size_t count) {
+
+    const uint64_t end = now_usec() + LONG;
+
+    while ((mock.sent < count) && (now_usec() < end))
+        run(T1 / 5);
+
+    return mock.sent >= count;
+}
+
+/* Time between what was sent as number a and b (1 for the first) */
+static uint64_t sent_between(size_t a, size_t b) {
+
+    if ((a < 1) || (b <= a) || (b > sizeof(mock.sent_at) / sizeof(uint64_t)))
+        return 0;
+
+    return mock.sent_at[b - 1] - mock.sent_at[a - 1];
+}
+
+static bool no_transactions(void *self) {
+
+    return 0 == ov_sip_transactions_count(self);
+}
+
+/* Run until cond, LONG at most */
+static bool run_until_cond(bool (*cond)(void *), void *data) {
+
+    const uint64_t end = now_usec() + LONG;
+
+    while (!cond(data) && (now_usec() < end))
+        run(T1 / 5);
+
+    return cond(data);
+}
 
 /*----------------------------------------------------------------------------*/
 
@@ -549,11 +610,11 @@ int test_client_non_invite(void) {
     testrun(0 != id);
     testrun(1 == mock.sent);
 
-    /* Timer E: after T1, 2*T1, 4*T1 (T2) */
+    /* Timer E: after T1, 2*T1, 4*T1 (T2), at least (see run_until_sent) */
 
-    run(T1 * 5);
-    testrun(mock.sent >= 3);
-    testrun(mock.sent <= 4);
+    testrun(run_until_sent(3));
+    testrun(sent_between(1, 2) >= T1 - T1 / 10);
+    testrun(sent_between(2, 3) >= 2 * T1 - T1 / 10);
     testrun(0 == strcmp(mock.last_method, "REGISTER"));
     testrun(0 == mock.responses);
 
@@ -606,11 +667,12 @@ int test_client_non_invite(void) {
 
     /* Timer F: no response at all */
 
+    uint64_t begin = now_usec();
     id = start(self, "REGISTER", "z9hG4bKnf", OV_SIP_TRANSPORT_UDP, &mock);
     testrun(0 != id);
 
-    run(LONG);
-    testrun(1 == mock.errors);
+    testrun(run_until_errors(1));
+    testrun(mock.error_at - begin >= 64 * T1);
     testrun(id == mock.error_id);
     testrun(&mock == mock.error_context);
     testrun(mock.error_client);
@@ -627,8 +689,7 @@ int test_client_non_invite(void) {
     id = start(self, "REGISTER", "z9hG4bKnp", OV_SIP_TRANSPORT_UDP, NULL);
     testrun(receive_response(self, 100, "REGISTER", "z9hG4bKnp", NULL));
 
-    run(LONG);
-    testrun(2 == mock.errors);
+    testrun(run_until_errors(2));
     testrun(id == mock.error_id);
     testrun(OV_SIP_TRANSACTION_TIMEOUT == mock.error);
 
@@ -699,13 +760,14 @@ int test_client_invite(void) {
 
     /* Timer A (T1, 2*T1, ...) and timer B */
 
+    const uint64_t begin = now_usec();
     uint64_t id =
         start(self, "INVITE", "z9hG4bKia", OV_SIP_TRANSPORT_UDP, &mock);
     testrun(0 != id);
     testrun(OV_SIP_TRANSACTION_CALLING == ov_sip_transactions_state(self, id));
 
-    run(LONG);
-    testrun(1 == mock.errors);
+    testrun(run_until_errors(1));
+    testrun(mock.error_at - begin >= 64 * T1);
     testrun(id == mock.error_id);
     testrun(&mock == mock.error_context);
     testrun(mock.error_client);
@@ -850,8 +912,7 @@ int test_client_invite(void) {
     testrun(0 == ov_sip_transactions_count(self));
 
     id = start(self, "INVITE", "z9hG4bKif", OV_SIP_TRANSPORT_TCP, NULL);
-    run(LONG);
-    testrun(2 == mock.errors);
+    testrun(run_until_errors(2));
     testrun(id == mock.error_id);
     testrun(OV_SIP_TRANSACTION_TIMEOUT == mock.error);
 
@@ -1023,10 +1084,20 @@ int test_server_non_invite(void) {
     testrun(200 == mock.last_code);
     testrun(1 == mock.requests);
 
+    /* IMPL_REQUEST_ANSWERS retransmissions answered (one of them in
+     * Proceeding), the ones beyond absorbed: not one response each */
+
+    for (size_t i = 0; i < 2 * IMPL_REQUEST_ANSWERS; i++) {
+        testrun(receive_request(self, "OPTIONS", "z9hG4bKs1", NULL,
+                                OV_SIP_TRANSPORT_UDP));
+    }
+    testrun(2 + IMPL_REQUEST_ANSWERS == mock.sent);
+    testrun(1 == mock.requests);
+
     /* no retransmission by the transaction itself, timer J */
 
     run(LONG);
-    testrun(4 == mock.sent);
+    testrun(2 + IMPL_REQUEST_ANSWERS == mock.sent);
     testrun(0 == ov_sip_transactions_count(self));
     testrun(0 == mock.errors);
 
@@ -1175,9 +1246,12 @@ int test_server_invite(void) {
     testrun(!ov_sip_transactions_is_pending(self, id));
     testrun(!respond(self, id, 200));
 
-    run(T1 * 5);
-    testrun(mock.sent >= 7);
-    testrun(mock.sent <= 8);
+    /* sent again after T1, then after 2*T1 (at least: a machine under
+     * load fires the timers later, each one is set when the one before
+     * fired) */
+    testrun(run_until_sent(7));
+    testrun(sent_between(5, 6) >= T1 - T1 / 10);
+    testrun(sent_between(6, 7) >= 2 * T1 - T1 / 10);
     testrun(486 == mock.last_code);
 
     size_t sent = mock.sent;
@@ -1215,12 +1289,14 @@ int test_server_invite(void) {
     testrun(receive_request(self, "INVITE", "z9hG4bKv2", NULL,
                             OV_SIP_TRANSPORT_UDP));
     id = mock.request_id;
+    const uint64_t responded = now_usec();
     testrun(respond(self, id, 404));
 
     sent = mock.sent;
 
-    run(LONG);
-    testrun(1 == mock.errors);
+    testrun(run_until_errors(1));
+    // 64*T1 after the response, a client may still send its ACK until then
+    testrun(mock.error_at - responded >= 64 * T1);
     testrun(id == mock.error_id);
     testrun(!mock.error_client);
     testrun(NULL == mock.error_context);
@@ -1307,8 +1383,7 @@ int test_server_invite(void) {
     id = mock.request_id;
     testrun(respond(self, id, 486));
 
-    run(LONG);
-    testrun(2 == mock.errors);
+    testrun(run_until_errors(2));
     testrun(id == mock.error_id);
     testrun(OV_SIP_TRANSACTION_TIMEOUT == mock.error);
 
@@ -1692,7 +1767,8 @@ int test_many(void) {
 
     testrun(many == mock.responses);
 
-    run(T1 * 4);
+    // gone with their timers (late ones on a machine under load)
+    testrun(run_until_cond(no_transactions, self));
     testrun(0 == ov_sip_transactions_count(self));
     testrun(NULL == self->first);
     testrun(NULL == self->last);
@@ -1705,6 +1781,95 @@ int test_many(void) {
     testrun(NULL == ov_sip_transactions_free(self));
 
     loop = ov_event_loop_free(loop);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_schedule_per_message(void) {
+
+    /* Each message received (also one rejected statelessly with 503) set
+     * the timer: all transactions were searched for the earliest deadline
+     * each time. Only the timer searches them now. */
+
+    const size_t max = 64;
+    ov_sip_transactions *self = layer(max);
+    testrun(self);
+
+    char branch[64] = {0};
+
+    for (size_t i = 0; i < max; i++) {
+        snprintf(branch, sizeof(branch), "z9hG4bKsched%zu", i);
+        testrun(receive_request(self, "OPTIONS", branch, NULL,
+                                OV_SIP_TRANSPORT_UDP));
+    }
+
+    // (some slots are kept for transactions of this side)
+    const size_t count = ov_sip_transactions_count(self);
+    testrun(count > 0);
+    testrun(max > count);
+    testrun(OV_TIMER_INVALID != self->timer);
+
+    uint64_t earliest = 0;
+    for (Transaction *txn = self->first; txn; txn = txn->next)
+        if ((0 == earliest) || (txn->timeout_at < earliest))
+            earliest = txn->timeout_at;
+
+    testrun(earliest == self->timer_at);
+
+    const uint64_t scans = self->scans;
+
+    for (size_t i = 0; i < 1000; i++) {
+
+        // stateless 503: the table is full
+        snprintf(branch, sizeof(branch), "z9hG4bKflood%zu", i);
+        testrun(receive_request(self, "OPTIONS", branch, NULL,
+                                OV_SIP_TRANSPORT_UDP));
+
+        // a retransmission of one which is there
+        snprintf(branch, sizeof(branch), "z9hG4bKsched%zu", i % count);
+        testrun(receive_request(self, "OPTIONS", branch, NULL,
+                                OV_SIP_TRANSPORT_UDP));
+    }
+
+    testrun(scans == self->scans);
+    testrun(count == ov_sip_transactions_count(self));
+    testrun(earliest == self->timer_at);
+
+    /* An earlier deadline moves the timer, a later one does not */
+
+    Transaction *txn = self->first;
+    set_timeout(self, txn, earliest - 1000);
+    schedule(self);
+    testrun(earliest - 1000 == self->timer_at);
+    set_timeout(self, txn, earliest + 1000);
+    schedule(self);
+    testrun(earliest - 1000 == self->timer_at);
+    testrun(scans == self->scans);
+
+    /* The timer expires (too early, nothing is due): it searches them all
+     * once and is set to the earliest deadline again. (Each deadline later
+     * than this test can take: of a slow run, with sanitizers, the ones of
+     * above, 8 * T1 with half of the table taken, were due already.) */
+
+    const uint64_t later = now_usec() + 600 * 1000 * 1000;
+    uint64_t k = 0;
+    for (Transaction *t = self->first; t; t = t->next) {
+        set_timeout(self, t, later + 1000 * (k++));
+        testrun(0 == t->retransmit_at);
+    }
+
+    earliest = later;
+
+    uint32_t timer = self->timer;
+    ov_event_loop_timer_unset(loop, timer, NULL);
+    timer_callback(timer, self);
+    testrun(scans + 1 == self->scans);
+    testrun(earliest == self->timer_at);
+    testrun(count == ov_sip_transactions_count(self));
+
+    testrun(NULL == ov_sip_transactions_free(self));
 
     return testrun_log_success();
 }
@@ -1771,16 +1936,20 @@ int test_invite_expired(void) {
 
     mock.expired_answer = 480;
 
+    const uint64_t received = now_usec();
     testrun(receive_request(self, "INVITE", "z9hG4bKe1", NULL,
                             OV_SIP_TRANSPORT_UDP));
     uint64_t id = mock.request_id;
 
-    for (size_t i = 0; (i < 100) && (0 == mock.errors); i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (0 == mock.errors) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         run(50 * 1000);
 
     testrun(1 == mock.errors);
     testrun(id == mock.error_id);
     testrun(!mock.error_client);
+    testrun(mock.error_at - received >= time);
     testrun(OV_SIP_TRANSACTION_EXPIRED == mock.error);
     testrun(OV_SIP_TRANSACTION_PROCEEDING == mock.expired_state);
     testrun(480 == mock.last_code);
@@ -1831,7 +2000,9 @@ int test_invite_expired(void) {
     testrun(0 != id);
     testrun(receive_response(self, 180, "INVITE", "z9hG4bKe3", "t"));
 
-    for (size_t i = 0; (i < 300) && (0 == mock.errors); i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (0 == mock.errors) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         run(10 * 1000);
 
     testrun(1 == mock.errors);
@@ -1844,9 +2015,7 @@ int test_invite_expired(void) {
             ov_sip_transactions_state(self, id));
 
     testrun(receive_response(self, 180, "INVITE", "z9hG4bKe3", "t"));
-    run(64 * t1 + 150 * 1000);
-
-    testrun(2 == mock.errors);
+    testrun(run_until_errors(2));
     testrun(OV_SIP_TRANSACTION_TIMEOUT == mock.error);
     testrun(OV_SIP_TRANSACTION_NONE == ov_sip_transactions_state(self, id));
 
@@ -1857,7 +2026,9 @@ int test_invite_expired(void) {
     testrun(0 != id);
     testrun(receive_response(self, 180, "INVITE", "z9hG4bKe4", "t"));
 
-    for (size_t i = 0; (i < 300) && (0 == mock.errors); i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (0 == mock.errors) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         run(10 * 1000);
 
     testrun(1 == mock.errors);
@@ -3111,7 +3282,7 @@ int test_timer_and_peer_edges(void) {
 
     find_id(self, edge.id[0])->timeout_at = 1;
     find_id(self, edge.id[1])->timeout_at = 1;
-    schedule(self);
+    schedule_all(self);
     testrun(1 == self->timer_at);
 
     run(T1);
@@ -3132,7 +3303,7 @@ int test_timer_and_peer_edges(void) {
 
     find_id(self, edge.id[0])->timeout_at = 1;
     find_id(self, edge.id[1])->timeout_at = 1;
-    schedule(self);
+    schedule_all(self);
 
     run(T1);
 
@@ -3424,6 +3595,83 @@ static int test_server_invite_not_sent(void) {
  *      ------------------------------------------------------------------------
  */
 
+/* The loop has no timer for a while: for the next ones asked for (refuse), or
+ * for none at all (none) */
+static struct {
+
+    uint32_t (*set)(ov_event_loop *, uint64_t, void *,
+                    bool (*)(uint32_t, void *));
+    bool none;
+    size_t refuse;
+    size_t refused;
+
+} gate;
+
+static uint32_t gate_set(ov_event_loop *l, uint64_t usec, void *data,
+                         bool (*callback)(uint32_t, void *)) {
+
+    if (gate.none || (0 < gate.refuse)) {
+
+        if (0 < gate.refuse)
+            gate.refuse--;
+        gate.refused++;
+        return OV_TIMER_INVALID;
+    }
+
+    return gate.set(l, usec, data, callback);
+}
+
+static void gate_open(ov_event_loop *l) {
+
+    memset(&gate, 0, sizeof(gate));
+    gate.set = l->timer.set;
+    l->timer.set = gate_set;
+}
+
+static void gate_close(ov_event_loop *l) { l->timer.set = gate.set; }
+
+/*----------------------------------------------------------------------------*/
+
+static int check_request_without_timer(void) {
+
+    // 0: the spare timer stands in, 1: there is none until some message
+    for (int round = 0; round < 2; round++) {
+
+        ov_sip_transactions *self = layer(0);
+        testrun(self);
+
+        gate_open(loop);
+        gate.refuse = 1;
+        gate.none = (1 == round);
+
+        testrun(0 != start(self, "OPTIONS", "z9hG4bKnt", OV_SIP_TRANSPORT_UDP,
+                           NULL));
+        testrun(0 < gate.refused);
+        testrun((1 == round) == self->timer_failed);
+
+        if (1 == round) {
+
+            run(20 * 1000);
+            testrun(1 == mock.sent);
+            gate.none = false;
+
+            // what the spare timer does
+            ov_sip_timer_expired(OV_TIMER_INVALID, &self->spare);
+        }
+
+        testrun(!self->timer_failed);
+        testrun(run_until_errors(1));
+        testrun(1 < mock.sent);
+
+        gate_close(loop);
+        testrun(NULL == ov_sip_transactions_free(self));
+    }
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int all_tests(void) {
 
     testrun_init();
@@ -3440,6 +3688,7 @@ int all_tests(void) {
     testrun_test(test_ov_sip_transactions_find_cancelled);
     testrun_test(test_server_rfc2543);
     testrun_test(test_many);
+    testrun_test(test_schedule_per_message);
     testrun_test(test_transaction_keys);
     testrun_test(test_transaction_keys_are_unambiguous);
     testrun_test(test_create_ack);
@@ -3452,6 +3701,7 @@ int all_tests(void) {
     testrun_test(test_id_chain);
     testrun_test(test_find_cancelled_rfc2543);
     testrun_test(test_invite_expired);
+    testrun_test(check_request_without_timer);
     testrun_test(test_hardening_regressions);
 
     return testrun_counter;

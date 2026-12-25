@@ -43,6 +43,10 @@
 
 #include "ov_utf8.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /**
         Offset a pointer with linear whitespace.
         LWS  =  [*WSP CRLF] 1*WSP ; linear whitespace
@@ -99,5 +103,10 @@ bool ov_stun_grammar_is_quoted_string_content(const uint8_t *start,
         quoted-string  =  SWS DQUOTE *(qdtext / quoted-pair ) DQUOTE
 */
 bool ov_stun_grammar_is_quoted_string(const uint8_t *start, size_t length);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_stun_grammar_h */

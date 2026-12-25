@@ -32,6 +32,10 @@
 
 #include <ov_net/ov_socket.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Opaque handle representing a media session with a remote interconnect. */
 typedef struct ov_interconnect_session ov_interconnect_session;
 
@@ -44,6 +48,10 @@ typedef struct ov_interconnect_session ov_interconnect_session;
 /** Loops of one session. A remote MAY announce each loop of the local
  * interconnect once, the limit is for whatever else it announces. */
 #define OV_INTERCONNECT_SESSION_LOOPS_MAX 1024
+
+/** SSRCs of the remote a session keeps as used after they were replaced,
+ * until the next SRTP keys (see ov_interconnect_session_add). */
+#define OV_INTERCONNECT_SESSION_RETIRED_SSRCS_MAX 4096
 
 /*----------------------------------------------------------------------------*/
 
@@ -67,7 +75,8 @@ typedef struct {
     } remote; /**< Remote peer identification and endpoint addresses. */
 
     uint64_t reconnect_interval_usecs; /**< DTLS handshake retry interval (us). */
-    uint64_t keepalive_trigger_usec;   /**< STUN keepalive interval (us). */
+    uint64_t keepalive_trigger_usec;   /**< STUN keepalive interval (us),
+                                          0: 30 seconds. */
 
     struct {
 
@@ -79,6 +88,9 @@ typedef struct {
         size_t length; /**< Bytes of key, 0 without one. */
 
     } keepalive; /**< Authentication of the STUN keepalives. */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_interconnect_session_config;
 
@@ -96,8 +108,8 @@ typedef struct {
  *      A session
  *
  *      (1) sends keepalives (STUN binding requests) to the media address
- *          of the remote, and asks its base to reset it when 5 of them
- *          were not answered (ov_interconnect_reset_session), which frees
+ *          of the remote, and asks its base to reset it when 4 of them
+ *          (5 of a probe) were not answered (ov_interconnect_reset_session), which frees
  *          the session. With a key (config.keepalive) requests and
  *          responses have a MESSAGE-INTEGRITY: whatever comes without a
  *          valid one is neither answered nor counted as an answer,
@@ -217,7 +229,12 @@ bool ov_interconnect_session_set_remote_fingerprint(
  * Start the DTLS handshake as client. The certificate of the DTLS config
  * is presented to the remote, the certificate of the remote MUST verify
  * with the verify locations of the DTLS config AND have the fingerprint
- * given.
+ * given. So an expired certificate of the remote, or one of a CA which is
+ * not known here, is refused although its fingerprint was signaled: that
+ * is wanted, whoever runs the signaling alone does not get the media. A
+ * session which is set up goes on when the certificate expires, the next
+ * handshake (after a reset, a reconnect, a restart) fails. (The passive
+ * side compares the fingerprint only.)
  *
  * A handshake which fails is started again by the session.
  *
@@ -261,11 +278,16 @@ bool ov_interconnect_session_forward_loop_io(ov_interconnect_session *self,
  * Add a loop the remote announced with its SSRC. MAY be called before the
  * handshake is done.
  *
- * A loop added again replaces its SSRC (and SRTP stream).
+ * A loop added again replaces its SSRC (and SRTP stream). The SSRC replaced
+ * is not accepted again (for any loop) as long as the SRTP keys are the same:
+ * its stream would start with a new replay window, frames of it recorded
+ * before would be accepted again.
  *
  * @returns false if ssrc_remote is 0, the SSRC of another loop of the
- * session or the SSRC of the local loop, or if the session has
- * OV_INTERCONNECT_SESSION_LOOPS_MAX loops.
+ * session, a SSRC replaced with the current keys or the SSRC of the local
+ * loop, if the session has OV_INTERCONNECT_SESSION_LOOPS_MAX loops, or
+ * if OV_INTERCONNECT_SESSION_RETIRED_SSRCS_MAX SSRCs were replaced with the
+ * current keys.
  */
 bool ov_interconnect_session_add(ov_interconnect_session *self,
                                  const char *name, uint32_t ssrc_remote);
@@ -325,5 +347,10 @@ bool ov_interconnect_session_keepalive_sign(
  */
 bool ov_interconnect_session_set_keepalive_error(ov_interconnect_session *self,
                                                  int counter);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_interconnect_session_h */

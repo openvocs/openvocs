@@ -91,6 +91,10 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+static void mixers_watch(ov_interconnect *self);
+
+/*----------------------------------------------------------------------------*/
+
 static bool address_is_loopback(const struct sockaddr_storage *sa) {
 
     if (!sa)
@@ -170,6 +174,33 @@ static bool unassign_mixer_if_match(const void *key, void *val, void *data) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The process of a mixer which registers. A former version does not tell its
+ * PID, and one started by some other process tells one which is none of a
+ * child: both are not found here (see mixers_end_silent). */
+static void mixer_watch_registered(ov_interconnect *self, int socket,
+                                   const ov_value *input) {
+
+    uint64_t pid = 0;
+
+    if (!json_get_uint(ov_value_object_get(ov_value_api_get_parameter(input),
+                                           OV_MIXER_MSG_KEY_PID),
+                       1, INT_MAX, &pid))
+        return;
+
+    mixers_watch(self);
+
+    for (size_t i = 0; i < self->watch.count; i++) {
+
+        if (self->watch.items[i].socket == socket)
+            self->watch.items[i].socket = -1;
+
+        if (self->watch.items[i].pid == (pid_t)pid)
+            self->watch.items[i].socket = socket;
+    }
+}
+
+/*----------------------------------------------------------------------------*/
+
 void ov_interconnect_i_event_mixer_register(void *userdata, const char *event_name,
                                  int socket, const ov_value *input) {
 
@@ -197,6 +228,8 @@ void ov_interconnect_i_event_mixer_register(void *userdata, const char *event_na
         goto error;
 
     ov_log_debug("registered mixer %s:%i", remote.host, remote.port);
+
+    mixer_watch_registered(self, socket, input);
 
     /* The mixers start and log in: the ones which are still missing do not
      * wait any longer for it */
@@ -340,6 +373,262 @@ error:
 }
 
 
+
+/*
+ *      ------------------------------------------------------------------------
+ *
+ *      SSRCS A MIXER IGNORES                                          #IGNORE
+ *
+ *      ------------------------------------------------------------------------
+ */
+
+struct ignore_lanes {
+
+    // NULL: the lanes of all sessions
+    const ov_interconnect_session *session;
+
+    ov_interconnect_loop **items; // NULL: they are counted only
+    size_t capacity;
+    size_t count;
+};
+
+/*----------------------------------------------------------------------------*/
+
+static bool collect_lane(const void *key, void *val, void *data) {
+
+    struct ignore_lanes *lanes = data;
+
+    const ov_interconnect_session *session =
+        ov_interconnect_i_loop_get_session(val);
+
+    if (!key || !session || (lanes->session && (lanes->session != session)))
+        return true;
+
+    if (lanes->items && (lanes->count < lanes->capacity))
+        lanes->items[lanes->count] = val;
+
+    lanes->count++;
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The lanes of session, or of all of them. False: out of memory. The items
+ * are to be freed. */
+static bool collect_lanes(ov_interconnect *self,
+                          const ov_interconnect_session *session,
+                          struct ignore_lanes *lanes) {
+
+    *lanes = (struct ignore_lanes){.session = session};
+    ov_interconnect_i_for_each_lane(self->loops, lanes, collect_lane);
+
+    if (0 == lanes->count)
+        return true;
+
+    lanes->items = calloc(lanes->count, sizeof(ov_interconnect_loop *));
+    if (!lanes->items)
+        return false;
+
+    lanes->capacity = lanes->count;
+    lanes->count = 0;
+    ov_interconnect_i_for_each_lane(self->loops, lanes, collect_lane);
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int compare_sessions(const void *one, const void *two) {
+
+    const uintptr_t a = (uintptr_t)ov_interconnect_i_loop_get_session(
+        *(ov_interconnect_loop *const *)one);
+    const uintptr_t b = (uintptr_t)ov_interconnect_i_loop_get_session(
+        *(ov_interconnect_loop *const *)two);
+
+    return (a > b) - (a < b);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The same for the same SSRCs in any order, never 0 (which is none) */
+static uint64_t ignore_fingerprint(ov_interconnect_loop *const *lanes,
+                                   size_t count) {
+
+    uint64_t sum = 0;
+
+    for (size_t i = 0; i < count; i++) {
+
+        // (splitmix64)
+        uint64_t x = ov_interconnect_loop_get_ssrc(lanes[i]) +
+                     UINT64_C(0x9e3779b97f4a7c15);
+        x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+        x = (x ^ (x >> 27)) * UINT64_C(0x94d049bb133111eb);
+        sum += x ^ (x >> 31);
+    }
+
+    return sum ? sum : 1;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static ov_value *ignore_message(ov_interconnect_loop *const *lanes,
+                                size_t count) {
+
+    _Static_assert(OV_INTERCONNECT_SESSION_LOOPS_MAX <= OV_MIXER_MSG_IGNORE_MAX,
+                   "a mixer is told the SSRCs of all loops of a session");
+
+    uint32_t ssrcs[OV_INTERCONNECT_SESSION_LOOPS_MAX];
+
+    if (count > OV_INTERCONNECT_SESSION_LOOPS_MAX)
+        return NULL;
+
+    for (size_t i = 0; i < count; i++)
+        ssrcs[i] = ov_interconnect_loop_get_ssrc(lanes[i]);
+
+    return ov_mixer_msg_ignore(ssrcs, count);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Tell the mixers of `to`, which are lanes of the session with the lanes given,
+ * all SSRCs of the session. At most *budget mixers.
+ *
+ * @returns false if some mixer could not be told */
+static bool ignore_send(ov_interconnect *self,
+                        ov_interconnect_loop *const *lanes, size_t count,
+                        ov_interconnect_loop *const *to, size_t to_count,
+                        size_t *budget) {
+
+    // with one loop its mixer knows the only SSRC by the forward
+    if (count < 2)
+        count = 0;
+
+    const uint64_t fingerprint = count ? ignore_fingerprint(lanes, count) : 0;
+
+    ov_value *msg = NULL;
+    bool ok = true;
+
+    for (size_t i = 0; (i < to_count) && (0 < *budget); i++) {
+
+        const int mixer = ov_interconnect_loop_get_mixer(to[i]);
+
+        if ((0 >= mixer) ||
+            (fingerprint == ov_interconnect_i_loop_get_ignored(to[i])))
+            continue;
+
+        if (!msg)
+            msg = ignore_message(lanes, count);
+
+        if (!msg || !ov_app_send(self->app.mixer, mixer, msg)) {
+            ok = false; // the other mixers do not wait for this one
+            continue;
+        }
+
+        ov_interconnect_i_loop_set_ignored(to[i], fingerprint);
+        (*budget)--;
+    }
+
+    ov_value_free(msg);
+    return ok;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool cb_ignore(uint32_t timer, void *data) {
+
+    UNUSED(timer);
+
+    ov_interconnect *self = ov_interconnect_cast(data);
+    if (!self)
+        return false;
+
+    self->ignore.timer = OV_TIMER_INVALID;
+    ov_interconnect_i_ignore_update(self);
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Without any timer the spare one does it (cb_spare_timer) */
+static void ignore_arm(ov_interconnect *self, uint64_t usec, bool retry) {
+
+    if (OV_TIMER_INVALID != self->ignore.timer) {
+
+        if (retry || !self->ignore.retry)
+            return;
+
+        ov_event_loop_timer_unset(self->config.loop, self->ignore.timer, NULL);
+    }
+
+    self->ignore.retry = retry;
+    self->ignore.timer =
+        ov_interconnect_i_timer_set(self, usec, self, cb_ignore);
+}
+
+/*----------------------------------------------------------------------------*/
+
+void ov_interconnect_i_lanes_changed(ov_interconnect *self) {
+
+    if (ov_interconnect_cast(self) && !self->closing)
+        ignore_arm(self, IMPL_IGNORE_USEC, false);
+}
+
+/*----------------------------------------------------------------------------*/
+
+void ov_interconnect_i_ignore_update(ov_interconnect *self) {
+
+    if (!ov_interconnect_cast(self) || self->closing)
+        return;
+
+    struct ignore_lanes all = {0};
+    size_t budget = IMPL_IGNORE_BATCH;
+    bool ok = collect_lanes(self, NULL, &all);
+
+    if (all.items)
+        qsort(all.items, all.count, sizeof(ov_interconnect_loop *),
+              compare_sessions);
+
+    for (size_t start = 0, end = 0;
+         all.items && (start < all.count) && (0 < budget); start = end) {
+
+        while ((end < all.count) &&
+               (0 == compare_sessions(all.items + start, all.items + end)))
+            end++;
+
+        if (!ignore_send(self, all.items + start, end - start,
+                         all.items + start, end - start, &budget))
+            ok = false;
+    }
+
+    free(all.items);
+
+    if (0 == budget)
+        ignore_arm(self, IMPL_IGNORE_BATCH_USEC, false);
+    else if (!ok)
+        ignore_arm(self, IMPL_IGNORE_RETRY_USEC, true);
+}
+
+/*----------------------------------------------------------------------------*/
+
+void ov_interconnect_i_ignore_lane(ov_interconnect *self,
+                                   ov_interconnect_loop *lane) {
+
+    const ov_interconnect_session *session =
+        ov_interconnect_i_loop_get_session(lane);
+
+    if (!ov_interconnect_cast(self) || self->closing || !session)
+        return;
+
+    struct ignore_lanes lanes = {0};
+    size_t budget = 1;
+
+    if (!collect_lanes(self, session, &lanes) ||
+        !ignore_send(self, lanes.items, lanes.count, &lane, 1, &budget))
+        ignore_arm(self, IMPL_IGNORE_RETRY_USEC, true);
+
+    free(lanes.items);
+}
+
+/*----------------------------------------------------------------------------*/
 
 /*
  *      ------------------------------------------------------------------------
@@ -494,6 +783,9 @@ void ov_interconnect_i_mixer_stop_all(ov_interconnect *self) {
     ov_interconnect_i_mixer_stop_from(self, 0);
     free(self->spawned_mixers.pids);
     self->spawned_mixers.pids = NULL;
+    free(self->watch.items);
+    self->watch.items = NULL;
+    self->watch.count = 0;
     self->spawned_mixers.count = 0;
     self->spawned_mixers.capacity = 0;
     self->spawned_mixers.load_start = 0;
@@ -626,6 +918,91 @@ static size_t mixers_missing(ov_interconnect *self) {
 
 /*----------------------------------------------------------------------------*/
 
+/* One item for each process started: new ones since now, the ones which
+ * ended are dropped. Without memory what is there stays as it is. */
+static void mixers_watch(ov_interconnect *self) {
+
+    const uint64_t now = ov_time_get_current_time_usecs();
+    const size_t count = self->spawned_mixers.count;
+
+    struct MixerWatch *items = calloc(count ? count : 1, sizeof(*items));
+    if (!items)
+        return;
+
+    size_t used = 0;
+
+    for (size_t i = 0; i < count; i++) {
+
+        const pid_t pid = self->spawned_mixers.pids[i];
+
+        if (!mixer_is_running(pid))
+            continue;
+
+        items[used] =
+            (struct MixerWatch){.pid = pid, .socket = -1, .since_usec = now};
+
+        for (size_t k = 0; k < self->watch.count; k++) {
+
+            if (self->watch.items[k].pid == pid)
+                items[used] = self->watch.items[k];
+        }
+
+        used++;
+    }
+
+    free(self->watch.items);
+    self->watch.items = items;
+    self->watch.count = used;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A process which runs is not missing (mixers_missing): one which hangs, or
+ * cannot reach us, was counted for ever and its loop stayed without mixer. It
+ * is ended if it is not registered for IMPL_MIXER_SILENT_USEC.
+ *
+ * Only if the process of each mixer which is registered is known: if one is
+ * not, any of the processes may be the one of it. */
+static void mixers_end_silent(ov_interconnect *self) {
+
+    mixers_watch(self);
+
+    size_t known = 0;
+
+    for (size_t i = 0; i < self->watch.count; i++)
+        known += (-1 != self->watch.items[i].socket);
+
+    if (known < mixers_registered(self))
+        return;
+
+    const uint64_t now = ov_time_get_current_time_usecs();
+
+    for (size_t i = 0; i < self->watch.count; i++) {
+
+        struct MixerWatch *item = &self->watch.items[i];
+
+        if (-1 != item->socket)
+            continue;
+
+        if (0 != item->ended_usec) {
+
+            if (now - item->ended_usec >= IMPL_MIXER_KILL_USEC)
+                (void)ov_os_terminate((int)item->pid, SIGKILL);
+
+        } else if (now - item->since_usec >= IMPL_MIXER_SILENT_USEC) {
+
+            ov_log_error("mixer process %i runs, but did not register within "
+                         "%llu seconds - ending it, another one is started",
+                         (int)item->pid, IMPL_MIXER_SILENT_USEC / 1000000ULL);
+
+            item->ended_usec = now;
+            (void)mixer_terminate_own_child(item->pid);
+        }
+    }
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool mixer_respawn(uint32_t timer, void *data);
 
 /* Set the timer if it is needed and not set. false if there is none. */
@@ -647,8 +1024,8 @@ static bool mixer_respawn_arm(ov_interconnect *self) {
     if (delay > IMPL_MIXER_RESPAWN_MAX_USEC)
         delay = IMPL_MIXER_RESPAWN_MAX_USEC;
 
-    self->respawn.timer = ov_event_loop_timer_set(self->config.loop, delay,
-                                                  self, mixer_respawn);
+    self->respawn.timer =
+        ov_interconnect_i_timer_set(self, delay, self, mixer_respawn);
 
     if (OV_TIMER_INVALID != self->respawn.timer)
         return true;
@@ -707,6 +1084,11 @@ static bool mixer_respawn(uint32_t timer, void *data) {
     if (self->closing)
         return true;
 
+    ov_interconnect_i_spare_timer(self);
+
+    if (mixers_incomplete(self))
+        mixers_end_silent(self);
+
     bool started = true;
 
     if (0 < mixers_missing(self))
@@ -744,6 +1126,15 @@ void ov_interconnect_i_cb_mixer_close(void *userdata, int socket) {
     intptr_t id = socket;
     ov_interconnect_i_for_each_lane(self->loops, (void *)id, unassign_mixer);
     ov_mixer_registry_unregister_mixer(self->mixers, socket);
+
+    for (size_t i = 0; i < self->watch.count; i++) {
+
+        // (it may connect again)
+        if (self->watch.items[i].socket == socket) {
+            self->watch.items[i].socket = -1;
+            self->watch.items[i].since_usec = ov_time_get_current_time_usecs();
+        }
+    }
 
     if (self->closing)
         return;

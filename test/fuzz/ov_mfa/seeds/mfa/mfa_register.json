@@ -1,0 +1,1 @@
+{"event":"mfa_register","uuid":"3","parameter":{"session":"fuzz-session-token","id":"AAAA","rawId":"AAAA","type":"public-key","response":{"clientDataJSON":"eyJ0eXBlIjogIndlYmF1dGhuLmNyZWF0ZSIsICJjaGFsbGVuZ2UiOiAiQUFBQSIsICJvcmlnaW4iOiAiaHR0cHM6Ly9sb2NhbGhvc3QiLCAiY3Jvc3NPcmlnaW4iOiBmYWxzZX0","attestationObject":"o2NmbXRkbm9uZQ"}}}

@@ -28,47 +28,21 @@ async function store(request, response) {
     }
 }
 
-async function network_first(request) {
+async function network_first(event) {
     try {
-        const network_response = await fetch(request);
-        store(request, network_response.clone());
+        const network_response = await fetch(event.request);
+        event.waitUntil(store(event.request, network_response.clone()));
         return network_response;
     } catch (error) {
-        const cached_response = await caches.match(request);
+        const cached_response = await caches.match(event.request);
         return cached_response || Response.error();
     }
-}
-
-async function cache_first(request) {
-    const cached_response = await caches.match(request);
-    if (cached_response) {
-        return cached_response;
-    }
-    try {
-        const network_response = await fetch(request);
-        store(request, network_response.clone());
-        return network_response;
-    } catch (error) {
-        return Response.error();
-    }
-}
-
-async function cache_first_with_refresh(request) {
-    const network_response_promise = fetch(request).then(async (network_response) => {
-        store(request, network_response.clone());
-        return network_response;
-    });
-
-    const cached_response = await caches.match(request);
-    if (cached_response)
-        return cached_response;
-    return await network_response_promise;
 }
 
 self.addEventListener("fetch", (event) => {
     // anything else is not touched at all: the browser fetches it as always
     if (cacheable(event.request))
-        event.respondWith(network_first(event.request));
+        event.respondWith(network_first(event));
 });
 
 self.addEventListener("activate", (event) => {

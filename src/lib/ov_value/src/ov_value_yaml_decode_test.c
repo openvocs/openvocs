@@ -366,6 +366,11 @@ int test_yaml_scalar_documents(void) {
         /* at the top the content needs no indentation: the tab is text */
         {"|\n\ta\n", "\"\\x09a\\x0A\""},
         {"--- |\n text\n", "\"text\\x0A\""},
+        /* an indentation indicator counts from the parent, -1 at the top
+         * (YAML 1.2.2: 8.1.1.1 and [211] l-bare-document) */
+        {"|1\n ab\n", "\" ab\\x0A\""},
+        {"|2\n  ab\n", "\" ab\\x0A\""},
+        {"--- |2\n ab\n", "\"ab\\x0A\""},
         {"--- >-\n a\n b\n", "\"a b\""},
         /* block scalars are strings, whatever they hold */
         {"|\n 42\n", "\"42\\x0A\""},

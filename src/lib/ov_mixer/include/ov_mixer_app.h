@@ -43,6 +43,7 @@
             join        a multicast loop, joined again: socket and volume of it
             volume      of a loop joined
             leave       a loop
+            ignore      SSRCs which are not mixed, without response
             release     the mixer from its user
             state       for debugging
             shutdown    stops the event loop, without response
@@ -62,6 +63,10 @@
 #include <limits.h>
 
 #include "ov_mixer_core.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 /** Opaque app instance: one mixer, so one user at a time. */
 typedef struct ov_mixer_app ov_mixer_app;
@@ -86,6 +91,9 @@ typedef struct ov_mixer_app_config {
     } login; /**< Login at the manager. */
 
     ov_mixer_config mixer; /**< Audio settings until the manager sends others. */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_mixer_app_config;
 
@@ -124,5 +132,10 @@ ov_mixer_app *ov_mixer_app_cast(const void *data);
     loop and io are left to the caller.
 */
 ov_mixer_app_config ov_mixer_app_config_from_value(const ov_value *input);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_mixer_app_h */

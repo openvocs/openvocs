@@ -1172,7 +1172,9 @@ static ov_value *read_json_dir(const char *path, const char *ext) {
 
         struct stat st = {0};
         if (0 != stat(full, &st)) {
-            ov_log_error("could not read %s: %s", full, strerror(errno));
+            char errbuf[128] = {0};
+            ov_log_error("could not read %s: %s", full,
+                         ov_arch_strerror(errno, errbuf, sizeof(errbuf)));
             goto error;
         }
 
@@ -1197,7 +1199,9 @@ static ov_value *read_json_dir(const char *path, const char *ext) {
     }
 
     if (0 != errno) {
-        ov_log_error("could not read %s: %s", path, strerror(errno));
+        char errbuf[128] = {0};
+        ov_log_error("could not read %s: %s", path,
+                     ov_arch_strerror(errno, errbuf, sizeof(errbuf)));
         goto error;
     }
 

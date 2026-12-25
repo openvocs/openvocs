@@ -28,8 +28,8 @@
     ---------------------------------------------------------------------------
 */
 
-import ov_Parse_Exception from "/lib/ov_exception/ov_parse_exception.js";
-import create_uuid from "/lib/ov_utils/ov_uuid.js";
+import ov_Parse_Exception from "../ov_exception/ov_parse_exception.js";
+import create_uuid from "../ov_utils/ov_uuid.js";
 
 export const AUTH_SCOPE = {
     ROLE: "role",
@@ -45,7 +45,6 @@ export const ADMIN_LEVEL = {
 export default class ov_User {
     #id;
     #name;
-    #password;
     #avatar;
 
     #role;
@@ -67,8 +66,6 @@ export default class ov_User {
         this.avatar = avatar;
         this.project = project;
 
-        this.password = null;
-
         // dom id has to start with a letter, uuid may start with a number
         this.#dom_id = "user_" + create_uuid();
     }
@@ -87,14 +84,6 @@ export default class ov_User {
 
     get name() {
         return this.#name ? this.#name : this.#id;
-    }
-
-    set password(password) {
-        this.#password = password;
-    }
-
-    get password() {
-        return this.#password;
     }
 
     set avatar(avatar) {
@@ -171,14 +160,17 @@ export default class ov_User {
     static parse(id, json) {
         if (!id)
             throw new ov_Parse_Exception("no id", json);
-        let name = json.hasOwnProperty("name") ? json.name : id;
-        return new this(id, name, json.avatar, json.project);
+        const data = (json && typeof json === "object") ? json : {};
+        let name = Object.prototype.hasOwnProperty.call(data, "name") ? data.name : id;
+        return new this(id, name, data.avatar, data.project);
     }
 
     parse_values(json) {
-        if (json.hasOwnProperty("name"))
+        if (!json || typeof json !== "object")
+            return;
+        if (Object.prototype.hasOwnProperty.call(json, "name"))
             this.name = json.name;
-        if (json.hasOwnProperty("origin")) {
+        if (json.origin && typeof json.origin === "object") {
             this.domain = json.origin.domain;
             if (json.origin.project)
                 this.project = json.origin.project;

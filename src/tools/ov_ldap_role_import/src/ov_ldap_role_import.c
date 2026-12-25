@@ -157,14 +157,18 @@ int main(int argc, char **argv) {
     fprintf(stdout, "using host %s user %s path %s\n", ldap_cfg.host,
             ldap_cfg.user, target_path);
 
-    roles = ov_ldap_import_fetch_roles(&ldap_cfg, timeout, NULL);
+    /* The ids the DB takes: with any other one ov_cc does not start */
+    roles = ov_ldap_import_fetch_roles(&ldap_cfg, timeout,
+                                       ov_ldap_import_valid_id);
     if (!roles) {
         fprintf(stderr, "failed to generate roles object\n");
         goto error;
     }
 
-    if (!ov_ldap_import_write_domain_file(target_path, domain, NULL, roles))
+    if (!ov_ldap_import_write_domain_file(target_path, domain, NULL, roles)) {
+        fprintf(stderr, "failed to write the roles to %s\n", target_path);
         goto error;
+    }
 
     ov_arch_explicit_bzero(ldap_cfg.pass, sizeof(ldap_cfg.pass));
     ov_value_free(roles);

@@ -48,12 +48,17 @@
 
         ------------------------------------------------------------------------
 */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE // O_PATH, F_OFD_SETLKW
+#endif
+
 #include "../include/ov_worm.h"
 
 #include <ov_arch/ov_arch.h>
 #include <ov_arch/ov_arch_compile.h>
 #include <ov_base/ov_convert.h>
 #include <ov_base/ov_dir.h>
+#include <ov_base/ov_random.h>
 #include <ov_base/ov_string.h>
 #include <ov_base/ov_teardown.h>
 #include <ov_base/ov_time.h>
@@ -67,6 +72,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,12 +84,16 @@
 
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
-#include <openssl/rand.h>
 
 #if OV_ARCH == OV_LINUX
 #include <linux/fs.h>
-#include <stdatomic.h>
 #include <sys/ioctl.h>
+#endif
+
+/* Locks of an open file description: Linux only (macOS has the name, but does
+ * not document them), and not with the headers of an old libc */
+#if defined(__linux__) && defined(F_OFD_SETLKW) && defined(F_OFD_SETLK)
+#define OFD_LOCKS 1
 #endif
 
 /*----------------------------------------------------------------------------*/
@@ -136,9 +146,32 @@ static const uint8_t OV_WORM_MAGIC[OV_WORM_MAGIC_LEN] = {'O', 'V', 'W',
                                                          OV_WORM_VERSION};
 
 
-/* POSIX fcntl locks are per-process, not per-thread; serialize in-process
- * writers with a mutex before taking the inter-process file lock. */
-static pthread_mutex_t g_worm_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* The locks of the .lock files, see lock_wait: none of them (open file
+ * description) or, as a fallback, the POSIX ones exclude the threads of a
+ * process reliably. The latter are per process, and any close of the lock file
+ * ends the ones of the whole process: who opens the .lock of a store has the
+ * mutex of the store before, until it is closed again.
+ *
+ * One mutex for all stores let each of them wait for the fsyncs and the reads
+ * of the others. These are chosen by the identity of the directory (device and
+ * inode, see store_mutex), not by its path, of which there may be more: a
+ * store has the same one always, two stores may share one, which costs time
+ * only. A fixed number of them: none is created or freed.
+ *
+ * Nobody has two of them. g_lock_files_mutex, g_kdf_mutex and g_trouble_mutex
+ * are taken with one held, or without: these are the last ones, nothing else is locked, and
+ * nothing is logged, with one of them held. For a fork see FORK. */
+
+#define STORE_MUTEXES 64
+
+#define STORE_MUTEX_4                                                          \
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,                      \
+        PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER
+#define STORE_MUTEX_16                                                         \
+    STORE_MUTEX_4, STORE_MUTEX_4, STORE_MUTEX_4, STORE_MUTEX_4
+
+static pthread_mutex_t g_store_mutex[STORE_MUTEXES] = {
+    STORE_MUTEX_16, STORE_MUTEX_16, STORE_MUTEX_16, STORE_MUTEX_16};
 
 /* Largest file written, a variable for the tests only */
 static uint64_t g_max_file_len = OV_WORM_MAX_FILE_LEN;
@@ -151,6 +184,11 @@ static const char *g_test_unsynced = NULL;
 
 /* Files of one day: audit_YYYY-MM-DD.log, then audit_YYYY-MM-DD.log.001 ... */
 #define OV_WORM_MAX_PARTS 1000
+
+/* From this part on another key is no reason for the next one: two processes
+ * which write to one store with a key each in turns would use up the parts of
+ * the day, and no record was written any more. A variable for the tests only */
+static unsigned g_max_key_parts = 900;
 
 /*----------------------------------------------------------------------------*/
 
@@ -199,6 +237,7 @@ static bool read_all(int fd, uint8_t *buf, size_t len) {
         if (n > 0) {
             total += (size_t)n;
         } else if (0 == n) {
+            errno = EIO; // the file ends before its size
             return false;
         } else if (EINTR == errno) {
             continue;
@@ -208,6 +247,26 @@ static bool read_all(int fd, uint8_t *buf, size_t len) {
     }
 
     return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A thread cancelled (pthread_cancel) with a store locked left it locked for
+ * all others: there are points of it on the way (open, read, fsync, the wait
+ * for the lock). The functions which lock a store are not cancelled at all,
+ * the thread ends at its next point behind them. */
+static int cancel_disable(void) {
+
+    int state = PTHREAD_CANCEL_ENABLE;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &state);
+    return state;
+}
+
+static void cancel_restore(int state) {
+
+    const int saved = errno;
+    pthread_setcancelstate(state, &state);
+    errno = saved;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -250,15 +309,39 @@ static bool record_has_salt(int fd, uint64_t offset,
                             const uint8_t salt[OV_WORM_SALT_LEN],
                             uint32_t iterations) {
 
-    uint8_t aad[OV_WORM_AAD_LEN] = {0};
+    if (offset > (uint64_t)INT64_MAX) return false;
 
-    return (offset <= (uint64_t)INT64_MAX) &&
-           (OV_WORM_AAD_LEN ==
-            pread(fd, aad, OV_WORM_AAD_LEN, (off_t)offset)) &&
-           (0 == memcmp(aad, OV_WORM_MAGIC, OV_WORM_MAGIC_LEN)) &&
+    uint8_t aad[OV_WORM_AAD_LEN] = {0};
+    size_t got = 0;
+    while (got < OV_WORM_AAD_LEN) {
+        ssize_t n = pread(fd, aad + got, OV_WORM_AAD_LEN - got,
+                          (off_t)(offset + got));
+        if (0 < n) {
+            got += (size_t)n;
+        } else if ((0 > n) && (EINTR == errno)) {
+            continue;
+        } else {
+            return false;
+        }
+    }
+
+    return (0 == memcmp(aad, OV_WORM_MAGIC, OV_WORM_MAGIC_LEN)) &&
            (iterations == read_be32(aad + OV_WORM_AAD_LEN_V1)) &&
            (0 == memcmp(aad + OV_WORM_AAD_LEN_V1 + OV_WORM_ITER_FIELD_SIZE,
                         salt, OV_WORM_SALT_LEN));
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool clear_nonblock(int fd) {
+
+    int fd_flags = fcntl(fd, F_GETFL);
+    if (fd_flags < 0)
+        return false;
+    if ((fd_flags & O_NONBLOCK) &&
+        (fcntl(fd, F_SETFL, fd_flags & ~O_NONBLOCK) < 0))
+        return false;
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -280,12 +363,13 @@ static bool record_has_salt(int fd, uint64_t offset,
 static bool salt_fits(const char *file, const uint8_t salt[OV_WORM_SALT_LEN],
                       uint32_t iterations, uint64_t last_offset) {
 
-    int fd = open(file, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = open(file, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0)
         return true;
 
     struct stat st = {0};
-    if ((0 != fstat(fd, &st)) || (st.st_size <= 0) ||
+    if ((0 != fstat(fd, &st)) || !S_ISREG(st.st_mode) || !clear_nonblock(fd) ||
+        (st.st_size <= 0) ||
         ((UINT64_MAX != last_offset) &&
          record_has_salt(fd, last_offset, salt, iterations))) {
         close(fd);
@@ -300,8 +384,24 @@ static bool salt_fits(const char *file, const uint8_t salt[OV_WORM_SALT_LEN],
 
     while (offset < size) {
 
+        /* Reads up to the header length, a short read at the end of the
+         * file ends it. The bound is the constant and not the bytes left
+         * before size: GCC's fortified pread can not follow want - got
+         * through the loop and refused it as an overflow of aad */
         uint8_t aad[OV_WORM_AAD_LEN] = {0};
-        ssize_t n = pread(fd, aad, OV_WORM_AAD_LEN, (off_t)offset);
+        size_t got = 0;
+        while (got < OV_WORM_AAD_LEN) {
+            ssize_t r = pread(fd, aad + got, OV_WORM_AAD_LEN - got,
+                              (off_t)(offset + got));
+            if (0 < r) {
+                got += (size_t)r;
+            } else if ((0 > r) && (EINTR == errno)) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        ssize_t n = (ssize_t)got;
 
         if ((n < (ssize_t)OV_WORM_AAD_LEN_V1) ||
             (0 != memcmp(aad, OV_WORM_MAGIC, OV_WORM_MAGIC_LEN - 1)))
@@ -350,92 +450,6 @@ static bool salt_fits(const char *file, const uint8_t salt[OV_WORM_SALT_LEN],
 
     close(fd);
     return fits;
-}
-
-/*----------------------------------------------------------------------------*/
-
-/* The file for the next record of length.
- *
- * The records of a file are a chain of their own: nothing is appended to a file
- * once there is a record in another one. A large record which did not fit was
- * written to the next file, and a smaller one behind it to the first file
- * again, which could not be read any more. So it was if the clock was set back
- * to the day before.
- *
- * A file which is larger than OV_WORM_MAX_FILE_LEN cannot be read any more,
- * nor one with too many salts (salt_fits).
- *
- * @param last  name of the file with the last record, empty if not known
- * @param last_offset   of the last record within last
- * @param salt  (optional) salt of the record, with iterations */
-static bool select_log_file(const char *path, ov_time t, size_t length,
-                            const char *last, uint64_t last_offset,
-                            const uint8_t *salt, uint32_t iterations,
-                            char *buf, size_t size) {
-
-    if (!format_log_filename(path, t, buf, size))
-        return false;
-
-    const size_t len = strlen(buf);
-    const char *name = strrchr(buf, '/') + 1;
-    const size_t name_len = strlen(name);
-
-    struct stat st = {0};
-    unsigned part = 0;
-    bool append = true;
-    bool is_last = false;
-
-    if (0 == strncmp(last, name, name_len)) {
-
-        is_last = true;
-
-        uint64_t number = 0;
-
-        if (('.' == last[name_len]) &&
-            (!ov_convert_string_to_uint64(last + name_len + 1,
-                                  strlen(last + name_len + 1), &number) ||
-             (OV_WORM_MAX_PARTS <= number)))
-            return false;
-
-        part = (unsigned)number;
-
-    } else {
-
-        // the first record of this day, usually: there is no file yet
-        append = (0 == last[0]);
-
-        for (unsigned i = 0; i < OV_WORM_MAX_PARTS; i++) {
-
-            if (!format_part(buf, size, len, i))
-                return false;
-
-            if (0 == lstat(buf, &st))
-                part = i;
-        }
-    }
-
-    for (; part < OV_WORM_MAX_PARTS; part++) {
-
-        if (!format_part(buf, size, len, part))
-            return false;
-
-        if (0 != lstat(buf, &st))
-            return ENOENT == errno;
-
-        if (!S_ISREG(st.st_mode) || (0 == st.st_size) ||
-            (append && (st.st_size > 0) &&
-             ((uint64_t)st.st_size <= g_max_file_len) &&
-             (length <= g_max_file_len - (uint64_t)st.st_size) &&
-             (!salt || salt_fits(buf, salt, iterations,
-                                 is_last ? last_offset : UINT64_MAX))))
-            return true;
-
-        append = false;
-        is_last = false;
-    }
-
-    ov_log_error("No WORM log file with space left at %s", path);
-    return false;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -569,9 +583,254 @@ static size_t g_kdf_next = 0;
 static bool g_salt_set = false;
 static uint8_t g_salt[OV_WORM_SALT_LEN];
 
+/*----------------------------------------------------------------------------*/
+
+/*
+ *      ------------------------------------------------------------------------
+ *
+ *      FORK
+ *
+ *      The child has the thread which forked only: what another one had locked
+ *      stays locked there.
+ *
+ *      The mutexes of the stores are held during the syncs of the files and
+ *      while another process is waited for, and there is logging with them
+ *      held. A fork does not wait for them (as the locks of ov_log it would
+ *      have to take them in an order with these, which depends on who forked
+ *      or logged first): the child gets new ones. What they protect are files,
+ *      the thread of the parent goes on with them.
+ *
+ *      A .lock is locked by its open file description, which the child has as
+ *      well: it closes its descriptors, else a parent which ends in the middle
+ *      of a write would leave the store locked as long as the child runs. (The
+ *      parent unlocks before it closes, a child which has not got as far is no
+ *      problem.) So they are noted, each together with its open and its close.
+ *
+ *      The keys are memory: a fork waits until they are complete.
+ *
+ *      ------------------------------------------------------------------------
+ */
+
+/* The .lock files which are open, + 1 (0: none). Whoever has one has the mutex
+ * of a store: there are not more. */
+static pthread_mutex_t g_lock_files_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int g_lock_files[STORE_MUTEXES];
+
+/* The files (hashes of their paths) which could not be read the last time */
+#define TROUBLES 64
+#define TROUBLE_SEC 3600 // not tried for so long: forgotten if the room is needed
+
+typedef struct {
+
+    uint64_t file; // 0: free
+    int64_t seen;  // monotonic clock, seconds
+
+} trouble;
+
+static pthread_mutex_t g_trouble_mutex = PTHREAD_MUTEX_INITIALIZER;
+static trouble g_troubles[TROUBLES];
+static atomic_size_t g_trouble_count = 0;
+
+static pthread_once_t g_fork_once = PTHREAD_ONCE_INIT;
+
+static void fork_prepare(void) {
+
+    pthread_mutex_lock(&g_kdf_mutex);
+    pthread_mutex_lock(&g_lock_files_mutex);
+    pthread_mutex_lock(&g_trouble_mutex);
+}
+
+static void fork_parent(void) {
+
+    pthread_mutex_unlock(&g_trouble_mutex);
+    pthread_mutex_unlock(&g_lock_files_mutex);
+    pthread_mutex_unlock(&g_kdf_mutex);
+}
+
+static void fork_child(void) {
+
+    for (size_t i = 0; i < STORE_MUTEXES; i++) {
+
+        if (0 < g_lock_files[i])
+            close(g_lock_files[i] - 1);
+        g_lock_files[i] = 0;
+
+        pthread_mutex_init(&g_store_mutex[i], NULL);
+    }
+
+    fork_parent();
+}
+
+static void fork_register(void) {
+
+    pthread_atfork(fork_prepare, fork_parent, fork_child);
+}
+
+/* Before any of the mutexes is locked */
+static void fork_init(void) { pthread_once(&g_fork_once, fork_register); }
+
+/*----------------------------------------------------------------------------*/
+
+/* A file which cannot be read is tried again with each record: this is logged
+ * once, until it can be read again.
+ *
+ * @param file  path
+ * @param what  of the file, "" for the file itself */
+static uint64_t trouble_hash(const char *file, const char *what) {
+
+    // FNV-1a: a collision keeps one line back
+    uint64_t hash = 0xcbf29ce484222325ULL;
+    const char *parts[] = {file, "\n", what};
+
+    for (size_t i = 0; i < 3; i++)
+        for (const char *c = parts[i]; *c; c++)
+            hash = (hash ^ (uint8_t)*c) * 0x100000001b3ULL;
+
+    return (0 == hash) ? 1 : hash;
+}
+
+/* @returns true if it is to be logged. Not if there is no room for one more: so
+ * many are logged already */
+static bool trouble_begins(const char *file, const char *what) {
+
+    const int err = errno;
+    const uint64_t hash = trouble_hash(file, what);
+    struct timespec now = {0};
+    trouble *slot = NULL;
+    bool known = false;
+
+    fork_init();
+    (void)clock_gettime(CLOCK_MONOTONIC, &now);
+
+    if (0 != pthread_mutex_lock(&g_trouble_mutex)) {
+        errno = err;
+        return true;
+    }
+
+    for (size_t i = 0; !known && (i < TROUBLES); i++) {
+
+        trouble *t = &g_troubles[i];
+
+        if (hash == t->file) {
+            slot = t;
+            known = true;
+        } else if (0 == t->file) {
+            if (!slot || (0 != slot->file))
+                slot = t;
+        } else if (!slot && ((int64_t)now.tv_sec - t->seen > TROUBLE_SEC)) {
+            slot = t;
+        }
+    }
+
+    if (slot) {
+        if (0 == slot->file)
+            atomic_fetch_add(&g_trouble_count, 1);
+        *slot = (trouble){.file = hash, .seen = (int64_t)now.tv_sec};
+    }
+
+    pthread_mutex_unlock(&g_trouble_mutex);
+    errno = err;
+    return slot && !known;
+}
+
+/* @returns true if there was one */
+static bool trouble_ends(const char *file, const char *what) {
+
+    // (each read of each store gets here)
+    if (0 == atomic_load(&g_trouble_count))
+        return false;
+
+    const int err = errno;
+    const uint64_t hash = trouble_hash(file, what);
+    bool known = false;
+
+    fork_init();
+
+    if (0 != pthread_mutex_lock(&g_trouble_mutex)) {
+        errno = err;
+        return false;
+    }
+
+    for (size_t i = 0; !known && (i < TROUBLES); i++) {
+        if (hash == g_troubles[i].file) {
+            g_troubles[i] = (trouble){0};
+            atomic_fetch_sub(&g_trouble_count, 1);
+            known = true;
+        }
+    }
+
+    pthread_mutex_unlock(&g_trouble_mutex);
+    errno = err;
+    return known;
+}
+
+/* @param err   errno of the open or read which failed, 0 if it did not. It is
+ *              the errno afterwards */
+static void note_read(const char *file, int err) {
+
+    char errbuf[128] = {0};
+
+    if (0 == err) {
+        if (trouble_ends(file, ""))
+            ov_log_info("WORM file %s: no error any more", file);
+    } else if (trouble_begins(file, "")) {
+        ov_log_error("Failed to read WORM file %s: %s (logged once, until it "
+                     "can be read)",
+                     file, ov_arch_strerror(err, errbuf, sizeof(errbuf)));
+    }
+
+    if (0 != err)
+        errno = err;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Opens the .lock of the store whose directory is dfd, the mutex of the store
+ * is held. To be closed with lock_file_close. */
+static int lock_file_open(int dfd, int flags) {
+
+    if (0 != pthread_mutex_lock(&g_lock_files_mutex))
+        return -1;
+
+    int fd = openat(dfd, ".lock", flags, 0600);
+    int err = errno;
+
+    for (size_t i = 0; (0 <= fd) && (i < STORE_MUTEXES); i++) {
+        if (0 == g_lock_files[i]) {
+            g_lock_files[i] = fd + 1;
+            break;
+        }
+    }
+
+    pthread_mutex_unlock(&g_lock_files_mutex);
+    errno = err;
+    return fd;
+}
+
+static void lock_file_close(int fd) {
+
+    int err = errno;
+    bool locked = (0 == pthread_mutex_lock(&g_lock_files_mutex));
+
+    for (size_t i = 0; locked && (i < STORE_MUTEXES); i++) {
+        if (fd + 1 == g_lock_files[i])
+            g_lock_files[i] = 0;
+    }
+
+    close(fd);
+    if (locked)
+        pthread_mutex_unlock(&g_lock_files_mutex);
+    errno = err;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static void checked_files_clear(void);
+
 static void kdf_cache_teardown(void) {
 
     if (0 == pthread_mutex_lock(&g_kdf_mutex)) {
+        checked_files_clear();
         OPENSSL_cleanse(g_kdf_cache, sizeof(g_kdf_cache));
         OPENSSL_cleanse(g_salt, sizeof(g_salt));
         g_salt_set = false;
@@ -580,7 +839,7 @@ static void kdf_cache_teardown(void) {
     }
 }
 
-/* With each entry: ov_teardown forgets what it ran, a key derived after it
+/* After each entry: ov_teardown forgets what it ran, a key derived after it
  * is wiped by the next one. A second register of it is no second entry. */
 static void kdf_cache_register_teardown(void) {
 
@@ -590,20 +849,37 @@ static void kdf_cache_register_teardown(void) {
 /* The salt of the records written by this process */
 static bool salt_get(uint8_t out[OV_WORM_SALT_LEN]) {
 
+    fork_init();
+
     if (0 != pthread_mutex_lock(&g_kdf_mutex))
         return false;
-
-    if (!g_salt_set) {
-        g_salt_set = (1 == RAND_bytes(g_salt, OV_WORM_SALT_LEN));
-        kdf_cache_register_teardown();
-    }
 
     bool ok = g_salt_set;
     if (ok)
         memcpy(out, g_salt, OV_WORM_SALT_LEN);
 
     pthread_mutex_unlock(&g_kdf_mutex);
-    return ok;
+
+    if (ok)
+        return true;
+
+    // (g_kdf_mutex is a last one: no lock of OpenSSL or ov_teardown with it)
+    uint8_t salt[OV_WORM_SALT_LEN] = {0};
+    if (!ov_random_bytes_with_zeros(salt, OV_WORM_SALT_LEN) ||
+        (0 != pthread_mutex_lock(&g_kdf_mutex)))
+        return false;
+
+    // not by another thread meanwhile
+    if (!g_salt_set) {
+        memcpy(g_salt, salt, OV_WORM_SALT_LEN);
+        g_salt_set = true;
+    }
+    memcpy(out, g_salt, OV_WORM_SALT_LEN);
+
+    pthread_mutex_unlock(&g_kdf_mutex);
+
+    kdf_cache_register_teardown();
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -637,6 +913,8 @@ static bool derive_key(const char *key,
     if (!key || !key[0] || (iterations < OV_WORM_KDF_ITERATIONS_MIN) ||
         (iterations > OV_WORM_KDF_ITERATIONS_MAX))
         return false;
+
+    fork_init();
 
     if (0 != pthread_mutex_lock(&g_kdf_mutex))
         return false;
@@ -686,11 +964,11 @@ static bool derive_key(const char *key,
         memcpy(e->salt, salt, OV_WORM_SALT_LEN);
         memcpy(e->fingerprint, fingerprint, OV_WORM_SHA256_LEN);
         memcpy(e->key, out, OV_WORM_KEY_LEN);
-
-        kdf_cache_register_teardown();
     }
 
     pthread_mutex_unlock(&g_kdf_mutex);
+
+    kdf_cache_register_teardown();
     return true;
 }
 
@@ -730,7 +1008,10 @@ static bool encrypt_record(const uint8_t *plaintext, size_t plaintext_len,
     uint8_t *tag = nonce + OV_WORM_NONCE_LEN;
     uint8_t *ciphertext = frame + header_len;
 
-    if (1 != RAND_bytes(nonce, OV_WORM_NONCE_LEN)) {
+    /* Of the kernel, not RAND_bytes: a child forked while another thread of
+     * the parent used the generator of OpenSSL waited there for a lock no
+     * thread of it holds, with the lock of the store: all writers waited. */
+    if (!ov_random_bytes_with_zeros(nonce, OV_WORM_NONCE_LEN)) {
         free(frame);
         return false;
     }
@@ -833,16 +1114,438 @@ static bool decrypt_record(const uint8_t *frame, size_t aad_len, size_t ct_len,
 
 /*----------------------------------------------------------------------------*/
 
+/*
+ *      ------------------------------------------------------------------------
+ *
+ *      KEY OF A FILE
+ *
+ *      A key may be changed. The hash of the chain is the one of the record as
+ *      written, no key is needed for it: a record of the new key was appended
+ *      to the file of the old one, which could not be read any more with
+ *      either of them. So who writes to a file with records looks at the last
+ *      one first, and goes on with the next file if it is of another key.
+ *
+ *      ------------------------------------------------------------------------
+ */
+
+typedef enum {
+
+    KEY_OWN,
+    KEY_OTHER,  // or the record was changed: this is not to be told
+    KEY_UNKNOWN // it could not be checked, errno is set
+
+} record_key;
+
+/* What the header of a record says */
+typedef struct {
+
+    uint8_t version;
+    size_t aad_len;
+    size_t header_len;
+    uint32_t length;      // of the ciphertext
+    uint32_t iterations;  // of version 2
+    const uint8_t *salt;  // of version 2, within the header
+    bool later;           // (with false) of a version not known here
+
+} record_header;
+
+/* @param frame     size bytes from the start of the record on, the end of the
+ *                  file is behind them if there are less than the header
+ * @param rest      bytes of the file from the start of the record on
+ * @param reason    set with false: what is wrong */
+static bool record_header_parse(const uint8_t *frame, size_t size,
+                                uint64_t rest, record_header *out,
+                                const char **reason) {
+
+    *out = (record_header){0};
+
+    if ((size < OV_WORM_MAGIC_LEN) ||
+        (0 != memcmp(frame, OV_WORM_MAGIC, OV_WORM_MAGIC_LEN - 1))) {
+        *reason = "Invalid WORM record magic";
+        return false;
+    }
+
+    out->version = frame[OV_WORM_MAGIC_LEN - 1];
+
+    if (OV_WORM_VERSION_1 == out->version) {
+        out->aad_len = OV_WORM_AAD_LEN_V1;
+    } else if (OV_WORM_VERSION == out->version) {
+        out->aad_len = OV_WORM_AAD_LEN;
+    } else if (OV_WORM_VERSION < out->version) {
+        out->later = true;
+        *reason = "WORM record of a later version of openvocs (or changed), "
+                  "which this one cannot read,";
+        return false;
+    } else {
+        *reason = "Invalid WORM record magic";
+        return false;
+    }
+
+    out->header_len = out->aad_len + OV_WORM_NONCE_LEN + OV_WORM_TAG_LEN;
+
+    if ((size < out->header_len) || (rest < out->header_len)) {
+        *reason = "Truncated WORM record header";
+        return false;
+    }
+
+    out->length = read_be32(frame + OV_WORM_MAGIC_LEN);
+
+    if ((0 == out->length) || (out->length > OV_WORM_MAX_RECORD_LEN) ||
+        (out->length > rest - out->header_len)) {
+        *reason = "Invalid WORM record length";
+        return false;
+    }
+
+    if (OV_WORM_VERSION == out->version) {
+        out->iterations = read_be32(frame + OV_WORM_AAD_LEN_V1);
+        out->salt = frame + OV_WORM_AAD_LEN_V1 + OV_WORM_ITER_FIELD_SIZE;
+    }
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Whether the record frame (as a whole) is of key */
+static record_key record_key_of(const uint8_t *frame, const record_header *h,
+                                const char *key, const uint8_t *fingerprint) {
+
+    uint8_t derived[OV_WORM_KEY_LEN] = {0};
+    bool ok = false;
+
+    if (h->salt) {
+
+        // (never written, no key is derived with them)
+        if ((h->iterations < OV_WORM_KDF_ITERATIONS_MIN) ||
+            (h->iterations > OV_WORM_KDF_ITERATIONS_MAX))
+            return KEY_OTHER;
+
+        ok = derive_key(key, fingerprint, h->salt, h->iterations, derived);
+
+    } else {
+        ok = derive_key_v1(key, derived);
+    }
+
+    uint8_t *plaintext = ok ? malloc(h->length) : NULL;
+    record_key result = KEY_UNKNOWN;
+
+    if (!plaintext) {
+        errno = ENOMEM;
+    } else {
+        result = decrypt_record(frame, h->aad_len, h->length, derived,
+                                plaintext)
+                     ? KEY_OWN
+                     : KEY_OTHER;
+        OPENSSL_cleanse(plaintext, h->length);
+        free(plaintext);
+    }
+
+    OPENSSL_cleanse(derived, sizeof(derived));
+    return result;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* @returns the bytes read, less than size at the end of the file, -1 on
+ * error */
+static ssize_t read_at(int fd, uint64_t offset, uint8_t *out, size_t size) {
+
+    size_t got = 0;
+
+    while (got < size) {
+        ssize_t n = pread(fd, out + got, size - got, (off_t)(offset + got));
+        if (0 < n) {
+            got += (size_t)n;
+        } else if (0 == n) {
+            break;
+        } else if (EINTR != errno) {
+            return -1;
+        }
+    }
+
+    return (ssize_t)got;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The files whose last record was found to be of a key. Whoever appends to one
+ * of them checked it as well, so this is done once per process and file: the
+ * key of a record of another process (of its salt) takes some 100 ms. With
+ * g_kdf_mutex held; an entry which is replaced costs the check again. */
+#define CHECKED_FILES 256
+
+typedef struct {
+
+    bool used;
+    dev_t dev;
+    ino_t ino;
+    char name[32];
+    uint8_t fingerprint[OV_WORM_SHA256_LEN];
+
+} checked_file;
+
+static checked_file g_checked[CHECKED_FILES];
+static size_t g_checked_next = 0;
+
+static void checked_files_clear(void) {
+
+    OPENSSL_cleanse(g_checked, sizeof(g_checked));
+    g_checked_next = 0;
+}
+
+static bool checked_file_known(const checked_file *file, bool add) {
+
+    fork_init();
+
+    if (0 != pthread_mutex_lock(&g_kdf_mutex))
+        return false;
+
+    bool known = false;
+
+    for (size_t i = 0; !known && (i < CHECKED_FILES); i++) {
+
+        const checked_file *c = &g_checked[i];
+
+        known = c->used && (c->dev == file->dev) && (c->ino == file->ino) &&
+                (0 == strcmp(c->name, file->name)) &&
+                (0 == CRYPTO_memcmp(c->fingerprint, file->fingerprint,
+                                    OV_WORM_SHA256_LEN));
+    }
+
+    if (!known && add) {
+        g_checked[g_checked_next] = *file;
+        g_checked_next = (g_checked_next + 1) % CHECKED_FILES;
+    }
+
+    pthread_mutex_unlock(&g_kdf_mutex);
+    return known;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Whether the last record of file (which has some) is of key.
+ *
+ * @param last_offset   of the last record, UINT64_MAX if not known */
+static record_key last_record_key(const char *file, uint64_t last_offset,
+                                  const char *key,
+                                  const uint8_t *fingerprint) {
+
+    uint8_t *frame = NULL;
+    record_key result = KEY_UNKNOWN;
+    record_header h = {0};
+    const char *reason = NULL;
+
+    int fd = open(file, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0)
+        return KEY_UNKNOWN;
+
+    struct stat st = {0};
+    if (0 != fstat(fd, &st))
+        goto done;
+
+    if (!S_ISREG(st.st_mode) || (0 >= st.st_size) || !clear_nonblock(fd)) {
+        errno = EPERM;
+        goto done;
+    }
+
+    const char *slash = strrchr(file, '/');
+    checked_file self = {.used = true, .dev = st.st_dev, .ino = st.st_ino};
+    snprintf(self.name, sizeof(self.name), "%.31s", slash ? slash + 1 : file);
+    memcpy(self.fingerprint, fingerprint, OV_WORM_SHA256_LEN);
+
+    if (checked_file_known(&self, false)) {
+        result = KEY_OWN;
+        goto done;
+    }
+
+    const uint64_t size = (uint64_t)st.st_size;
+
+    // (a record which was removed as incomplete began at the end of the file)
+    uint64_t offset = (last_offset < size) ? last_offset : 0;
+    uint8_t head[OV_WORM_HEADER_LEN] = {0};
+
+    while (true) {
+
+        ssize_t got = read_at(fd, offset, head, sizeof(head));
+        if (0 > got)
+            goto done;
+
+        // no file of ours: nothing is appended to it
+        if (!record_header_parse(head, (size_t)got, size - offset, &h,
+                                 &reason)) {
+            ov_log_error("%s in %s", reason, file);
+            result = KEY_OTHER;
+            goto done;
+        }
+
+        const uint64_t end = offset + h.header_len + h.length;
+        if (end >= size)
+            break;
+        offset = end;
+    }
+
+    const size_t frame_len = h.header_len + h.length;
+    frame = malloc(frame_len);
+    if (!frame)
+        goto done;
+
+    ssize_t got = read_at(fd, offset, frame, frame_len);
+    if ((ssize_t)frame_len != got) {
+        if (0 <= got)
+            errno = EIO;
+        goto done;
+    }
+
+    // (h.salt is the one of head, which is the same)
+    result = record_key_of(frame, &h, key, fingerprint);
+    if (KEY_OWN == result)
+        (void)checked_file_known(&self, true);
+
+done:;
+    const int err = errno;
+    free(frame);
+    close(fd);
+    errno = err;
+    return result;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The file for the next record of length.
+ *
+ * The records of a file are a chain of their own: nothing is appended to a file
+ * once there is a record in another one. A large record which did not fit was
+ * written to the next file, and a smaller one behind it to the first file
+ * again, which could not be read any more. So it was if the clock was set back
+ * to the day before.
+ *
+ * A file which is larger than OV_WORM_MAX_FILE_LEN cannot be read any more,
+ * nor one with too many salts (salt_fits), nor one with records of several
+ * keys (last_record_key).
+ *
+ * @param last  name of the file with the last record, empty if not known
+ * @param last_offset   of the last record within last
+ * @param salt  (optional) salt of the record, with iterations
+ * @param key   (optional) of the record, with its fingerprint */
+static bool select_log_file(const char *path, ov_time t, size_t length,
+                            const char *last, uint64_t last_offset,
+                            const uint8_t *salt, uint32_t iterations,
+                            const char *key, const uint8_t *fingerprint,
+                            char *buf, size_t size) {
+
+    if (!format_log_filename(path, t, buf, size))
+        return false;
+
+    const size_t len = strlen(buf);
+    const char *name = strrchr(buf, '/') + 1;
+    const size_t name_len = strlen(name);
+
+    struct stat st = {0};
+    unsigned part = 0;
+    bool append = true;
+    bool is_last = false;
+
+    if (0 == strncmp(last, name, name_len)) {
+
+        is_last = true;
+
+        uint64_t number = 0;
+
+        if (('.' == last[name_len]) &&
+            (!ov_convert_string_to_uint64(last + name_len + 1,
+                                  strlen(last + name_len + 1), &number) ||
+             (OV_WORM_MAX_PARTS <= number)))
+            return false;
+
+        part = (unsigned)number;
+
+    } else {
+
+        // the first record of this day, usually: there is no file yet
+        append = (0 == last[0]);
+
+        for (unsigned i = 0; i < OV_WORM_MAX_PARTS; i++) {
+
+            if (!format_part(buf, size, len, i))
+                return false;
+
+            if (0 == lstat(buf, &st))
+                part = i;
+        }
+    }
+
+    for (; part < OV_WORM_MAX_PARTS; part++) {
+
+        if (!format_part(buf, size, len, part))
+            return false;
+
+        if (0 != lstat(buf, &st))
+            return ENOENT == errno;
+
+        /* No regular file under the name of this part (a directory, a link,
+         * a FIFO of somebody who may write to path): nothing can be written
+         * there, the record goes to the part after it */
+        if (!S_ISREG(st.st_mode)) {
+            ov_log_error("WORM log part %s is no regular file, skipped", buf);
+            append = false;
+            is_last = false;
+            continue;
+        }
+
+        if (0 == st.st_size)
+            return true;
+
+        const uint64_t offset = is_last ? last_offset : UINT64_MAX;
+
+        if (append && (st.st_size > 0) &&
+            ((uint64_t)st.st_size <= g_max_file_len) &&
+            (length <= g_max_file_len - (uint64_t)st.st_size) &&
+            (!salt || salt_fits(buf, salt, iterations, offset))) {
+
+            const record_key of =
+                key ? last_record_key(buf, offset, key, fingerprint) : KEY_OWN;
+
+            if (KEY_UNKNOWN == of)
+                return false;
+
+            if (KEY_OWN == of)
+                return true;
+
+            if (part >= g_max_key_parts) {
+                ov_log_error("WORM log file %s is of another key, there are "
+                             "too many files of this day for the next one: "
+                             "the record is appended, the file cannot be read "
+                             "with one key",
+                             buf);
+                return true;
+            }
+
+            ov_log_warning("The last record of WORM log file %s is not of "
+                           "this key (another one, or it was changed): the "
+                           "records of this key go to the next file",
+                           buf);
+        }
+
+        append = false;
+        is_last = false;
+    }
+
+    ov_log_error("No WORM log file with space left at %s", path);
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
 #if OV_ARCH == OV_LINUX
 
 /* Warn once per process only: without the capability it fails for every
  * file, a warning per file would flood the log. */
 static atomic_flag append_only_warned = ATOMIC_FLAG_INIT;
 
-static void enforce_os_append_only(const char *filename) {
+static void enforce_os_append_only_fd(int fd, const char *filename) {
 
-    int fd = open(filename, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0)
+    struct stat st = {0};
+    if ((0 != fstat(fd, &st)) || !S_ISREG(st.st_mode))
         return;
 
     int flags = 0;
@@ -863,7 +1566,15 @@ static void enforce_os_append_only(const char *filename) {
             }
         }
     }
+}
 
+static void enforce_os_append_only(const char *filename) {
+
+    int fd = open(filename, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0)
+        return;
+
+    enforce_os_append_only_fd(fd, filename);
     close(fd);
 }
 
@@ -871,18 +1582,147 @@ static void enforce_os_append_only(const char *filename) {
 
 /*----------------------------------------------------------------------------*/
 
-static bool acquire_shared_lock_path(const char *lock_path, int *fd) {
+/* The mutex of the store whose directory is open as dfd, NULL on error */
+static pthread_mutex_t *store_mutex(int dfd) {
 
-    *fd = open(lock_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    fork_init();
+
+    struct stat st = {0};
+    if (0 != fstat(dfd, &st))
+        return NULL;
+
+    /* Inodes of one file system often follow each other: multiplied by the
+     * golden ratio these are far from each other in the upper bits */
+    uint64_t id = (uint64_t)st.st_ino ^ ((uint64_t)st.st_dev << 32) ^
+                  ((uint64_t)st.st_dev >> 32);
+    id *= UINT64_C(0x9e3779b97f4a7c15);
+
+    return &g_store_mutex[(id >> 32) % STORE_MUTEXES];
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Whether the locks are the ones of an open file description: fcntl refused
+ * them with EINVAL if not (a kernel before Linux 3.15) */
+#if defined(OFD_LOCKS)
+static atomic_bool g_no_ofd_locks = false;
+
+static bool use_ofd_locks(void) { return !atomic_load(&g_no_ofd_locks); }
+#endif
+
+/* The most a write or read waits in all, while the kernel says EDEADLK */
+#define DEADLOCK_WAIT_MAX_USEC (10 * 1000 * 1000)
+
+/* Waits until the .lock fd is locked, type is F_RDLCK or F_WRLCK.
+ *
+ * A POSIX lock is the one of the process: two of them, each with a thread which
+ * has the lock of a store and a thread which waits for the one of the other
+ * process, are a deadlock for the kernel. It is none, each thread has one store
+ * only and goes on, but the lock was refused with EDEADLK. On Linux the lock is
+ * the one of the open file description, for which there is no such guess.
+ * It conflicts with the POSIX lock of a process with a former version of this
+ * library, in both directions. Without it EDEADLK is tried again. */
+static bool lock_wait(int fd, short type) {
+
+    struct flock fl = {.l_type = type, .l_whence = SEEK_SET};
+
+#if defined(OFD_LOCKS)
+    if (use_ofd_locks()) {
+
+        int r = -1;
+        do {
+            r = fcntl(fd, F_OFD_SETLKW, &fl);
+        } while ((-1 == r) && (EINTR == errno));
+
+        if (-1 != r)
+            return true;
+        if (EINVAL != errno)
+            return false;
+        atomic_store(&g_no_ofd_locks, true);
+    }
+#endif
+
+    useconds_t pause = 500;
+    useconds_t slept = 0;
+
+    while (-1 == fcntl(fd, F_SETLKW, &fl)) {
+
+        if (EINTR == errno)
+            continue;
+        if ((EDEADLK != errno) || (DEADLOCK_WAIT_MAX_USEC <= slept))
+            return false;
+
+        // not in step with the other process
+        uint8_t random = 0;
+        (void)ov_random_bytes_with_zeros(&random, sizeof(random));
+        useconds_t usec = pause + pause * random / 256;
+        usleep(usec);
+        slept += usec;
+        if (pause < 16000)
+            pause *= 2;
+    }
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Opens a directory to open files within: it need not be readable */
+#if defined(O_PATH)
+#define OPEN_DIR_FLAGS (O_PATH | O_DIRECTORY | O_CLOEXEC)
+#elif defined(O_SEARCH)
+#define OPEN_DIR_FLAGS (O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+#else
+#define OPEN_DIR_FLAGS (O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+#endif
+
+/* A store locked to read: by its mutex, and by its .lock */
+typedef struct {
+
+    int dfd;
+    int lock_fd; // -1: nobody wrote to it by now
+    pthread_mutex_t *mutex;
+
+} store_reader;
+
+#define STORE_READER_INIT {.dfd = -1, .lock_fd = -1, .mutex = NULL}
+
+static void release_dir_lock(int fd);
+
+static void store_reader_unlock(store_reader *self) {
+
+    int err = errno;
+
+    release_dir_lock(self->lock_fd);
+    if (self->mutex)
+        pthread_mutex_unlock(self->mutex);
+    if (0 <= self->dfd)
+        close(self->dfd);
+
+    *self = (store_reader)STORE_READER_INIT;
+    errno = err;
+}
+
+/* To read: a directory nobody wrote to by now has no lock, *fd is -1 then.
+ * The mutex of the store is held: any close of the file ends the POSIX locks
+ * of the process */
+static bool acquire_shared_lock(int dfd, int *fd) {
+
+    *fd = lock_file_open(dfd, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (*fd < 0)
         return ENOENT == errno;
 
-    struct flock fl = {.l_type = F_RDLCK, .l_whence = SEEK_SET};
+    /* errno: of fstat, EPERM for a lock which is no regular file (it was
+     * left as by the open, 0 mostly) */
+    struct stat st = {0};
+    bool ok = (0 == fstat(*fd, &st));
+    if (ok && !S_ISREG(st.st_mode)) {
+        errno = EPERM;
+        ok = false;
+    }
 
-    while (-1 == fcntl(*fd, F_SETLKW, &fl)) {
-        if (EINTR == errno)
-            continue;
-        close(*fd);
+    if (!ok || !clear_nonblock(*fd) || !lock_wait(*fd, F_RDLCK)) {
+        lock_file_close(*fd);
         *fd = -1;
         return false;
     }
@@ -890,63 +1730,205 @@ static bool acquire_shared_lock_path(const char *lock_path, int *fd) {
     return true;
 }
 
-/* To read: a directory nobody wrote to by now has no lock, *fd is -1 then.
- * g_worm_mutex is held: any close of the file ends the locks of the process */
-static bool acquire_shared_lock(const char *file, int *fd) {
+/* @param dir  of the store, a link is followed
+ * @returns false on error, nothing is locked then */
+static bool store_reader_lock(store_reader *self, const char *dir) {
 
-    const char *slash = strrchr(file, '/');
-    char path[PATH_MAX] = {0};
+    *self = (store_reader)STORE_READER_INIT;
 
-    int n = slash ? snprintf(path, sizeof(path), "%.*s/.lock",
-                             (int)(slash - file), file)
-                  : snprintf(path, sizeof(path), ".lock");
-    if (n <= 0 || (size_t)n >= sizeof(path))
+    self->dfd = open(dir, OPEN_DIR_FLAGS);
+    if (0 > self->dfd)
         return false;
 
-    return acquire_shared_lock_path(path, fd);
+    pthread_mutex_t *mutex = store_mutex(self->dfd);
+
+    if (mutex && (0 == pthread_mutex_lock(mutex))) {
+
+        self->mutex = mutex;
+        if (acquire_shared_lock(self->dfd, &self->lock_fd))
+            return true;
+    }
+
+    store_reader_unlock(self);
+    return false;
 }
 
-static bool acquire_shared_dir_lock(const char *dir, int *fd) {
+/* The directory of file, and the name of it there */
+static const char *split_path(const char *file, char dir[PATH_MAX]) {
 
-    char lock_path[PATH_MAX] = {0};
-    int n = snprintf(lock_path, sizeof(lock_path), "%s/.lock", dir);
-    if (n <= 0 || (size_t)n >= sizeof(lock_path))
-        return false;
+    const char *slash = strrchr(file, '/');
 
-    return acquire_shared_lock_path(lock_path, fd);
+    int n = slash ? snprintf(dir, PATH_MAX, "%.*s",
+                             (slash == file) ? 1 : (int)(slash - file), file)
+                  : snprintf(dir, PATH_MAX, ".");
+
+    if ((0 >= n) || (PATH_MAX <= n)) {
+        errno = ENAMETOOLONG;
+        return NULL;
+    }
+
+    return slash ? slash + 1 : file;
 }
 
 /*----------------------------------------------------------------------------*/
 
-static int acquire_dir_lock(const char *path) {
+/* The root as it is opened and checked: without trailing slashes ("/" stays).
+ * "link/" resolved a symbolic link "link" which O_NOFOLLOW and lstat refuse
+ * as "link". */
+static bool root_path(const char *path, char out[PATH_MAX]) {
 
-    char lock_path[PATH_MAX] = {0};
-    int n = snprintf(lock_path, sizeof(lock_path), "%s/.lock", path);
-    if (n <= 0 || (size_t)n >= sizeof(lock_path))
+    size_t len = path ? strnlen(path, PATH_MAX) : 0;
+
+    if (0 == len) {
+        errno = EINVAL;
+        return false;
+    }
+
+    if (PATH_MAX <= len) {
+        errno = ENAMETOOLONG;
+        return false;
+    }
+
+    while ((len > 1) && ('/' == path[len - 1]))
+        len--;
+
+    memcpy(out, path, len);
+    out[len] = 0;
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The root of the files MUST be the writer's own (ov_worm.h): who may create
+ * entries in it can block or remove the files of a day. One of another user,
+ * one which group or others may write to, and a symbolic link are refused.
+ *
+ * @returns the descriptor of the directory checked, -1 on error */
+static int open_private_root(const char *path) {
+
+    struct stat st = {0};
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+
+    if ((fd < 0) || (0 != fstat(fd, &st))) {
+        int err = errno;
+        char errbuf[128] = {0};
+        ov_log_error("Failed to open WORM directory %s: %s", path,
+                     ov_arch_strerror(err, errbuf, sizeof(errbuf)));
+        if (fd >= 0)
+            close(fd);
+        /* O_NOFOLLOW: a symbolic link fails with ELOOP (Linux) or with
+         * ENOTDIR (macOS, with O_DIRECTORY) */
+        struct stat link = {0};
+        if ((ELOOP == err) ||
+            ((0 == lstat(path, &link)) && S_ISLNK(link.st_mode)))
+            err = EPERM;
+        errno = err;
         return -1;
+    }
 
-    int fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (!S_ISDIR(st.st_mode)) {
+        ov_log_error("WORM directory %s is no directory", path);
+        close(fd);
+        errno = ENOTDIR;
+        return -1;
+    }
+
+    if (st.st_uid != geteuid()) {
+        ov_log_error("WORM directory %s belongs to user %lu, not to the "
+                     "writing user %lu: refused",
+                     path, (unsigned long)st.st_uid,
+                     (unsigned long)geteuid());
+        close(fd);
+        errno = EPERM;
+        return -1;
+    }
+
+    if (0 != (st.st_mode & (S_IWGRP | S_IWOTH))) {
+        ov_log_error("WORM directory %s is writable by group or others "
+                     "(mode %04o): refused, it MUST be 0700",
+                     path, (unsigned)(st.st_mode & 07777));
+        close(fd);
+        errno = EPERM;
+        return -1;
+    }
+
+    return fd;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Called after the root was opened and checked, before it is locked
+ * (tests: the root is replaced meanwhile) */
+static void (*g_test_root_opened)(const char *path) = NULL;
+
+/* With the lock of the directory held: path still names the directory
+ * which was checked by open_private_root(), it was not replaced (renamed)
+ * in between. The files are opened by path from here on. */
+static bool root_is_unchanged(const char *path, int dfd) {
+
+    struct stat by_path = {0};
+    struct stat by_fd = {0};
+
+    if ((0 == lstat(path, &by_path)) && (0 == fstat(dfd, &by_fd)) &&
+        S_ISDIR(by_path.st_mode) && (by_path.st_dev == by_fd.st_dev) &&
+        (by_path.st_ino == by_fd.st_ino))
+        return true;
+
+    ov_log_error("WORM directory %s was replaced while it was opened", path);
+    errno = EPERM;
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* @param dfd    the directory path, opened
+ * @param path   (logs only) */
+static int acquire_dir_lock(int dfd, const char *path) {
+
+    int fd = lock_file_open(dfd, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW |
+                                     O_NONBLOCK);
+
+#if OV_ARCH == OV_MACOS
+    /* Two processes which create the same file at the same time: one of them
+     * may get ENOENT there, though the directory is open and O_CREAT is set.
+     * (Also of a directory which was removed, thus not for ever.) */
+    for (int i = 0; (fd < 0) && (ENOENT == errno) && (i < 100); i++) {
+        usleep(100);
+        fd = lock_file_open(dfd, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW |
+                                     O_NONBLOCK);
+    }
+#endif
+
     if (fd < 0) {
         char errbuf[128] = {0};
-        ov_log_error("Failed to open WORM lock file %s: %s", lock_path,
+        ov_log_error("Failed to open WORM lock file %s/.lock: %s", path,
                      ov_arch_strerror(errno, errbuf, sizeof(errbuf)));
         return -1;
     }
 
-    struct flock fl;
-    memset(&fl, 0, sizeof(fl));
-    fl.l_type = F_WRLCK;
-    fl.l_whence = SEEK_SET;
-    fl.l_start = 0;
-    fl.l_len = 0;
+    // errno EPERM for a lock which is no regular file (it was left unset)
+    struct stat lock_st = {0};
+    bool ok = (0 == fstat(fd, &lock_st));
+    if (ok && !S_ISREG(lock_st.st_mode)) {
+        errno = EPERM;
+        ok = false;
+    }
 
-    while (-1 == fcntl(fd, F_SETLKW, &fl)) {
-        if (EINTR == errno)
-            continue;
+    if (!ok || !clear_nonblock(fd)) {
+        int err = errno;
+        ov_log_error("WORM lock file %s/.lock is not a regular file", path);
+        lock_file_close(fd);
+        errno = err;
+        return -1;
+    }
+
+    if (!lock_wait(fd, F_WRLCK)) {
+        int err = errno;
         char errbuf[128] = {0};
-        ov_log_error("Failed to lock WORM lock file %s: %s", lock_path,
-                     ov_arch_strerror(errno, errbuf, sizeof(errbuf)));
-        close(fd);
+        ov_log_error("Failed to lock WORM lock file %s/.lock: %s", path,
+                     ov_arch_strerror(err, errbuf, sizeof(errbuf)));
+        lock_file_close(fd);
+        errno = err;
         return -1;
     }
 
@@ -960,15 +1942,63 @@ static void release_dir_lock(int fd) {
     if (fd < 0)
         return;
 
-    struct flock fl;
-    memset(&fl, 0, sizeof(fl));
-    fl.l_type = F_UNLCK;
-    fl.l_whence = SEEK_SET;
-    fl.l_start = 0;
-    fl.l_len = 0;
+    struct flock fl = {.l_type = F_UNLCK, .l_whence = SEEK_SET};
 
+    /* (the close alone does not unlock a file description which a child, that
+     * is forked right now, has as well) */
+#if defined(OFD_LOCKS)
+    (void)fcntl(fd, use_ofd_locks() ? F_OFD_SETLK : F_SETLK, &fl);
+#else
     (void)fcntl(fd, F_SETLK, &fl);
+#endif
+    lock_file_close(fd);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* What cannot be read: .enc, .intent, or "record", the one an interrupted write
+ * left (tests) */
+static const char *g_test_unreadable = NULL;
+
+/* Reads .enc or .intent, which is opened, and closes it.
+ *
+ * @param file      path of it
+ * @param name      .enc or .intent
+ * @param buf       zeroed, size octets
+ * @param octets    read, less than size
+ * @param damaged   set if this is no regular file, or a too large one. Not if
+ *                  it could not be read (EIO, ESTALE): the next attempt may,
+ *                  and a store which is damaged is set aside by its writer */
+static bool read_state_file(int fd, const char *file, const char *name,
+                            char *buf, size_t size, size_t *octets,
+                            bool *damaged) {
+
+    struct stat st = {0};
+    bool ok = (0 == fstat(fd, &st));
+
+    if (ok && (!S_ISREG(st.st_mode) || (st.st_size < 0) ||
+               ((uint64_t)st.st_size >= size))) {
+        *damaged = true;
+        ok = false;
+    }
+
+    ok = ok && clear_nonblock(fd);
+
+    if (ok && g_test_unreadable && (0 == strcmp(name, g_test_unreadable))) {
+        errno = EIO;
+        ok = false;
+    }
+
+    ok = ok && read_all(fd, (uint8_t *)buf, (size_t)st.st_size);
+    if (ok)
+        *octets = (size_t)st.st_size;
+
+    const int err = errno;
     close(fd);
+
+    note_read(file, (ok || *damaged) ? 0 : err);
+    errno = err;
+    return ok;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -983,35 +2013,27 @@ static bool read_previous_hash(const char *path,
     if (n <= 0 || (size_t)n >= sizeof(enc_path))
         return false;
 
-    int fd = open(enc_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = open(enc_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) {
-        if (ENOENT == errno) {
+        const bool absent = (ENOENT == errno);
+        note_read(enc_path, absent ? 0 : errno);
+        if (absent)
             memcpy(out_hex, OV_WORM_GENESIS_HASH, OV_WORM_HEX_HASH_LEN + 1);
-            return true;
-        }
-        char errbuf[128] = {0};
-        ov_log_error("Failed to open WORM chain file %s: %s", enc_path,
-                     ov_arch_strerror(errno, errbuf, sizeof(errbuf)));
-        return false;
-    }
-
-    struct stat st;
-    if (0 != fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 ||
-        st.st_size > 128) {
-        close(fd);
-        ov_log_error("Invalid WORM chain file %s", enc_path);
-        if (damaged)
-            *damaged = true;
-        return false;
+        return absent;
     }
 
     char buf[129] = {0};
-    size_t want = (size_t)st.st_size;
-    if (want > 0 && !read_all(fd, (uint8_t *)buf, want)) {
-        close(fd);
+    size_t want = 0;
+    bool invalid = false;
+    if (!read_state_file(fd, enc_path, ".enc", buf, sizeof(buf), &want,
+                         &invalid)) {
+        if (invalid) {
+            ov_log_error("Invalid WORM chain file %s", enc_path);
+            if (damaged)
+                *damaged = true;
+        }
         return false;
     }
-    close(fd);
 
     while (want > 0 && (buf[want - 1] == '\n' || buf[want - 1] == '\r' ||
                         buf[want - 1] == ' ')) {
@@ -1031,6 +2053,9 @@ static bool read_previous_hash(const char *path,
 
 /*----------------------------------------------------------------------------*/
 
+/* The names of the files written next to .enc and .intent begin so */
+#define TEMP_FILE ".enc.tmp."
+
 /* Replace the file name within path, it is on disk afterwards.
  *
  * @param must_sync     if false, a directory which cannot be synced after the
@@ -1047,10 +2072,10 @@ static bool persist_atomic(const char *path, const char *name,
         return false;
 
     uint32_t rnd = 0;
-    if (1 != RAND_bytes((uint8_t *)&rnd, sizeof(rnd)))
+    if (!ov_random_bytes_with_zeros((uint8_t *)&rnd, sizeof(rnd)))
         return false;
 
-    int n2 = snprintf(tmp_path, sizeof(tmp_path), "%s/.enc.tmp.%ld.%08x", path,
+    int n2 = snprintf(tmp_path, sizeof(tmp_path), "%s/" TEMP_FILE "%ld.%08x", path,
                       (long)getpid(), (unsigned)rnd);
     if (n2 <= 0 || (size_t)n2 >= sizeof(tmp_path))
         return false;
@@ -1152,6 +2177,14 @@ static bool is_daily_log_filename(const char *name) {
 /* The tests write a record while files are verified */
 static void (*g_test_verify)(const char *path, const char *key) = NULL;
 
+/* Called before each of the files is read which are verified
+ * (tests: files are removed, or added, in between) */
+static void (*g_test_verify_file)(const char *path, const char *name) = NULL;
+
+/* Called after the lstat() of the file a record goes to, before its open()
+ * (tests: the file is replaced meanwhile) */
+static void (*g_test_before_open)(const char *log_path) = NULL;
+
 typedef struct {
 
     char hash[OV_WORM_HEX_HASH_LEN + 1];
@@ -1187,20 +2220,24 @@ static bool intent_read(const char *path, intent *out, bool *damaged) {
     if (n <= 0 || (size_t)n >= sizeof(file))
         return false;
 
-    int fd = open(file, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0)
-        return ENOENT == errno;
+    int fd = open(file, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        const bool absent = (ENOENT == errno);
+        note_read(file, absent ? 0 : errno);
+        return absent;
+    }
 
     char buf[INTENT_MAX] = {0};
     char offset[32] = {0};
     char length[32] = {0};
-    struct stat st = {0};
-    bool ok = (0 == fstat(fd, &st)) && S_ISREG(st.st_mode) &&
-              (st.st_size > 0) && ((size_t)st.st_size < sizeof(buf)) &&
-              read_all(fd, (uint8_t *)buf, (size_t)st.st_size);
-    close(fd);
+    size_t octets = 0;
+    bool invalid = false;
+    if (!read_state_file(fd, file, INTENT_FILE, buf, sizeof(buf), &octets,
+                         &invalid) &&
+        !invalid)
+        return false;
 
-    ok = ok &&
+    bool ok = !invalid && (0 < octets) &&
          (4 == sscanf(buf, "%64s %31s %31s %31s", out->hash, out->file, offset,
                       length)) &&
          ov_convert_string_to_uint64(offset, strlen(offset), &out->offset) &&
@@ -1222,20 +2259,26 @@ static bool intent_read(const char *path, intent *out, bool *damaged) {
 
 /*----------------------------------------------------------------------------*/
 
-/* Whether the record announced is in the file, as a whole */
-static bool intent_is_written(int fd, const intent *self) {
+/* Whether the record announced is in the file, as a whole
+ *
+ * @returns false if this cannot be told: a record is not removed then */
+static bool intent_is_written(int fd, const intent *self, bool *written) {
 
     uint8_t *frame = malloc((size_t)self->length);
     uint8_t hash[OV_WORM_SHA256_LEN] = {0};
     char hex[OV_WORM_HEX_HASH_LEN + 1] = {0};
-    bool ok = false;
+    bool ok = frame && (0 <= lseek(fd, (off_t)self->offset, SEEK_SET)) &&
+              read_all(fd, frame, (size_t)self->length) &&
+              compute_sha256(frame, (size_t)self->length, hash);
 
-    if (frame && (0 <= lseek(fd, (off_t)self->offset, SEEK_SET)) &&
-        read_all(fd, frame, (size_t)self->length) &&
-        compute_sha256(frame, (size_t)self->length, hash)) {
+    if (g_test_unreadable && (0 == strcmp("record", g_test_unreadable))) {
+        errno = EIO;
+        ok = false;
+    }
 
+    if (ok) {
         hash_to_hex(hash, hex);
-        ok = (0 == strcmp(hex, self->hash));
+        *written = (0 == strcmp(hex, self->hash));
     }
 
     free(frame);
@@ -1318,19 +2361,25 @@ static bool intent_recover(const char *path,
         return false;
     }
 
-    int fd = open(file, O_RDWR | O_APPEND | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0 && (EPERM == errno || EACCES == errno)) {
-        ov_log_error("WORM log file %s cannot be opened to recover", file);
-        return false;
+    int fd =
+        open(file, O_RDWR | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        const bool absent = (ENOENT == errno); // not even created
+        note_read(file, absent ? 0 : errno);
+        return absent;
     }
 
-    // not even created
-    if (fd < 0)
-        return ENOENT == errno;
-
     struct stat st = {0};
-    bool ok = (0 == fstat(fd, &st)) && S_ISREG(st.st_mode) && (st.st_size >= 0);
+    bool ok = (0 == fstat(fd, &st)) && S_ISREG(st.st_mode) &&
+              clear_nonblock(fd) && (st.st_size >= 0);
     uint64_t size = ok ? (uint64_t)st.st_size : 0;
+    bool written = false;
+
+    if (ok && (size == last.offset + last.length)) {
+        errno = 0;
+        ok = intent_is_written(fd, &last, &written);
+        note_read(file, ok ? 0 : ((0 != errno) ? errno : EIO));
+    }
 
     if (ok && (size < last.offset)) {
 
@@ -1343,8 +2392,7 @@ static bool intent_recover(const char *path,
 
         // nothing of it was written
 
-    } else if ((size == last.offset + last.length) &&
-               intent_is_written(fd, &last)) {
+    } else if (written) {
 
         ov_log_warning("WORM record at %" PRIu64 " of %s completed after an "
                        "interrupted write",
@@ -1363,6 +2411,10 @@ static bool intent_recover(const char *path,
 
         ok = clear_os_append_only(fd, file) &&
              (0 == ftruncate(fd, (off_t)last.offset)) && (0 == fsync(fd));
+#if OV_ARCH == OV_LINUX
+        if (ok)
+            enforce_os_append_only(file);
+#endif
     } else {
 
         // whoever wrote behind it did not recover: no write of ours
@@ -1371,13 +2423,75 @@ static bool intent_recover(const char *path,
         ok = false;
     }
 
+    const int err = errno;
     close(fd);
+    errno = err;
     return ok;
 }
 
 /*----------------------------------------------------------------------------*/
 
-bool ov_worm_prepare(const char *key) {
+/*
+ *      ------------------------------------------------------------------------
+ *
+ *      PLAINTEXT
+ *
+ *      The strings of a record are wiped before they are freed, as the
+ *      buffers of its JSON are. Keys of objects are not (they are the names
+ *      of the fields).
+ *
+ *      ------------------------------------------------------------------------
+ */
+
+#define CLEANSE_MAX_DEPTH (OV_VALUE_MAX_DEPTH_LIMIT + 1)
+
+static void cleanse_value_strings(ov_value *value, size_t depth);
+
+static bool cleanse_object_item(const char *key, ov_value *val, void *data) {
+
+    UNUSED(key);
+    cleanse_value_strings(val, *(size_t *)data + 1);
+    return true;
+}
+
+static bool cleanse_array_item(size_t index, ov_value *val, void *data) {
+
+    UNUSED(index);
+    cleanse_value_strings(val, *(size_t *)data + 1);
+    return true;
+}
+
+static void cleanse_value_strings(ov_value *value, size_t depth) {
+
+    if (!value || (depth > CLEANSE_MAX_DEPTH))
+        return;
+
+    const char *str = ov_value_get_string(value);
+    if (str) {
+        size_t len = ov_value_get_string_len(value);
+        if (len > 0)
+            OPENSSL_cleanse((void *)str, len);
+        return;
+    }
+
+    size_t bytes_len = 0;
+    const uint8_t *bytes = ov_value_get_bytes(value, &bytes_len);
+    if (bytes) {
+        if (bytes_len > 0)
+            OPENSSL_cleanse((void *)bytes, bytes_len);
+        return;
+    }
+
+    if (ov_value_is_object(value)) {
+        ov_value_object_for_each(value, &depth, cleanse_object_item);
+    } else if (ov_value_is_array(value)) {
+        ov_value_array_for_each(value, &depth, cleanse_array_item);
+    }
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool worm_prepare(const char *key) {
 
     uint8_t derived_key[OV_WORM_KEY_LEN] = {0};
     uint8_t fingerprint[OV_WORM_SHA256_LEN] = {0};
@@ -1394,9 +2508,23 @@ bool ov_worm_prepare(const char *key) {
 
 /*----------------------------------------------------------------------------*/
 
-bool ov_worm_log(const char *path, const ov_value *msg, const char *key) {
+bool ov_worm_prepare(const char *key) {
 
-    if (!path || !path[0] || !msg || !key || !key[0])
+    const int cancel = cancel_disable();
+    bool result = worm_prepare(key);
+    cancel_restore(cancel);
+    return result;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool worm_log(const char *root, const ov_value *msg, const char *key) {
+
+    if (!root || !root[0] || !msg || !key || !key[0])
+        return false;
+
+    char path[PATH_MAX] = {0};
+    if (!root_path(root, path))
         return false;
 
     uint8_t derived_key[OV_WORM_KEY_LEN] = {0};
@@ -1410,11 +2538,11 @@ bool ov_worm_log(const char *path, const ov_value *msg, const char *key) {
         OPENSSL_cleanse(fingerprint, sizeof(fingerprint));
         return false;
     }
-    OPENSSL_cleanse(fingerprint, sizeof(fingerprint));
 
     bool result = false;
     bool damaged = false;
-    bool mutex_locked = false;
+    pthread_mutex_t *mutex = NULL; // locked
+    int root_fd = -1;
     int lock_fd = -1;
     int log_fd = -1;
 
@@ -1430,17 +2558,33 @@ bool ov_worm_log(const char *path, const ov_value *msg, const char *key) {
     uint8_t *frame = NULL;
     size_t frame_len = 0;
 
-    if (0 != pthread_mutex_lock(&g_worm_mutex))
-        goto cleanup;
-    mutex_locked = true;
-
     if (!ov_dir_tree_create(path)) {
+        /* (a path which is there, but no directory, was reported with
+         * errno 0) */
+        struct stat st = {0};
+        if ((0 == errno) && (0 == stat(path, &st)) && !S_ISDIR(st.st_mode))
+            errno = ENOTDIR;
         ov_log_error("Failed to create WORM directory %s", path);
         goto cleanup;
     }
 
-    lock_fd = acquire_dir_lock(path);
-    if (lock_fd < 0)
+    root_fd = open_private_root(path);
+    if (root_fd < 0)
+        goto cleanup;
+
+    /* Of the directory which was opened: its .lock is opened by the same
+     * descriptor, whatever path names by now */
+    mutex = store_mutex(root_fd);
+    if (!mutex || (0 != pthread_mutex_lock(mutex))) {
+        mutex = NULL;
+        goto cleanup;
+    }
+
+    if (g_test_root_opened)
+        g_test_root_opened(path);
+
+    lock_fd = acquire_dir_lock(root_fd, path);
+    if ((lock_fd < 0) || !root_is_unchanged(path, root_fd))
         goto cleanup;
 
     char prev_hash[OV_WORM_HEX_HASH_LEN + 1] = {0};
@@ -1518,7 +2662,8 @@ bool ov_worm_log(const char *path, const ov_value *msg, const char *key) {
 
     if (!intent_read(path, &last, &damaged) ||
         !select_log_file(path, now, frame_len, last.file, last.offset, salt,
-                         g_kdf_iterations, log_path, sizeof(log_path)))
+                         g_kdf_iterations, key, fingerprint, log_path,
+                         sizeof(log_path)))
         goto cleanup;
 
     /* A file which is not there yet is created with its intent on disk only:
@@ -1528,8 +2673,10 @@ bool ov_worm_log(const char *path, const ov_value *msg, const char *key) {
 
     struct stat log_stat = {0};
     intent next = {.length = frame_len};
+    const char *log_name = log_path + strlen(path) + 1;
+    bool created = false;
 
-    if (0 == lstat(log_path, &log_stat)) {
+    if (0 == fstatat(root_fd, log_name, &log_stat, AT_SYMLINK_NOFOLLOW)) {
 
         if (!S_ISREG(log_stat.st_mode) || (log_stat.st_size < 0)) {
             ov_log_error("WORM log file %s is no regular file", log_path);
@@ -1541,17 +2688,27 @@ bool ov_worm_log(const char *path, const ov_value *msg, const char *key) {
     } else if (ENOENT != errno) {
 
         goto cleanup;
+
+    } else {
+
+        created = true;
     }
 
     memcpy(next.hash, next_hash_hex, sizeof(next.hash));
-    snprintf(next.file, sizeof(next.file), "%s",
-             log_path + strlen(path) + 1);
+    snprintf(next.file, sizeof(next.file), "%s", log_name);
 
     if (!intent_write(path, &next))
         goto cleanup;
 
-    log_fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW,
-                  0600);
+    if (g_test_before_open)
+        g_test_before_open(log_path);
+
+    /* O_NONBLOCK: a FIFO put in place of the file after lstat() would block
+     * the open forever. Cleared once it is known to be a regular file. */
+    log_fd = openat(root_fd, log_name,
+                    O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW |
+                        O_NONBLOCK,
+                    0600);
     if (log_fd < 0) {
         char errbuf[128] = {0};
         ov_log_error("Failed to open WORM log file %s: %s", log_path,
@@ -1559,8 +2716,17 @@ bool ov_worm_log(const char *path, const ov_value *msg, const char *key) {
         goto cleanup;
     }
 
-    if (0 != fstat(log_fd, &log_stat) || !S_ISREG(log_stat.st_mode) ||
-        (log_stat.st_size < 0) || (next.offset != (uint64_t)log_stat.st_size))
+    if (0 != fstat(log_fd, &log_stat) || !S_ISREG(log_stat.st_mode)) {
+        ov_log_error("WORM log file %s is no regular file", log_path);
+        goto cleanup;
+    }
+
+    int fd_flags = fcntl(log_fd, F_GETFL);
+    if ((fd_flags < 0) ||
+        (0 != fcntl(log_fd, F_SETFL, fd_flags & ~O_NONBLOCK)))
+        goto cleanup;
+
+    if ((log_stat.st_size < 0) || (next.offset != (uint64_t)log_stat.st_size))
         goto cleanup;
 
     if (!write_all(log_fd, frame, frame_len) || 0 != fsync(log_fd)) {
@@ -1569,6 +2735,16 @@ bool ov_worm_log(const char *path, const ov_value *msg, const char *key) {
                      ov_arch_strerror(errno, errbuf, sizeof(errbuf)));
         goto cleanup;
     }
+
+    /* The name of a new file is durable with its directory only. (The record is
+     * written: an error made the caller log it once more) */
+    if (created && !ov_dir_sync(path))
+        ov_log_warning("WORM log file %s is new, its directory could not be "
+                       "synced", log_path);
+
+#if OV_ARCH == OV_LINUX
+    enforce_os_append_only_fd(log_fd, log_path);
+#endif
 
     if (0 != close(log_fd)) {
         log_fd = -1;
@@ -1582,41 +2758,60 @@ bool ov_worm_log(const char *path, const ov_value *msg, const char *key) {
         ov_log_warning("WORM record in %s written, its chain file is not: it "
                        "is completed by the next one", log_path);
 
-#if OV_ARCH == OV_LINUX
-    enforce_os_append_only(log_path);
-#endif
-
     result = true;
 
-cleanup:
+cleanup:;
+    // of what failed: the caller decides by it what to do with the store
+    const int err = errno;
     if (log_fd >= 0)
         close(log_fd);
     if (lock_fd >= 0)
         release_dir_lock(lock_fd);
-    if (mutex_locked)
-        pthread_mutex_unlock(&g_worm_mutex);
+    if (mutex)
+        pthread_mutex_unlock(mutex);
+    if (root_fd >= 0)
+        close(root_fd);
 
     if (plaintext) {
         OPENSSL_cleanse(plaintext, pt_len);
         free(plaintext);
     }
     free(frame);
-    free(json_str);
+    if (json_str) {
+        OPENSSL_cleanse(json_str, strlen(json_str));
+        free(json_str);
+    }
     free(timestamp);
     ov_value_free(ts_val);
+    // the plaintext of the record, as copy and as parsed again
+    cleanse_value_strings(copy, 0);
     ov_value_free(copy);
     ov_value_free(hash_val);
+    cleanse_value_strings(parsed, 0);
     ov_value_free(parsed);
+    cleanse_value_strings(entry, 0);
     ov_value_free(entry);
     OPENSSL_cleanse(derived_key, sizeof(derived_key));
+    OPENSSL_cleanse(fingerprint, sizeof(fingerprint));
 
+    errno = err;
     if (!result) {
         if (damaged)
             errno = EBADMSG;
-        else if (EBADMSG == errno)
+        else if (EBADMSG == err)
             errno = EIO;
     }
 
+    return result;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_worm_log(const char *path, const ov_value *msg, const char *key) {
+
+    const int cancel = cancel_disable();
+    bool result = worm_log(path, msg, key);
+    cancel_restore(cancel);
     return result;
 }
 
@@ -1637,14 +2832,19 @@ bool ov_worm_write(const char *path, const char *message, const char *key) {
         return false;
     }
 
+    // a copy of the message: wiped as the ones of ov_worm_log
     if (!ov_value_object_set(out, "message", val)) {
+        cleanse_value_strings(val, 0);
         ov_value_free(val);
         ov_value_free(out);
         return false;
     }
 
     bool result = ov_worm_log(path, out, key);
+    int err = errno;
+    cleanse_value_strings(out, 0);
     ov_value_free(out);
+    errno = err;
     return result;
 }
 
@@ -1663,8 +2863,11 @@ typedef struct {
 
 } file_end;
 
-/* With the directory locked: the chain is the one of the file then */
-static void file_end_read(const char *file, file_end *out) {
+/* With the directory locked: the chain is the one of the file then
+ *
+ * @returns false with errno set if the end is not known due to an error: the
+ * records of the file can be read nevertheless */
+static bool file_end_read(const char *file, file_end *out) {
 
     char path[PATH_MAX] = {0};
     const char *slash = strrchr(file, '/');
@@ -1676,20 +2879,27 @@ static void file_end_read(const char *file, file_end *out) {
                              (slash == file) ? 1 : (int)(slash - file), file)
                   : snprintf(path, sizeof(path), ".");
     if (n <= 0 || (size_t)n >= sizeof(path))
-        return;
+        return true;
 
     intent last = {0};
     char hash[OV_WORM_HEX_HASH_LEN + 1] = {0};
 
-    if (!intent_read(path, &last, NULL) || (0 == last.hash[0]) ||
-        (0 != strcmp(last.file, name)) ||
-        !read_previous_hash(path, hash, NULL))
-        return;
+    bool damaged = false;
+
+    if (!intent_read(path, &last, &damaged))
+        return damaged;
+
+    if ((0 == last.hash[0]) || (0 != strcmp(last.file, name)))
+        return true;
+
+    if (!read_previous_hash(path, hash, &damaged))
+        return damaged;
 
     memcpy(out->written, hash, sizeof(hash));
     memcpy(out->announced, last.hash, sizeof(last.hash));
     out->offset = last.offset;
     out->length = last.length;
+    return true;
 }
 
 /* The part of the file to be read: without a record which was announced and
@@ -1746,20 +2956,116 @@ static bool file_end_is_valid(const file_end *self, const char *hash) {
 
 /*----------------------------------------------------------------------------*/
 
+/* audit_YYYY-MM-DD.log.NNN */
+typedef char log_name[32];
+
 /* How a file is linked to the others, both empty if it has no record */
 typedef struct {
 
     char previous[OV_WORM_HEX_HASH_LEN + 1]; // hash within its first record
     char last[OV_WORM_HEX_HASH_LEN + 1];     // hash of its last record
 
+    // of another key: previous is within its first record, thus not known
+    bool foreign;
+
+    // not the file it was (see last_file)
+    bool replaced;
+
+    log_name name;
+
 } file_link;
 
-/* @param link  (optional) set with success */
-static bool read_file(const char *path, uint8_t **buffer, size_t *bytes,
-                      const char *key, file_link *link) {
+/* The file written last, as it was at one time. What is appended since is not
+ * read: a file which is written to all the time could never be verified */
+typedef struct {
 
-    if (!path || !path[0] || !buffer || !bytes || !key || !key[0])
+    bool known;
+    dev_t dev;
+    ino_t ino;
+    uint64_t size;
+    file_end end;
+
+} last_file;
+
+/* A file whose first record is not of key: whether it is one of another key as
+ * a whole. The structure of the records and the hash of the last one can be
+ * told without the key, and are.
+ *
+ * A file whose last record is of key is none: its first one was changed, or it
+ * has records of several keys (former versions appended them). A changed first
+ * and last record is not to be told from another key, which is why a file of
+ * another key is never taken for a good one.
+ *
+ * @param last  set to the hash of the last record
+ * @returns 0 if so, an errno if not (EBADMSG: changed, ENOTSUP: a record of
+ *          a later version) */
+static int check_foreign(const char *path, const uint8_t *raw, size_t size,
+                         const char *key, const uint8_t *fingerprint,
+                         char last[OV_WORM_HEX_HASH_LEN + 1]) {
+
+    size_t offset = 0;
+    record_header h = {0};
+
+    while (true) {
+
+        const char *reason = NULL;
+
+        if (!record_header_parse(raw + offset, size - offset, size - offset,
+                                 &h, &reason)) {
+            ov_log_error("%s in %s", reason, path);
+            return h.later ? ENOTSUP : EBADMSG;
+        }
+
+        const size_t length = h.header_len + h.length;
+        if (length == size - offset)
+            break;
+        offset += length;
+    }
+
+    if (0 < offset) {
+
+        const record_key of =
+            record_key_of(raw + offset, &h, key, fingerprint);
+        if (KEY_UNKNOWN == of)
+            return errno;
+        if (KEY_OWN == of) {
+            ov_log_error("WORM authentication/decryption failed at record 0 "
+                         "in %s, its last record is of this key",
+                         path);
+            return EBADMSG;
+        }
+    }
+
+    uint8_t hash[OV_WORM_SHA256_LEN] = {0};
+    if (!compute_sha256(raw + offset, size - offset, hash))
+        return EIO;
+
+    hash_to_hex(hash, last);
+    return 0;
+}
+
+/* Whether dir is the store locked still: it may be renamed, by whoever sets it
+ * aside, and another one be there */
+static bool store_is_at(const store_reader *self, const char *dir) {
+
+    struct stat by_path = {0};
+    struct stat by_fd = {0};
+
+    return (0 == stat(dir, &by_path)) && (0 == fstat(self->dfd, &by_fd)) &&
+           (by_path.st_dev == by_fd.st_dev) && (by_path.st_ino == by_fd.st_ino);
+}
+
+/* @param link  (optional) set with success, and with OV_WORM_ERRNO_KEY
+ * @param part  (optional) what to read of it, needs link
+ * @returns false with errno set, see ov_worm_read_file */
+static bool read_file(const char *path, uint8_t **buffer, size_t *bytes,
+                      const char *key, file_link *link,
+                      const last_file *part) {
+
+    if (!path || !path[0] || !buffer || !bytes || !key || !key[0]) {
+        errno = EINVAL;
         return false;
+    }
 
     /* The keys of this file: the cache of all of them (derive_key) is
      * smaller, records of more salts in turns derived each key again */
@@ -1775,12 +3081,15 @@ static bool read_file(const char *path, uint8_t **buffer, size_t *bytes,
         !key_fingerprint(key, fingerprint)) {
         OPENSSL_cleanse(derived_key_v1, sizeof(derived_key_v1));
         OPENSSL_cleanse(fingerprint, sizeof(fingerprint));
+        errno = ENOMEM;
         return false;
     }
 
     bool result = false;
-    bool mutex_locked = false;
-    int lock_fd = -1;
+    const int errno_before = errno;
+    int reason = 0; // errno of a failure, 0: the one of the system call
+    errno = 0;
+    store_reader store = STORE_READER_INIT;
     int fd = -1;
     uint8_t *raw = NULL;
     uint8_t *out_buf = NULL;
@@ -1789,27 +3098,50 @@ static bool read_file(const char *path, uint8_t **buffer, size_t *bytes,
     uint8_t *rec_pt = NULL;
     size_t rec_pt_cap = 0;
     file_end end = {0};
+    int end_error = 0; // the end is not known due to this error
 
     /* Not while a record is appended: half of it is no valid file */
-    if (0 != pthread_mutex_lock(&g_worm_mutex))
-        goto cleanup;
-    mutex_locked = true;
+    char dir[PATH_MAX] = {0};
+    const char *name = split_path(path, dir);
 
-    if (!acquire_shared_lock(path, &lock_fd)) {
-        ov_log_error("Failed to lock WORM log file %s", path);
+    if (!name || !store_reader_lock(&store, dir)) {
+        // (without the directory there is no file either)
+        if (ENOENT != errno)
+            ov_log_error("Failed to lock WORM log file %s", path);
         goto cleanup;
     }
 
-    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    fd = openat(store.dfd, name,
+                O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0)
         goto cleanup;
 
     struct stat st;
-    if (0 != fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 ||
-        (uint64_t)st.st_size > OV_WORM_MAX_FILE_LEN)
+    if (0 != fstat(fd, &st))
+        goto cleanup;
+
+    if (!S_ISREG(st.st_mode)) {
+        reason = EPERM;
+        goto cleanup;
+    }
+
+    if ((st.st_size < 0) || ((uint64_t)st.st_size > OV_WORM_MAX_FILE_LEN)) {
+        reason = EFBIG;
+        goto cleanup;
+    }
+
+    if (part && ((st.st_dev != part->dev) || (st.st_ino != part->ino))) {
+        link->replaced = true;
+        reason = ESTALE;
+        goto cleanup;
+    }
+
+    if (!clear_nonblock(fd))
         goto cleanup;
 
     size_t file_size = (size_t)st.st_size;
+    if (part && (file_size > part->size))
+        file_size = (size_t)part->size;
     if (file_size > 0) {
         raw = malloc(file_size);
         if (!raw)
@@ -1822,13 +3154,31 @@ static bool read_file(const char *path, uint8_t **buffer, size_t *bytes,
     close(fd);
     fd = -1;
 
-    file_end_read(path, &end);
+    if (part) {
+
+        end = part->end;
+
+    } else if (!file_end_read(path, &end)) {
+
+        end_error = (0 != errno) ? errno : EIO;
+        if (trouble_begins(path, "end"))
+            ov_log_warning("WORM log file %s is read without a check of its "
+                           "end: records cut off there are not noticed",
+                           path);
+
+    } else {
+
+        (void)trouble_ends(path, "end");
+        if (!store_is_at(&store, dir))
+            end = (file_end){0}; // the one of another store
+    }
+
     file_size = file_end_size(&end, raw, file_size);
 
-    release_dir_lock(lock_fd);
-    lock_fd = -1;
-    pthread_mutex_unlock(&g_worm_mutex);
-    mutex_locked = false;
+    store_reader_unlock(&store);
+
+    // (what .intent and .enc left there is no reason)
+    errno = 0;
 
     size_t offset = 0;
     size_t record_index = 0;
@@ -1840,66 +3190,65 @@ static bool read_file(const char *path, uint8_t **buffer, size_t *bytes,
     while (offset < file_size) {
 
         const uint8_t *frame = raw + offset;
-        size_t aad_len = OV_WORM_AAD_LEN;
+        record_header h = {0};
+        const char *wrong = NULL;
 
-        if ((file_size - offset < OV_WORM_MAGIC_LEN) ||
-            (0 != memcmp(frame, OV_WORM_MAGIC, OV_WORM_MAGIC_LEN - 1))) {
-            ov_log_error("Invalid WORM record magic in %s", path);
-            goto cleanup;
-        }
+        if (!record_header_parse(frame, file_size - offset, file_size - offset,
+                                 &h, &wrong)) {
+            ov_log_error("%s in %s", wrong, path);
 
-        uint8_t version = frame[OV_WORM_MAGIC_LEN - 1];
-
-        if (OV_WORM_VERSION_1 == version) {
-            aad_len = OV_WORM_AAD_LEN_V1;
-        } else if (OV_WORM_VERSION != version) {
-            ov_log_error("Invalid WORM record magic in %s", path);
-            goto cleanup;
-        }
-
-        size_t header_len = aad_len + OV_WORM_NONCE_LEN + OV_WORM_TAG_LEN;
-
-        if (file_size - offset < header_len) {
-            ov_log_error("Truncated WORM record header in %s", path);
-            goto cleanup;
-        }
-
-        uint32_t ct_len = read_be32(frame + OV_WORM_MAGIC_LEN);
-        if (ct_len == 0 || ct_len > OV_WORM_MAX_RECORD_LEN ||
-            (size_t)ct_len > file_size - offset - header_len) {
-            ov_log_error("Invalid WORM record length in %s", path);
-            goto cleanup;
-        }
-
-        uint8_t *record_key = derived_key_v1;
-
-        if (OV_WORM_VERSION == version) {
-
-            uint32_t iterations = read_be32(frame + OV_WORM_AAD_LEN_V1);
-            const uint8_t *salt =
-                frame + OV_WORM_AAD_LEN_V1 + OV_WORM_ITER_FIELD_SIZE;
-
-            record_key = NULL;
-            for (size_t i = 0; !record_key && (i < seen_salt_count); i++) {
-                if ((iterations == seen_salts[i].iterations) &&
-                    (0 == memcmp(salt, seen_salts[i].salt, OV_WORM_SALT_LEN)))
-                    record_key = seen_salts[i].key;
+            if (h.later) {
+                reason = ENOTSUP;
+                goto cleanup;
             }
 
-            if (!record_key) {
+            /* Half a record at the end may be one which was interrupted: it
+             * cannot be told whether something is wrong */
+            const size_t rest = file_size - offset;
+            const bool half = (rest < OV_WORM_MAGIC_LEN) ||
+                              (0 == memcmp(frame, OV_WORM_MAGIC,
+                                           OV_WORM_MAGIC_LEN - 1));
+            reason = (half && end_error) ? end_error : EBADMSG;
+            goto cleanup;
+        }
+
+        const size_t aad_len = h.aad_len;
+        const size_t header_len = h.header_len;
+        const uint32_t ct_len = h.length;
+
+        uint8_t *used_key = derived_key_v1;
+
+        if (OV_WORM_VERSION == h.version) {
+
+            const uint32_t iterations = h.iterations;
+            const uint8_t *salt = h.salt;
+
+            used_key = NULL;
+            for (size_t i = 0; !used_key && (i < seen_salt_count); i++) {
+                if ((iterations == seen_salts[i].iterations) &&
+                    (0 == memcmp(salt, seen_salts[i].salt, OV_WORM_SALT_LEN)))
+                    used_key = seen_salts[i].key;
+            }
+
+            if (!used_key) {
 
                 if (seen_salt_count >= OV_WORM_MAX_SALTS_PER_FILE) {
                     ov_log_error("WORM file %s exceeds maximum distinct KDF "
                                  "salts (%u)",
                                  path, (unsigned)OV_WORM_MAX_SALTS_PER_FILE);
+                    reason = EBADMSG;
                     goto cleanup;
                 }
 
-                record_key = seen_salts[seen_salt_count].key;
+                used_key = seen_salts[seen_salt_count].key;
 
                 if (!derive_key(key, fingerprint, salt, iterations,
-                                record_key)) {
+                                used_key)) {
                     ov_log_error("WORM key derivation failed in %s", path);
+                    reason = ((iterations < OV_WORM_KDF_ITERATIONS_MIN) ||
+                              (iterations > OV_WORM_KDF_ITERATIONS_MAX))
+                                 ? EBADMSG
+                                 : ENOMEM;
                     goto cleanup;
                 }
 
@@ -1910,7 +3259,7 @@ static bool read_file(const char *path, uint8_t **buffer, size_t *bytes,
             }
         }
 
-        if ((size_t)ct_len > rec_pt_cap) {
+        if (!rec_pt || ((size_t)ct_len > rec_pt_cap)) {
             uint8_t *grown = malloc((size_t)ct_len + 1);
             if (!grown)
                 goto cleanup;
@@ -1922,9 +3271,40 @@ static bool read_file(const char *path, uint8_t **buffer, size_t *bytes,
             rec_pt_cap = (size_t)ct_len;
         }
 
-        if (!decrypt_record(frame, aad_len, (size_t)ct_len, record_key,
+        if (!decrypt_record(frame, aad_len, (size_t)ct_len, used_key,
                             rec_pt)) {
-            ov_log_error("WORM authentication/decryption failed in %s", path);
+
+            char last[OV_WORM_HEX_HASH_LEN + 1] = {0};
+
+            reason = (0 == record_index)
+                         ? check_foreign(path, raw, file_size, key, fingerprint,
+                                         last)
+                         : EBADMSG;
+
+            if (0 != reason) {
+                ov_log_error("WORM authentication/decryption failed at record "
+                             "%zu in %s",
+                             record_index, path);
+                goto cleanup;
+            }
+
+            // cut at its end: this is told without the key
+            if (!file_end_is_valid(&end, last)) {
+                ov_log_error("WORM records are missing at the end of %s",
+                             path);
+                reason = EBADMSG;
+                goto cleanup;
+            }
+
+            ov_log_error("WORM file %s is not of this key: it was written "
+                         "with another one, or changed",
+                         path);
+            reason = OV_WORM_ERRNO_KEY;
+
+            if (link) {
+                link->foreign = true;
+                memcpy(link->last, last, sizeof(last));
+            }
             goto cleanup;
         }
         rec_pt[ct_len] = '\0';
@@ -1940,6 +3320,7 @@ static bool read_file(const char *path, uint8_t **buffer, size_t *bytes,
                                                (ov_value_config){0}, NULL);
         if (!parsed) {
             ov_log_error("WORM record JSON parse failed in %s", path);
+            reason = EBADMSG;
             goto cleanup;
         }
 
@@ -1956,12 +3337,14 @@ static bool read_file(const char *path, uint8_t **buffer, size_t *bytes,
         if (chain_ok && (0 == record_index))
             memcpy(first_hash, rec_hash, OV_WORM_HEX_HASH_LEN);
 
+        cleanse_value_strings(parsed, 0);
         ov_value_free(parsed);
 
         if (!chain_ok) {
             ov_log_error("WORM hash chain verification failed at record %zu "
                          "in %s",
                          record_index, path);
+            reason = EBADMSG;
             goto cleanup;
         }
 
@@ -2008,13 +3391,16 @@ static bool read_file(const char *path, uint8_t **buffer, size_t *bytes,
 
     if (!file_end_is_valid(&end, expected_hash)) {
         ov_log_error("WORM records are missing at the end of %s", path);
+        reason = EBADMSG;
         goto cleanup;
     }
 
     if (*buffer) {
         /* FILL mode: *bytes holds caller buffer capacity on input */
-        if (out_len > *bytes)
+        if (out_len > *bytes) {
+            reason = ENOBUFS;
             goto cleanup;
+        }
         if (out_len > 0)
             memcpy(*buffer, out_buf, out_len);
         if (out_len < *bytes)
@@ -2040,11 +3426,11 @@ static bool read_file(const char *path, uint8_t **buffer, size_t *bytes,
     result = true;
 
 cleanup:
+    if (0 == reason)
+        reason = (0 != errno) ? errno : EIO;
     if (fd >= 0)
         close(fd);
-    release_dir_lock(lock_fd);
-    if (mutex_locked)
-        pthread_mutex_unlock(&g_worm_mutex);
+    store_reader_unlock(&store);
     if (rec_pt) {
         OPENSSL_cleanse(rec_pt, rec_pt_cap);
         free(rec_pt);
@@ -2058,6 +3444,8 @@ cleanup:
     OPENSSL_cleanse(seen_salts, sizeof(seen_salts));
     OPENSSL_cleanse(fingerprint, sizeof(fingerprint));
 
+    errno = result ? errno_before : reason;
+
     return result;
 }
 
@@ -2066,50 +3454,282 @@ cleanup:
 bool ov_worm_read_file(const char *path, uint8_t **buffer, size_t *bytes,
                        const char *key) {
 
-    return read_file(path, buffer, bytes, key, NULL);
+    const int cancel = cancel_disable();
+    bool result = read_file(path, buffer, bytes, key, NULL, NULL);
+    cancel_restore(cancel);
+    return result;
 }
 
 /*----------------------------------------------------------------------------*/
 
-/* Links of all files within path.
- *
- * @param file  name of the one written last
- * @param found set if it is there
- * @returns their number, -1 on error */
-static ssize_t read_links(const char *path, const char *key, const char *file,
-                          file_link **out, bool *found) {
+/* The store as it is at one time */
+typedef struct {
+
+    intent last;                         // what was written last
+    char hash[OV_WORM_HEX_HASH_LEN + 1]; // the last hash of all
+
+    log_name *names; // of all files
+    size_t count;
+
+    // the directory
+    dev_t dev;
+    ino_t ino;
+
+    // not known if a write was interrupted, or without .intent
+    last_file end;
+
+} snapshot;
+
+/* (errno is the one of whatever failed before) */
+static void snapshot_free_names(snapshot *self) {
+
+    const int err = errno;
+    free(self->names);
+    self->names = NULL;
+    self->count = 0;
+    errno = err;
+}
+
+/* The names of the files within path */
+static bool snapshot_names(snapshot *self, const char *path) {
 
     DIR *dir = opendir(path);
     if (!dir)
-        return -1;
+        return false;
 
-    file_link *links = NULL;
-    size_t count = 0;
-    bool ok = true;
-    struct dirent *entry = NULL;
+    int err = 0;
+    size_t capacity = 0;
 
-    while (ok && (NULL != (entry = readdir(dir)))) {
+    while (0 == err) {
+
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            err = errno; // a file not listed is one missing
+            break;
+        }
 
         if (!is_daily_log_filename(entry->d_name))
             continue;
 
-        if (0 == strcmp(entry->d_name, file))
-            *found = true;
+        if (self->count == capacity) {
+
+            capacity = (0 == capacity) ? 64 : 2 * capacity;
+            log_name *grown = realloc(self->names, capacity * sizeof(log_name));
+            if (!grown) {
+                err = ENOMEM;
+                break;
+            }
+            self->names = grown;
+        }
+
+        // (its length is checked above: 24 at most)
+        memcpy(self->names[self->count++], entry->d_name,
+               strlen(entry->d_name) + 1);
+    }
+
+    closedir(dir);
+    errno = err;
+    return 0 == err;
+}
+
+/* With the store locked once: the files and the head belong together. A file
+ * is not changed any more once there is another one behind it.
+ *
+ * @param names     with the names of the files
+ * @returns false with errno set, there is nothing to clear then */
+static bool snapshot_take_once(snapshot *self, const char *path, bool names,
+                               bool *moved) {
+
+    store_reader store = STORE_READER_INIT;
+    bool damaged = false;
+
+    *self = (snapshot){0};
+
+    if (!store_reader_lock(&store, path))
+        return false;
+
+    bool ok = intent_read(path, &self->last, &damaged) &&
+              read_previous_hash(path, self->hash, &damaged);
+
+    if (!ok && damaged)
+        errno = EBADMSG;
+    else if (!ok && (EBADMSG == errno))
+        errno = EIO;
+
+    ok = ok && (!names || snapshot_names(self, path));
+
+    struct stat st = {0};
+    if (ok) {
+        ok = (0 == fstat(store.dfd, &st));
+        self->dev = st.st_dev;
+        self->ino = st.st_ino;
+    }
+
+    /* Its last record is the one of the head: with the size it has now it is
+     * the same whatever is appended */
+    if (ok && names && self->last.hash[0] &&
+        (0 == strcmp(self->last.hash, self->hash)) &&
+        (0 == fstatat(store.dfd, self->last.file, &st, AT_SYMLINK_NOFOLLOW)) &&
+        S_ISREG(st.st_mode) && (0 <= st.st_size)) {
+
+        self->end = (last_file){.known = true,
+                                .dev = st.st_dev,
+                                .ino = st.st_ino,
+                                .size = (uint64_t)st.st_size,
+                                .end = {.offset = self->last.offset,
+                                        .length = self->last.length}};
+        memcpy(self->end.end.written, self->hash, sizeof(self->hash));
+        memcpy(self->end.end.announced, self->last.hash,
+               sizeof(self->last.hash));
+    }
+
+    // (all of it was read by the path)
+    *moved = ok && !store_is_at(&store, path);
+
+    store_reader_unlock(&store);
+
+    if (!ok)
+        snapshot_free_names(self);
+
+    return ok;
+}
+
+static bool snapshot_take(snapshot *self, const char *path, bool names) {
+
+    for (size_t i = 0; i < VERIFY_MAX; i++) {
+
+        bool moved = false;
+        if (!snapshot_take_once(self, path, names, &moved))
+            return false;
+        if (!moved)
+            return true;
+
+        // the store was renamed meanwhile
+        snapshot_free_names(self);
+    }
+
+    errno = EAGAIN;
+    return false;
+}
+
+static bool snapshot_has(const snapshot *self, const char *name) {
+
+    for (size_t i = 0; i < self->count; i++) {
+        if (0 == strcmp(self->names[i], name))
+            return true;
+    }
+
+    return false;
+}
+
+/* Whether a record was written since
+ *
+ * @returns false with errno set if this cannot be told */
+static bool snapshot_is_outdated(const snapshot *self, const char *path,
+                                 bool *outdated) {
+
+    snapshot now = {0};
+
+    if (!snapshot_take(&now, path, false))
+        return false;
+
+    *outdated = (0 != strcmp(now.hash, self->hash)) ||
+                (0 != strcmp(now.last.hash, self->last.hash));
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Without the files which are gone by now. The oldest ones are removed all at
+ * once, with the store locked: read before, the first of them was no
+ * predecessor of the ones left.
+ *
+ * @param removed   set if there is such a one
+ * @returns false with errno set */
+static bool links_drop_removed(const char *path, const snapshot *files,
+                               file_link *links, size_t *count,
+                               bool *removed) {
+
+    store_reader store = STORE_READER_INIT;
+
+    if (!store_reader_lock(&store, path))
+        return false;
+
+    size_t kept = 0;
+    struct stat st = {0};
+
+    // the store as a whole, and another one is there
+    if ((0 == fstat(store.dfd, &st)) &&
+        ((st.st_dev != files->dev) || (st.st_ino != files->ino))) {
+        *removed = true;
+        *count = 0;
+    }
+
+    for (size_t i = 0; i < *count; i++) {
+
+        if ((0 != fstatat(store.dfd, links[i].name, &st,
+                          AT_SYMLINK_NOFOLLOW)) &&
+            (ENOENT == errno)) {
+            *removed = true;
+            continue;
+        }
+
+        if (kept != i)
+            links[kept] = links[i];
+        kept++;
+    }
+
+    *count = kept;
+    store_reader_unlock(&store);
+    return true;
+}
+
+/* Links of all files of the snapshot. The ones added since are not of it.
+ *
+ * @param removed   set if one of them was removed meanwhile
+ * @returns their number, the ones of another key included, -1 on error (errno
+ * is the one of the read of the file) */
+static ssize_t read_links(const char *path, const char *key,
+                          const snapshot *files, file_link **out,
+                          bool *removed) {
+
+    size_t count = 0;
+    bool ok = true;
+    int err = ENOMEM;
+
+    file_link *links = calloc(files->count + 1, sizeof(file_link));
+    if (!links) {
+        errno = ENOMEM;
+        return -1;
+    }
+
+    for (size_t i = 0; ok && (i < files->count); i++) {
+
+        const char *file = files->names[i];
 
         char name[PATH_MAX] = {0};
-        int n = snprintf(name, sizeof(name), "%s/%s", path, entry->d_name);
-
-        file_link *grown = realloc(links, (count + 1) * sizeof(file_link));
-        ok = grown && (0 < n) && ((size_t)n < sizeof(name));
-        if (grown)
-            links = grown;
-        if (!ok)
+        int n = snprintf(name, sizeof(name), "%s/%s", path, file);
+        if ((0 >= n) || ((size_t)n >= sizeof(name))) {
+            err = ENAMETOOLONG;
+            ok = false;
             break;
+        }
+
+        if (g_test_verify_file)
+            g_test_verify_file(path, file);
 
         uint8_t *text = NULL;
         size_t bytes = 0;
+        links[count] = (file_link){0};
+        memcpy(links[count].name, file, sizeof(log_name));
 
-        if (read_file(name, &text, &bytes, key, links + count)) {
+        const bool is_last =
+            files->end.known && (0 == strcmp(file, files->last.file));
+
+        if (read_file(name, &text, &bytes, key, links + count,
+                      is_last ? &files->end : NULL) ||
+            links[count].foreign) {
 
             // without any record: created by a write which was interrupted
             if (links[count].last[0])
@@ -2117,8 +3737,13 @@ static ssize_t read_links(const char *path, const char *key, const char *file,
 
         } else {
 
-            // removed meanwhile, as too old
-            ok = (0 != access(name, F_OK)) && (ENOENT == errno);
+            err = errno;
+
+            // removed meanwhile, as too old (and written anew)
+            ok = links[count].replaced ||
+                 ((0 != access(name, F_OK)) && (ENOENT == errno));
+            if (ok)
+                *removed = true;
         }
 
         if (text) {
@@ -2127,10 +3752,14 @@ static ssize_t read_links(const char *path, const char *key, const char *file,
         }
     }
 
-    closedir(dir);
+    if (ok && !links_drop_removed(path, files, links, &count, removed)) {
+        err = errno;
+        ok = false;
+    }
 
     if (!ok) {
         free(links);
+        errno = err;
         return -1;
     }
 
@@ -2140,41 +3769,40 @@ static ssize_t read_links(const char *path, const char *key, const char *file,
 
 /*----------------------------------------------------------------------------*/
 
-/* The last hash of all, and what was written last */
-static bool read_head(const char *path, intent *last,
-                      char hash[OV_WORM_HEX_HASH_LEN + 1]) {
-
-    if (0 != pthread_mutex_lock(&g_worm_mutex))
-        return false;
-
-    int lock_fd = -1;
-    bool ok = acquire_shared_dir_lock(path, &lock_fd) &&
-              intent_read(path, last, NULL) &&
-              read_previous_hash(path, hash, NULL);
-    release_dir_lock(lock_fd);
-    pthread_mutex_unlock(&g_worm_mutex);
-    return ok;
-}
-
-/* @param written   set if a record was written meanwhile: the result says
- *                  nothing then */
+/* @param again     set if a record was written, or a file removed, meanwhile
+ *                  and this may be why it is not valid: the result says
+ *                  nothing then
+ * @param last_try  a chain which is broken is an error in any case: it is one
+ *                  of the files of one time, whatever is written since */
 static bool verify_once(const char *path, const char *key, bool *complete,
-                        bool *written) {
+                        bool *again, bool last_try) {
 
-    intent last = {0};
-    char hash[OV_WORM_HEX_HASH_LEN + 1] = {0};
+    snapshot head = {0};
 
-    if (!read_head(path, &last, hash))
+    if (!snapshot_take(&head, path, true))
         return false;
 
     if (g_test_verify)
         g_test_verify(path, key);
 
     file_link *links = NULL;
-    bool found = false;
-    ssize_t count = read_links(path, key, last.file, &links, &found);
+    bool removed = false;
+    ssize_t count = read_links(path, key, &head, &links, &removed);
+
+    const intent last = head.last;
+    const char *hash = head.hash;
+    const bool found = snapshot_has(&head, last.file);
+    snapshot_free_names(&head);
+
     if (0 > count)
         return false;
+
+    // all of them were removed: there may be others by now
+    if ((0 == count) && removed && !last_try) {
+        free(links);
+        *again = true;
+        return false;
+    }
 
     bool genesis = (0 == count) && (0 == last.hash[0]) &&
                    (0 == strcmp(hash, OV_WORM_GENESIS_HASH));
@@ -2183,6 +3811,7 @@ static bool verify_once(const char *path, const char *key, bool *complete,
 
         size_t starts = 0;
         size_t ends = 0;
+        size_t foreign = 0;
         ssize_t start_idx = -1;
         ssize_t end_idx = -1;
         bool chain_ok = true;
@@ -2190,6 +3819,7 @@ static bool verify_once(const char *path, const char *key, bool *complete,
         ssize_t *next_of = calloc((size_t)count, sizeof(ssize_t));
         if (!next_of) {
             free(links);
+            errno = ENOMEM;
             return false;
         }
 
@@ -2217,17 +3847,33 @@ static bool verify_once(const char *path, const char *key, bool *complete,
                 break;
             }
 
-            if (0 == in_deg) {
+            if (links[i].foreign) {
+                foreign++;
+            } else if (0 == in_deg) {
                 starts++;
                 start_idx = i;
             }
             if (0 == out_deg) {
                 ends++;
-                end_idx = i;
+                // the one written last, if there are more (of other keys)
+                if ((0 > end_idx) || (0 == strcmp(links[i].last, hash)) ||
+                    ((0 != strcmp(links[end_idx].last, hash)) &&
+                     (0 == strcmp(links[i].last, last.hash))))
+                    end_idx = i;
             }
         }
 
-        if (chain_ok && (1 == starts) && (1 == ends) && (0 <= start_idx) &&
+        if (chain_ok && (0 < foreign)) {
+
+            /* Which file is before one of another key is within its first
+             * record, all else is known. Each file but the last one has one
+             * behind it: the ends which seem to be more are the ones before a
+             * file of another key, which are as many as there are of them,
+             * without the oldest file of all. */
+            chain_ok = (1 >= starts) && (0 <= end_idx) &&
+                       (ends + ((0 == starts) ? 1 : 0) == foreign + 1);
+
+        } else if (chain_ok && (1 == starts) && (1 == ends) && (0 <= start_idx) &&
             (0 <= end_idx)) {
 
             ssize_t visited = 0;
@@ -2241,7 +3887,7 @@ static bool verify_once(const char *path, const char *key, bool *complete,
             chain_ok = false;
         }
 
-        if (chain_ok)
+        if (chain_ok && (0 <= start_idx))
             genesis = (0 == strcmp(links[start_idx].previous,
                                    OV_WORM_GENESIS_HASH));
 
@@ -2250,68 +3896,48 @@ static bool verify_once(const char *path, const char *key, bool *complete,
          * no rogue file may extend past .enc's head hash. Even when .intent is
          * missing, .enc still records the authentic chain head and MUST match
          * the chain tail. */
-        bool tail_ok = true;
-        if (chain_ok) {
-            if (last.hash[0] && (0 == strcmp(last.hash, hash))) {
-                if (!found) {
-                    ov_log_error("WORM file %s/%s is missing", path, last.file);
-                    tail_ok = false;
-                } else if (0 != strcmp(links[end_idx].last, hash)) {
+        const char *wrong = NULL;
+        const char *tail = chain_ok ? links[end_idx].last : NULL;
 
-                    intent now = {0};
-                    char now_hash[OV_WORM_HEX_HASH_LEN + 1] = {0};
-
-                    *written = read_head(path, &now, now_hash) &&
-                               (0 != strcmp(now_hash, hash));
-                    if (!*written)
-                        ov_log_error("WORM chain tail of %s does not match "
-                                     "head hash", path);
-                    tail_ok = false;
-                }
-            } else if (last.hash[0]) {
-                if ((0 != strcmp(links[end_idx].last, hash)) &&
-                    (0 != strcmp(links[end_idx].last, last.hash))) {
-
-                    intent now = {0};
-                    char now_hash[OV_WORM_HEX_HASH_LEN + 1] = {0};
-
-                    *written = read_head(path, &now, now_hash) &&
-                               ((0 != strcmp(now_hash, hash)) ||
-                                (0 != strcmp(now.hash, last.hash)));
-                    if (!*written)
-                        ov_log_error("WORM chain tail of %s does not match "
-                                     "head or intent hash", path);
-                    tail_ok = false;
-                }
-            } else if (0 != strcmp(links[end_idx].last, hash)) {
-
-                intent now = {0};
-                char now_hash[OV_WORM_HEX_HASH_LEN + 1] = {0};
-
-                *written = read_head(path, &now, now_hash) &&
-                           ((0 != strcmp(now_hash, hash)) ||
-                            (0 != now.hash[0]));
-                if (!*written)
-                    ov_log_error("WORM chain tail of %s does not match head "
-                                 "hash", path);
-                tail_ok = false;
-            }
+        if (!chain_ok) {
+            wrong = "the files do not form a single linear chain: some are "
+                    "missing, forked, or were cut";
+        } else if (last.hash[0] && (0 == strcmp(last.hash, hash)) && !found) {
+            wrong = "the file written last is missing";
+        } else if ((0 != strcmp(tail, hash)) &&
+                   (!last.hash[0] || (0 != strcmp(tail, last.hash)))) {
+            wrong = "the last record is not the one written last";
         }
 
         free(next_of);
         free(links);
 
-        if (!chain_ok) {
-            ov_log_error("WORM files of %s do not form a single linear chain: "
-                         "some are missing, forked, or were cut",
-                         path);
+        if (wrong) {
+
+            /* The files which follow each other are the ones of one time: that
+             * they do not is no matter of what is written since, and must not
+             * be hidden by it. The last one may have got another record, if
+             * it was not read as it was then. */
+            bool outdated = false;
+            if (chain_ok && !head.end.known &&
+                !snapshot_is_outdated(&head, path, &outdated))
+                return false;
+
+            *again = outdated || (removed && !last_try);
+            if (*again)
+                return false;
+
+            ov_log_error("WORM files of %s are damaged: %s", path, wrong);
             errno = EBADMSG;
             return false;
         }
 
-        if (!tail_ok) {
-            if (!*written)
-                errno = EBADMSG;
+        if (0 < foreign) {
+            ov_log_error("%zu of %zd WORM files of %s are not of this key: "
+                         "nothing is wrong with the other ones, these cannot "
+                         "be verified with it",
+                         foreign, count, path);
+            errno = OV_WORM_ERRNO_KEY;
             return false;
         }
 
@@ -2325,27 +3951,38 @@ static bool verify_once(const char *path, const char *key, bool *complete,
     return true;
 }
 
-bool ov_worm_verify(const char *path, const char *key, bool *complete) {
+static bool worm_verify(const char *path, const char *key, bool *complete) {
 
     if (complete)
         *complete = false;
 
-    if (!path || !path[0] || !key || !key[0])
+    if (!path || !path[0] || !key || !key[0]) {
+        errno = EINVAL;
         return false;
+    }
 
     // the files are read one by one, without a lock of all of them
     for (size_t i = 0; i < VERIFY_MAX; i++) {
 
-        bool written = false;
-        if (verify_once(path, key, complete, &written))
+        bool again = false;
+        if (verify_once(path, key, complete, &again, VERIFY_MAX == i + 1))
             return true;
-        if (!written)
+        if (!again)
             return false;
     }
 
     ov_log_error("WORM files of %s cannot be verified: they are written all "
                  "the time", path);
+    errno = EAGAIN;
     return false;
+}
+
+bool ov_worm_verify(const char *path, const char *key, bool *complete) {
+
+    const int cancel = cancel_disable();
+    bool result = worm_verify(path, key, complete);
+    cancel_restore(cancel);
+    return result;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -2353,15 +3990,19 @@ bool ov_worm_verify(const char *path, const char *key, bool *complete) {
 bool ov_worm_read(const char *path, ov_time time, uint8_t **buffer,
                   size_t *bytes, const char *key) {
 
-    if (!path || !path[0] || !buffer || !bytes || !key || !key[0])
+    if (!path || !path[0] || !buffer || !bytes || !key || !key[0]) {
+        errno = EINVAL;
         return false;
+    }
 
     if (0 == time.year)
         time = ov_timestamp_create();
 
     char filename[PATH_MAX] = {0};
-    if (!format_log_filename(path, time, filename, sizeof(filename)))
+    if (!format_log_filename(path, time, filename, sizeof(filename))) {
+        errno = EINVAL;
         return false;
+    }
 
     return ov_worm_read_file(filename, buffer, bytes, key);
 }
@@ -2375,7 +4016,8 @@ bool ov_worm_remove_file(const char *filename) {
 
 #if OV_ARCH == OV_LINUX
 
-    int fd = open(filename, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    // (O_NONBLOCK: a FIFO in its place blocks no open)
+    int fd = open(filename, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) {
         char errbuf[128] = {0};
         ov_log_error("Failed to open WORM file %s for unlocking: %s", filename,
@@ -2383,7 +4025,19 @@ bool ov_worm_remove_file(const char *filename) {
         return false;
     }
 
-    if (!clear_os_append_only(fd, filename)) {
+    /* The flags of a regular file only: FS_IOC_GETFLAGS/SETFLAGS of a
+     * device in its place is another ioctl of the driver. Anything else
+     * is unlinked (its name only) without. */
+    struct stat st = {0};
+    if (0 != fstat(fd, &st)) {
+        char errbuf[128] = {0};
+        ov_log_error("Failed to stat WORM file %s for unlocking: %s", filename,
+                     ov_arch_strerror(errno, errbuf, sizeof(errbuf)));
+        close(fd);
+        return false;
+    }
+
+    if (S_ISREG(st.st_mode) && !clear_os_append_only(fd, filename)) {
         close(fd);
         return false;
     }
@@ -2451,16 +4105,103 @@ static bool remove_file_at(int dfd, const char *name, const char *dir_path) {
 
 /*----------------------------------------------------------------------------*/
 
-bool ov_worm_purge_old_logs(const char *path, int days) {
+/* The checks of the root of a write (root_is_private) at the descriptor of
+ * the directory purged: who may create entries in it, or another user's
+ * directory, or a link, made the purge remove what it named. */
+static bool purge_root_is_private(int dfd, const char *path) {
 
-    if (!path || !path[0] || days < 0)
+    struct stat st = {0};
+    if (0 != fstat(dfd, &st)) {
+        char errbuf[128] = {0};
+        ov_log_error("Failed to stat WORM log directory %s: %s", path,
+                     ov_arch_strerror(errno, errbuf, sizeof(errbuf)));
+        return false;
+    }
+
+    if (!S_ISDIR(st.st_mode)) {
+        ov_log_error("WORM directory %s is no directory", path);
+        errno = ENOTDIR;
+        return false;
+    }
+
+    if (st.st_uid != geteuid()) {
+        ov_log_error("WORM directory %s belongs to user %lu, not to the "
+                     "purging user %lu: refused",
+                     path, (unsigned long)st.st_uid, (unsigned long)geteuid());
+        errno = EPERM;
+        return false;
+    }
+
+    if (0 != (st.st_mode & (S_IWGRP | S_IWOTH))) {
+        ov_log_error("WORM directory %s is writable by group or others "
+                     "(mode %04o): refused, it MUST be 0700",
+                     path, (unsigned)(st.st_mode & 07777));
+        errno = EPERM;
+        return false;
+    }
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A process which ended in the middle of persist_atomic left one. All of them
+ * are written with the store locked, which it is here: nobody needs them */
+static bool is_temp_filename(const char *name) {
+
+    return 0 == strncmp(name, TEMP_FILE, sizeof(TEMP_FILE) - 1);
+}
+
+static bool remove_temp_at(int dfd, const char *name, const char *dir_path) {
+
+    struct stat st = {0};
+    if (0 != fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW))
+        return ENOENT == errno;
+
+    if (!S_ISREG(st.st_mode))
+        return true;
+
+    if (0 != unlinkat(dfd, name, 0)) {
+        char errbuf[128] = {0};
+        ov_log_error("Failed to delete temp chain file %s/%s: %s", dir_path,
+                     name, ov_arch_strerror(errno, errbuf, sizeof(errbuf)));
+        return false;
+    }
+
+    ov_log_info("Removed temp chain file %s/%s of an interrupted write",
+                dir_path, name);
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool worm_purge(const char *root, int days) {
+
+    if (!root || !root[0] || days < 0)
         return false;
 
-    int dfd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    char path[PATH_MAX] = {0};
+    if (!root_path(root, path))
+        return false;
+
+    // O_NOFOLLOW: a symbolic link as root is refused
+    int dfd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (0 > dfd) {
+        int err = errno;
         char errbuf[128] = {0};
         ov_log_error("Failed to open WORM log directory %s: %s", path,
-                     ov_arch_strerror(errno, errbuf, sizeof(errbuf)));
+                     ov_arch_strerror(err, errbuf, sizeof(errbuf)));
+        // ELOOP (Linux), ENOTDIR with O_DIRECTORY (macOS)
+        struct stat link = {0};
+        if ((ELOOP == err) ||
+            ((0 == lstat(path, &link)) && S_ISLNK(link.st_mode)))
+            err = EPERM;
+        errno = err;
+        return false;
+    }
+
+    if (!purge_root_is_private(dfd, path)) {
+        close(dfd);
         return false;
     }
 
@@ -2473,15 +4214,26 @@ bool ov_worm_purge_old_logs(const char *path, int days) {
         return false;
     }
 
-    if (0 != pthread_mutex_lock(&g_worm_mutex)) {
+    pthread_mutex_t *mutex = store_mutex(dfd);
+    if (!mutex || (0 != pthread_mutex_lock(mutex))) {
         closedir(dir);
         return false;
     }
 
-    int lock_fd = acquire_dir_lock(path);
-    if (lock_fd < 0) {
-        pthread_mutex_unlock(&g_worm_mutex);
+    if (g_test_root_opened)
+        g_test_root_opened(path);
+
+    int lock_fd = acquire_dir_lock(dfd, path);
+
+    /* .intent, which tells the file to be kept, is read by path: it has to be
+     * the one of the directory whose files are removed */
+    if ((lock_fd < 0) || !root_is_unchanged(path, dfd)) {
+        const int err = errno;
+        if (0 <= lock_fd)
+            release_dir_lock(lock_fd);
+        pthread_mutex_unlock(mutex);
         closedir(dir);
+        errno = err;
         return false;
     }
 
@@ -2527,6 +4279,10 @@ bool ov_worm_purge_old_logs(const char *path, int days) {
     struct dirent *entry = NULL;
     while (NULL != (entry = readdir(dir))) {
 
+        if (is_temp_filename(entry->d_name) &&
+            !remove_temp_at(dfd, entry->d_name, path))
+            all_ok = false;
+
         if (!is_daily_log_filename(entry->d_name))
             continue;
 
@@ -2567,7 +4323,15 @@ bool ov_worm_purge_old_logs(const char *path, int days) {
     }
 
     release_dir_lock(lock_fd);
-    pthread_mutex_unlock(&g_worm_mutex);
+    pthread_mutex_unlock(mutex);
     closedir(dir);
     return all_ok;
+}
+
+bool ov_worm_purge_old_logs(const char *path, int days) {
+
+    const int cancel = cancel_disable();
+    bool result = worm_purge(path, days);
+    cancel_restore(cancel);
+    return result;
 }

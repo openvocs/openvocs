@@ -27,9 +27,21 @@
 
         ------------------------------------------------------------------------
 */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE // unshare
+#endif
+
 #include "ov_ice_proxy_vocs.c"
+#include <ov_net/ov_mc_socket.h>
 #include <ov_test/testrun.h>
+#include <fcntl.h>
 #include <poll.h>
+#include <unistd.h>
+
+#ifdef __linux__
+#include <sched.h>
+#include <sys/wait.h>
+#endif
 
 /*----------------------------------------------------------------------------*/
 
@@ -365,6 +377,34 @@ int test_ov_ice_proxy_vocs_create_invalid(void) {
     config.proxy.external.host[0] = 0;
     testrun(!ov_ice_proxy_vocs_create(config));
 
+    /* internal RTP is unauthenticated: no host, the wildcard address or
+     * a short form of it would bind it to all interfaces */
+    const char *wildcards[] = {"",
+                               "0.0.0.0",
+                               "0",
+                               "0x0",
+                               "0.0",
+                               "::",
+                               "0:0::0",
+                               "::ffff:0.0.0.0",
+                               "::ffff:0:0",
+                               "::FFFF:0.0.0.0"};
+    for (size_t i = 0; i < sizeof(wildcards) / sizeof(wildcards[0]); ++i) {
+        config = test_config(loop);
+        memset(config.socket.internal.host, 0,
+               sizeof(config.socket.internal.host));
+        strcpy(config.socket.internal.host, wildcards[i]);
+        testrun(internal_host_is_wildcard(wildcards[i]));
+        testrun(!ov_ice_proxy_vocs_create(config));
+    }
+
+    testrun(internal_host_is_wildcard(NULL));
+    testrun(!internal_host_is_wildcard("127.0.0.1"));
+    testrun(!internal_host_is_wildcard("::1"));
+    testrun(!internal_host_is_wildcard("::ffff:127.0.0.1"));
+    testrun(!internal_host_is_wildcard("::ffff:0.0.0.1"));
+    testrun(!internal_host_is_wildcard("localhost"));
+
     testrun(NULL == ov_ice_proxy_vocs_free(NULL));
     testrun(NULL == ov_ice_proxy_vocs_cast(NULL));
 
@@ -376,6 +416,86 @@ int test_ov_ice_proxy_vocs_create_invalid(void) {
                                   (ov_ice_proxy_vocs *)&other));
 
     loop = ov_event_loop_free(loop);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_ov_ice_proxy_vocs_socket_is_bound_to_wildcard(void) {
+
+    /* a name resolving to the wildcard address passes the check of the
+     * configuration: the socket bound is checked */
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    testrun(-1 != s);
+    struct sockaddr_in sa = {.sin_family = AF_INET};
+    sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    testrun(0 == bind(s, (struct sockaddr *)&sa, sizeof(sa)));
+    testrun(socket_is_bound_to_wildcard(s));
+    close(s);
+
+    s = socket(AF_INET, SOCK_DGRAM, 0);
+    testrun(-1 != s);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    testrun(0 == bind(s, (struct sockaddr *)&sa, sizeof(sa)));
+    testrun(!socket_is_bound_to_wildcard(s));
+    close(s);
+
+    s = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (-1 != s) {
+        struct sockaddr_in6 sa6 = {.sin6_family = AF_INET6};
+        sa6.sin6_addr = in6addr_any;
+        if (0 == bind(s, (struct sockaddr *)&sa6, sizeof(sa6)))
+            testrun(socket_is_bound_to_wildcard(s));
+        close(s);
+    }
+
+    /* the IPv4-mapped wildcard ::ffff:0.0.0.0 (all IPv4 addresses on
+     * Linux) */
+    s = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (-1 != s) {
+        int off = 0;
+        setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
+        struct sockaddr_in6 sa6 = {.sin6_family = AF_INET6};
+        testrun(1 == inet_pton(AF_INET6, "::ffff:0.0.0.0", &sa6.sin6_addr));
+        if (0 == bind(s, (struct sockaddr *)&sa6, sizeof(sa6)))
+            testrun(socket_is_bound_to_wildcard(s));
+        close(s);
+    }
+
+    /* the IPv4-mapped loopback is no wildcard */
+    s = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (-1 != s) {
+        int off = 0;
+        setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof(off));
+        struct sockaddr_in6 sa6 = {.sin6_family = AF_INET6};
+        testrun(1 == inet_pton(AF_INET6, "::ffff:127.0.0.1", &sa6.sin6_addr));
+        if (0 == bind(s, (struct sockaddr *)&sa6, sizeof(sa6)))
+            testrun(!socket_is_bound_to_wildcard(s));
+        close(s);
+    }
+
+    // no socket
+    testrun(socket_is_bound_to_wildcard(-1));
+
+    /* a session of a proxy whose internal host name resolves: bound to
+     * the address, not the wildcard */
+    ov_event_loop *loop = ov_event_loop_default(ov_event_loop_config_default());
+    ov_ice_proxy_vocs_config config = test_config(loop);
+    memset(config.socket.internal.host, 0, sizeof(config.socket.internal.host));
+    strcpy(config.socket.internal.host, "localhost");
+    ov_ice_proxy_vocs *vocs = ov_ice_proxy_vocs_create(config);
+    testrun(vocs);
+    ov_ice_proxy_vocs_session_data data =
+        ov_ice_proxy_vocs_create_session(vocs);
+    if (0 != data.uuid[0]) {
+        Session *session = ov_dict_get(vocs->sessions, data.uuid);
+        testrun(session);
+        testrun(!socket_is_bound_to_wildcard(session->socket));
+    }
+    data.desc = ov_sdp_session_free(data.desc);
+    testrun(NULL == ov_ice_proxy_vocs_free(vocs));
+    loop = ov_event_loop_free(loop);
+
     return testrun_log_success();
 }
 
@@ -667,15 +787,21 @@ int test_ov_ice_proxy_vocs_io_internal(void) {
     testrun(session);
 
     testrun(!io_internal(session->socket, OV_EVENT_IO_IN, NULL));
-    testrun(!io_internal(0, OV_EVENT_IO_IN, session));
+    testrun(!io_internal(-1, OV_EVENT_IO_IN, session));
     testrun(!io_internal(session->socket, 0, session));
 
     // closed or errors: kept
     testrun(io_internal(session->socket, OV_EVENT_IO_ERR, session));
     testrun(io_internal(session->socket, OV_EVENT_IO_CLOSE, session));
 
-    // nothing to read
-    testrun(!io_internal(session->socket, OV_EVENT_IO_IN, session));
+    // nothing to read (EAGAIN): no error, as for the external socket
+    testrun(io_internal(session->socket, OV_EVENT_IO_IN, session));
+
+    // an error of the read (no socket at all) is one
+    int nofd = open("/dev/null", O_RDONLY);
+    testrun(nofd >= 0);
+    close(nofd);
+    testrun(!io_internal(nofd, OV_EVENT_IO_IN, session));
 
     uint16_t port = 0;
     int s = loop_socket(&port);
@@ -703,8 +829,122 @@ int test_ov_ice_proxy_vocs_io_internal(void) {
     testrun(1 == poll(&pfd, 1, 100));
     testrun(io_internal(session->socket, OV_EVENT_IO_IN, session));
 
-    // all read
-    testrun(!io_internal(session->socket, OV_EVENT_IO_IN, session));
+    // all read: nothing more (EAGAIN), no error
+    testrun(io_internal(session->socket, OV_EVENT_IO_IN, session));
+
+    // larger than the buffer: read and dropped
+    uint8_t big[OV_UDP_PAYLOAD_OCTETS + 100] = {0x80, 100, 0, 2};
+    testrun(sizeof(big) ==
+            (size_t)sendto(s, big, sizeof(big), 0, (struct sockaddr *)&to,
+                           sizeof(to)));
+    testrun(1 == poll(&pfd, 1, 100));
+    testrun(io_internal(session->socket, OV_EVENT_IO_IN, session));
+    testrun(io_internal(session->socket, OV_EVENT_IO_IN, session));
+
+    // the cut is told by ov_ice_proxy_recv_datagram
+    uint8_t small[20] = {0};
+    bool truncated = true;
+    struct sockaddr_storage sa = {0};
+    testrun(0 > ov_ice_proxy_recv_datagram(session->socket, NULL, 20, &sa,
+                                           &truncated));
+    testrun(!truncated);
+    testrun(0 > ov_ice_proxy_recv_datagram(session->socket, small, 20, &sa,
+                                           NULL));
+    testrun(sizeof(big) ==
+            (size_t)sendto(s, big, sizeof(big), 0, (struct sockaddr *)&to,
+                           sizeof(to)));
+    testrun(1 == poll(&pfd, 1, 100));
+    testrun(20 == ov_ice_proxy_recv_datagram(session->socket, small,
+                                             sizeof(small), &sa, &truncated));
+    testrun(truncated);
+    testrun(0x80 == small[0]);
+    testrun(20 == sendto(s, rtp, 20, 0, (struct sockaddr *)&to, sizeof(to)));
+    testrun(1 == poll(&pfd, 1, 100));
+    testrun(20 == ov_ice_proxy_recv_datagram(session->socket, small,
+                                             sizeof(small), NULL, &truncated));
+    testrun(!truncated);
+
+    close(s);
+    ov_ice_proxy_vocs_session_data_clear(&data);
+    testrun(NULL == ov_ice_proxy_vocs_free(vocs));
+    loop = ov_event_loop_free(loop);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int send_error = 0;
+
+static ssize_t send_fails(ov_ice_proxy_generic *self, const char *session_id,
+                          uint32_t stream_id, uint8_t *buffer, size_t size) {
+
+    UNUSED(self);
+    UNUSED(session_id);
+    UNUSED(stream_id);
+    UNUSED(buffer);
+    UNUSED(size);
+
+    if (0 != send_error)
+        errno = send_error;
+
+    return -1;
+}
+
+/*----------------------------------------------------------------------------*/
+
+int check_audio_not_sent_to_peer(void) {
+
+    ov_event_loop *loop = ov_event_loop_default(ov_event_loop_config_default());
+    ov_ice_proxy_vocs *vocs = ov_ice_proxy_vocs_create(test_config(loop));
+    testrun(vocs);
+
+    ov_ice_proxy_vocs_session_data data = ov_ice_proxy_vocs_create_session(vocs);
+    Session *session = ov_dict_get(vocs->sessions, data.uuid);
+    testrun(session);
+
+    uint16_t port = 0;
+    int s = loop_socket(&port);
+    testrun(s > 0);
+
+    struct sockaddr_in to = {.sin_family = AF_INET};
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    to.sin_port = htons(session->local.port);
+
+    uint8_t rtp[20] = {0x80, 100, 0, 1};
+    struct pollfd pfd = {.fd = session->socket, .events = POLLIN};
+
+    // not completed: no error, whatever errno was before
+    testrun(20 == sendto(s, rtp, 20, 0, (struct sockaddr *)&to, sizeof(to)));
+    testrun(1 == poll(&pfd, 1, 10000));
+    errno = EPERM;
+    testrun(io_internal(session->socket, OV_EVENT_IO_IN, session));
+    testrun(0 == vocs->not_sent_peer.logged_usec);
+    testrun(0 == vocs->not_sent_peer.failed);
+
+    // logged with the first one, the others are counted
+    vocs->proxy->stream.send = send_fails;
+    send_error = ENETUNREACH;
+    uint64_t logged = 0;
+
+    for (uint64_t i = 0; i < 5; i++) {
+
+        testrun(20 ==
+                sendto(s, rtp, 20, 0, (struct sockaddr *)&to, sizeof(to)));
+        testrun(1 == poll(&pfd, 1, 10000));
+        testrun(io_internal(session->socket, OV_EVENT_IO_IN, session));
+
+        if (0 == i)
+            logged = vocs->not_sent_peer.logged_usec;
+
+        testrun(0 != logged);
+
+        // (once in 10 s)
+        if (logged == vocs->not_sent_peer.logged_usec)
+            testrun(i == vocs->not_sent_peer.failed);
+    }
+
+    // the ones to the loops are counted on their own
+    testrun(0 == vocs->not_sent.logged_usec);
 
     close(s);
     ov_ice_proxy_vocs_session_data_clear(&data);
@@ -808,6 +1048,185 @@ int test_ov_ice_proxy_vocs_internal_wildcard_rejected(void) {
 
 /*----------------------------------------------------------------------------*/
 
+#ifdef __linux__
+
+static bool ip(const char *command) { return 0 == system(command); }
+
+#define IP_DUMMY(name, net)                                                    \
+    "ip link add " name " type dummy && ip addr add " net ".1/24 dev " name    \
+    " && ip link set " name " up multicast on"
+
+#define IP_NETWORK                                                             \
+    "ip link set lo up && " IP_DUMMY("dummy0", "10.99.0") " && "               \
+    IP_DUMMY("dummy1", "10.98.0") " && ip route add default dev dummy0"
+
+#define NETRUN(x)                                                              \
+    do {                                                                       \
+        if (!(x)) {                                                            \
+            fprintf(stderr, "%s:%i failed: %s\n", __func__, __LINE__, #x);     \
+            return 1;                                                          \
+        }                                                                      \
+    } while (0)
+
+/* Member of the group at the interface with this address only */
+static int join_group(const char *address,
+                      const ov_socket_configuration *group) {
+
+    struct ip_mreq request = {0};
+    struct sockaddr_in sa = {.sin_family = AF_INET,
+                             .sin_port = htons(group->port)};
+
+    inet_pton(AF_INET, group->host, &sa.sin_addr);
+    request.imr_multiaddr = sa.sin_addr;
+    inet_pton(AF_INET, address, &request.imr_interface);
+
+    const int on = 1;
+    const int off = 0;
+
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+
+    if ((-1 < fd) &&
+        ((0 != setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on))) ||
+         (0 != setsockopt(fd, IPPROTO_IP, IP_MULTICAST_ALL, &off,
+                          sizeof(off))) ||
+         (0 != bind(fd, (const struct sockaddr *)&sa, sizeof(sa))) ||
+         (0 != setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &request,
+                          sizeof(request))))) {
+        close(fd);
+        fd = -1;
+    }
+
+    return fd;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* @returns the port of the sender, 0: nothing received */
+static uint16_t received_from(int member) {
+
+    uint8_t buffer[30] = {0};
+    struct sockaddr_in from = {0};
+    socklen_t length = sizeof(from);
+    struct pollfd in = {.fd = member, .events = POLLIN};
+
+    if ((1 != poll(&in, 1, 100)) ||
+        (20 != recvfrom(member, buffer, sizeof(buffer), 0,
+                        (struct sockaddr *)&from, &length)))
+        return 0;
+
+    return ntohs(from.sin_port);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int groups_of_the_network(void) {
+
+    uint8_t rtp[20] = {0x80, 100, 0, 1};
+
+    ov_event_loop *loop = ov_event_loop_default(ov_event_loop_config_default());
+    NETRUN(loop);
+
+    ov_mc_loop_data to = {
+        .name = "loop1",
+        .socket = {.type = UDP, .host = "239.1.2.3", .port = 12345}};
+
+    int member = join_group("10.99.0.1", &to.socket);
+    int member1 = join_group("10.98.0.1", &to.socket);
+    NETRUN((-1 < member) && (-1 < member1));
+
+    for (size_t i = 0; i < 2; i++) {
+
+        // of the example configuration: internal at 127.0.0.1
+        ov_ice_proxy_vocs_config config = test_config(loop);
+        config.multiplexing = (0 == i);
+
+        ov_ice_proxy_vocs *vocs = ov_ice_proxy_vocs_create(config);
+        NETRUN(vocs);
+
+        ov_ice_proxy_vocs_session_data data[2] = {
+            ov_ice_proxy_vocs_create_session(vocs),
+            ov_ice_proxy_vocs_create_session(vocs)};
+
+        uint16_t port[2] = {0};
+
+        NETRUN(ov_mc_socket_set_interface(NULL));
+
+        for (size_t k = 0; k < 2; k++) {
+
+            NETRUN(ov_ice_proxy_vocs_talk(vocs, data[k].uuid, true, to));
+            stream_io(vocs, data[k].uuid, 0, rtp, sizeof(rtp));
+            port[k] = received_from(member);
+            NETRUN(0 != port[k]);
+            NETRUN(0 == received_from(member1));
+
+            // the mix is received at the internal address as before
+            NETRUN(0 == strcmp("127.0.0.1", data[k].proxy.host));
+        }
+
+        // talkers with the same SSRC are told apart by it
+        NETRUN(port[0] != port[1]);
+
+        // no route, then another one
+        NETRUN(ip("ip route del default"));
+        stream_io(vocs, data[0].uuid, 0, rtp, sizeof(rtp));
+        NETRUN(0 != vocs->not_sent.logged_usec);
+        NETRUN(0 == received_from(member));
+        NETRUN(ip("ip route add default dev dummy1"));
+        stream_io(vocs, data[0].uuid, 0, rtp, sizeof(rtp));
+        NETRUN(0 != received_from(member1));
+        NETRUN(ip("ip route replace default dev dummy0"));
+
+        ov_ice_proxy_vocs_session_data_clear(&data[0]);
+        ov_ice_proxy_vocs_session_data_clear(&data[1]);
+        NETRUN(!ov_ice_proxy_vocs_free(vocs));
+    }
+
+    close(member);
+    close(member1);
+    ov_event_loop_free(loop);
+    return 0;
+}
+
+#endif /* __linux__ */
+
+/*----------------------------------------------------------------------------*/
+
+/* The socket at the internal address sent to the groups as well: from a
+ * loopback address, the one of the example, nobody on the network got it. */
+int check_groups_of_the_network(void) {
+
+#ifdef __linux__
+
+    fflush(NULL);
+    pid_t pid = fork();
+    testrun(-1 != pid);
+
+    if (0 == pid) {
+
+        if ((0 != geteuid()) || (0 != unshare(CLONE_NEWNET)) ||
+            !ip("{ " IP_NETWORK "; } 2>/dev/null"))
+            _exit(77);
+
+        int result = groups_of_the_network();
+        fflush(NULL);
+        _exit(result);
+    }
+
+    int status = -1;
+    testrun(pid == waitpid(pid, &status, 0));
+    testrun(WIFEXITED(status));
+
+    if (77 == WEXITSTATUS(status)) {
+        fprintf(stdout, "no network of its own (not root?): skipped\n");
+        return testrun_log_success();
+    }
+
+    testrun(0 == WEXITSTATUS(status));
+#endif
+
+    return testrun_log_success();
+}
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -826,13 +1245,16 @@ int all_tests(void) {
     testrun_test(test_session_timeout);
     testrun_test(test_ov_ice_proxy_vocs_talk);
     testrun_test(test_ov_ice_proxy_vocs_create_invalid);
+    testrun_test(test_ov_ice_proxy_vocs_socket_is_bound_to_wildcard);
     testrun_test(test_ov_ice_proxy_vocs_create_dynamic);
     testrun_test(test_ov_ice_proxy_vocs_config_from_value);
     testrun_test(test_ov_ice_proxy_vocs_invalid_args);
     testrun_test(test_ov_ice_proxy_vocs_create_session_internal_socket);
     testrun_test(test_ov_ice_proxy_vocs_talk_states);
     testrun_test(test_ov_ice_proxy_vocs_stream_io);
+    testrun_test(check_groups_of_the_network);
     testrun_test(test_ov_ice_proxy_vocs_io_internal);
+    testrun_test(check_audio_not_sent_to_peer);
     testrun_test(test_ov_ice_proxy_vocs_callbacks);
     testrun_test(test_ov_ice_proxy_vocs_internal_wildcard_rejected);
 

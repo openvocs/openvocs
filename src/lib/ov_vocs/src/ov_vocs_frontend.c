@@ -39,11 +39,13 @@
 #include <ov_log/ov_log.h>
 
 #include <ov_app/ov_app.h>
+#include <ov_app/ov_app_protocol.h>
 #include <ov_auth/ov_auth_throttle.h>
 #include <ov_value/ov_value_api.h>
 #include <ov_ice/ov_ice_string.h>
 #include <ov_ice_proxy/ov_ice_proxy_vocs_msg.h>
 #include <ov_media/ov_media_definitions.h>
+#include <ov_net/ov_timer_keep.h>
 
 #include <stdlib.h>
 #include <string.h>
@@ -114,6 +116,7 @@ typedef struct Proxy {
 
     bool announced;     // callback.proxy.registered called
     bool replaced;      // the proxy connected again, to be closed
+    bool closing;       // of replaced: the app was told to close it
     bool lost;          // connection closed
     bool authenticated; // told to the io
 
@@ -565,18 +568,55 @@ static bool check_proxy(const void *key, void *value, void *data) {
 
 /*----------------------------------------------------------------------------*/
 
+static bool search_replaced(const void *key, void *value, void *data) {
+
+    Proxy *proxy = value;
+    Proxy **found = data;
+
+    if (key && proxy->replaced && !proxy->closing) *found = proxy;
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The connections which could not be closed when they were replaced: the new
+ * one of the proxy is not announced before that */
+static void close_replaced(ov_vocs_frontend *self) {
+
+    while (true) {
+
+        Proxy *proxy = NULL;
+
+        if (!lock(self)) return;
+        ov_dict_for_each(self->proxies, &proxy, search_replaced);
+        const int socket = proxy ? proxy->socket : -1;
+        if (proxy) proxy->closing = true;
+        unlock(self);
+
+        // calls cb_close, which locks
+        if (!proxy) return;
+        if (ov_app_close(self->app, socket)) continue;
+
+        // with the next check
+        if (!lock(self)) return;
+        proxy = ov_dict_get(self->proxies, (void *)(intptr_t)socket);
+        if (proxy && proxy->replaced) proxy->closing = false;
+        unlock(self);
+        return;
+    }
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool cb_check(uint32_t id, void *userdata);
 
 static void timer_set(ov_vocs_frontend *self, uint64_t usec) {
 
     ov_event_loop *loop = self->config.loop;
 
-    if (OV_TIMER_INVALID != self->timer)
-        loop->timer.unset(loop, self->timer, NULL);
+    ov_timer_keep_unset(loop, self->timer, self, cb_check);
 
-    self->timer = loop->timer.set(loop, usec, self, cb_check);
-
-    if (OV_TIMER_INVALID == self->timer)
+    if (!ov_timer_keep_set(loop, usec, self, cb_check, &self->timer))
         ov_log_error("failed to set the timer of the frontend");
 }
 
@@ -591,13 +631,18 @@ static bool cb_check(uint32_t id, void *userdata) {
 
     self->timer = OV_TIMER_INVALID;
 
+    close_replaced(self);
     tell_lost(self);
     tell_expired(self);
 
-    if (!lock(self)) return false;
-    ov_dict_for_each(self->proxies, self, check_proxy);
-    bool waiting = (0 < ov_list_count(self->lost));
-    unlock(self);
+    // (not locked: with the next check)
+    bool waiting = true;
+
+    if (lock(self)) {
+        ov_dict_for_each(self->proxies, self, check_proxy);
+        waiting = (0 < ov_list_count(self->lost));
+        unlock(self);
+    }
 
     uint64_t usec = self->config.limits.request_usec / 4;
 
@@ -631,7 +676,9 @@ static void cb_close(void *userdata, int socket) {
 
     if (proxy) {
         proxy->lost = true;
-        ov_list_push(self->lost, proxy);
+        if (!ov_list_push(self->lost, proxy))
+            ov_log_error("no memory, the loss of the proxy at %i is not told",
+                         socket);
     }
 
     unlock(self);
@@ -735,8 +782,10 @@ static uint64_t register_unlocked(ov_vocs_frontend *self, int socket,
 
     if (old && !old->lost && !old->replaced) {
         old->replaced = true;
-        if (!ov_app_close(self->app, old->socket))
-            ov_log_error("failed to close the old connection of ICE proxy %s",
+        old->closing = ov_app_close(self->app, old->socket);
+        if (!old->closing)
+            ov_log_error("failed to close the old connection of ICE proxy "
+                         "%s, tried again",
                          old->id);
     }
 
@@ -839,6 +888,8 @@ static void cb_register(void *userdata, const char *name, int socket,
                OV_ERROR_DESC_INPUT_ERROR);
         return;
     }
+
+    ov_app_protocol_check(input, "ICE proxy", socket);
 
     uint64_t code = OV_ERROR_CODE_AUTH;
 
@@ -1275,9 +1326,7 @@ ov_vocs_frontend *ov_vocs_frontend_free(ov_vocs_frontend *self) {
 
     if (!ov_vocs_frontend_cast(self)) return self;
 
-    if (OV_TIMER_INVALID != self->timer)
-        self->config.loop->timer.unset(self->config.loop, self->timer, NULL);
-
+    ov_timer_keep_unset(self->config.loop, self->timer, self, cb_check);
     self->timer = OV_TIMER_INVALID;
 
     /* Waits for the workers, and does not call cb_close. They call back with

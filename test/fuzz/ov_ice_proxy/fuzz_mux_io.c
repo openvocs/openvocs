@@ -65,6 +65,13 @@
         Internal functions of the proxy are used where a timer would be
         waited for otherwise: the check of the proxy is sent at once.
 
+        After each input the session is dropped, no session, stream or
+        remote of it may stay registered with the proxy (checked). The RSS
+        of a run grows to some 400 MB within the first thousand inputs and
+        stays there: that is the quarantine of ASan (256 MB of freed memory
+        by default), not state of the proxy; with
+        ASAN_OPTIONS=quarantine_size_mb=0 it stays at some 55 MB.
+
         ------------------------------------------------------------------------
 */
 #include "fuzz.h"
@@ -693,6 +700,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         SSL_free(state.dtls.ssl);
         BIO_free(state.dtls.wire);
     }
+
+    /* Nothing of the session stays behind for the next input */
+    ov_ice_proxy *mux = as_ice_proxy(proxy);
+    FUZZ_CHECK(0 == ov_dict_count(mux->sessions));
+    FUZZ_CHECK(0 == ov_dict_count(mux->streams));
+    FUZZ_CHECK(0 == ov_dict_count(mux->remote));
 
     return 0;
 }

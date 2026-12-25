@@ -36,6 +36,11 @@
 #include <ov_license/ov_license.h>
 
 #include <limits.h>
+#include <stdint.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 /** Plugins of a service. */
 typedef struct ov_app_plugins ov_app_plugins;
@@ -61,6 +66,9 @@ typedef struct ov_app_plugins_config {
     /** Optional, see ov_app_plugin_host.is_service_admin: called with the
      *  userdata of ov_app_plugins_create. Left to the caller. */
     bool (*is_service_admin)(void *userdata, const char *user);
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_app_plugins_config;
 
@@ -130,5 +138,15 @@ ov_app_plugins *ov_app_plugins_free(ov_app_plugins *self);
 
 /** Number of the plugins loaded. */
 size_t ov_app_plugins_count(const ov_app_plugins *self);
+
+/** Whether the plugin with this name (the one of "load") was loaded. One which
+ * is configured, but was left out (e.g. no license, or it failed), is not. By
+ * any thread, until ov_app_plugins_free. */
+bool ov_app_plugins_is_loaded(const ov_app_plugins *self, const char *name);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_app_plugins_h */

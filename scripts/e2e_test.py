@@ -21,10 +21,10 @@
 #       ------------------------------------------------------------------------
 #
 #       The services as they are built, working together for voice clients:
-#       ov_cc, ov_cc_vocs, ov_cc_ice_proxy, ov_cc_vad and three ov_cc_mixer at
-#       this host, within a temporary directory and on free ports (class
-#       System of smoke_test.py), with a DB of a project, its users, roles
-#       and loops.
+#       ov_cc, ov_cc_vocs, ov_cc_ice_proxy, ov_cc_vad, ov_cc_merge, three
+#       ov_cc_mixer and two ov_cc_interconnect at this host, within a
+#       temporary directory and on free ports (class System of
+#       smoke_test.py), with a DB of a project, its users, roles and loops.
 #
 #       The test is the clients. Each one is a websocket to /api of
 #       ov_cc_vocs (TLS), and for its audio test/e2e/ov_e2e_media_client.c,
@@ -42,23 +42,39 @@
 #          only, the voice detection tells all clients of the loop, who
 #          listens hears it (the mix of its mixer), nobody hears himself,
 #          who left the loop hears nothing
-#       6  ov_cc is gone: the clients go on, a new one logs in, gets media
+#       6  Merge: who may talk in two loops merges them, who may not is
+#          refused. All clients are told, one hears in his loop who talks in
+#          the other one. ov_cc_merge is gone, and back. A client without
+#          any permission for one of the loops ends the merge
+#       7  ov_cc is gone: the clients go on, a new one logs in, gets media
 #          and hears the loop. ov_cc is back: all services register again,
 #          the connections of the clients are kept
-#       7  A mixer is gone (SIGKILL): its user is disconnected, the others
+#       8  A mixer is gone (SIGKILL): its user is disconnected, the others
 #          are told and go on. Without a free mixer media is refused. The
 #          mixer is started again: the user logs in with the session, and
 #          hears the loop again
-#       8  The ICE proxy is gone (SIGKILL): all clients with media are
+#       9  The ICE proxy is gone (SIGKILL): all clients with media are
 #          disconnected, media is refused. Started again: a client gets
 #          media and joins a loop
-#       9  SIGTERM ends each service with exit code 0
+#       10 Interconnect: a server and a client with the example
+#          configurations. The group of loop_a at the server and the one of
+#          loop_c at the client are one loop: who talks in one of them is
+#          heard in the other one, in both directions, and not by himself.
+#          The client is gone (SIGKILL), and back
+#       11 SIGTERM ends each service with exit code 0
 #
-#       The checks of 5 which need multicast (and the audio of 6 and 7) are
+#       The checks of 5 which need multicast (and the audio of 6 to 10) are
 #       skipped, each with a line [SKIPPED], where datagrams sent to a
 #       multicast group do not arrive (some containers). Everything else
-#       is checked there as well. OV_E2E_MULTICAST=1 fails there instead,
+#       is checked there as well. With OV_E2E_MULTICAST=1 the test fails
+#       there instead, and with any check which is skipped.
 #       OV_E2E_MULTICAST=0 skips them anywhere.
+#
+#       With services of another release (scripts/ci.sh mixed) the client of
+#       10 is the one of that release if the mixers are. The interconnect of
+#       4.7.0 sends to the groups from its socket "internal": this has the
+#       address of the network interface then, not 127.0.0.1 as in the
+#       example. This is told.
 #
 #       OV_TEST_KEEP=1 keeps the directory with the configs and the logs.
 #
@@ -91,7 +107,7 @@ from smoke_test import CERTIFICATES, System, Websocket, fail, log  # noqa: E402
 
 smoke_test.TAG = "[E2E    ] "
 
-TIMEOUT_SECONDS = 300
+TIMEOUT_SECONDS = 420
 
 # of the audio of a client, in dBFS: the tone of another client is about
 # -24 (level of the mixer -18, volume of the loop 50), no talker about -70
@@ -100,12 +116,15 @@ QUIET_DBFS = -60.0
 
 PROJECT = "e2e"
 PASSWORDS = {"alice": "password of alice", "bob": "password of bob",
-             "carol": "password of carol"}
+             "carol": "password of carol", "dave": "password of dave"}
 
 skipped = []
 
 
 def skip(text):
+    if "1" == os.environ.get("OV_E2E_MULTICAST", ""):
+        smoke_test.fail("OV_E2E_MULTICAST=1, but this is skipped: " + text)
+        return
     skipped.append(text)
     print("[SKIPPED] " + text, flush=True)
 
@@ -129,7 +148,7 @@ def udp_port():
 
 def project(system):
     """The DB of the test: alice and carol talk in loop_a and loop_b, bob
-    listens to loop_a only, nobody of them has loop_c"""
+    listens to loop_a only, nobody of them has loop_c. dave has loop_c only"""
 
     def loop(name, group, roles):
         return {"id": name,
@@ -149,7 +168,7 @@ def project(system):
             "operator": {"id": "operator",
                          "users": {"alice": None, "carol": None}},
             "listener": {"id": "listener", "users": {"bob": None}},
-            "other": {"id": "other", "users": {}},
+            "other": {"id": "other", "users": {"dave": None}},
         },
         "users": {user: system.user(user, password)
                   for user, password in PASSWORDS.items()},
@@ -495,13 +514,14 @@ def hears(listener, talker, text, loud=True):
 def start(system):
     """1: all services, registered at ov_cc and at the vocs"""
 
-    for key in ("cc", "vocs", "proxy", "mixer", "mixer_2", "mixer_3", "vad"):
+    for key in ("cc", "vocs", "proxy", "mixer", "mixer_2", "mixer_3", "vad",
+                "merge"):
         if not system.start(key):
             return False
 
     ok = True
     for kind, count in (("vocs", 1), ("ice_proxy", 1), ("vad", 1),
-                        ("mixer", 3)):
+                        ("merge", 1), ("mixer", 3)):
         ok &= system.expect_log(
             "cc", "Daemon type %s name %s registered" % (kind, system.name),
             "ov_cc: %i %s registered" % (count, kind), count=count,
@@ -519,6 +539,9 @@ def start(system):
     ok &= system.expect_log(
         "vocs", "voice detection registered",
         "ov_cc_vocs: the voice detection is registered")
+    ok &= system.expect_log(
+        "vocs", "merge service registered",
+        "ov_cc_vocs: the merge service is registered")
 
     return ok
 
@@ -736,8 +759,133 @@ def audio(alice, bob, all_loops, multicast):
         group_b.close()
 
 
+def told_merges(client, seconds=10, **expected):
+    """The next message about the merges with: count (merges), active (the
+    first one), available. None if there is none within the time."""
+    end = time.time() + seconds
+    while time.time() < end:
+        message = client.event("loop_merges", kind="system_broadcast",
+                               seconds=max(0.1, end - time.time()))
+        if not message:
+            return None
+        told = message["parameter"]
+        merges = told["merges"]
+        has = {"count": len(merges), "available": told["available"],
+               "active": bool(merges) and merges[0]["active"]}
+        if all(has[key] == value for key, value in expected.items()):
+            return told
+    return None
+
+
+def merges(system, alice, bob, multicast):
+    """6: two loops are merged, seen and ended by each client"""
+
+    def state(client, loop, wanted):
+        answer = client.response("client_switch_loop_state",
+                                 {"loop": loop, "state": wanted}) or {}
+        return wanted == answer.get("state")
+
+    for client in (alice, bob):
+        answer = client.response("loop_merges") or {}
+        check(answer.get("enabled") and answer.get("available")
+              and [] == answer.get("merges"),
+              "%s asks for the merges: there are none" % client.user, answer)
+
+    # a vocs before 4.8.0 (step mixed) does not know the event: no answer
+    if "vocs" not in os.environ.get("OV_TEST_OTHER_SERVICES", "").split(","):
+        answer = alice.response("is_module_enabled",
+                                {"name": "ov_recorder_plugin"}) or {}
+        check(answer.get("enabled") is False
+              and "ov_recorder_plugin" == answer.get("name"),
+              "the recorder is no module of this vocs", answer)
+        check(1008 == alice.error("is_module_enabled", {}),
+              "is_module_enabled without a name is refused (1008)")
+
+    both = {"loops": ["loop_a", "loop_b"]}
+    check(5004 == bob.error("merge_loops", both),
+          "bob may not talk in the loops: a merge is refused (5004)")
+    check(5004 == alice.error("merge_loops", {"loops": ["loop_a", "loop_c"]}),
+          "alice may talk in one of the loops only: refused (5004)")
+    check(1011 == bob.error("unmerge_loops", {"id": "unknown"}),
+          "an unknown merge cannot be ended (1011)")
+
+    # alice is in loop_b, bob in loop_a
+    check(state(alice, "loop_a", "none") and state(alice, "loop_b", "send"),
+          "alice talks in loop_b only")
+    if multicast:
+        hears(bob, alice, "bob in loop_a does not hear loop_b", loud=False)
+
+    merge = (alice.response("merge_loops", both) or {}).get("id")
+    check(merge, "alice merges loop_a and loop_b", merge)
+    check(1009 == alice.error("merge_loops", both),
+          "a loop is part of one merge only (1009)")
+
+    for client in (alice, bob):
+        told = told_merges(client, count=1, available=True)
+        check(told and merge == told["merges"][0]["id"]
+              and "alice" == told["merges"][0]["user"]
+              and ["loop_a", "loop_b"] == [
+                  loop["id"] for loop in told["merges"][0]["loops"]],
+              "%s is told the merge, who made it, and both loops"
+              % client.user, told)
+
+    if multicast:
+        answer = {}
+        end = time.time() + 10
+        while time.time() < end and not answer.get("active"):
+            answer = (bob.response("loop_merges") or {}).get("merges")[0]
+            time.sleep(0.1)
+        check(answer.get("active"), "the merge is active", answer)
+        hears(bob, alice, "bob in loop_a hears alice, who talks in loop_b")
+
+        check(state(alice, "loop_a", "recv"), "alice listens to loop_a, too")
+        alice.talk(1500)
+        time.sleep(0.4)
+        packets, dbfs = alice.media.heard(0.8)
+        alice.media.expect("talked ", 5)
+        check(packets > 0 and dbfs < QUIET_DBFS,
+              "and does not hear herself out of it",
+              "%i packets, %.1f dBFS" % (packets, dbfs))
+        state(alice, "loop_a", "none")
+    else:
+        skip("the audio of a merge: no multicast at this host")
+
+    # --- the service is gone, and back
+
+    bob.forget_events()
+    since = system.log_size("vocs")
+    system.kill("merge")
+    check(told_merges(bob, count=1, available=False, active=False),
+          "ov_cc_merge is gone: bob is told that no audio is exchanged")
+    if multicast:
+        hears(bob, alice, "and bob does not hear loop_b", loud=False)
+    system.start("merge")
+    system.expect_log("vocs", "merge service registered",
+                      "ov_cc_merge is back", since=since, seconds=20)
+    if multicast:
+        check(told_merges(bob, count=1, available=True, active=True),
+              "the merge is active again")
+        hears(bob, alice, "bob hears loop_b again")
+
+    # --- ended by somebody without any permission for loop_b
+
+    alice.forget_events()
+    bob.forget_events()
+    check(bob.response("unmerge_loops", {"id": merge}) is not None,
+          "bob ends the merge")
+    for client in (alice, bob):
+        check(told_merges(client, count=0),
+              "%s is told that it ended" % client.user)
+    if multicast:
+        time.sleep(0.5)
+        hears(bob, alice, "bob does not hear loop_b any more", loud=False)
+
+    check(state(alice, "loop_b", "none") and state(alice, "loop_a", "send"),
+          "alice talks in loop_a again")
+
+
 def without_control(system, alice, bob, media_client, multicast):
-    """6: ov_cc is gone, and back"""
+    """7: ov_cc is gone, and back"""
 
     since_vocs = system.log_size("vocs")
     system.stop("cc")
@@ -778,7 +926,7 @@ def without_control(system, alice, bob, media_client, multicast):
     system.start("cc")
 
     for kind, count in (("vocs", 1), ("ice_proxy", 1), ("vad", 1),
-                        ("mixer", 3)):
+                        ("merge", 1), ("mixer", 3)):
         system.expect_log(
             "cc", "Daemon type %s name %s registered" % (kind, system.name),
             "ov_cc is back: %i %s registered again" % (count, kind),
@@ -804,7 +952,7 @@ def without_control(system, alice, bob, media_client, multicast):
 
 
 def mixer_gone(system, alice, bob, carol, media_client, multicast):
-    """7: the mixer of bob is killed, and started again"""
+    """8: the mixer of bob is killed, and started again"""
 
     key = mixer_of(system, "bob")
     if not check(key, "the mixer of bob is one of the three processes"):
@@ -869,7 +1017,7 @@ def mixer_gone(system, alice, bob, carol, media_client, multicast):
 
 
 def proxy_gone(system, alice, bob, carol, media_client):
-    """8: the ICE proxy is killed, and started again"""
+    """9: the ICE proxy is killed, and started again"""
 
     since = system.log_size("vocs")
     system.kill("proxy")
@@ -905,6 +1053,100 @@ def proxy_gone(system, alice, bob, carol, media_client):
     return alice
 
 
+def interconnected(system, since=None):
+    """The server and the client are connected, with their three loops.
+    since: the sizes of their logs before"""
+    since = since or {}
+    ok = True
+    for role, count in (("server", 3), ("client", 3)):
+        key = "interconnect_" + role
+        ok &= system.expect_log(
+            key, re.compile(r"added loop loop\d\|\d+"),
+            "ov_cc_interconnect (%s): connected, with its %i loops"
+            % (role, count), since=since.get(key, 0), count=count,
+            seconds=60)
+    return ok
+
+
+def interconnect(system, alice, media_client, multicast):
+    """10: two ov_cc_interconnect. alice talks in loop_a, the one of the
+    server"""
+
+    for role in ("server", "client"):
+        key = "interconnect_" + role
+        if smoke_test.is_of_other_tree(key):
+            log("ov_cc_interconnect (%s) is of the other release: its socket "
+                "\"internal\" has the address %s, as it may send to the "
+                "groups from there" % (role, smoke_test.multicast_source(key)))
+        if not system.start(key):
+            return
+        system.expect_log(
+            "cc", "Daemon type interconnect name %s_%s registered"
+            % (system.name, role),
+            "ov_cc: the interconnect which is the %s is registered" % role,
+            seconds=20)
+
+    if not interconnected(system):
+        return
+
+    dave = Client(system, "dave", media_client)
+    check(dave.login(role="other"), "dave logs in, for loop_c")
+    if not connect(dave):
+        return
+    answer = dave.response("client_switch_loop_state",
+                           {"loop": "loop_c", "state": "send"}) or {}
+    check("send" == answer.get("state"), "dave talks in loop_c", answer)
+
+    if multicast:
+        both_directions(alice, dave)
+    else:
+        skip("the audio of the interconnect, in both directions: no "
+             "multicast at this host")
+
+    # --- the client is gone, and back
+
+    since = {key: system.log_size(key)
+             for key in ("interconnect_server", "interconnect_client")}
+    system.kill("interconnect_client")
+    if multicast:
+        hears(dave, alice, "the interconnect of loop_c is gone: dave does "
+              "not hear alice", loud=False)
+    system.start("interconnect_client")
+    if interconnected(system, since) and multicast:
+        both_directions(alice, dave)
+
+    dave.close()
+
+
+def both_directions(alice, dave):
+
+    def alone(client):
+        client.talk(1500)
+        time.sleep(0.4)
+        packets, dbfs = client.media.heard(0.8)
+        client.media.expect("talked ", 5)
+        check(packets > 0 and dbfs < QUIET_DBFS,
+              "%s does not hear an echo of the interconnect" % client.user,
+              "%i packets, %.1f dBFS" % (packets, dbfs))
+
+    # (its mixers may join the loops a moment after they are connected)
+    end = time.time() + 20
+    heard = -100.0
+    while time.time() < end and heard < LOUD_DBFS:
+        alice.talk(1000)
+        time.sleep(0.4)
+        _, heard = dave.media.heard(0.4)
+        alice.media.expect("talked ", 5)
+    time.sleep(0.5)
+
+    hears(dave, alice, "alice talks in loop_a, dave hears it in loop_c: "
+          "from the server to the client of the interconnect")
+    hears(alice, dave, "dave talks in loop_c, alice hears it in loop_a: "
+          "from the client to the server")
+    alone(alice)
+    alone(dave)
+
+
 # ------------------------------------------------------------------------------
 
 
@@ -937,7 +1179,10 @@ def main():
         ["opus", "openssl", "libsrtp2"])
 
     system = System("e2e")
-    system.add_project(project(system))
+    data = project(system)
+    system.add_project(data)
+    system.add_interconnects("loop1", data["loops"]["loop_a"],
+                             data["loops"]["loop_c"])
 
     try:
         if not media_client or not system.preload:
@@ -960,14 +1205,16 @@ def main():
             if connect(alice) and connect(bob):
                 loops(alice, bob)
                 audio(alice, bob, all_loops, multicast)
+                merges(system, alice, bob, multicast)
                 carol = without_control(system, alice, bob, media_client,
                                         multicast)
                 bob = mixer_gone(system, alice, bob, carol, media_client,
                                  multicast)
                 alice = proxy_gone(system, alice, bob, carol, media_client)
+                interconnect(system, alice, media_client, multicast)
                 alice.close()
 
-            # --- 9: none of them ended by itself, SIGTERM ends each one
+            # --- 11: none of them ended by itself, SIGTERM ends each one
 
             for key in sorted(system.processes, reverse=True):
                 system.stop(key)

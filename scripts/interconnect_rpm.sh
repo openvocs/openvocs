@@ -11,44 +11,45 @@ function usage() {
 
 }
 
-if [ "X$1" == "X" ]; then
-    usage
-fi
-if [ "X$2" == "X" ]; then
-    usage
-fi
-if [ "X$3" == "X" ]; then
-    usage
-fi
-if [ "X$4" == "X" ]; then
+if [ -z "${1:-}" ] || [ -z "${2:-}" ] || [ -z "${3:-}" ] || [ -z "${4:-}" ]; then
     usage
 fi
 
-#make localdist
+if [ -z "${OPENVOCS_ROOT:-}" ] || [ ! -d "$OPENVOCS_ROOT/build/localdist" ]; then
+    echo "OPENVOCS_ROOT (source env.sh) with build/localdist (make localdist)" \
+        "is needed" >&2
+    exit 1
+fi
 
-RPM_BUILD_DIR=$OPENVOCS_ROOT/build/rpmbuild_ic
-cd $OPENVOCS_ROOT/build
-rm  $RPM_BUILD_DIR -rf
+set -eu
 
-BASE_NAME=openvocs-interconnect-$1.$2.$3
-RPM_BASE_NAME=$BASE_NAME.x86_64
-LIC=$RPM_BUILD_DIR/$BASE_NAME
+ARCH="$(uname -m)"
+RPM_BUILD_DIR="$OPENVOCS_ROOT/build/rpmbuild_ic"
+cd "$OPENVOCS_ROOT/build" || exit 1
+rm -rf -- "$RPM_BUILD_DIR"
 
-mkdir -p $LIC/etc/openvocs/
-mkdir -p $LIC/usr/lib/systemd/system
-mkdir -p  $RPM_BUILD_DIR/{BUILD,RPMS,SRPMS,SPECS,SOURCES}
-cp -r localdist/etc/openvocs/ov_cc_interconnect $LIC/etc/openvocs
-cp -r localdist/usr/lib/systemd/system/ov_cc_interconnect.service $LIC/usr/lib/systemd/system
+BASE_NAME="openvocs-interconnect-$1.$2.$3"
+RPM_BASE_NAME="$BASE_NAME.$ARCH"
+LIC="$RPM_BUILD_DIR/$BASE_NAME"
 
-mkdir -p $LIC/usr/bin
-cp -r localdist/usr/bin/ov_cc_interconnect $LIC/usr/bin
+mkdir -p "$LIC/etc/openvocs/"
+mkdir -p "$LIC/usr/lib/systemd/system"
+mkdir -p "$RPM_BUILD_DIR"/{BUILD,RPMS,SRPMS,SPECS,SOURCES}
+cp -R localdist/etc/openvocs/ov_cc_interconnect "$LIC/etc/openvocs"
+for UNIT in ov_cc_interconnect.service ov_cc_interconnect.target \
+    ov_cc_interconnect_mixer.target ov_cc_interconnect_mixer@.service; do
+    cp "localdist/usr/lib/systemd/system/$UNIT" "$LIC/usr/lib/systemd/system"
+done
 
-mkdir -p $LIC/usr/lib
-cp -r localdist/usr/lib/libov_interconnect2.* $LIC/usr/lib
+mkdir -p "$LIC/usr/bin"
+cp localdist/usr/bin/ov_cc_interconnect "$LIC/usr/bin"
 
-cd $RPM_BUILD_DIR
+# (libov_interconnect$(OV_EDITION) is one of the libraries of openvocs, as in
+# the .deb openvocs-common: not here, its files would conflict)
 
-tar cf - $BASE_NAME | gzip > SOURCES/$RPM_BASE_NAME.tar.gz
+cd "$RPM_BUILD_DIR" || exit 1
+
+tar cf - "$BASE_NAME" | gzip > "SOURCES/$RPM_BASE_NAME.tar.gz"
 
 cat  << EOM > SPECS/openvocs-interconnect.spec
 Name:      openvocs-interconnect
@@ -72,7 +73,6 @@ mkdir -p \$RPM_BUILD_ROOT
 cp -r . \$RPM_BUILD_ROOT
 
 %post
-/sbin/ldconfig
 /usr/bin/systemctl daemon-reload
 
 %clean
@@ -83,12 +83,14 @@ rm -rf \$RPM_BUILD_ROOT
 %config /etc/openvocs/ov_cc_interconnect
 /usr/bin/ov_cc_interconnect
 /usr/lib/systemd/system/ov_cc_interconnect.service
-/usr/lib/libov_*
+/usr/lib/systemd/system/ov_cc_interconnect.target
+/usr/lib/systemd/system/ov_cc_interconnect_mixer.target
+/usr/lib/systemd/system/ov_cc_interconnect_mixer@.service
 
 %changelog
 
 EOM
 
-rpmbuild --define "_topdir $RPM_BUILD_DIR" -bb $RPM_BUILD_DIR/SPECS/openvocs-interconnect.spec
+rpmbuild --define "_topdir $RPM_BUILD_DIR" --define "debug_package %{nil}" -bb "$RPM_BUILD_DIR/SPECS/openvocs-interconnect.spec"
 
-mv $RPM_BUILD_DIR/RPMS/x86_64/*.rpm  $OPENVOCS_ROOT/build
+mv "$RPM_BUILD_DIR/RPMS/$ARCH"/*.rpm "$OPENVOCS_ROOT/build"

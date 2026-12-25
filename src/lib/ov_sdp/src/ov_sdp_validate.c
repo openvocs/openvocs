@@ -505,35 +505,60 @@ static bool is_bandwidth_parsed(const char *start, uint64_t length) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The type of a b= line, with its "b=" */
+typedef struct {
+
+    const char *start;
+    size_t length;
+
+} bandwidth_type;
+
+static int compare_bandwidth_types(const void *a, const void *b) {
+
+    const bandwidth_type *x = a;
+    const bandwidth_type *y = b;
+
+    if (x->length != y->length)
+        return (x->length < y->length) ? -1 : 1;
+
+    return memcmp(x->start, y->start, x->length);
+}
+
+/*----------------------------------------------------------------------------*/
+
 /* The b= lines of start .. end, each of a type of its own: ov_sdp_parse
- * keeps one value per type. */
+ * keeps one value per type.
+ *
+ * Sorted, so that equal ones are next to each other: each was compared
+ * with all others, for each media description of the peer. */
 static bool bandwidth_types_unique(const char *start, const char *end) {
 
-    for (const char *a = start; a < end;) {
+    // (validate_content_list accepts no more lines)
+    bandwidth_type types[OV_SDP_MAX_LIST_ITEMS];
+    size_t count = 0;
 
-        const char *a_colon = memchr(a, ':', (size_t)(end - a));
-        const char *a_end = memchr(a, '\n', (size_t)(end - a));
+    for (const char *line = start; line < end;) {
 
-        if (!a_colon || !a_end || (a_colon > a_end))
+        const char *colon = memchr(line, ':', (size_t)(end - line));
+        const char *line_end = memchr(line, '\n', (size_t)(end - line));
+
+        if (!colon || !line_end || (colon > line_end) ||
+            (count >= OV_SDP_MAX_LIST_ITEMS))
             return false;
 
-        size_t a_len = (size_t)(a_colon - a);
+        types[count++] = (bandwidth_type){.start = line,
+                                          .length = (size_t)(colon - line)};
+        line = line_end + 1;
+    }
 
-        for (const char *b = a_end + 1; b < end;) {
+    if (count < 2)
+        return true;
 
-            const char *b_colon = memchr(b, ':', (size_t)(end - b));
-            const char *b_end = memchr(b, '\n', (size_t)(end - b));
+    qsort(types, count, sizeof(types[0]), compare_bandwidth_types);
 
-            if (!b_colon || !b_end || (b_colon > b_end))
-                return false;
-
-            if (((size_t)(b_colon - b) == a_len) && (0 == memcmp(a, b, a_len)))
-                return false;
-
-            b = b_end + 1;
-        }
-
-        a = a_end + 1;
+    for (size_t i = 1; i < count; i++) {
+        if (0 == compare_bandwidth_types(&types[i - 1], &types[i]))
+            return false;
     }
 
     return true;

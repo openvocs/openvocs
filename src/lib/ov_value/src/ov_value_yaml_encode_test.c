@@ -451,7 +451,9 @@ int test_yaml_encode_floats(void) {
     testrun(encodes_both_take(ov_value_double(-0.25), "-0.25\n", "-0.25"));
     testrun(encodes_both_take(ov_value_double(3.141592653589793), NULL, NULL));
     testrun(encodes_both_take(ov_value_double(0.1), NULL, NULL));
-    testrun(encodes_both_take(ov_value_double(1e22), NULL, NULL));
+    testrun(encodes_both_take(ov_value_double(1e22), "1.0e+22\n", "1.0e+22"));
+    testrun(encodes_both_take(ov_value_double(1.5e-7), "1.5e-07\n", "1.5e-07"));
+    testrun(encodes_both_take(ov_value_double(-1e-5), "-1.0e-05\n", "-1.0e-05"));
     testrun(encodes_both_take(ov_value_double(-1e22), NULL, NULL));
     testrun(encodes_both_take(ov_value_double(1e-7), NULL, NULL));
     testrun(encodes_both_take(ov_value_double(DBL_MAX), NULL, NULL));
@@ -529,7 +531,11 @@ int test_yaml_encode_strings(void) {
         const char *s = plain_both[i];
         char block_exp[128] = {0};
         snprintf(block_exp, sizeof(block_exp), "%s\n", s);
-        testrun(encodes_both_take(ov_value_string(s), block_exp, s));
+        // (a ':' within a flow is refused by older versions of libyaml)
+        char flow_exp[128] = {0};
+        const char *quote = strchr(s, ':') ? "\"" : "";
+        snprintf(flow_exp, sizeof(flow_exp), "%s%s%s", quote, s, quote);
+        testrun(encodes_both_take(ov_value_string(s), block_exp, flow_exp));
     }
 
     /* Empty string and leading/trailing whitespace must be quoted */
@@ -578,6 +584,8 @@ int test_yaml_encode_strings(void) {
         /* booleans to a YAML 1.1 reader */
         "yes",   "Yes",   "YES",   "no",   "No",    "NO",     "on",    "On",
         "ON",    "off",   "Off",   "OFF",  "y",     "Y",      "n",     "N",
+        /* numbers to a YAML 1.1 reader */
+        "1_0.5e+3", ".5_0", "685.230_15e+03",
     };
 
     for (size_t i = 0; i < sizeof(typed_scalars) / sizeof(typed_scalars[0]);
@@ -730,7 +738,8 @@ int test_yaml_encode_keys(void) {
         char block_exp[128] = {0};
         char flow_exp[128] = {0};
         snprintf(block_exp, sizeof(block_exp), "%s: 1\n", k);
-        snprintf(flow_exp, sizeof(flow_exp), "{%s: 1}", k);
+        const char *quote = strchr(k, ':') ? "\"" : "";
+        snprintf(flow_exp, sizeof(flow_exp), "{%s%s%s: 1}", quote, k, quote);
         testrun(encodes_both_take(obj, block_exp, flow_exp));
     }
 
@@ -1160,8 +1169,9 @@ static int test_yaml_encode_not_printable(void) {
         {"a\xC2\x80", "\"a\\x80\"\n"},
         {"\xC2\x9F" "b", "\"\\x9Fb\"\n"},
         {"a\xEF\xBF\xBE" "b\xEF\xBF\xBF", "\"a\\uFFFEb\\uFFFF\"\n"},
+        // a line break to a YAML 1.1 reader
+        {"a\xC2\x85z", "\"a\\x85z\"\n"},
         // others are written as they are
-        {"a\xC2\x85z", "a\xC2\x85z\n"},
         {"\xC2\xA0z", "\xC2\xA0z\n"},
         {"M\xC3\xBCller \xEF\xBF\xBD", "M\xC3\xBCller \xEF\xBF\xBD\n"},
     };
@@ -1185,9 +1195,48 @@ static int test_yaml_encode_not_printable(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Numbers, dates and line breaks to a YAML 1.1 reader are quoted, and nothing
+ * which only looks a bit like them */
+int test_yaml11_reader(void) {
+
+    const char *quoted[] = {"12:30",      "-1_000", "+1,", "+,950", "-_1", "007,", "=", "0b101", "0x1_f",
+                            "0x91,", "0x9,1", "0b1,0",
+                            "2020-01-01", "2020-01-01T10:00:00Z",
+                            "a\xC2\x85z", "a\xE2\x80\xA8z", "a\xE2\x80\xA9z"};
+    const char *plain[] = {"10.0.0.1", "4.8.0", "a=b", "1, 2 and 3", "12:30 Uhr", "0bx", "a_b",
+                           "49-89-123", "1a:2"};
+
+    for (size_t i = 0; i < sizeof(quoted) / sizeof(quoted[0]); i++) {
+
+        testrun(yaml_needs_quoting(quoted[i], strlen(quoted[i]), false, false));
+
+        ov_value *v = ov_value_string(quoted[i]);
+        char *yaml = ov_value_yaml_encode(v);
+        testrun(yaml && ('"' == yaml[0]));
+        testrun(!strstr(yaml, "\xC2\x85") && !strstr(yaml, "\xE2\x80"));
+        ov_value *back = ov_value_yaml_decode(yaml);
+        testrun(ov_value_equals(v, back));
+        free(yaml);
+        ov_value_free(back);
+        ov_value_free(v);
+    }
+
+    for (size_t i = 0; i < sizeof(plain) / sizeof(plain[0]); i++)
+        testrun(!yaml_needs_quoting(plain[i], strlen(plain[i]), false, false));
+
+    // refused within a flow by older versions of libyaml
+    testrun(yaml_needs_quoting("E?a", 3, false, true));
+    testrun(!yaml_needs_quoting("E?a", 3, false, false));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int all_tests(void) {
 
     testrun_init();
+    testrun_test(test_yaml11_reader);
     testrun_test(test_ov_value_yaml_encode_arguments);
     testrun_test(test_yaml_encode_null_bool_int);
     testrun_test(test_yaml_encode_floats);

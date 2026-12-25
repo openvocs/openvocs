@@ -3432,6 +3432,8 @@ int test_io_external_rtp_answer_ssrc_in_use(void) {
 
 int test_io_external_rtcp(void) {
 
+    g_rtcp_unprotect_calls = 0;
+
     struct fixture f;
     testrun(fixture_init(&f));
 
@@ -3499,11 +3501,41 @@ int test_io_external_rtcp(void) {
     testrun(!stream->remote.ssrc_is_seen);
     testrun(0 == stream->remote.ssrc_seen);
 
+    /* No SSRC of the peer learned yet: each RTCP packet was dropped before
+     * it reached the session-wide srtp_t */
+    testrun(0 == g_rtcp_unprotect_calls);
+
     /* RTP of the peer still is RTP */
 
     len = rtp_packet(sender, buf, sizeof(buf), 0x11223344, 1);
     testrun(ov_ice_base_i_io_dispatch(base, buf, len, &from));
     testrun(delivered(&f, 1, stream->index, stream->local.ssrc));
+    testrun(stream->remote.ssrc_is_seen);
+    testrun(0x11223344 == stream->remote.ssrc_seen);
+
+    /* The SSRC learned: its RTCP is unprotected, the one of an unknown SSRC
+     * is dropped before srtp_unprotect_rtcp */
+    uint8_t rtcp[OV_UDP_PAYLOAD_OCTETS] = {0};
+    size_t rtcp_len = rtcp_packet(sender, rtcp, sizeof(rtcp), 0x11223344);
+    testrun(rtcp_len >= 16);
+    testrun(ov_ice_base_i_io_dispatch(base, rtcp, rtcp_len, &from));
+    testrun(1 == g_rtcp_unprotect_calls);
+
+    rtcp_len = rtcp_packet(sender, rtcp, sizeof(rtcp), 0x55667788);
+    testrun(rtcp_len >= 16);
+    testrun(ov_ice_base_i_io_dispatch(base, rtcp, rtcp_len, &from));
+    testrun(1 == g_rtcp_unprotect_calls);
+
+    // an SSRC of the peer configured: the one taken, the one seen is not
+    stream->remote.ssrc = 0x55667788;
+    rtcp_len = rtcp_packet(sender, rtcp, sizeof(rtcp), 0x11223344);
+    testrun(ov_ice_base_i_io_dispatch(base, rtcp, rtcp_len, &from));
+    testrun(1 == g_rtcp_unprotect_calls);
+    rtcp_len = rtcp_packet(sender, rtcp, sizeof(rtcp), 0x55667788);
+    testrun(ov_ice_base_i_io_dispatch(base, rtcp, rtcp_len, &from));
+    testrun(2 == g_rtcp_unprotect_calls);
+    stream->remote.ssrc = 0;
+    testrun(1 == f.io.count);
 
     /* No SRTP session: nothing to do, which is no error */
 
@@ -3620,6 +3652,20 @@ int test_io_external(void) {
     // an empty datagram is read as well
     testrun(send_to(peer, base_port, buf, 0));
     testrun(readable(base->socket));
+    testrun(!io_external(base->socket, OV_EVENT_IO_IN, base));
+
+    /* A datagram larger than the buffer is dropped, not processed cut: a
+     * request without credentials in front of it is not answered */
+
+    uint8_t *large = calloc(1, OV_UDP_PAYLOAD_OCTETS + 1000);
+    testrun(large);
+    len = message_encode(large, OV_UDP_PAYLOAD_OCTETS + 1000, STUN_BINDING,
+                         (uint8_t *)"request-trnc", 0);
+    testrun(len > 0);
+    testrun(send_to(peer, base_port, large, OV_UDP_PAYLOAD_OCTETS + 1000));
+    free(large);
+    testrun(readable(base->socket));
+    testrun(io_external(base->socket, OV_EVENT_IO_IN, base));
     testrun(!io_external(base->socket, OV_EVENT_IO_IN, base));
 
     int pending = -1;
@@ -4125,6 +4171,80 @@ int test_ov_ice_base_edge_states(void) {
 
 /*----------------------------------------------------------------------------*/
 
+int test_ov_ice_base_dtls_fragmented_client_hello(void) {
+
+    /* A ClientHello which does not fit into one datagram (a post quantum key
+     * share, a long list of ALPN, a small MTU): each fragment is a record of
+     * its own, the cookie is asked for and returned nevertheless. */
+
+    static const int mtus[] = {1200, 700, 256};
+
+    for (int i = 0; i < 12; i++) {
+
+        const int mtu = mtus[i % 3];
+        const bool dtls12 = (0 != (i / 3) % 2);
+        const bool reflexive = (0 != i / 6);
+
+        struct fixture f;
+        testrun(fixture_init(&f));
+
+        ov_ice_stream *stream = f.stream;
+
+        testrun(ov_dtls_cert_file_fingerprint(OV_TEST_CERT_ONE, OV_HASH_SHA256,
+                                              stream->remote.fingerprint,
+                                              OV_ICE_DTLS_FINGERPRINT_MAX));
+
+        uint8_t buf[OV_UDP_PAYLOAD_OCTETS] = {0};
+        uint8_t in[OV_UDP_PAYLOAD_OCTETS] = {0};
+
+        uint16_t port = 0;
+        int peer = test_socket(&port);
+        ov_socket_data from = address("127.0.0.1", port);
+        ov_ice_pair *pair = NULL;
+
+        if (reflexive) {
+
+            size_t len =
+                request_of_peer(stream, buf, sizeof(buf), "request-peer");
+            testrun(ov_ice_base_i_io_dispatch(f.base, buf, len, &from));
+            receive(peer, in, sizeof(in), NULL);
+            pair = pair_of_port(stream, port);
+
+        } else {
+
+            pair = checked_pair(&f, stream, port);
+        }
+
+        testrun(pair);
+
+        struct dtls_client c = {0};
+        testrun(dtls_client_init(&c, OV_TEST_CERT_ONE, OV_TEST_CERT_ONE_KEY,
+                                 dtls12));
+        testrun(0 != DTLS_set_link_mtu(c.ssl, mtu));
+
+        // 6 names of 99 octets
+        uint8_t alpn[600] = {0};
+
+        for (int k = 0; k < 6; k++) {
+            alpn[k * 100] = 99;
+            memset(alpn + k * 100 + 1, 'a' + k, 99);
+        }
+
+        testrun(0 == SSL_set_alpn_protos(c.ssl, alpn, sizeof(alpn)));
+
+        testrun(dtls_client_run(&c, f.base, &from, peer, -1));
+        testrun(has_keys_of(pair, &c));
+
+        dtls_client_clear(&c);
+        close(peer);
+        testrun(fixture_clear(&f));
+    }
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -4167,6 +4287,7 @@ int all_tests(void) {
     testrun_test(test_ov_ice_base_cast);
     testrun_test(test_ov_ice_base_free);
     testrun_test(test_ov_ice_base_edge_states);
+    testrun_test(test_ov_ice_base_dtls_fragmented_client_hello);
 
     return testrun_counter;
 }

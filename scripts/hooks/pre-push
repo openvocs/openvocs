@@ -21,14 +21,37 @@
 #       ------------------------------------------------------------------------
 #
 #       Runs scripts/ci.sh plain for each commit pushed (scripts/install_hooks.sh
-#       installs it): what is pushed builds and passes the tests.
+#       installs it): what is pushed builds and passes the tests. Then the
+#       cheap ones of the CI, each skipped with a note without its tool:
+#
+#       js      if there is node or jsc
+#       doc     if there is the doxygen of the CI (major.minor of ci_doxygen
+#               below, that of the image of the doc job in .gitlab-ci.yml):
+#               another version warns about other things, and the known
+#               warnings (scripts/ci_doc_known.txt) are those of the CI
+#       lint    if there are cppcheck and the clang-tidy of the CI (major,
+#               ci_clang_tidy, for the same reason). Else lint-scripts, the
+#               part of it which needs neither: layers of the libraries,
+#               the scripts by shellcheck, their tests
 #
 #       The tests run on the pushed commit itself, in a worktree of their own
 #       in the git directory (ov-pre-push), not on what else is changed in the
-#       working tree. Its build is kept for the next push.
+#       working tree. Its build is kept for the next push. Its files are
+#       writable for everybody (CI_CHECKOUT_RIGHTS=open, see checkout_rights of
+#       scripts/ci.sh): a test which needs private rights of a file of the
+#       checkout fails here, not after the push. A second push meanwhile waits
+#       for the first one, they share that worktree.
+#
+#       A step which ends by a signal (exit code of 129 and more: a tool which
+#       crashed, not a finding) is run once more. If js, doc or lint crash
+#       again, that is told and the push goes on, as without the tool: the CI
+#       runs them. The tests have to pass.
 #
 #       OV_PRE_PUSH=asan   run scripts/ci.sh asan instead
 #       OV_PRE_PUSH=skip   push without a test, once
+#       OV_PRE_PUSH_DOXYGEN=any      run the doc step with any doxygen
+#       OV_PRE_PUSH_CLANG_TIDY=any   run lint with any clang-tidy
+#       OV_PRE_PUSH_WAIT   seconds to wait for another push (default 3600)
 #
 #       ------------------------------------------------------------------------
 
@@ -41,18 +64,157 @@ if [ "$step" = "skip" ]; then
     exit 0
 fi
 
-root="$(git rev-parse --show-toplevel)" || exit 1
+git rev-parse --show-toplevel > /dev/null || exit 1
 common="$(git rev-parse --git-common-dir)" || exit 1
 common="$(cd "$common" && pwd)"
 tree="$common/ov-pre-push"
+lock="$common/ov-pre-push.lock"
 zero="0000000000000000000000000000000000000000"
 
-# lines of stdin: <local ref> <local sha> <remote ref> <remote sha>
+# the repository git gives the hook (GIT_DIR, ...): not the one of the worktree,
+# nor of the repositories the tests create
+local_env="$(git rev-parse --local-env-vars)"
+# shellcheck disable=SC2086
+unset $local_env
+
+# lines of stdin: <local ref> <local sha> <remote ref> <remote sha>. All of
+# them now: a test which reads its stdin would take the next ones, whose
+# commits were pushed without a test then.
+refs="$(cat)"
+exec < /dev/null
+
+# major.minor of the doxygen, major of the clang-tidy of the CI (CI_IMAGE in
+# .gitlab-ci.yml, ubuntu:24.04: doxygen 1.9.8, clang-tidy 18); change them with
+# the image
+ci_doxygen="1.9"
+ci_clang_tidy="18"
+
+have() {
+    command -v "$1" > /dev/null 2>&1
+}
+
+# major.minor of the doxygen installed ("1.18.0 (abc...)" -> "1.18")
+doxygen_minor() {
+    doxygen --version 2> /dev/null | sed -n '1s/^\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p'
+}
+
+# major of the clang-tidy installed ("... LLVM version 18.1.3" -> "18")
+clang_tidy_major() {
+    clang-tidy --version 2> /dev/null |
+        sed -n 's/.*version \([0-9][0-9]*\)\..*/\1/p' | head -n 1
+}
+
+# the ones scripts/ci.sh js runs the tests with
+have_js() {
+    have node || have jsc ||
+        [ -x /System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc ]
+}
+
+# why the js, doc or full lint step can not run here, nothing if it can
+missing_for() {
+
+    local version
+
+    case "$1" in
+        js)
+            have_js || echo "neither node nor jsc"
+            ;;
+        doc)
+            if ! have doxygen || ! have python3; then
+                echo "no doxygen (or python3)"
+                return
+            fi
+            version="$(doxygen_minor)"
+            [ "${OV_PRE_PUSH_DOXYGEN:-}" = "any" ] ||
+                [ "$version" = "$ci_doxygen" ] ||
+                echo "doxygen ${version:-of unknown version}, the CI has" \
+                    "$ci_doxygen (OV_PRE_PUSH_DOXYGEN=any runs it)"
+            ;;
+        lint)
+            for tool in clang clang-tidy cppcheck shellcheck python3; do
+                if ! have "$tool"; then
+                    echo "no $tool"
+                    return
+                fi
+            done
+            version="$(clang_tidy_major)"
+            [ "${OV_PRE_PUSH_CLANG_TIDY:-}" = "any" ] ||
+                [ "$version" = "$ci_clang_tidy" ] ||
+                echo "clang-tidy ${version:-of unknown version}, the CI has" \
+                    "$ci_clang_tidy (OV_PRE_PUSH_CLANG_TIDY=any runs it)"
+            ;;
+    esac
+}
+
+# The lock is a directory with the pid of its hook: one whose process is gone
+# is taken over (renamed first: by one of those who wait only)
+take_lock() {
+
+    local until=$((SECONDS + ${OV_PRE_PUSH_WAIT:-3600}))
+    local told="" pid="" unknown=0
+
+    while ! mkdir "$lock" 2> /dev/null; do
+
+        pid="$(cat "$lock/pid" 2> /dev/null)"
+
+        # (without a pid: the hook is about to write it, or died before)
+        if [ -z "$pid" ]; then
+            [ "$unknown" -eq 0 ] && unknown=$((SECONDS + 10))
+        else
+            unknown=0
+        fi
+
+        if { [ -n "$pid" ] && ! kill -0 "$pid" 2> /dev/null; } ||
+            { [ -z "$pid" ] && [ "$SECONDS" -ge "$unknown" ]; }; then
+            if mv "$lock" "$lock.$$" 2> /dev/null; then
+                echo "[HOOK   ] the lock of a push which is gone (${pid:-no pid}) is removed"
+                rm -rf "${lock:?}.$$"
+            fi
+            continue
+        fi
+
+        if [ "$SECONDS" -ge "$until" ]; then
+            echo "[HOOK   ] another push (process ${pid:-unknown}) still runs its tests, not pushed."
+            echo "          If there is none: rm -r '$lock'"
+            return 1
+        fi
+        if [ -z "$told" ]; then
+            echo "[HOOK   ] another push (process ${pid:-unknown}) runs its tests: waiting for it"
+            told=1
+        fi
+        sleep 1
+    done
+
+    trap 'rm -rf "${lock:?}"' EXIT
+    trap 'exit 130' HUP INT TERM
+    echo "$$" > "$lock/pid"
+}
+
+# run_step STEP: the step of scripts/ci.sh, once more if it crashed
+run_step() {
+
+    local rc=0 try
+
+    for try in 1 2; do
+        rc=0
+        (cd "$tree" && env -u OPENVOCS_ROOT CI_CHECKOUT_RIGHTS=open \
+            ./scripts/ci.sh "$1") < /dev/null || rc=$?
+        [ "$rc" -gt 128 ] || return "$rc"
+        echo "[HOOK   ] scripts/ci.sh $1 ended by a signal (exit code $rc):" \
+            "a crash, no finding"
+        [ "$try" = 2 ] || echo "[HOOK   ] scripts/ci.sh $1 once more"
+    done
+    return "$rc"
+}
+
+take_lock || exit 1
+
 tested=""
 
-while read -r local_ref local_sha remote_ref remote_sha; do
+while read -r local_ref local_sha _remote_ref _remote_sha; do
 
-    # a deleted branch
+    # (no line at all: nothing to push), a deleted branch
+    [ -z "${local_sha:-}" ] && continue
     [ "$local_sha" = "$zero" ] && continue
     case " $tested " in *" $local_sha "*) continue ;; esac
 
@@ -68,17 +230,46 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     # the submodules of the commit, if there are some
     git -C "$tree" submodule -q update --init --recursive 2> /dev/null
 
-    # the build of the worktree, not one of an env.sh sourced before, nor
-    # the repository git gives the hook (GIT_DIR, ...)
-    if ! (cd "$tree" && env -u OPENVOCS_ROOT -u GIT_DIR -u GIT_WORK_TREE \
-        -u GIT_INDEX_FILE ./scripts/ci.sh "$step"); then
-        echo "[HOOK   ] ${local_sha:0:8} FAILS scripts/ci.sh $step, not pushed"
-        echo "          logs in $tree/build/ci; to push anyway: OV_PRE_PUSH=skip git push"
-        exit 1
-    fi
+    for s in "$step" js doc lint; do
+
+        if [ "$s" != "$step" ]; then
+
+            why="$(missing_for "$s")"
+
+            if [ -n "$why" ] && [ "$s" = "lint" ]; then
+                # (a commit of before has no such step)
+                if ! grep -q '^    lint-scripts)' "$tree/scripts/ci.sh"; then
+                    echo "[HOOK   ] $why: scripts/ci.sh lint skipped"
+                    continue
+                fi
+                echo "[HOOK   ] $why: scripts/ci.sh lint skipped but for its scripts," \
+                    "clang-tidy and cppcheck run in the CI only"
+                have shellcheck ||
+                    echo "[HOOK   ] no shellcheck: the scripts are not checked by it"
+                s="lint-scripts"
+            elif [ -n "$why" ]; then
+                echo "[HOOK   ] $why: scripts/ci.sh $s skipped"
+                continue
+            fi
+
+            echo "[HOOK   ] scripts/ci.sh $s"
+        fi
+
+        rc=0
+        run_step "$s" || rc=$?
+
+        if [ "$rc" -gt 128 ] && [ "$s" != "$step" ]; then
+            echo "[HOOK   ] WARNING: scripts/ci.sh $s crashed twice, ${local_sha:0:8} is" \
+                "pushed without it: see what the CI finds"
+        elif [ "$rc" -ne 0 ]; then
+            echo "[HOOK   ] ${local_sha:0:8} FAILS scripts/ci.sh $s, not pushed"
+            echo "          logs in $tree/build/ci; to push anyway: OV_PRE_PUSH=skip git push"
+            exit 1
+        fi
+    done
 
     tested="$tested $local_sha"
 
-done
+done <<< "$refs"
 
 exit 0

@@ -31,6 +31,7 @@
 #include "../include/ov_amr_wb_decoder.h"
 #include "ov_amr_wb_internal.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1142,6 +1143,16 @@ static void decode_subframe(ov_amr_wb_decoder *self, size_t subframe, bool lost,
 
 /*----------------------------------------------------------------------------*/
 
+/* The frames of pause, one more if the pause goes on (saturated: a pause
+ * long enough did not wrap to 0, which is speech) */
+static unsigned pause_after(unsigned pause, bool goes_on) {
+
+    if (!goes_on) return 0;
+    return (pause < UINT_MAX) ? pause + 1 : UINT_MAX;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static void decode_speech(ov_amr_wb_decoder *self, bool lost,
                           ov_amr_wb_bits *bits, int16_t *pcm) {
 
@@ -1152,7 +1163,8 @@ static void decode_speech(ov_amr_wb_decoder *self, bool lost,
     if (lost) {
         conceal_isf(self, isf);
     } else {
-        self->pause = (0 == ov_amr_wb_bits_read(bits, 1)) ? self->pause + 1 : 0;
+        self->pause =
+            pause_after(self->pause, 0 == ov_amr_wb_bits_read(bits, 1));
         read_isf(self, bits, isf);
     }
 

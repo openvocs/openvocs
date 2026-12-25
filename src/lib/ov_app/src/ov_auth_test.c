@@ -56,7 +56,10 @@ static void auth_callback(void *userdata, const char *uuid,
 
 static ov_vocs_db *test_db(void) {
 
-    ov_vocs_db *db = ov_vocs_db_create((ov_vocs_db_config){0});
+    /* A cheap hash: with the one of today, made to be slow, the logins of the
+     * tests take longer than they wait for on a host with some load */
+    ov_vocs_db *db = ov_vocs_db_create((ov_vocs_db_config){
+        .password.params = {.workfactor = 1024, .blocksize = 8, .parallel = 1}});
     if (!db) goto error;
 
     if (!ov_vocs_db_create_entity(db, OV_VOCS_DB_DOMAIN, "domain1",
@@ -414,6 +417,28 @@ int test_ov_auth_authenticate_password(void) {
 
     ov_auth_authenticate_password(auth, "uuid-l3", "alice", "secret", cb);
     testrun(6 == result.calls);
+
+    /* The name is reserved (a user of the config of the service): the one
+     * of LDAP imported before is dropped at once, it logged in with LDAP
+     * and the rights of the user of the config until the next import */
+    ov_value *with_alice = ov_vocs_db_eject(db, OV_VOCS_DB_TYPE_AUTH);
+    testrun(with_alice);
+    ov_value *reserved = ov_value_array();
+    testrun(ov_value_array_push(reserved, ov_value_string("ALICE")));
+    testrun(ov_vocs_db_set_ldap_reserved_users(db, reserved));
+    reserved = ov_value_free(reserved);
+    testrun(!ov_vocs_db_entity_exists(db, OV_VOCS_DB_USER, "alice"));
+    testrun(!ov_auth_uses_ldap(auth, "alice"));
+
+    /* One of LDAP of the name in the DB again (e.g. a DB loaded): dropped
+     * by the inject, never routed to LDAP */
+    testrun(ov_vocs_db_inject(db, OV_VOCS_DB_TYPE_AUTH, with_alice));
+    testrun(!ov_vocs_db_entity_exists(db, OV_VOCS_DB_USER, "alice"));
+    testrun(ov_vocs_db_user_is_ldap_reserved(db, "alice"));
+    testrun(!ov_auth_uses_ldap(auth, "alice"));
+    testrun(!ov_vocs_db_user_is_ldap_reserved(db, "bob"));
+    testrun(!ov_vocs_db_user_is_ldap_reserved(NULL, "alice"));
+    testrun(!ov_vocs_db_user_is_ldap_reserved(db, NULL));
 
     // (the request of LDAP may be ended when it is freed)
     auth = ov_auth_free(auth);

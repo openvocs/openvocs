@@ -29,6 +29,7 @@
 */
 
 import * as CSS from "/css/css.js";
+import { config } from "../../lib/ov_config.js";
 
 export default class ov_Login_Form extends HTMLElement {
     #dom;
@@ -71,7 +72,7 @@ export default class ov_Login_Form extends HTMLElement {
         this.#dom.password_field.onchange = () => this.#check_form();
         this.#dom.password_field.addEventListener("value_changed", () => this.#check_form());
 
-        if (SCREEN_KEYBOARD && window.SimpleKeyboard && matchMedia("(width > 480px)").matches) {
+        if (config.SCREEN_KEYBOARD && window.SimpleKeyboard && matchMedia("(width > 480px)").matches) {
             const Keyboard = window.SimpleKeyboard.default;
             this.#login_keyboard = new Keyboard({
                 onChange: input => this.#on_change(input),
@@ -148,11 +149,13 @@ export default class ov_Login_Form extends HTMLElement {
     }
 
     focus_user_input() {
-        this.#dom.user_field.focus();
+        if (this.#dom.user_field)
+            this.#dom.user_field.focus();
     }
 
     focus_password_input() {
-        this.#dom.password_field.focus();
+        if (this.#dom.password_field)
+            this.#dom.password_field.focus();
     }
 
     async #process_login() {
@@ -239,11 +242,7 @@ export default class ov_Login_Form extends HTMLElement {
     }
 
     static style_sheet = CSS.fetch_style_sheet("/components/authentication_form/style.css");
-    static template = async function () {
-        const response = await fetch('/components/authentication_form/login_form.html');
-        let dom = new DOMParser().parseFromString(await response.text(), 'text/html');
-        return dom.querySelector('template');
-    }();
+    static template = CSS.fetch_template('/components/authentication_form/login_form.html');
 }
 
 customElements.define('ov-login-form', ov_Login_Form);

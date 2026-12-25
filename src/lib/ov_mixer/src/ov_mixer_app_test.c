@@ -27,14 +27,36 @@
 
         ------------------------------------------------------------------------
 */
+#include <ov_app/ov_app.h>
+
+/* As many messages of the mixer cannot be sent (check_register_not_sent) */
+static size_t sends_to_fail = 0;
+static bool test_app_send(ov_app *self, int socket, const ov_value *msg) {
+
+    if (0 == sends_to_fail) return ov_app_send(self, socket, msg);
+
+    --sends_to_fail;
+    return false;
+}
+
+#define ov_app_send test_app_send
 #include "ov_mixer_app.c"
+#undef ov_app_send
+
 #include <ov_app/ov_peer_login.h>
 #include <ov_test/testrun.h>
 
 #include <fcntl.h>
 
 /* The mixer logs in at its manager with this password */
-#define TEST_PASSWORD_PATH "/tmp/ov_mixer_app_test_password"
+/* (with the pid: another run on this host has its own) */
+static const char *test_password_path(void) {
+
+    static char path[100];
+    snprintf(path, sizeof(path), "/tmp/ov_mixer_app_test_password_%li", (long)getpid());
+    return path;
+}
+#define TEST_PASSWORD_PATH test_password_path()
 
 static bool write_password(const char *path, const char *password) {
 
@@ -202,6 +224,7 @@ int test_ov_mixer_app_create(void) {
     testrun(ov_value_api_event_is(msg, OV_KEY_REGISTER));
     testrun(ov_value_pointer_get(msg, "/" OV_KEY_PARAMETER "/" OV_KEY_UUID));
     testrun(ov_value_pointer_get(msg, "/" OV_KEY_PARAMETER "/" OV_KEY_TYPE));
+    testrun(OV_APP_PROTOCOL_SAME == ov_app_protocol_check(msg, "x", 1));
     msg = ov_value_free(msg);
 
     testrun(NULL == ov_mixer_app_free(app));
@@ -1337,6 +1360,9 @@ int check_register_answers(void) {
 
     ov_value *msg = receive_msg(loop, conn);
     testrun(msg);
+    testrun(getpid() ==
+            (int)ov_value_get_number(ov_value_object_get(
+                ov_value_api_get_parameter(msg), OV_MIXER_MSG_KEY_PID)));
 
     // refused, with and without a description: the connection is closed,
     // and opened again
@@ -1418,6 +1444,67 @@ int check_register_answers(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The registration cannot be sent: the mixer connects again, until it can */
+int check_register_not_sent(void) {
+
+    ov_event_loop *loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 100, .max.timers = 100});
+    testrun(loop);
+
+    ov_io *io = ov_io_create((ov_io_config){
+        .loop = loop, .limits.reconnect_interval_usec = 100000});
+    testrun(io);
+
+    ov_socket_configuration m = ov_socket_load_dynamic_port(
+        (ov_socket_configuration){.type = TCP, .host = "127.0.0.1"});
+
+    int manager = ov_socket_create(m, false, NULL);
+    testrun(manager > 0);
+    testrun(ov_socket_ensure_nonblocking(manager));
+
+    sends_to_fail = 2;
+
+    ov_mixer_app *app = ov_mixer_app_create(with_login(
+        (ov_mixer_app_config){.loop = loop, .io = io, .manager = m}));
+    testrun(app);
+
+    for (size_t left = 2; left > 0; left--) {
+
+        int conn = accept_logged_in(loop, manager);
+        testrun(conn > 0);
+
+        // closed by the mixer, nothing was sent
+        testrun(ov_socket_ensure_nonblocking(conn));
+        char c = 0;
+        ssize_t bytes = -1;
+        for (size_t i = 0; (i < 1000) && (0 != bytes); i++) {
+            loop->run(loop, 10000);
+            bytes = recv(conn, &c, 1, 0);
+            testrun(0 >= bytes);
+        }
+        testrun(0 == bytes);
+        testrun(left - 1 == sends_to_fail);
+        close(conn);
+    }
+
+    int conn = accept_logged_in(loop, manager);
+    testrun(conn > 0);
+    testrun(ov_socket_ensure_nonblocking(conn));
+    ov_value *msg = receive_msg(loop, conn);
+    testrun(ov_value_api_event_is(msg, OV_KEY_REGISTER));
+    testrun(-1 != app->socket);
+
+    msg = ov_value_free(msg);
+    close(conn);
+    close(manager);
+    testrun(NULL == ov_mixer_app_free(app));
+    testrun(NULL == ov_io_free(io));
+    testrun(NULL == ov_event_loop_free(loop));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int check_config_invalid(void) {
 
     // a path cut would be another file: none is used
@@ -1468,6 +1555,101 @@ int check_config_invalid(void) {
 
 /*----------------------------------------------------------------------------*/
 
+static double ignored(const ov_mixer_app *app) {
+
+    ov_value *state = ov_mixer_core_state(app->mixer);
+    ov_value *count = ov_value_object_get(state, "ignored");
+    const double number = count ? ov_value_get_number(count) : -1;
+    ov_value_free(state);
+    return number;
+}
+
+/* The SSRCs to ignore are the ones of a user. There is no response, a message
+ * which is not valid closes the connection. */
+int check_cb_event_ignore(void) {
+
+    ov_event_loop *loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 100, .max.timers = 100});
+    testrun(loop);
+
+    ov_io *io = ov_io_create((ov_io_config){.loop = loop});
+    testrun(io);
+
+    ov_socket_configuration m = ov_socket_load_dynamic_port(
+        (ov_socket_configuration){.type = TCP, .host = "127.0.0.1"});
+
+    int manager = ov_socket_create(m, false, NULL);
+    testrun(-1 != manager);
+    testrun(ov_socket_ensure_nonblocking(manager));
+
+    ov_mixer_app *app = ov_mixer_app_create(with_login(
+        (ov_mixer_app_config){.loop = loop, .io = io, .manager = m}));
+    testrun(app);
+
+    int conn = accept_logged_in(loop, manager);
+    testrun(-1 != conn);
+    testrun(ov_socket_ensure_nonblocking(conn));
+
+    char buf[1024] = {0};
+    testrun(0 < receive_some(loop, conn, buf)); // register
+
+    ov_value *acquire = ov_mixer_msg_acquire(
+        "username", (ov_mixer_forward){.ssrc = 12345,
+                                       .payload_type = 1,
+                                       .socket.host = "127.0.0.1",
+                                       .socket.port = 12345,
+                                       .socket.type = UDP});
+    ov_value *ignore = ov_mixer_msg_ignore((uint32_t[]){7, 8}, 2);
+    ov_value *none = ov_mixer_msg_ignore(NULL, 0);
+    ov_value *invalid = ov_value_json_decode(
+        "{\"event\":\"ignore\",\"parameter\":{\"ssrcs\":[0]}}");
+    testrun(acquire && ignore && none && invalid);
+
+    cb_event_ignore(NULL, "ignore", app->socket, ignore);
+    cb_event_ignore(app, "ignore", app->socket, NULL);
+
+    // no user: neither used nor an error
+    cb_event_ignore(app, "ignore", app->socket, ignore);
+    testrun(0 == ignored(app));
+
+    cb_event_acquire(app, "acquire", app->socket, acquire);
+    testrun(0 < receive_some(loop, conn, buf));
+
+    cb_event_ignore(app, "ignore", app->socket, ignore);
+    testrun(2 == ignored(app));
+    cb_event_ignore(app, "ignore", app->socket, none);
+    testrun(0 == ignored(app));
+
+    // an acquire starts without
+    cb_event_ignore(app, "ignore", app->socket, ignore);
+    cb_event_acquire(app, "acquire", app->socket, acquire);
+    testrun(0 == ignored(app));
+    testrun(0 < receive_some(loop, conn, buf));
+
+    // no response to any of them
+    for (size_t i = 0; i < 20; i++)
+        loop->run(loop, 1000);
+    testrun(-1 == recv(conn, buf, sizeof(buf), 0));
+
+    // not valid: closed
+    cb_event_ignore(app, "ignore", app->socket, invalid);
+    testrun(0 == receive_some(loop, conn, buf));
+
+    ov_value_free(acquire);
+    ov_value_free(ignore);
+    ov_value_free(none);
+    ov_value_free(invalid);
+
+    close(conn);
+    close(manager);
+    testrun(NULL == ov_mixer_app_free(app));
+    testrun(NULL == ov_io_free(io));
+    testrun(NULL == ov_event_loop_free(loop));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int all_tests(void) {
 
     testrun_init();
@@ -1485,8 +1667,10 @@ int all_tests(void) {
     testrun_test(check_cb_event_join);
     testrun_test(check_cb_event_leave);
     testrun_test(check_cb_event_volume);
+    testrun_test(check_cb_event_ignore);
     testrun_test(check_invalid_input);
     testrun_test(check_register_answers);
+    testrun_test(check_register_not_sent);
     testrun_test(check_config_invalid);
     testrun_test(check_cb_event_shutdown);
 

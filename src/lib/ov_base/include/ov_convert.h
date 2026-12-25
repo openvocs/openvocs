@@ -44,6 +44,10 @@
 
 #include <ov_log/ov_log.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /**
@@ -223,5 +227,10 @@ uint8_t ov_convert_from_vol_percent(uint8_t percent,
  */
 uint8_t ov_convert_to_vol_percent(uint8_t multiplier,
                                   uint8_t db_drop_per_decade);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_convert_h */

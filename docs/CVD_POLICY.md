@@ -12,7 +12,7 @@ differs. For how the security of this repository works, see
 
 ## Scope
 
-In scope: the core of openvocs: ov_cc, ov_cc_vocs, ov_cc_ice_proxy, ov_cc_mixer, ov_cc_vad, ov_cc_interconnect, the libraries below src/lib, the web clients below src/HTML and the packaging below resources.
+In scope: the core of openvocs: ov_cc, ov_cc_vocs, ov_cc_ice_proxy, ov_cc_mixer, ov_cc_vad, ov_cc_merge, ov_cc_interconnect, the libraries below src/lib, the web clients below src/HTML and the packaging below resources.
 
 openvocs community is open source (Apache License 2.0). Please do not report vulnerabilities in public issues, merge requests or forums: use the contact below.
 
@@ -79,10 +79,14 @@ you know beforehand. After that you are free to publish your own findings.
 
 Security fixes are made for:
 
-- the branch `development` and the latest release made from it
-- older releases only by agreement with customers who run them
+- the branch `development`
+- active LTS release lines (24 months of bugfix and security support on
+  `support/<major>.<minor>`) and the latest standard minor release
+- older releases under commercial Extended LTS agreements with Spacecomms GmbH
 
-Please check that the issue still exists on the latest release before you
+For the current list of supported release lines and end-of-support dates, see
+[SUPPORT.md](../SUPPORT.md) and [RELEASE_POLICY.md](../RELEASE_POLICY.md).
+Please check that the issue still exists on a supported release before you
 report it, where you can.
 
 ## Safe harbour

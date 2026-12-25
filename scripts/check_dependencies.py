@@ -39,7 +39,7 @@ import sys
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 LIB = os.path.join(ROOT, "src", "lib")
 
-INCLUDE = re.compile(r'\s*#\s*include\s*[<"](?:\.\./)*(ov_[a-z0-9_]+)/')
+INCLUDE = re.compile(r'\s*#\s*include\s*[<"](?:\.\./)*(ov_[A-Za-z0-9_]+)/')
 ORDER = re.compile(r"\s*OV_LIB_DIRS\s*\+?=\s*(\S+)")
 
 

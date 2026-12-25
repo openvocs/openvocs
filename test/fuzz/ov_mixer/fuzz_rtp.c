@@ -28,13 +28,59 @@
  *
  *          flags (1 byte), length (1 byte), packet
  *
- *      flags & 3: the loop, flags & 4: mix afterwards
+ *      flags & 3: the loop, flags & 4: mix afterwards,
+ *      (flags >> 3) & 3: the sender (one of 4 IPv4 addresses),
+ *      flags & 0x20: the streams age (idle, may be taken over) before,
+ *      flags & 0x40: they age beyond their lifetime (collected),
+ *      flags & 0x80: a new window of the budget of new streams
+ *
+ *      data[0] >> 5: limit.streams_per_sender (0: the default)
  */
 
 static void mix_now(ov_mixer_core *core) {
 
     ov_event_loop_timer_unset(core->config.loop, core->mix_timer, NULL);
     cb_mix(0, core);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool age_stream(const void *key, void *value, void *data) {
+
+    (void)key;
+    RtpStream *stream = value;
+    uint64_t by = *(uint64_t *)data;
+
+    if (stream) {
+        stream->last_used_secs =
+            (stream->last_used_secs > by) ? stream->last_used_secs - by : 0;
+        stream->last_frame_usecs = 0;
+    }
+
+    return true;
+}
+
+/* As if time went by: share, eviction, takeover and the collection of the
+ * streams are reached, which the seconds of a run of the fuzzer never do */
+static void age_streams(ov_mixer_core *core, uint8_t flags) {
+
+    if (flags & 0x20) {
+        uint64_t by = 5 + STREAM_IDLE_SECS;
+        ov_dict_for_each(core->codec.codecs, &by, age_stream);
+    }
+
+    if (flags & 0x40) {
+        uint64_t by = STREAM_LIFETIME_SECS;
+        ov_dict_for_each(core->codec.codecs, &by, age_stream);
+        codec_gc_run(core);
+    }
+
+    if (flags & 0x80) {
+        core->new_streams.since_usecs =
+            (core->new_streams.since_usecs > NEW_STREAMS_WINDOW_USECS)
+                ? core->new_streams.since_usecs - NEW_STREAMS_WINDOW_USECS
+                : 0;
+    }
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
@@ -53,7 +99,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                   .incoming_vad = data[0] & 2,
                   .drop_no_va = data[0] & 4,
                   .rtp_keepalive = data[0] & 8,
-                  .normalize_mixing_result_by_square_root = data[0] & 16}});
+                  .normalize_mixing_result_by_square_root = data[0] & 16,
+                  .limit.streams_per_sender = data[0] >> 5}});
     FUZZ_CHECK(core);
 
     // (nobody listens there)
@@ -80,7 +127,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
         ov_mc_loop_data from = {.volume = 25 * (flags & 3)};
         snprintf(from.name, sizeof(from.name), "loop%i", flags & 3);
-        ov_socket_data remote = {.host = "127.0.0.1", .port = 1};
+        // the sender: its address is what the streams are counted for
+        ov_socket_data remote = {.port = 1};
+        snprintf(remote.host, sizeof(remote.host), "10.0.0.%i",
+                 1 + ((flags >> 3) & 3));
+        FUZZ_CHECK(ov_socket_fill_sockaddr_storage(&remote.sa, AF_INET,
+                                                   remote.host, remote.port));
+
+        age_streams(core, flags);
 
         cb_io_multicast(core, &from, packet, len, &remote);
         free(packet);

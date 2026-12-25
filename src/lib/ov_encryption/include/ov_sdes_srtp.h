@@ -44,6 +44,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Master key and salt of AES_CM_128. */
 #define OV_SDES_SRTP_KEY 30
 
@@ -62,7 +66,11 @@ typedef enum ov_sdes_suite {
 
 } ov_sdes_suite;
 
-/** A key, as advertised with a=crypto. */
+/**
+ * A key, as advertised with a=crypto.
+ *
+ * The layout is frozen: no member is added within version 4.
+ */
 typedef struct ov_sdes_crypto {
 
     uint32_t tag;                   /**< Number of the line. */
@@ -71,7 +79,14 @@ typedef struct ov_sdes_crypto {
 
 } ov_sdes_crypto;
 
-/** Opaque state of one direction. */
+/**
+ * Opaque state of one direction.
+ *
+ * NOT thread-safe: an ov_sdes_srtp (its libsrtp session, the packets it
+ * protects or unprotects, its free) MUST be used by one thread at a time,
+ * usually the one of the event loop of the call. Different ones may be used
+ * by different threads (after ov_sdes_srtp_init()).
+ */
 typedef struct ov_sdes_srtp ov_sdes_srtp;
 
 /**
@@ -139,5 +154,10 @@ bool ov_sdes_srtp_protect(ov_sdes_srtp *self, bool rtcp, uint8_t *data,
  */
 bool ov_sdes_srtp_unprotect(ov_sdes_srtp *self, bool rtcp, uint8_t *data,
                             size_t *bytes);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_sdes_srtp_h */

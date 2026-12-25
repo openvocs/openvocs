@@ -29,6 +29,8 @@
 */
 #include "ov_mixer_registry.c"
 #include <ov_test/testrun.h>
+#include <pthread.h>
+#include <stdatomic.h>
 
 /*
  *      ------------------------------------------------------------------------
@@ -293,6 +295,133 @@ int check_parameter_and_lock(void) {
     return testrun_log_success();
 }
 
+/*----------------------------------------------------------------------------*/
+
+#define STRESS_MIXERS 8
+#define STRESS_WORKERS 6
+#define STRESS_ROUNDS 2000
+#define STRESS_CHURN_BASE 1000
+
+struct stress {
+    ov_mixer_registry *reg;
+    atomic_int owner[STRESS_MIXERS + 1]; // worker + 1 holding socket i
+    atomic_int errors;
+    atomic_bool stop;
+};
+
+struct stress_worker {
+    struct stress *stress;
+    int id;
+};
+
+static void *stress_worker(void *arg) {
+
+    struct stress_worker *w = arg;
+    struct stress *st = w->stress;
+    char uuid[64];
+
+    for (int round = 0; round < STRESS_ROUNDS; round++) {
+
+        snprintf(uuid, sizeof(uuid), "user-%d-%d", w->id, round % 7);
+
+        ov_mixer_data data = ov_mixer_registry_acquire_user(st->reg, uuid);
+        if (0 == data.user[0])
+            continue;
+
+        if (0 != strcmp(uuid, data.user))
+            atomic_fetch_add(&st->errors, 1);
+
+        int socket = data.socket;
+        bool checked = (0 < socket) && (socket <= STRESS_MIXERS);
+
+        // a mixer of the fixed ones is assigned to one user at a time
+        int none = 0;
+        if (checked && !atomic_compare_exchange_strong(&st->owner[socket],
+                                                       &none, w->id + 1))
+            atomic_fetch_add(&st->errors, 1);
+
+        ov_mixer_data again = ov_mixer_registry_get_user(st->reg, uuid);
+        if (checked && (again.socket != socket))
+            atomic_fetch_add(&st->errors, 1);
+
+        if (checked) {
+            ov_mixer_data by_socket = ov_mixer_registry_get_socket(st->reg, socket);
+            if (0 != strcmp(uuid, by_socket.user))
+                atomic_fetch_add(&st->errors, 1);
+            atomic_store(&st->owner[socket], 0);
+        }
+
+        if (!ov_mixer_registry_release_user(st->reg, uuid) && checked)
+            atomic_fetch_add(&st->errors, 1);
+    }
+
+    return NULL;
+}
+
+static void *stress_churn(void *arg) {
+
+    struct stress *st = arg;
+    ov_socket_data remote = {0};
+
+    for (int i = 0; !atomic_load(&st->stop); i++) {
+        int socket = STRESS_CHURN_BASE + (i % 4);
+        ov_mixer_registry_register_mixer(st->reg, socket, &remote);
+        (void)ov_mixer_registry_count_mixers(st->reg);
+        ov_mixer_registry_unregister_mixer(st->reg, socket);
+    }
+
+    return NULL;
+}
+
+int check_concurrent_acquire_release(void) {
+
+    /* acquire, look up, release of several threads, while mixers are
+     * registered and unregistered: no mixer is given to two users, the
+     * counts are right at the end (run with the sanitizers) */
+
+    struct stress st = {0};
+    st.reg = ov_mixer_registry_create((ov_mixer_registry_config){
+        .limits.threadlock_timeout_usec = 10 * 1000 * 1000});
+    testrun(st.reg);
+
+    ov_socket_data remote = {0};
+    for (int i = 1; i <= STRESS_MIXERS; i++)
+        testrun(ov_mixer_registry_register_mixer(st.reg, i, &remote));
+
+    pthread_t churn;
+    testrun(0 == pthread_create(&churn, NULL, stress_churn, &st));
+
+    pthread_t threads[STRESS_WORKERS];
+    struct stress_worker workers[STRESS_WORKERS];
+
+    for (int i = 0; i < STRESS_WORKERS; i++) {
+        workers[i] = (struct stress_worker){.stress = &st, .id = i};
+        testrun(0 == pthread_create(&threads[i], NULL, stress_worker,
+                                    &workers[i]));
+    }
+
+    for (int i = 0; i < STRESS_WORKERS; i++)
+        testrun(0 == pthread_join(threads[i], NULL));
+
+    atomic_store(&st.stop, true);
+    testrun(0 == pthread_join(churn, NULL));
+
+    testrun(0 == atomic_load(&st.errors));
+
+    ov_mixer_registry_count count = ov_mixer_registry_count_mixers(st.reg);
+    testrun(STRESS_MIXERS == count.mixers);
+    testrun(0 == count.used);
+
+    for (int i = 1; i <= STRESS_MIXERS; i++)
+        testrun(ov_mixer_registry_unregister_mixer(st.reg, i));
+
+    count = ov_mixer_registry_count_mixers(st.reg);
+    testrun(0 == count.mixers);
+
+    testrun(NULL == ov_mixer_registry_free(st.reg));
+    return testrun_log_success();
+}
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -308,6 +437,7 @@ int all_tests(void) {
     testrun_test(check_acquire_twice);
     testrun_test(check_user_length);
     testrun_test(check_parameter_and_lock);
+    testrun_test(check_concurrent_acquire_release);
 
     return testrun_counter;
 }

@@ -35,12 +35,17 @@
 #ifndef ov_cache_h
 #define ov_cache_h
 
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdlib.h>
 
 #include "ov_time.h"
 #include "ov_utils.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 /*----------------------------------------------------------------------------*/
 
@@ -50,6 +55,8 @@ typedef struct ov_cache_struct ov_cache;
 /** Configuration for creating or sizing an ov_cache. */
 typedef struct {
     size_t capacity; /**< Maximum number of elements held in the cache. */
+
+    uint64_t reserved[8]; /**< For later versions, MUST be 0. */
 } ov_cache_config;
 
 /*----------------------------------------------------------------------------*/
@@ -108,5 +115,10 @@ void ov_cache_set_element_checker(ov_cache *cache,
                                   bool (*element_checker)(void *));
 
 /*----------------------------------------------------------------------------*/
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_cache_h */

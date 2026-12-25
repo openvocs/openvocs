@@ -41,7 +41,12 @@
 #include "ov_list.h"
 #include "ov_match_functions.h"
 
+#include <inttypes.h>
 #include <ov_log/ov_log.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 /** Magic byte identifying an ov_dict instance. */
 #define OV_DICT_MAGIC_BYTE 0xaabb
@@ -78,6 +83,8 @@ struct ov_dict_config {
         /** Optional value input validation callback. */
         bool (*validate_input)(const void *data);
     } value; /**< Value configuration. */
+
+    uint64_t reserved[8]; /**< For later versions, MUST be 0. */
 };
 
 /*---------------------------------------------------------------------------*/
@@ -181,6 +188,8 @@ struct ov_dict {
     bool (*for_each)(ov_dict *self, void *data,
                      bool (*function)(const void *key, void *value,
                                       void *data));
+
+    void (*reserved[4])(void); /**< For later versions, MUST be 0. */
 };
 
 /*
@@ -373,5 +382,10 @@ void *ov_dict_free(void *data);
 void *ov_dict_copy(void **destination, const void *data);
 /** Dump a dictionary's contents to stream. */
 bool ov_dict_dump(FILE *stream, const void *data);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_dict_h */

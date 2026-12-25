@@ -37,6 +37,8 @@
 #include <inttypes.h>
 #include <ov_rtp/ov_rtp_frame.h>
 #include <errno.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
 #include <ov_arch/ov_arch_compile.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -107,14 +109,20 @@ struct ov_interconnect_loop {
     // false for the loop itself
     bool additional;
 
+    // @see ov_interconnect_i_loop_get_ignored
+    uint64_t ignored_ssrcs;
+
     struct {
         char host[OV_HOST_NAME_MAX];
         uint16_t port;
-        sa_family_t family;
         struct sockaddr_storage sa;
         socklen_t len;
         bool valid;
     } mcast_cache;
+
+    // of a loop without instance (config.base), else it is not used
+    ov_mc_sender sender;
+    ov_mc_sender_log not_sent;
 
     uint16_t sequence_number;
 
@@ -183,6 +191,35 @@ static bool ignored_due(ov_interconnect_loop *self, ignored_reason reason,
 
 /*----------------------------------------------------------------------------*/
 
+/* Send a frame of the loop to sa, which is the address of the loop to */
+static bool send_to(ov_interconnect_loop *self, const char *to,
+                    const struct sockaddr_storage *sa, socklen_t len,
+                    const uint8_t *buffer, size_t size) {
+
+    ov_interconnect *base = ov_interconnect_cast(self->config.base);
+
+    if (ov_mc_sender_send(base ? &base->sender : &self->sender, self->socket,
+                          &self->local, sa, len, buffer, size))
+        return true;
+
+    const int error = errno;
+    uint64_t failed = 0;
+
+    if (ov_mc_sender_log_due(base ? &base->not_sent : &self->not_sent,
+                             &failed)) {
+
+        char errbuf[128] = {0};
+        ov_log_error("Audio of the remote was not sent to loop %s: %s (%" PRIu64
+                     " frames of all loops since the last message)",
+                     to, ov_arch_strerror(error, errbuf, sizeof(errbuf)),
+                     failed);
+    }
+
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool is_source_of_mixer(const ov_interconnect_loop *self,
                                const ov_socket_data *source) {
 
@@ -197,15 +234,25 @@ static bool socket_register_again(uint32_t timer, void *userdata);
 
 /* The socket is set again by a timer. An event loop without a free timer
  * left the socket dropped for good, and nobody was told: it is set with
- * the next frame sent to the loop then (ov_interconnect_loop_send), and
+ * the next frame sent to the loop then (ov_interconnect_loop_send), or by
+ * the spare timer of the instance, and
  * the log tells the audio of the mixer is gone until then. */
 static void register_again_later(ov_interconnect_loop *self) {
 
     if (OV_TIMER_INVALID != self->register_timer)
         return;
 
-    self->register_timer = ov_event_loop_timer_set(
-        self->config.loop, REGISTER_AGAIN_USEC, self, socket_register_again);
+    ov_interconnect *base = ov_interconnect_cast(self->config.base);
+
+    if (base) {
+        ov_interconnect_i_spare_timer(base);
+        self->register_timer = ov_interconnect_i_timer_set(
+            base, REGISTER_AGAIN_USEC, self, socket_register_again);
+    } else {
+        self->register_timer =
+            ov_event_loop_timer_set(self->config.loop, REGISTER_AGAIN_USEC,
+                                    self, socket_register_again);
+    }
 
     self->register_pending = (OV_TIMER_INVALID == self->register_timer);
 
@@ -213,7 +260,7 @@ static void register_again_later(ov_interconnect_loop *self) {
 
     if (self->register_pending && ignored_due(self, IGNORED_NO_TIMER, &unlogged))
         ov_log_error("No timer to set the socket %i of loop %s again, no "
-                     "audio of its mixer until the next frame to the loop "
+                     "audio of its mixer until it is tried again "
                      "(%" PRIu64 " more without message)",
                      self->socket, self->config.name, unlogged);
 }
@@ -246,6 +293,14 @@ static bool socket_register_again(uint32_t timer, void *userdata) {
     }
 
     return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+void ov_interconnect_i_loop_register_pending(ov_interconnect_loop *self) {
+
+    if (self && self->register_pending)
+        socket_register_again(OV_TIMER_INVALID, self);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -302,14 +357,38 @@ static bool io_from_mixer(int socket, uint8_t events, void *userdata) {
         return true;
     }
 
+    /* recvmsg: a datagram larger than the buffer is truncated, with
+     * MSG_TRUNC - it is dropped, not taken cut short */
+    struct iovec iov = {.iov_base = buffer, .iov_len = sizeof(buffer)};
+    struct msghdr msg = {0};
     ssize_t bytes = 0;
+
     do {
-        bytes = recvfrom(socket, (char *)buffer, OV_UDP_PAYLOAD_OCTETS, 0,
-                         (struct sockaddr *)&remote.sa, &src_addr_len);
+        memset(&msg, 0, sizeof(msg));
+        msg.msg_name = &remote.sa;
+        msg.msg_namelen = src_addr_len;
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        bytes = recvmsg(socket, &msg, 0);
     } while ((bytes < 0) && (EINTR == errno));
 
-    if (bytes < 1)
+    if (bytes < 0) {
+
+        // nothing to read (any more): no error of the socket
+        if ((EAGAIN == errno) || (EWOULDBLOCK == errno))
+            return true;
+
         goto error;
+    }
+
+    if (0 == bytes)
+        goto error;
+
+    if (msg.msg_flags & MSG_TRUNC) {
+        ov_log_debug("%i - dropped datagram larger than %zu bytes of loop %s",
+                     socket, sizeof(buffer), self->config.name);
+        return true;
+    }
 
     /* Authenticate source address against assigned mixer host: reject all
      * UDP packets when no mixer is assigned or when source IP mismatches.
@@ -482,6 +561,8 @@ void *ov_interconnect_loop_free(void *data) {
         self->socket = -1;
     }
 
+    ov_mc_sender_close(&self->sender);
+
     // socket 0 is "no mixer", and not a socket to close
     if (self->mixer.socket > 0)
         ov_interconnect_drop_mixer(self->config.base, self->mixer.socket);
@@ -536,7 +617,32 @@ ov_interconnect_i_loop_get_lane(ov_interconnect_loop *self,
         return NULL;
 
     self->session = session;
+    ov_interconnect_i_lanes_changed(self->config.base);
     return self;
+}
+
+/*----------------------------------------------------------------------------*/
+
+const ov_interconnect_session *
+ov_interconnect_i_loop_get_session(const ov_interconnect_loop *self) {
+
+    return self ? self->session : NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+
+uint64_t ov_interconnect_i_loop_get_ignored(const ov_interconnect_loop *self) {
+
+    return self ? self->ignored_ssrcs : 0;
+}
+
+/*----------------------------------------------------------------------------*/
+
+void ov_interconnect_i_loop_set_ignored(ov_interconnect_loop *self,
+                                        uint64_t fingerprint) {
+
+    if (self)
+        self->ignored_ssrcs = fingerprint;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -569,6 +675,7 @@ ov_interconnect_i_loop_add_lane(ov_interconnect_loop *self,
     lane->bridges = self->bridges;
     last->lanes = lane;
 
+    ov_interconnect_i_lanes_changed(self->config.base);
     return lane;
 }
 
@@ -665,10 +772,12 @@ void ov_interconnect_i_loop_bridge_moved(ov_interconnect_loop *self,
             continue;
 
         struct sockaddr_storage sa = {0};
+        socklen_t len = 0;
 
-        if (ov_socket_fill_sockaddr_storage(&sa, self->local.sa.ss_family,
-                                            socket.host, socket.port)) {
+        if (ov_mc_sender_address(self->local.sa.ss_family, &socket, &sa,
+                                 &len)) {
             to->sa = sa;
+            to->len = len;
         } else {
             ov_log_error("Loop %s is duplicated to the former address of %s",
                          self->config.name, name);
@@ -757,6 +866,8 @@ bool ov_interconnect_loop_assign_mixer(ov_interconnect_loop *self) {
         goto error;
     }
 
+    ov_interconnect_i_ignore_lane(self->config.base, self);
+
     return true;
 error:
     return false;
@@ -772,6 +883,7 @@ bool ov_interconnect_loop_unassign_mixer(ov_interconnect_loop *self, int socket)
         self->mixer.socket = 0;
         memset(self->mixer.user, 0, sizeof(self->mixer.user));
         self->mixer.remote = (ov_socket_data){0};
+        self->ignored_ssrcs = 0;
         ov_log_error("Loop %s lost mixer", self->config.name);
     }
 
@@ -844,47 +956,32 @@ bool ov_interconnect_loop_send(ov_interconnect_loop *self,
 
     if (!self->mcast_cache.valid ||
         (self->mcast_cache.port != self->config.multicast.port) ||
-        (self->mcast_cache.family != self->local.sa.ss_family) ||
         (0 != strcmp(self->mcast_cache.host, self->config.multicast.host))) {
 
         self->mcast_cache.valid = false;
-        memset(&self->mcast_cache.sa, 0, sizeof(self->mcast_cache.sa));
-        if (!ov_socket_fill_sockaddr_storage(&self->mcast_cache.sa,
-                                             self->local.sa.ss_family,
-                                             self->config.multicast.host,
-                                             self->config.multicast.port)) {
+
+        if (!ov_mc_sender_address(
+                self->local.sa.ss_family, &self->config.multicast,
+                &self->mcast_cache.sa, &self->mcast_cache.len))
             goto error;
-        }
+
         snprintf(self->mcast_cache.host, sizeof(self->mcast_cache.host), "%s",
                  self->config.multicast.host);
         self->mcast_cache.port = self->config.multicast.port;
-        self->mcast_cache.family = self->local.sa.ss_family;
-        self->mcast_cache.len =
-            (self->local.sa.ss_family == AF_INET6)
-                ? (socklen_t)sizeof(struct sockaddr_in6)
-                : (socklen_t)sizeof(struct sockaddr_in);
         self->mcast_cache.valid = true;
     }
-
-    ssize_t out = sendto(self->socket, buffer, size, 0,
-                         (struct sockaddr *)&self->mcast_cache.sa,
-                         self->mcast_cache.len);
 
     /* The result is the one of the loop itself. It was the one of the
      * duplicate if there is one, whatever happened to the frame for the
      * loop. */
-    bool result = (out == (ssize_t)size);
+    const bool result =
+        send_to(self, self->config.name, &self->mcast_cache.sa,
+                self->mcast_cache.len, buffer, size);
 
     for (size_t i = 0; i < self->bridges.count; i++) {
 
         const bridge *to = &self->bridges.to[i];
-
-        out = sendto(self->socket, buffer, size, 0,
-                     (const struct sockaddr *)&to->sa, to->len);
-
-        if (out != (ssize_t)size)
-            ov_log_debug("Loop %s failed to send duplicate to %s",
-                         self->config.name, to->name);
+        send_to(self, to->name, &to->sa, to->len, buffer, size);
     }
 
     return result;
@@ -900,9 +997,7 @@ bool ov_interconnect_loop_duplicate(ov_interconnect_loop *self,
     if (!self)
         return false;
 
-    bridge to = {.len = (AF_INET6 == self->local.sa.ss_family)
-                            ? (socklen_t)sizeof(struct sockaddr_in6)
-                            : (socklen_t)sizeof(struct sockaddr_in)};
+    bridge to = {0};
 
     snprintf(to.name, sizeof(to.name), "%.*s", (int)sizeof(dest.name),
              dest.name);
@@ -915,9 +1010,8 @@ bool ov_interconnect_loop_duplicate(ov_interconnect_loop *self,
 
     if (on) {
 
-        if (!ov_socket_fill_sockaddr_storage(&to.sa, self->local.sa.ss_family,
-                                             dest.socket.host,
-                                             dest.socket.port)) {
+        if (!ov_mc_sender_address(self->local.sa.ss_family, &dest.socket,
+                                  &to.sa, &to.len)) {
             ov_log_error("Loop %s cannot be duplicated to %s: no address",
                          self->config.name, to.name);
             return false;

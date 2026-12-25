@@ -1,0 +1,15 @@
+# The minor release lines with long term support, one <major>.<minor> per line,
+# read by scripts/lts_line.sh. For these
+# - a baseline of the ABI is required, and compared (scripts/check_abi.sh)
+# - scripts/release_tag.sh refuses a release tag without that baseline
+# - the packages of a tag have to be signed (scripts/ci_package.sh)
+# - a patch release adds nothing a module can use: a function, macro or enum which
+#   was not in the .0 release fails the job abi
+# - packages of modules are built once for the line, and accept each patch release
+#   of openvocs-common (makefiles/makefile_module_version.mk)
+#
+# A line is named here before its .0 release is tagged, never later: without a
+# baseline from the start nothing tells that its patch releases have the same ABI.
+# As long as the version is another one (makefiles/makefile_version.mk) an entry
+# has no effect.
+4.8

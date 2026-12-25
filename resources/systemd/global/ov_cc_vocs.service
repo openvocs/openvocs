@@ -11,6 +11,10 @@ ConditionPathExists=/usr/bin/ov_cc_vocs
 User=openvocs
 Group=openvocs
 LimitNOFILE=10000
+Type=notify
+WatchdogSec=30
+TimeoutStartSec=30
+TimeoutStopSec=30
 ExecStart=/usr/bin/ov_cc_vocs -c /etc/openvocs/config.yaml
 Restart=on-failure
 # longer than 10 s / 5 starts: systemd gave up within a second if the address was
@@ -28,7 +32,15 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallFilter=@system-service
+# none of them changes owners, IDs, limits, priorities or CPU affinity (only
+# prctl, of @process); a call filtered fails with EPERM, as it would without
+# the capability, instead of killing the process
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
 SystemCallArchitectures=native
+# no SysV or POSIX IPC (shm, semaphores, message queues) between them
+PrivateIPC=yes
+RemoveIPC=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=yes
 ProtectKernelLogs=yes
@@ -38,11 +50,16 @@ ProtectProc=invisible
 UMask=0027
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-# (/var/lib/openvocs: its DB, the sessions, the DB of ov_recorder_plugin)
+# (/var/lib/openvocs: its DB, the sessions, the DB of ov_recorder_plugin;
+# /var/log/openvocs: what fail2ban bans for)
 ReadWritePaths=/var/lib/openvocs /var/log/openvocs
 # Not the configuration, DB and state of ov_cc, nor its key: an ov_cc_vocs
-# which was taken over must not add an admin to the DB of ov_cc
-InaccessiblePaths=-/etc/openvocs/ov_cc -/etc/openvocs/services/control.key -/var/lib/openvocs/ov_cc -/var/lib/openvocs/license -/var/lib/openvocs-config
+# which was taken over must not add an admin to the DB of ov_cc. Nor the
+# messages of ov_cc (it must neither remove nor replace them). - skips one
+# which is missing, which ov_cc_vocs could create then (ReadWritePaths): the
+# packages create license, recorder, recordings and messages (postinst,
+# %post), ov_config.sh the configuration and state of ov_cc as well.
+InaccessiblePaths=-/etc/openvocs/ov_cc -/etc/openvocs/ov_cc_interconnect -/etc/openvocs/services/control.key -/var/lib/openvocs/ov_cc -/var/lib/openvocs/license -/var/lib/openvocs/recorder -/var/lib/openvocs/recordings -/var/lib/openvocs-config -/var/log/openvocs/messages
 
 [Install]
 WantedBy=multi-user.target

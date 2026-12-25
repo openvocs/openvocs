@@ -1102,6 +1102,65 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+static const ov_ice_candidate_extension *
+extension_ufrag(const ov_ice_candidate *candidate) {
+
+    const size_t len = strlen(OV_ICE_STRING_UFRAG);
+
+    for (ov_ice_candidate_extension *ext = candidate->ext; ext;
+         ext = ov_node_next(ext)) {
+
+        if (ext->key && ext->key->start && ext->val && ext->val->start &&
+            (len == ext->key->length) &&
+            (0 == memcmp(ext->key->start, OV_ICE_STRING_UFRAG, len)))
+            return ext;
+    }
+
+    return NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_ice_candidate_set_ufrag(ov_ice_candidate *candidate,
+                                const char *ufrag) {
+
+    if (!candidate || !ufrag || (0 == ufrag[0]))
+        return false;
+
+    if (extension_ufrag(candidate))
+        return true;
+
+    // one token of the candidate line
+    for (const char *c = ufrag; 0 != *c; c++) {
+        if ((*c <= ' ') || (*c > '~'))
+            return false;
+    }
+
+    return add_extension(candidate, OV_ICE_STRING_UFRAG,
+                         strlen(OV_ICE_STRING_UFRAG), ufrag, strlen(ufrag));
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_ice_candidate_is_of_ufrag(const ov_ice_candidate *candidate,
+                                  const char *ufrag) {
+
+    if (!candidate)
+        return false;
+
+    if (!ufrag || (0 == ufrag[0]))
+        return true;
+
+    const ov_ice_candidate_extension *ext = extension_ufrag(candidate);
+    if (!ext)
+        return true;
+
+    return (strlen(ufrag) == ext->val->length) &&
+           (0 == memcmp(ext->val->start, ufrag, ext->val->length));
+}
+
+/*----------------------------------------------------------------------------*/
+
 int ov_ice_candidate_address_family(const ov_ice_candidate *candidate) {
 
     struct in_addr v4 = {0};
@@ -1261,6 +1320,38 @@ bool ov_ice_candidate_calculate_priority(ov_ice_candidate *cand,
         (1u << 24) * type_preference(OV_ICE_PEER_REFLEXIVE) +
         (cand->priority & 0x00FFFFFF);
 
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_ice_candidate_address_canonical(const char *addr, char *out,
+                                        size_t size) {
+
+    if (!addr || !out)
+        return false;
+
+    char text[INET6_ADDRSTRLEN] = {0};
+    struct in_addr v4 = {0};
+    struct in6_addr v6 = {0};
+
+    /* (inet_pton of macOS takes a scope, and puts it into the address) */
+    if (!strchr(addr, '%')) {
+
+        if (1 == inet_pton(AF_INET, addr, &v4)) {
+            if (inet_ntop(AF_INET, &v4, text, sizeof(text)))
+                addr = text;
+        } else if (1 == inet_pton(AF_INET6, addr, &v6)) {
+            if (inet_ntop(AF_INET6, &v6, text, sizeof(text)))
+                addr = text;
+        }
+    }
+
+    size_t length = strlen(addr);
+    if (length >= size)
+        return false;
+
+    memmove(out, addr, length + 1);
     return true;
 }
 

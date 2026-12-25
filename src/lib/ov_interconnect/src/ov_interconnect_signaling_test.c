@@ -28,7 +28,26 @@
 
         ------------------------------------------------------------------------
 */
+/* fake.random: RAND_bytes of the signaling fails */
+
+#include <openssl/rand.h>
+#include <stdbool.h>
+
+static struct {
+
+    bool random;
+
+} fake;
+
+static int fake_random(unsigned char *buffer, int size) {
+
+    return fake.random ? 0 : RAND_bytes(buffer, size);
+}
+
+#define RAND_bytes fake_random
 #include "ov_interconnect_signaling.c"
+#undef RAND_bytes
+
 #include "ov_interconnect_session_internal.h"
 #include "ov_interconnect_test_helper.h"
 
@@ -540,7 +559,7 @@ int test_connect_media(void) {
     testrun(0 == ov_dict_count(self->peers));
 
     bool closed = false;
-    testrun(!client_recv(loop, &two, 500 * 1000, &closed));
+    testrun(!client_recv(loop, &two, TEST_DEADLINE_USECS, &closed));
     testrun(closed);
 
     client_close(&two);
@@ -577,7 +596,7 @@ static ov_value *cc_request(ov_event_loop *loop, int socket,
     bytes = -1;
 
     while ((bytes < 0) &&
-           (ov_time_get_current_time_usecs() - start < 2000000)) {
+           (ov_time_get_current_time_usecs() - start < TEST_DEADLINE_USECS)) {
 
         loop->run(loop, 10 * 1000);
         bytes = recv(socket, buffer, sizeof(buffer), 0);
@@ -723,9 +742,9 @@ int test_cc(void) {
     testrun(listener == self->socket.signaling);
 
     bool closed = false;
-    testrun(!client_recv(loop, &one, 500 * 1000, &closed));
+    testrun(!client_recv(loop, &one, TEST_DEADLINE_USECS, &closed));
     testrun(closed);
-    testrun(!client_recv(loop, &two, 500 * 1000, &closed));
+    testrun(!client_recv(loop, &two, TEST_DEADLINE_USECS, &closed));
     testrun(closed);
 
     client_close(&one);
@@ -809,7 +828,7 @@ int test_idle_peers(void) {
     testrun(client_open(loop, self, &unknown));
 
     bool closed = false;
-    testrun(!client_recv(loop, &unknown, 3000 * 1000, &closed));
+    testrun(!client_recv(loop, &unknown, TEST_DEADLINE_USECS, &closed));
     testrun(closed);
     client_close(&unknown);
 
@@ -828,7 +847,7 @@ int test_idle_peers(void) {
     // a wrong password ends the registration: idle as any other
     testrun(OV_ERROR_CODE_AUTH ==
             client_request_code(loop, &peer, msg_register("wrong")));
-    testrun(!client_recv(loop, &peer, 3000 * 1000, &closed));
+    testrun(!client_recv(loop, &peer, TEST_DEADLINE_USECS, &closed));
     testrun(closed);
     client_close(&peer);
 
@@ -1324,7 +1343,7 @@ int test_client_role(void) {
     testrun(peer->sent.reg);
     testrun(!peer->registered);
 
-    ov_value *msg = client_recv(loop, &client, 2000000, NULL);
+    ov_value *msg = client_recv(loop, &client, TEST_DEADLINE_USECS, NULL);
     testrun(msg);
     testrun(!ov_value_api_get_response(msg));
     testrun(0 == strcmp("register", ov_value_api_get_event(msg)));
@@ -1334,6 +1353,8 @@ int test_client_role(void) {
     testrun(0 == strcmp(TEST_PASSWORD,
                         ov_value_get_string(ov_value_pointer_get(
                             msg, "/" OV_KEY_PARAMETER "/" OV_KEY_PASSWORD))));
+    testrun(OV_INTERCONNECT_MSG_PROTOCOL ==
+            ov_interconnect_msg_get_version(ov_value_api_get_parameter(msg)));
     msg = ov_value_free(msg);
 
     // (2) register response: the connect_media is sent
@@ -1342,7 +1363,7 @@ int test_client_role(void) {
     testrun(client_send(&client, msg));
     msg = ov_value_free(msg);
 
-    msg = client_recv(loop, &client, 2000000, NULL);
+    msg = client_recv(loop, &client, TEST_DEADLINE_USECS, NULL);
     testrun(msg);
     testrun(!ov_value_api_get_response(msg));
     testrun(0 == strcmp("connect_media", ov_value_api_get_event(msg)));
@@ -1374,7 +1395,7 @@ int test_client_role(void) {
     testrun(client_send(&client, msg));
     msg = ov_value_free(msg);
 
-    testrun(udp_got_dtls(loop, udp, 2000000));
+    testrun(udp_got_dtls(loop, udp, TEST_DEADLINE_USECS));
 
     testrun(!peer->sent.media);
     testrun(1 == ov_dict_count(self->session.by_signaling));
@@ -1442,22 +1463,32 @@ int test_client_role(void) {
     /* loops which are none, of some other instance, or with the SSRC of
      * another loop are not added */
 
+    // (the ones no loop is taken of: see test_failed_paths_close)
+
     const char *invalid[] = {
-        "{\"event\":\"connect_loops\",\"response\":{}}",
-        "{\"event\":\"connect_loops\",\"response\":{\"loops\":{}}}",
         "{\"event\":\"connect_loops\",\"response\":{\"loops\":["
         "{\"name\":\"unknown\",\"ssrc\":77}]}}",
         "{\"event\":\"connect_loops\",\"response\":{\"loops\":["
         "{\"name\":\"two\",\"ssrc\":1234}]}}",
         "{\"event\":\"connect_loops\",\"response\":{\"loops\":["
-        "{\"ssrc\":77},{\"name\":\"two\",\"ssrc\":78}]}}",
-        "{\"event\":\"connect_loops\",\"response\":{\"loops\":["
-        "{\"name\":\"two\",\"ssrc\":0}]}}",
-        "{\"event\":\"connect_loops\",\"response\":{\"loops\":["
-        "{\"name\":\"two\"}]}}",
-        "{\"event\":\"connect_loops\",\"response\":{\"loops\":[1]}}"};
+        "{\"name\":\"one\",\"ssrc\":1234},{\"ssrc\":77},"
+        "{\"name\":\"two\",\"ssrc\":78}]}}"};
+
+    const char *reasons[] = {
+        "this instance has no loop of this name: unknown",
+        "the remote has no loop of this name, or does not allow it: ",
+        "the remote has no loop of this name, or does not allow it: "};
+
+    FILE *log = tmpfile();
+    testrun(log);
+    ov_log_output output = {.filehandle = fileno(log)};
+    ov_log_set_output("ov_interconnect_core.c", 0, OV_LOG_WARNING, output);
+    peer->unconnected.logged = false;
 
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+
+        testrun(0 == ftruncate(fileno(log), 0));
+        testrun(0 == lseek(fileno(log), 0, SEEK_SET));
 
         msg = json(invalid[i]);
         testrun(msg);
@@ -1470,16 +1501,29 @@ int test_client_role(void) {
         testrun(1 == ov_dict_count(session->loops));
         testrun(!ov_dict_is_set(session->loops, "two"));
         testrun(!ov_dict_is_set(session->loops, "unknown"));
+
+        // told: ours are missing in the answer, or one of it is unknown
+        testrun(peer->unconnected.logged);
+        peer->unconnected.logged = false;
+
+        char text[2000] = {0};
+        testrun(0 < pread(fileno(log), text, sizeof(text) - 1, 0));
+        testrun(strstr(text, reasons[i]));
     }
 
-    // more loops than a session has
+    output.filehandle = STDERR_FILENO;
+    ov_log_set_output("ov_interconnect_core.c", 0, OV_LOG_WARNING, output);
+    fclose(log);
+
+    // as many loops as a session has
     msg = json("{\"event\":\"connect_loops\",\"response\":{\"loops\":[]}}");
     testrun(msg);
     ov_value *array =
         ov_value_pointer_get(msg, "/" OV_KEY_RESPONSE "/" OV_KEY_LOOPS);
     testrun(array);
 
-    for (size_t i = 0; i < OV_INTERCONNECT_SESSION_LOOPS_MAX + 1; i++) {
+    // (one more: see test_failed_paths_close)
+    for (size_t i = 0; i < OV_INTERCONNECT_SESSION_LOOPS_MAX; i++) {
 
         ov_value *item = ov_value_object();
         ov_value_object_set(item, OV_KEY_NAME, ov_value_string("two"));
@@ -1487,13 +1531,6 @@ int test_client_role(void) {
         testrun(ov_value_array_push(array, item));
     }
 
-    peer->sent.loops = true;
-    ov_interconnect_i_event_signaling_connect_loops(self, "connect_loops",
-                                                    socket, msg);
-    testrun(!ov_dict_is_set(session->loops, "two"));
-
-    // ... the loops a session has
-    testrun(ov_value_free(ov_value_array_pop(array)) == NULL);
     testrun(OV_INTERCONNECT_SESSION_LOOPS_MAX == ov_value_array_count(array));
     peer->sent.loops = true;
     ov_interconnect_i_event_signaling_connect_loops(self, "connect_loops",
@@ -1530,7 +1567,7 @@ int test_client_role(void) {
     testrun(client_send(&two, msg));
     msg = ov_value_free(msg);
 
-    testrun(!client_recv(loop, &two, 2000000, &closed));
+    testrun(!client_recv(loop, &two, TEST_DEADLINE_USECS, &closed));
     testrun(closed);
     testrun(1 == ov_dict_count(self->peers));
     testrun(1 == ov_dict_count(self->session.by_signaling));
@@ -1558,7 +1595,7 @@ int test_client_role(void) {
     testrun(client_send(&two, msg));
     msg = ov_value_free(msg);
 
-    testrun(!client_recv(loop, &two, 2000000, &closed));
+    testrun(!client_recv(loop, &two, TEST_DEADLINE_USECS, &closed));
     testrun(closed);
     testrun(1 == ov_dict_count(self->peers));
     testrun(1 == ov_dict_count(self->session.by_signaling));
@@ -1575,7 +1612,7 @@ int test_client_role(void) {
     testrun(0 == ov_dict_count(self->session.by_signaling));
     testrun(0 == ov_dict_count(self->session.by_media_remote));
 
-    msg = client_recv(loop, &client, 2000000, NULL);
+    msg = client_recv(loop, &client, TEST_DEADLINE_USECS, NULL);
     testrun(msg);
     ov_value *res = ov_value_api_create_error_response(msg, OV_ERROR_CODE_AUTH,
                                                        OV_ERROR_DESC_AUTH);
@@ -1584,7 +1621,7 @@ int test_client_role(void) {
     res = ov_value_free(res);
     msg = ov_value_free(msg);
 
-    testrun(!client_recv(loop, &client, 2000000, &closed));
+    testrun(!client_recv(loop, &client, TEST_DEADLINE_USECS, &closed));
     testrun(closed);
     testrun(0 == ov_dict_count(self->peers));
     testrun(listener == self->socket.signaling);
@@ -1593,6 +1630,143 @@ int test_client_role(void) {
     close(udp);
     close(udp2);
 
+    testrun(NULL == ov_interconnect_free(self));
+    testrun(NULL == ov_io_free(io));
+    testrun(NULL == ov_event_loop_free(loop));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* What cannot go on is closed, for the client role to start anew: the remote
+ * stayed registered, but without media, until somebody restarted it */
+int test_failed_paths_close(void) {
+
+    ov_event_loop *loop = NULL;
+    ov_io *io = NULL;
+    ov_interconnect *self = NULL;
+
+    testrun(setup_interconnect(&loop, &io, &self));
+
+    ov_value *loops = generate_loop_config();
+    testrun(ov_interconnect_load_loops(self, loops));
+    loops = ov_value_free(loops);
+
+    const char *fingerprint = ov_dtls_get_fingerprint(self->dtls);
+    const int listener = self->socket.signaling;
+
+    uint16_t port = 0;
+    int udp = udp_open(&port);
+    testrun(-1 != udp);
+
+    const char *invalid[] = {
+        "{\"event\":\"connect_loops\",\"response\":{}}",
+        "{\"event\":\"connect_loops\",\"response\":{\"loops\":{}}}",
+        "{\"event\":\"connect_loops\",\"response\":{\"loops\":["
+        "{\"ssrc\":77},{\"name\":\"two\",\"ssrc\":78}]}}",
+        "{\"event\":\"connect_loops\",\"response\":{\"loops\":["
+        "{\"name\":\"two\",\"ssrc\":0}]}}",
+        "{\"event\":\"connect_loops\",\"response\":{\"loops\":[1]}}",
+        NULL,  // more loops than a session has
+        "none" // valid, but there is no session
+    };
+
+    const size_t count = sizeof(invalid) / sizeof(invalid[0]);
+
+    // count: no connect_media to be sent, count + 1: no answer to one
+    for (size_t i = 0; i < count + 2; i++) {
+
+        Client client = {0};
+        testrun(client_open(loop, self, &client));
+        testrun(0 == client_request_code(loop, &client,
+                                         msg_register(TEST_PASSWORD)));
+
+        int socket = peer_socket(self);
+        testrun(0 < socket);
+
+        ov_value *msg = NULL;
+
+        if (count + 1 == i) {
+
+            // the server role
+            fake.random = true;
+            msg = ov_interconnect_msg_connect_media(
+                "test", OV_INTERCONNECT_DEFAULT_CODEC, "127.0.0.1", port,
+                fingerprint);
+            uint8_t part[OV_INTERCONNECT_KEEPALIVE_KEY_SIZE] = {1};
+            testrun(ov_interconnect_msg_set_keepalive_key(
+                ov_value_api_get_parameter(msg), part, sizeof(part)));
+
+        } else {
+
+            ov_interconnect_i_cb_signaling_connected(self, socket);
+            self->socket.signaling = listener;
+            msg = client_recv(loop, &client, TEST_DEADLINE_USECS, NULL);
+            testrun(msg);
+            msg = ov_value_free(msg);
+
+            Peer *peer = ov_interconnect_i_peer_get(self, socket);
+            testrun(peer);
+
+            if (count == i) {
+
+                fake.random = true;
+                msg = msg_response("register", port, fingerprint);
+
+            } else {
+
+                peer->sent.reg = false;
+
+                if (count - 1 != i) {
+
+                    peer->sent.media = true;
+                    msg = msg_response("connect_media", port, fingerprint);
+                    ov_interconnect_i_event_signaling_connect_media(
+                        self, "connect_media", socket, msg);
+                    msg = ov_value_free(msg);
+                    testrun(1 == ov_dict_count(self->session.by_signaling));
+                }
+
+                peer->sent.loops = true;
+
+                if (invalid[i] && (count - 1 != i))
+                    msg = json(invalid[i]);
+                else
+                    msg = msg_response("connect_loops", port, fingerprint);
+
+                for (size_t k = 0; !invalid[i] &&
+                                   (k < OV_INTERCONNECT_SESSION_LOOPS_MAX);
+                     k++) {
+
+                    ov_value *item = ov_value_object();
+                    ov_value_object_set(item, OV_KEY_NAME,
+                                        ov_value_string("two"));
+                    ov_value_object_set(item, OV_KEY_SSRC, ov_value_number(78));
+                    testrun(ov_value_array_push(
+                        ov_value_pointer_get(
+                            msg, "/" OV_KEY_RESPONSE "/" OV_KEY_LOOPS),
+                        item));
+                }
+            }
+        }
+
+        testrun(msg);
+        testrun(client_send(&client, msg));
+        msg = ov_value_free(msg);
+
+        bool closed = false;
+        testrun(!client_recv(loop, &client, TEST_DEADLINE_USECS, &closed));
+        testrun(closed);
+        testrun(0 == ov_dict_count(self->peers));
+        testrun(0 == ov_dict_count(self->session.by_signaling));
+        testrun(0 == ov_dict_count(self->session.by_media_remote));
+
+        fake.random = false;
+        client_close(&client);
+    }
+
+    close(udp);
     testrun(NULL == ov_interconnect_free(self));
     testrun(NULL == ov_io_free(io));
     testrun(NULL == ov_event_loop_free(loop));
@@ -1630,7 +1804,7 @@ int test_client_requires_signed_keepalive(void) {
     ov_interconnect_i_cb_signaling_connected(self, socket);
     self->socket.signaling = listener;
 
-    ov_value *msg = client_recv(loop, &client, 2000000, NULL);
+    ov_value *msg = client_recv(loop, &client, TEST_DEADLINE_USECS, NULL);
     testrun(msg);
     msg = ov_value_free(msg);
 
@@ -1638,7 +1812,7 @@ int test_client_requires_signed_keepalive(void) {
     testrun(client_send(&client, msg));
     msg = ov_value_free(msg);
 
-    msg = client_recv(loop, &client, 2000000, NULL);
+    msg = client_recv(loop, &client, TEST_DEADLINE_USECS, NULL);
     testrun(msg);
     testrun(0 == strcmp("connect_media", ov_value_api_get_event(msg)));
     msg = ov_value_free(msg);
@@ -1656,7 +1830,7 @@ int test_client_requires_signed_keepalive(void) {
     msg = ov_value_free(msg);
 
     bool closed = false;
-    testrun(!client_recv(loop, &client, 2000000, &closed));
+    testrun(!client_recv(loop, &client, TEST_DEADLINE_USECS, &closed));
     testrun(closed);
     testrun(0 == ov_dict_count(self->session.by_signaling));
     testrun(0 == ov_dict_count(self->session.by_media_remote));
@@ -1689,7 +1863,7 @@ static ov_value *client_recv_long(ov_event_loop *loop, Client *client) {
     uint64_t start = ov_time_get_current_time_usecs();
 
     for (size_t i = 0; (i < TEST_RUNS_MAX) && !out && (have < size - 1) &&
-                       (ov_time_get_current_time_usecs() - start < 2000000);
+                       (ov_time_get_current_time_usecs() - start < TEST_DEADLINE_USECS);
          i++) {
 
         loop->run(loop, 10 * 1000);
@@ -2026,6 +2200,53 @@ static ov_value *msg_connect_loops_named(const char *names[], size_t count) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Loops only one of both instances has are told once in a while */
+int test_unconnected_loops(void) {
+
+    Unconnected loops = {0};
+    Peer peer = {0};
+
+    testrun(!ov_interconnect_i_unconnected_log(&peer, 1, "x", &loops));
+    testrun(!peer.unconnected.logged);
+
+    ov_interconnect_i_unconnected_add(NULL, "one");
+    ov_interconnect_i_unconnected_add(&loops, NULL);
+    testrun(0 == loops.count);
+
+    ov_interconnect_i_unconnected_add(&loops, "one");
+    ov_interconnect_i_unconnected_add(&loops, "two");
+    testrun(2 == loops.count);
+    testrun(0 == strcmp(loops.names, "one, two"));
+
+    testrun(!ov_interconnect_i_unconnected_log(NULL, 1, "x", &loops));
+    testrun(!ov_interconnect_i_unconnected_log(&peer, 1, NULL, &loops));
+    testrun(!ov_interconnect_i_unconnected_log(&peer, 1, "x", NULL));
+    testrun(ov_interconnect_i_unconnected_log(&peer, 1, "x", &loops));
+    testrun(!ov_interconnect_i_unconnected_log(&peer, 1, "x", &loops));
+
+    peer.unconnected.last_usec -= IMPL_UNCONNECTED_LOG_INTERVAL_USEC;
+    testrun(ov_interconnect_i_unconnected_log(&peer, 1, "x", &loops));
+
+    // the clock was set back
+    peer.unconnected.last_usec += IMPL_UNCONNECTED_LOG_INTERVAL_USEC;
+    testrun(ov_interconnect_i_unconnected_log(&peer, 1, "x", &loops));
+
+    // any number of them, of any length
+    char name[2 * IMPL_UNCONNECTED_NAMES_MAX] = {0};
+    memset(name, 'n', sizeof(name) - 1);
+    loops = (Unconnected){0};
+    ov_interconnect_i_unconnected_add(&loops, name);
+    testrun(0 < strlen(loops.names));
+    for (size_t i = 0; i < 1000; i++)
+        ov_interconnect_i_unconnected_add(&loops, "some loop");
+    testrun(1001 == loops.count);
+    testrun(sizeof(loops.names) > strlen(loops.names));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 /* Peers, each with a name, a password, loops, sessions and a media network
  * of its own, and a password of the cc socket which is none of them. */
 int test_peer_identities(void) {
@@ -2201,6 +2422,9 @@ int test_peer_identities(void) {
     // logged once, and counted from then on
     testrun(peer->refused.logged);
     testrun(0 == peer->refused.suppressed);
+
+    // and so is the one which does not exist: its name may be misspelled
+    testrun(peer->unconnected.logged);
     res = client_request(loop, &alpha, msg_connect_loops_named(names, 1));
     testrun(res);
     testrun(0 == ov_value_array_count(ov_value_pointer_get(
@@ -2675,9 +2899,10 @@ OV_TEST_RUN("ov_interconnect_signaling_test",
             test_events_without_connection,
             test_responses_without_connection,
             test_client_role,
+            test_failed_paths_close,
             test_client_requires_signed_keepalive,
             test_server_role_requests,
-            test_peer_identities,
+            test_unconnected_loops, test_peer_identities,
             test_legacy_password,
             test_cc_events,
             test_strings_and_addresses,

@@ -46,6 +46,8 @@
 #include <ov_base/ov_random.h>
 #include <ov_base/ov_utils.h>
 
+#include "ov_sip_timer_internal.h"
+
 #define OV_SIP_TRANSACTIONS_MAGIC_BYTE 0x7a11
 
 #define IMPL_BUCKETS 1024
@@ -56,6 +58,13 @@
  * without them. Up to 64 * T1 they made each INVITE with a spoofed source
  * (UDP) one of 10 packets towards that address. */
 #define IMPL_RESPONSE_RETRANSMITS 3
+
+/* Retransmissions of a request which a server transaction answers with its
+ * last response: a client retransmits at most 11 times (Timer E up to Timer F,
+ * 64 * T1, with T2 between them; Timer A 7 times). Whatever comes beyond that
+ * is absorbed: no source gets one response for each request it sends, from
+ * the address of another one too. */
+#define IMPL_REQUEST_ANSWERS 16
 
 /* Stateless 503s (table or share of a source full) within one second: what
  * floods the table with spoofed sources gets no answer for each request */
@@ -130,6 +139,9 @@ typedef struct Transaction {
     /* server INVITE: retransmissions of the final response by Timer G */
     size_t retransmits;
 
+    /* server: retransmissions of the request answered, IMPL_REQUEST_ANSWERS */
+    size_t answered;
+
     /* client INVITE: the TU was told that the time for the final response
      * ran out (OV_SIP_TRANSACTION_EXPIRED), or cancelled it: provisional
      * responses do not extend timeout_at any more */
@@ -157,6 +169,15 @@ struct ov_sip_transactions {
 
     uint32_t timer;
     uint64_t timer_at;
+
+    /* The earliest deadline set since the timer was set last (0: none),
+     * see schedule: nothing is searched for each message */
+    uint64_t pending_at;
+
+    /* times all transactions were searched for the earliest deadline */
+    uint64_t scans;
+    bool timer_failed;
+    ov_sip_timer spare;
 
     /* stateless rejects within the second since reject_at */
     uint64_t reject_at;
@@ -701,11 +722,52 @@ static bool timer_callback(uint32_t id, void *data);
 
 /*----------------------------------------------------------------------------*/
 
-/* Set the timer of the loop to the earliest point in time any
- * transaction waits for. */
-static void schedule(ov_sip_transactions *self) {
+/* Set the timer of the loop to at, which replaces the one which was set */
+static void timer_set_at(ov_sip_transactions *self, uint64_t at) {
+
+    if (OV_TIMER_INVALID != self->timer) {
+
+        ov_event_loop_timer_unset(self->config.loop, self->timer, NULL);
+        self->timer = OV_TIMER_INVALID;
+        self->timer_at = 0;
+    }
+
+    self->timer_failed = false;
+
+    if (0 == at)
+        return;
+
+    uint64_t now = now_usec();
+    uint64_t relative = (at > now) ? (at - now) : 1;
+
+    self->timer = ov_sip_timer_set(&self->spare, relative, self,
+                                   timer_callback);
+
+    self->timer_failed = (OV_TIMER_INVALID == self->timer);
+
+    if (self->timer_failed) {
+
+        ov_log_error("SIP transactions: no timer, retransmissions and "
+                     "timeouts are not done until the next message");
+        return;
+    }
+
+    self->timer_at = at;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Set the timer of the loop to the earliest point in time any transaction
+ * waits for, searched within all of them. Done when the timer expired only
+ * (and if there is no timer): a deadline which moved later, or of a
+ * transaction which is gone, makes the timer expire too early, which finds
+ * nothing to do and sets it again. */
+static void schedule_all(ov_sip_transactions *self) {
 
     uint64_t earliest = 0;
+
+    self->scans++;
+    self->pending_at = 0;
 
     for (Transaction *txn = self->first; txn; txn = txn->next) {
 
@@ -721,30 +783,62 @@ static void schedule(ov_sip_transactions *self) {
     if ((OV_TIMER_INVALID != self->timer) && (earliest == self->timer_at))
         return;
 
-    if (OV_TIMER_INVALID != self->timer) {
+    timer_set_at(self, earliest);
+}
 
-        ov_event_loop_timer_unset(self->config.loop, self->timer, NULL);
-        self->timer = OV_TIMER_INVALID;
-        self->timer_at = 0;
+/*----------------------------------------------------------------------------*/
+
+/* The timer for the deadlines set since it was set last (see set_timeout,
+ * set_retransmit): moved to an earlier one only. O(1), as it is done for
+ * each message received (also for each one rejected statelessly). */
+static void schedule(ov_sip_transactions *self) {
+
+    ov_sip_timer_restore(&self->spare);
+
+    /* A timer which could not be set lost the deadlines it was for */
+    if (self->timer_failed) {
+        schedule_all(self);
+        return;
+    }
+
+    uint64_t earliest = self->pending_at;
+    self->pending_at = 0;
+
+    /* Nothing waits any more */
+    if (0 == self->count) {
+        timer_set_at(self, 0);
+        return;
     }
 
     if (0 == earliest)
         return;
 
-    uint64_t now = now_usec();
-    uint64_t relative = (earliest > now) ? (earliest - now) : 1;
-
-    self->timer = ov_event_loop_timer_set(self->config.loop, relative, self,
-                                          timer_callback);
-
-    if (OV_TIMER_INVALID == self->timer) {
-
-        ov_log_error("SIP transactions: no timer, retransmissions and "
-                     "timeouts are not done");
+    if ((OV_TIMER_INVALID != self->timer) && (earliest >= self->timer_at))
         return;
-    }
 
-    self->timer_at = earliest;
+    timer_set_at(self, earliest);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static void deadline_noted(ov_sip_transactions *self, uint64_t at) {
+
+    if ((0 != at) && ((0 == self->pending_at) || (at < self->pending_at)))
+        self->pending_at = at;
+}
+
+static void set_timeout(ov_sip_transactions *self, Transaction *txn,
+                        uint64_t at) {
+
+    txn->timeout_at = at;
+    deadline_noted(self, at);
+}
+
+static void set_retransmit(ov_sip_transactions *self, Transaction *txn,
+                           uint64_t at) {
+
+    txn->retransmit_at = at;
+    deadline_noted(self, at);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -791,7 +885,7 @@ static void expire(ov_sip_transactions *self, Transaction *txn) {
          * waited for (9.1) */
 
         txn->expired = true;
-        txn->timeout_at = now_usec() + 64 * self->config.timer.t1_usec;
+        set_timeout(self, txn, now_usec() + 64 * self->config.timer.t1_usec);
     }
 
     self->config.tu.error(self->config.tu.userdata, id, context, client,
@@ -898,7 +992,7 @@ static void retransmit(ov_sip_transactions *self, Transaction *txn,
         return;
     }
 
-    txn->retransmit_at = now + txn->retransmit_interval;
+    set_retransmit(self, txn, now + txn->retransmit_interval);
 
     if (msg && send_message(self, txn, msg)) {
         txn->send_failed = 0;
@@ -1010,7 +1104,7 @@ static bool timer_callback(uint32_t id, void *data) {
     free(due);
 
     if (!self->freed)
-        schedule(self);
+        schedule_all(self);
 
     transactions_leave(self);
     return true;
@@ -1033,6 +1127,17 @@ ov_sip_transactions *ov_sip_transactions_cast(const void *self) {
         return (ov_sip_transactions *)self;
 
     return NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The timer which was not to be had */
+static void timer_wake(void *owner) {
+
+    ov_sip_transactions *self = ov_sip_transactions_cast(owner);
+
+    if (self && self->timer_failed)
+        schedule_all(self);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -1076,12 +1181,16 @@ ov_sip_transactions_create(ov_sip_transactions_config config) {
     self->seed = ov_random_uint64();
     self->timer = OV_TIMER_INVALID;
 
+    ov_sip_timer_init(&self->spare, config.loop, self, timer_wake);
+
     return self;
 }
 
 /*----------------------------------------------------------------------------*/
 
 static void transactions_release(ov_sip_transactions *self) {
+
+    ov_sip_timer_clear(&self->spare);
 
     if (OV_TIMER_INVALID != self->timer) {
         ov_event_loop_timer_unset(self->config.loop, self->timer, NULL);
@@ -1206,10 +1315,10 @@ uint64_t ov_sip_transactions_request(ov_sip_transactions *self,
 
     if (!txn->reliable) {
         txn->retransmit_interval = self->config.timer.t1_usec;
-        txn->retransmit_at = now + txn->retransmit_interval;
+        set_retransmit(self, txn, now + txn->retransmit_interval);
     }
 
-    txn->timeout_at = now + 64 * self->config.timer.t1_usec;
+    set_timeout(self, txn, now + 64 * self->config.timer.t1_usec);
 
     uint64_t id = txn->id;
 
@@ -1326,7 +1435,7 @@ static void client_invite_response(ov_sip_transactions *self,
             txn->state = OV_SIP_TRANSACTION_PROCEEDING;
 
             if (!txn->expired)
-                txn->timeout_at = now + invite_time(self);
+                set_timeout(self, txn, now + invite_time(self));
 
         } else if (code < 300) {
 
@@ -1334,7 +1443,7 @@ static void client_invite_response(ov_sip_transactions *self,
              * (and those of other branches) for timer M */
 
             txn->state = OV_SIP_TRANSACTION_ACCEPTED;
-            txn->timeout_at = now + 64 * self->config.timer.t1_usec;
+            set_timeout(self, txn, now + 64 * self->config.timer.t1_usec);
 
         } else {
 
@@ -1342,8 +1451,8 @@ static void client_invite_response(ov_sip_transactions *self,
              * retransmissions of the response are answered with it */
 
             txn->state = OV_SIP_TRANSACTION_COMPLETED;
-            txn->timeout_at =
-                txn->reliable ? now : now + self->config.timer.d_usec;
+            set_timeout(self, txn,
+                        txn->reliable ? now : now + self->config.timer.d_usec);
 
             txn->last = ov_sip_message_free(txn->last);
             txn->last = create_ack(txn->request, response);
@@ -1405,8 +1514,8 @@ static void client_non_invite_response(ov_sip_transactions *self,
 
             txn->state = OV_SIP_TRANSACTION_COMPLETED;
             txn->retransmit_at = 0;
-            txn->timeout_at =
-                txn->reliable ? now : now + self->config.timer.t4_usec;
+            set_timeout(self, txn,
+                        txn->reliable ? now : now + self->config.timer.t4_usec);
         }
 
         pass_response(self, id, context, response, source);
@@ -1479,8 +1588,8 @@ static void server_request(ov_sip_transactions *self, Transaction *txn,
 
             txn->state = OV_SIP_TRANSACTION_CONFIRMED;
             txn->retransmit_at = 0;
-            txn->timeout_at =
-                txn->reliable ? now : now + self->config.timer.t4_usec;
+            set_timeout(self, txn,
+                        txn->reliable ? now : now + self->config.timer.t4_usec);
 
             schedule(self);
             return;
@@ -1505,8 +1614,10 @@ static void server_request(ov_sip_transactions *self, Transaction *txn,
 
         /* The last response again. Not sent is like lost, see retransmit. */
 
-        if (!txn->last)
+        if (!txn->last || (txn->answered >= IMPL_REQUEST_ANSWERS))
             return;
+
+        txn->answered++;
 
         if (send_message(self, txn, txn->last))
             txn->send_failed = 0;
@@ -1583,7 +1694,7 @@ static void server_new_request(ov_sip_transactions *self,
          * 200 ms (17.2.1) */
 
         txn->state = OV_SIP_TRANSACTION_PROCEEDING;
-        txn->timeout_at = now + invite_time(self);
+        set_timeout(self, txn, now + invite_time(self));
         txn->limit_at = now + invite_time_total(self);
 
         txn->last = ov_sip_message_create_response(request, 100, NULL, NULL);
@@ -1598,7 +1709,7 @@ static void server_new_request(ov_sip_transactions *self,
     } else {
 
         txn->state = OV_SIP_TRANSACTION_TRYING;
-        txn->timeout_at = now + stall_non_invite;
+        set_timeout(self, txn, now + stall_non_invite);
     }
 
     self->config.tu.request(self->config.tu.userdata, id, request, source);
@@ -1742,10 +1853,8 @@ bool ov_sip_transactions_respond(ov_sip_transactions *self,
 
             /* The TU is still at it: as long again, within the limit */
 
-            txn->timeout_at = now + invite_time(self);
-
-            if (txn->timeout_at > txn->limit_at)
-                txn->timeout_at = txn->limit_at;
+            uint64_t at = now + invite_time(self);
+            set_timeout(self, txn, (at > txn->limit_at) ? txn->limit_at : at);
         }
 
     } else if (!invite) {
@@ -1753,7 +1862,8 @@ bool ov_sip_transactions_respond(ov_sip_transactions *self,
         /* Timer J: to answer the retransmissions of the request */
 
         txn->state = OV_SIP_TRANSACTION_COMPLETED;
-        txn->timeout_at = txn->reliable ? now : now + completed_time(self);
+        set_timeout(self, txn,
+                    txn->reliable ? now : now + completed_time(self));
 
     } else if (code < 300) {
 
@@ -1761,19 +1871,19 @@ bool ov_sip_transactions_respond(ov_sip_transactions *self,
          * of the INVITE */
 
         txn->state = OV_SIP_TRANSACTION_ACCEPTED;
-        txn->timeout_at = now + 64 * self->config.timer.t1_usec;
+        set_timeout(self, txn, now + 64 * self->config.timer.t1_usec);
 
     } else {
 
         /* Timer G (retransmission until the ACK) and H (no ACK) */
 
         txn->state = OV_SIP_TRANSACTION_COMPLETED;
-        txn->timeout_at = now + completed_time(self);
+        set_timeout(self, txn, now + completed_time(self));
         txn->retransmits = 0;
 
         if (!txn->reliable) {
             txn->retransmit_interval = self->config.timer.t1_usec;
-            txn->retransmit_at = now + txn->retransmit_interval;
+            set_retransmit(self, txn, now + txn->retransmit_interval);
         }
     }
 
@@ -1799,7 +1909,7 @@ bool ov_sip_transactions_respond(ov_sip_transactions *self,
             ov_sip_message_free(txn->last);
             txn->last = former;
             txn->state = former_state;
-            txn->timeout_at = former_timeout_at;
+            set_timeout(self, txn, former_timeout_at);
 
             schedule(self);
             return false;
@@ -1955,7 +2065,7 @@ bool ov_sip_transactions_cancelled(ov_sip_transactions *self,
         return false;
 
     txn->expired = true;
-    txn->timeout_at = now_usec() + 64 * self->config.timer.t1_usec;
+    set_timeout(self, txn, now_usec() + 64 * self->config.timer.t1_usec);
     schedule(self);
 
     return true;

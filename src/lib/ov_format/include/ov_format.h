@@ -111,6 +111,10 @@
 
 #include <ov_base/ov_buffer.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -140,6 +144,7 @@ struct ov_format_struct {
     char const *type;    /**< Null-terminated format type identifier string. */
     ov_format_mode mode; /**< Operating mode (read or write). */
 };
+/* Allocated by the library only: members are appended in later versions. */
 
 /** Return the operating mode of the given format, or OV_INVALID on error. */
 ov_format_mode ov_format_get_mode(ov_format *self);
@@ -210,6 +215,7 @@ typedef struct {
      */
     bool (*has_more_data)(ov_format const *f, void *data);
 
+    void (*reserved[4])(void); /**< For later versions, MUST be 0. */
 } ov_format_handler;
 
 /*****************************************************************************
@@ -285,15 +291,21 @@ bool ov_format_attach_end_ptr_tracker(ov_format *fmt, uint8_t **tracker);
                                   File Format
  ****************************************************************************/
 
+/** Largest file ov_format_open reads (OV_READ): it is read into memory. */
+#define OV_FORMAT_FILE_READ_MAX_OCTETS (512ULL * 1024ULL * 1024ULL)
+
 /**
  * Create a format on top of a physical file
  *
  * OV_READ: Only regular files are opened (no FIFOs, devices, ...). The file
  * is read into memory entirely on open: memory use equals the file size.
- * Files larger than 512 MiB are refused to bound memory use.
+ * Files larger than OV_FORMAT_FILE_READ_MAX_OCTETS (512 MiB) are refused
+ * to bound memory use.
  * An empty file is a format without data.
  * Note that the WAV writer allows up to about 4 GiB of audio, so a large
- * WAV recording may not be readable again with this format.
+ * WAV recording may not be readable again with this format: the WAV writer
+ * logs a warning once when a file it writes grows beyond
+ * OV_FORMAT_FILE_READ_MAX_OCTETS.
  *
  * OV_WRITE: The file is created with mode 0640 (minus the umask). An
  * existing file is truncated, mode bits beyond 0640 are taken from it (if
@@ -324,9 +336,10 @@ ov_format *ov_format_close(ov_format *f);
  *
  * @param ok if not 0, set to true if all formats of the stack could be
  * finalised, to false if one of them could not (the last OGG page or the
- * WAV sizes could not be written e.g.: what was written is incomplete), or
- * if `f` is 0.
- * Not covered: errors of the file system on closing the file descriptor.
+ * WAV sizes could not be written e.g.: what was written is incomplete), if
+ * the file system had an error on closing the file (NFS, a quota: what was
+ * written may be lost), or if `f` is 0.
+ * It does not wait until the content is on disk (fsync).
  */
 ov_format *ov_format_close_checked(ov_format *f, bool *ok);
 
@@ -428,6 +441,12 @@ ov_format *ov_format_buffered(uint8_t *data, size_t length);
 
 /**
  * Replaces the data of a buffered format: reads start at `new_data`.
+ *
+ * The data is not copied, it is the caller's: it has to stay until it is
+ * replaced or the format is closed, and as long as a chunk is used which was
+ * read of it without a copy (ov_format_payload_read_chunk_nocopy). The formats
+ * on top keep nothing which points to it: their headers and checksums (e.g.
+ * ov_format_udp_checksum_valid) are the ones of the last read still.
  */
 bool ov_format_buffered_update(ov_format *f, uint8_t *new_data, size_t length);
 
@@ -435,6 +454,11 @@ bool ov_format_buffered_update(ov_format *f, uint8_t *new_data, size_t length);
 
 #ifdef __cplusplus
 }
+#endif
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
 #endif
 
 #endif

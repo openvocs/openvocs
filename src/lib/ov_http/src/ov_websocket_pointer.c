@@ -125,39 +125,51 @@ bool ov_websocket_generate_secure_accept_key(const uint8_t *key, size_t len,
  *      ------------------------------------------------------------------------
  */
 
+/* One of the header lines of name (a list may be sent as several lines,
+ * RFC 9110 5.3) lists item, case-insensitive. */
+static bool header_lists_item(const ov_http_message *msg, const char *name,
+                              const char *item, size_t item_len) {
+
+    size_t idx = 0;
+    const ov_http_header *header = NULL;
+
+    while (NULL != (header = ov_http_header_get_next(
+                        msg->header, msg->config.header.capacity, &idx,
+                        name))) {
+
+        if (header->value.start &&
+            ov_http_pointer_find_item_in_comma_list(
+                header->value.start, header->value.length,
+                (uint8_t *)item, item_len, true))
+            return true;
+    }
+
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool is_upgrade_request(const ov_http_message *msg) {
 
     if (!msg)
         goto error;
 
-    const ov_http_header *upgrade = ov_http_header_get_unique(
-        msg->header, msg->config.header.capacity, OV_HTTP_KEY_UPGRADE);
-
-    const ov_http_header *connection = ov_http_header_get_unique(
-        msg->header, msg->config.header.capacity, OV_HTTP_KEY_CONNECTION);
-
-    if (!upgrade || !connection)
-        goto error;
-
-    /* Upgrade request MUST be websocket */
-
-    if (upgrade->value.length != ws_key_len)
-        goto error;
-
-    if (0 !=
-        strncasecmp((char *)upgrade->value.start, OV_WEBSOCKET_KEY, ws_key_len))
-        goto error;
-
-    /*
+    /* Upgrade request MUST contain websocket: a comma separated list of
+     * protocols (RFC 9110 7.8), its tokens case-insensitive. Upgrade and
+     * Connection are lists: each of them may be sent as several lines.
+     *
      *      This is an example firefix request:
      *
      *      Connection:keep-alive, Upgrade
      *      Upgrade:websocket
      */
 
-    if (!ov_http_pointer_find_item_in_comma_list(
-            connection->value.start, connection->value.length,
-            (uint8_t *)OV_WEBSOCKET_KEY_UPGRADE, ws_key_upgrade_len, true))
+    if (!header_lists_item(msg, OV_HTTP_KEY_UPGRADE, OV_WEBSOCKET_KEY,
+                           ws_key_len))
+        goto error;
+
+    if (!header_lists_item(msg, OV_HTTP_KEY_CONNECTION,
+                           OV_WEBSOCKET_KEY_UPGRADE, ws_key_upgrade_len))
         goto error;
 
     return true;
@@ -178,9 +190,10 @@ static bool has_websocket_upgrade_intent(const ov_http_message *msg) {
     while (NULL != (upgrade = ov_http_header_get_next(
                         msg->header, msg->config.header.capacity, &idx,
                         OV_HTTP_KEY_UPGRADE))) {
-        if (upgrade->value.start && (upgrade->value.length == ws_key_len) &&
-            (0 == strncasecmp((const char *)upgrade->value.start,
-                              OV_WEBSOCKET_KEY, ws_key_len)))
+        if (upgrade->value.start &&
+            ov_http_pointer_find_item_in_comma_list(
+                upgrade->value.start, upgrade->value.length,
+                (uint8_t *)OV_WEBSOCKET_KEY, ws_key_len, true))
             return true;
     }
 
@@ -203,7 +216,6 @@ bool ov_websocket_process_handshake_request(const ov_http_message *msg,
     uint8_t buffer[accept_key_size];
     memset(buffer, 0, accept_key_size);
     uint8_t *accept_key = buffer;
-
 
     if (!out)
         return false;
@@ -321,8 +333,8 @@ bool ov_websocket_process_handshake_request(const ov_http_message *msg,
                                            OV_WEBSOCKET_KEY) ||
         !ov_http_message_add_header_string(*out, OV_HTTP_KEY_CONNECTION,
                                            OV_HTTP_KEY_UPGRADE) ||
-        !ov_http_message_add_header_string(
-            *out, OV_WEBSOCKET_KEY_SECURE_ACCEPT, (char *)accept_key) ||
+        !ov_http_message_add_header_string(*out, OV_WEBSOCKET_KEY_SECURE_ACCEPT,
+                                           (char *)accept_key) ||
         !ov_http_message_close_header(*out)) {
 
         *out = ov_http_message_free(*out);
@@ -430,8 +442,8 @@ ov_websocket_frame_create(ov_websocket_frame_config config) {
 
     config = config_init(config);
 
-    ov_websocket_frame *frame =
-        frame_create(atomic_load_explicit(&g_cache, memory_order_acquire), config);
+    ov_websocket_frame *frame = frame_create(
+        atomic_load_explicit(&g_cache, memory_order_acquire), config);
 
     if (!frame)
         return NULL;
@@ -1067,7 +1079,8 @@ bool ov_websocket_frame_shift_trailing_bytes(ov_websocket_frame *source,
     if (next == source->buffer->start + source->buffer->length)
         goto done;
 
-    size_t len = source->buffer->length - ((size_t)(next - source->buffer->start));
+    size_t len =
+        source->buffer->length - ((size_t)(next - source->buffer->start));
 
     if (!ov_buffer_set(new->buffer, next, len))
         goto error;
@@ -1086,6 +1099,25 @@ error:
 }
 /*----------------------------------------------------------------------------*/
 
+static size_t json_to_size_t(const ov_value *value) {
+
+    if (!value || ov_value_is_null(value))
+        return 0;
+
+    const double d =
+        ov_value_is_number(value) ? ov_value_get_number(value) : -1.0;
+
+    if (!isfinite(d) || (d < 0.0) || (d >= (double)SIZE_MAX)) {
+        ov_log_warning("websocket config: a limit is no valid number - the "
+                       "default is used");
+        return 0;
+    }
+
+    return (size_t)d;
+}
+
+/*----------------------------------------------------------------------------*/
+
 ov_websocket_frame_config
 ov_websocket_frame_config_from_value(const ov_value *value) {
 
@@ -1099,23 +1131,12 @@ ov_websocket_frame_config_from_value(const ov_value *value) {
         config = value;
 
     val = ov_value_object_get(config, OV_KEY_BUFFER);
-    {
-        const ov_value *sz = ov_value_object_get(val, OV_KEY_SIZE);
-        double d = ov_value_is_number(sz) ? ov_value_get_number(sz) : 0.0;
-        out.buffer.default_size =
-            (isfinite(d) && (d >= 0.0) && (d < (double)SIZE_MAX)) ? (size_t)d
-                                                                   : 0;
-        const ov_value *mc = ov_value_object_get(val, OV_KEY_MAX_CACHE);
-        d = ov_value_is_number(mc) ? ov_value_get_number(mc) : 0.0;
-        out.buffer.max_bytes_recache =
-            (isfinite(d) && (d >= 0.0) && (d < (double)SIZE_MAX)) ? (size_t)d
-                                                                   : 0;
-        const ov_value *mp = ov_value_object_get(val, "max_payload_bytes");
-        d = ov_value_is_number(mp) ? ov_value_get_number(mp) : 0.0;
-        out.buffer.max_payload_bytes =
-            (isfinite(d) && (d >= 0.0) && (d < (double)SIZE_MAX)) ? (size_t)d
-                                                                   : 0;
-    }
+    out.buffer.default_size =
+        json_to_size_t(ov_value_object_get(val, OV_KEY_SIZE));
+    out.buffer.max_bytes_recache =
+        json_to_size_t(ov_value_object_get(val, OV_KEY_MAX_CACHE));
+    out.buffer.max_payload_bytes =
+        json_to_size_t(ov_value_object_get(val, "max_payload_bytes"));
 
     return out;
 error:
@@ -1124,8 +1145,7 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-ov_value *
-ov_websocket_frame_config_to_value(ov_websocket_frame_config config) {
+ov_value *ov_websocket_frame_config_to_value(ov_websocket_frame_config config) {
 
     ov_value *out = NULL;
     ov_value *val = NULL;

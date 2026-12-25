@@ -47,7 +47,9 @@
 #include <ov_arch/ov_arch_compile.h>
 #include <ov_base/ov_config_keys.h>
 #include <ov_base/ov_file.h>
+#include <ov_base/ov_time.h>
 #include <ov_base/ov_utils.h>
+#include <ov_net/ov_config.h>
 #include <ov_net/ov_socket.h>
 
 #include "../include/ov_dtls_cookie.h"
@@ -63,6 +65,7 @@
 #include <unistd.h>
 
 #include <openssl/err.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
 
 /*----------------------------------------------------------------------------*/
@@ -74,6 +77,7 @@ struct ov_dtls {
     struct {
 
         SSL_CTX *ctx;
+        uint64_t expiry_logged_usec; // ov_dtls_ctx_log_expiry_daily
 
         struct {
 
@@ -125,6 +129,56 @@ static bool renew_cookie_keys(ov_dtls *self) {
 
 /*----------------------------------------------------------------------------*/
 
+static bool renew_dtls_keys(uint32_t id, void *data);
+
+/* A renew timer which could not be set is tried again after this */
+#define OV_DTLS_KEYS_RENEW_RETRY_USEC OV_DTLS_KEYS_LIFETIME_MIN
+
+static bool rearm_renew_timer(uint32_t id, void *data);
+
+/* Sets the timer to renew the keys after their lifetime. If the loop does
+ * not set it, a timer which tries it again soon (rearm_renew_timer), else
+ * the keys were never rotated again. If neither is set, the next
+ * ov_dtls_get_ctx() tries it again. */
+static bool arm_renew_timer(ov_dtls *ssl) {
+
+    ssl->dtls.timer.key_renew = OV_TIMER_INVALID;
+
+    if (!ssl->config.loop || !ssl->config.loop->timer.set)
+        return false;
+
+    ssl->dtls.timer.key_renew = ssl->config.loop->timer.set(
+        ssl->config.loop, ssl->config.dtls.keys.lifetime_usec, ssl,
+        renew_dtls_keys);
+
+    if (OV_TIMER_INVALID != ssl->dtls.timer.key_renew)
+        return true;
+
+    ov_log_error("Failed to set the DTLS key renew timer, tried again in "
+                 "%" PRIu64 " usec",
+                 (uint64_t)OV_DTLS_KEYS_RENEW_RETRY_USEC);
+
+    ssl->dtls.timer.key_renew = ssl->config.loop->timer.set(
+        ssl->config.loop, OV_DTLS_KEYS_RENEW_RETRY_USEC, ssl,
+        rearm_renew_timer);
+
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The keys were renewed when this was set, only the timer is set again */
+static bool rearm_renew_timer(uint32_t id, void *data) {
+
+    ov_dtls *ssl = (ov_dtls *)data;
+    if (!ssl || (0 == id))
+        return false;
+
+    return arm_renew_timer(ssl);
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool renew_dtls_keys(uint32_t id, void *data) {
 
     ov_dtls *ssl = (ov_dtls *)data;
@@ -140,12 +194,10 @@ static bool renew_dtls_keys(uint32_t id, void *data) {
     if (!renew_cookie_keys(ssl))
         ov_log_error("Failed to renew DTLS cookie keys, keeping the keys");
 
-    if (ssl->config.loop && ssl->config.loop->timer.set)
-        ssl->dtls.timer.key_renew = ssl->config.loop->timer.set(
-            ssl->config.loop, ssl->config.dtls.keys.lifetime_usec, ssl,
-            renew_dtls_keys);
+    ov_dtls_ctx_log_expiry_daily(ssl->dtls.ctx, ssl->config.cert,
+                                 &ssl->dtls.expiry_logged_usec);
 
-    if (OV_TIMER_INVALID == ssl->dtls.timer.key_renew) {
+    if (!arm_renew_timer(ssl)) {
 
         ov_log_error("Failed to reenable DTLS key renew timer");
         goto error;
@@ -197,6 +249,129 @@ static bool path_is_directory(const char *path) {
 
 /*----------------------------------------------------------------------------*/
 
+int ov_dtls_private_key_open(const char *path) {
+
+    if (!path || (0 == path[0])) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    /* O_NONBLOCK: a FIFO in its place blocks no open (refused below) */
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+
+    struct stat st = {0};
+    if (0 != fstat(fd, &st)) {
+        int err = errno;
+        close(fd);
+        errno = err;
+        return -1;
+    }
+
+    if (!S_ISREG(st.st_mode)) {
+        ov_log_error("Path %s is not a regular file", path);
+        close(fd);
+        errno = EINVAL;
+        return -1;
+    }
+
+    /* root:openvocs 0640 (ov_config.sh): of root, the services read it by
+     * their group. A key others may access in any way, or its group may
+     * write, is refused. Read by a group of a file of another owner (or
+     * executable by the group) is too much, but warned of only. */
+    if (0 != (st.st_mode & 0027)) {
+        ov_log_error("Private key %s has mode %04o: refused, others may "
+                     "access it or its group may write it (at most 0640)",
+                     path, (unsigned int)(st.st_mode & 0777));
+        close(fd);
+        errno = EPERM;
+        return -1;
+    }
+
+    /* Of root (as packaged) or of the user who runs it: another owner may
+     * chmod it, read it or swap its contents whenever they like */
+    if ((0 != st.st_uid) && (geteuid() != st.st_uid)) {
+        ov_log_error("Private key %s is owned by another user (%u): refused "
+                     "(of root or the effective user only)",
+                     path, (unsigned)st.st_uid);
+        close(fd);
+        errno = EPERM;
+        return -1;
+    }
+
+    /* On macOS the mode shows nothing of an ACL, on Linux its mask only:
+     * "user:nobody:r" is as 0640 there */
+    if (!ov_config_fd_acl_is_private(fd)) {
+        ov_log_error("Private key %s has an ACL by which others may access "
+                     "it, or which could not be read: refused",
+                     path);
+        close(fd);
+        errno = EPERM;
+        return -1;
+    }
+
+    bool too_open = (0 != (st.st_mode & 0010)) ||
+                    ((0 != (st.st_mode & 0040)) && (0 != st.st_uid));
+
+    if (too_open) {
+        ov_log_warning(
+            "Private key %s has overly permissive mode %04o "
+            "(executable by its group, or readable by the group of a file "
+            "which is not of root)",
+            path, (unsigned int)(st.st_mode & 0777));
+    }
+
+    int flags = fcntl(fd, F_GETFL);
+    if ((flags < 0) || (0 != fcntl(fd, F_SETFL, flags & ~O_NONBLOCK))) {
+        int err = errno;
+        close(fd);
+        errno = err;
+        return -1;
+    }
+
+    return fd;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_dtls_ctx_use_private_key_file(SSL_CTX *ctx, const char *path) {
+
+    if (!ctx || !path) {
+        errno = EINVAL;
+        return false;
+    }
+
+    int fd = ov_dtls_private_key_open(path);
+    if (fd < 0)
+        return false;
+
+    /* The key read is the one checked: from its descriptor, not by its
+     * path again (SSL_CTX_use_PrivateKey_file opens the path anew) */
+    BIO *bio = BIO_new_fd(fd, BIO_NOCLOSE);
+    EVP_PKEY *pkey = NULL;
+
+    if (bio) {
+        pkey = PEM_read_bio_PrivateKey(bio, NULL,
+                                       SSL_CTX_get_default_passwd_cb(ctx),
+                                       SSL_CTX_get_default_passwd_cb_userdata(
+                                           ctx));
+        BIO_free(bio);
+    }
+
+    close(fd);
+
+    bool ok = pkey && (1 == SSL_CTX_use_PrivateKey(ctx, pkey));
+    EVP_PKEY_free(pkey);
+
+    if (!ok)
+        errno = EINVAL;
+
+    return ok;
+}
+
+/*----------------------------------------------------------------------------*/
+
 bool ov_dtls_ctx_load_certificates(SSL_CTX *ctx, const char *cert,
                                    const char *key, const char *label) {
 
@@ -211,11 +386,6 @@ bool ov_dtls_ctx_load_certificates(SSL_CTX *ctx, const char *cert,
         goto error;
     }
 
-    if (!path_is_regular_file(key)) {
-        ov_log_error("%s private key path is not a regular file: %s", tag, key);
-        goto error;
-    }
-
     // the reason is the one of openssl, errno says nothing about it
     ERR_clear_error();
 
@@ -225,9 +395,17 @@ bool ov_dtls_ctx_load_certificates(SSL_CTX *ctx, const char *cert,
         goto error;
     }
 
-    if (SSL_CTX_use_PrivateKey_file(ctx, key, SSL_FILETYPE_PEM) != 1) {
+    /* the key checked (regular file, mode at most 0640) is the one read,
+     * from its descriptor */
+    if (!ov_dtls_ctx_use_private_key_file(ctx, key)) {
 
-        log_openssl_error("failed to load key", key);
+        if (0 != ERR_peek_error()) {
+            log_openssl_error("failed to load key", key);
+        } else {
+            char errbuf[128] = {0};
+            ov_log_error("%s failed to load key %s: %s", tag, key,
+                         ov_arch_strerror(errno, errbuf, sizeof(errbuf)));
+        }
         goto error;
     }
 
@@ -242,6 +420,159 @@ bool ov_dtls_ctx_load_certificates(SSL_CTX *ctx, const char *cert,
     return true;
 error:
     return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Full days left, negative if expired */
+static bool days_left(const X509 *cert, int *days) {
+
+    int full = 0;
+    int rest = 0;
+
+    if (!cert || (1 != ASN1_TIME_diff(&full, &rest, NULL,
+                                      X509_get0_notAfter(cert))))
+        return false;
+
+    // (expired since an hour is not 0 days left, since 24 hours is one more)
+    *days = ((rest < 0) || (full < 0)) ? full - 1 : full;
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The intermediates sent with the certificate of ctx, NULL if none */
+static STACK_OF(X509) *chain_of(SSL_CTX *ctx) {
+
+    STACK_OF(X509) *chain = NULL;
+
+    if (1 != SSL_CTX_get0_chain_certs(ctx, &chain))
+        return NULL;
+
+    return chain;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_dtls_ctx_certificate_days(SSL_CTX *ctx, int *days) {
+
+    if (!ctx || !days)
+        return false;
+
+    int first = 0;
+
+    ERR_clear_error();
+
+    if (!days_left(SSL_CTX_get0_certificate(ctx), &first)) {
+        ERR_clear_error();
+        return false;
+    }
+
+    STACK_OF(X509) *chain = chain_of(ctx);
+
+    for (int i = 0; chain && (i < sk_X509_num(chain)); i++) {
+
+        int left = 0;
+        if (days_left(sk_X509_value(chain, i), &left) && (left < first))
+            first = left;
+    }
+
+    ERR_clear_error();
+    *days = first;
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* An intermediate which ends: whether a peer needs it is not known here. One
+ * which has a newer one, or trusts another issuer, does not. */
+static void log_expiry_of_chain(SSL_CTX *ctx, const char *name) {
+
+    STACK_OF(X509) *chain = chain_of(ctx);
+
+    for (int i = 0; chain && (i < sk_X509_num(chain)); i++) {
+
+        const X509 *cert = sk_X509_value(chain, i);
+        char subject[256] = {0};
+        int days = 0;
+
+        if (!days_left(cert, &days) ||
+            (days >= OV_DTLS_CERTIFICATE_WARNING_DAYS))
+            continue;
+
+        // (what cannot be printed is escaped)
+        if (!X509_NAME_oneline(X509_get_subject_name(cert), subject,
+                               (int)sizeof(subject)))
+            subject[0] = 0;
+
+        if (days < 0)
+            ov_log_warning("certificate %s: %s of its chain is EXPIRED since "
+                           "%i day(s) - peers which need it refuse the "
+                           "certificate",
+                           name, subject, -1 - days);
+        else
+            ov_log_warning("certificate %s: %s of its chain expires in %i "
+                           "day(s) - peers which need it refuse the "
+                           "certificate then",
+                           name, subject, days);
+    }
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_dtls_ctx_log_expiry(SSL_CTX *ctx, const char *name) {
+
+    int days = 0;
+
+    if (!ctx)
+        return false;
+
+    ERR_clear_error();
+
+    if (!days_left(SSL_CTX_get0_certificate(ctx), &days)) {
+        ERR_clear_error();
+        return false;
+    }
+
+    if (!name)
+        name = "";
+
+    if (days < 0)
+        ov_log_error("certificate %s is EXPIRED since %i day(s) - a renewed "
+                     "one is used once the service is restarted",
+                     name, -1 - days);
+    else if (days < OV_DTLS_CERTIFICATE_WARNING_DAYS)
+        ov_log_warning("certificate %s expires in %i day(s) - a renewed one "
+                       "is used once the service is restarted",
+                       name, days);
+    else
+        ov_log_info("certificate %s expires in %i days", name, days);
+
+    log_expiry_of_chain(ctx, name);
+
+    ERR_clear_error();
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_dtls_ctx_log_expiry_daily(SSL_CTX *ctx, const char *name,
+                                  uint64_t *last_usec) {
+
+    if (!ctx || !last_usec)
+        return false;
+
+    const uint64_t day = 24ULL * 3600 * 1000 * 1000;
+    const uint64_t now = ov_time_get_current_time_usecs();
+
+    if ((0 != *last_usec) && (now >= *last_usec) && (now - *last_usec < day))
+        return false;
+
+    if (!ov_dtls_ctx_log_expiry(ctx, name))
+        return false;
+
+    *last_usec = now;
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -788,12 +1119,21 @@ bool ov_dtls_config_parse_object(const ov_value *conf, const char *keys_subkey,
 
     error = ov_file_read_check(key);
 
-    if (error || !path_is_regular_file(key)) {
+    int key_fd = error ? -1 : ov_dtls_private_key_open(key);
+
+    if (key_fd < 0) {
+        // of ov_dtls_private_key_open, which logs what it refuses a key for
+        int err = errno;
+        char errbuf[128] = {0};
         ov_log_error("SSL config cannot read key "
                      "at %s error %s",
-                     key, error ? error : "not a regular file");
+                     key,
+                     error ? error
+                           : ov_arch_strerror(err, errbuf, sizeof(errbuf)));
         goto error;
     }
+
+    close(key_fd);
 
     bytes = snprintf(out->cert, sizeof(out->cert), "%s", cert);
     if ((bytes < 0) || ((size_t)bytes >= sizeof(out->cert)))
@@ -955,6 +1295,9 @@ ov_dtls *ov_dtls_create(ov_dtls_config config) {
     if (!configure_dtls(self))
         goto error;
 
+    ov_dtls_ctx_log_expiry_daily(self->dtls.ctx, self->config.cert,
+                                 &self->dtls.expiry_logged_usec);
+
     if (!create_fingerprint_cert(self->config.cert, OV_HASH_SHA256,
                                  self->fingerprint))
         goto error;
@@ -1045,6 +1388,18 @@ SSL_CTX *ov_dtls_get_ctx(ov_dtls *self) {
 
     if (!self)
         return NULL;
+
+    /* No timer to renew the keys (neither it nor its retry could be set):
+     * they are overdue, renewed and the timer is tried again here, at the
+     * next handshake */
+    if ((OV_TIMER_INVALID == self->dtls.timer.key_renew) &&
+        self->dtls.ctx && self->config.loop) {
+
+        if (!renew_cookie_keys(self))
+            ov_log_error("Failed to renew DTLS cookie keys, keeping the keys");
+        (void)arm_renew_timer(self);
+    }
+
     return self->dtls.ctx;
 }
 

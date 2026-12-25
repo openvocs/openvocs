@@ -33,6 +33,10 @@
 #ifndef ov_stun_binding_h
 #define ov_stun_binding_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define STUN_BINDING 0x001 /**< STUN Binding method identifier (RFC 5389). */
 
 #include "ov_stun_attributes_rfc5389.h"
@@ -208,5 +212,10 @@ bool ov_stun_generate_binding_request(
     const uint8_t *realm, size_t realm_length, const uint8_t *nonce,
     size_t nonce_length, const uint8_t *key, size_t key_length, bool integrity,
     bool fingerprint);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_stun_binding_h */

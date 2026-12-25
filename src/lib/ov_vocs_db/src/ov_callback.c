@@ -28,6 +28,7 @@
         ------------------------------------------------------------------------
 */
 #include "../include/ov_callback.h"
+#include <ov_net/ov_timer_keep.h>
 #include <ov_base/ov_utils.h>
 
 #define OV_CALLBACK_REGISTRY_MAGIC_BYTES 0x734d
@@ -211,8 +212,8 @@ static bool cb_check_timeout(uint32_t id, void *data) {
     if (!self)
         goto error;
 
-    self->timer_id = self->config.loop->timer.set(
-        self->config.loop, self->config.timeout_usec, self, cb_check_timeout);
+    ov_timer_keep_set(self->config.loop, self->config.timeout_usec, self,
+                      cb_check_timeout, &self->timer_id);
 
     ov_list *timedout = ov_linked_list_create((ov_list_config){0});
     if (!timedout)
@@ -313,12 +314,10 @@ ov_callback_registry *ov_callback_registry_free(ov_callback_registry *self) {
     }
 
     self->data = ov_dict_free(self->data);
-    if (OV_TIMER_INVALID != self->timer_id) {
 
-        self->config.loop->timer.unset(self->config.loop, self->timer_id, NULL);
-
-        self->timer_id = OV_TIMER_INVALID;
-    }
+    ov_timer_keep_unset(self->config.loop, self->timer_id, self,
+                        cb_check_timeout);
+    self->timer_id = OV_TIMER_INVALID;
 
     self = ov_data_pointer_free(self);
     return NULL;

@@ -22,6 +22,8 @@
 */
 #include "ov_io_internal.h"
 
+#include <ov_encryption/ov_dtls.h>
+
 #include <signal.h>
 #include <time.h>
 #include <unistd.h>
@@ -123,61 +125,6 @@ static int tls_ssl_read(SSL *ssl, void *buf, int num) {
 
 /*----------------------------------------------------------------------------*/
 
-static bool check_regular_readable_file(const char *path, bool is_private_key) {
-
-    if (!path || (0 == path[0]))
-        return false;
-
-    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0)
-        return false;
-
-    struct stat st = {0};
-    bool ok = (0 == fstat(fd, &st));
-    close(fd);
-
-    if (!ok)
-        return false;
-
-    if (!S_ISREG(st.st_mode)) {
-        ov_log_error("Path %s is not a regular file", path);
-        return false;
-    }
-
-    if (is_private_key && (0 != (st.st_mode & 0077))) {
-        ov_log_warning(
-            "Private key %s has overly permissive mode %04o "
-            "(group/world accessible)",
-            path, (unsigned int)(st.st_mode & 0777));
-    }
-
-    return true;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool check_readable_dir(const char *path) {
-
-    if (!path || (0 == path[0]))
-        return false;
-
-    struct stat st = {0};
-    if (0 != stat(path, &st))
-        return false;
-
-    if (!S_ISDIR(st.st_mode)) {
-        ov_log_error("Path %s is not a directory", path);
-        return false;
-    }
-
-    if (0 != access(path, R_OK | X_OK))
-        return false;
-
-    return true;
-}
-
-/*----------------------------------------------------------------------------*/
-
 OV_IO_INTERNAL bool parse_sni_extension(const unsigned char *str, size_t str_len,
                                 const uint8_t **hostname,
                                 size_t *hostname_length) {
@@ -212,6 +159,30 @@ OV_IO_INTERNAL bool parse_sni_extension(const unsigned char *str, size_t str_len
     *hostname = (const uint8_t *)name;
     *hostname_length = name_len;
     return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* SSL_set_SSL_CTX takes the certificate of the new context, but neither its
+ * verification nor its options: a domain with a client CA (mTLS), selected
+ * by SNI on a connection created with the context of another domain, asked
+ * no client for a certificate. Take them over, as nginx does. */
+static void tls_adopt_ctx_settings(SSL *ssl, SSL_CTX *ctx) {
+
+    if (!ssl || !ctx)
+        return;
+
+    SSL_set_verify(ssl, SSL_CTX_get_verify_mode(ctx),
+                   SSL_CTX_get_verify_callback(ctx));
+    SSL_set_verify_depth(ssl, SSL_CTX_get_verify_depth(ctx));
+
+    uint64_t ctx_options = (uint64_t)SSL_CTX_get_options(ctx);
+    SSL_clear_options(ssl, SSL_get_options(ssl) & ~ctx_options);
+    SSL_set_options(ssl, ctx_options);
+
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L
+    SSL_set_num_tickets(ssl, SSL_CTX_get_num_tickets(ctx));
+#endif
 }
 
 /*----------------------------------------------------------------------------*/
@@ -328,6 +299,8 @@ static int tls_client_hello_callback(SSL *ssl, int *al, void *arg) {
 
         if (!SSL_set_SSL_CTX(ssl, domain->context.tls))
             goto error;
+
+        tls_adopt_ctx_settings(ssl, domain->context.tls);
 
         /* The certificate is the one of the domain now, but not the groups: a
          * domain of the policy strict was served without PQC, with the policy
@@ -1246,6 +1219,8 @@ static TlsStep tls_input(ov_io *self, Connection *conn, uint8_t events,
 
 static bool tls_event_run(ov_io *self, int socket, uint8_t events) {
 
+    timers_retry(self);
+
     Connection *conn =
         (Connection *)ov_dict_get(self->connections, (void *)(intptr_t)socket);
     if (!conn)
@@ -1497,61 +1472,10 @@ OV_IO_INTERNAL bool accept_https(int socket, uint8_t events, void *data) {
 static bool load_certificate(SSL_CTX *ctx, ov_io_ssl_config *config) {
 
     if (!ctx || !config)
-        goto error;
+        return false;
 
-    ERR_clear_error();
-
-    if (!check_regular_readable_file(config->certificate.cert, false)) {
-        ov_log_error("%s certificate %s is not a readable regular file",
-                     config->domain, config->certificate.cert);
-        goto error;
-    }
-
-    if (!check_regular_readable_file(config->certificate.key, true)) {
-        ov_log_error("%s private key %s is not a readable regular file",
-                     config->domain, config->certificate.key);
-        goto error;
-    }
-
-    if (SSL_CTX_use_certificate_chain_file(ctx, config->certificate.cert) !=
-        1) {
-        char errorstring[OV_SSL_ERROR_STRING_BUFFER_SIZE] = {0};
-        ERR_error_string_n(ERR_get_error(), errorstring,
-                           OV_SSL_ERROR_STRING_BUFFER_SIZE);
-        ov_log_error("%s failed to load certificate "
-                     "from %s | %s",
-                     config->domain, config->certificate.cert, errorstring);
-        goto error;
-    }
-
-    if (SSL_CTX_use_PrivateKey_file(ctx, config->certificate.key,
-                                    SSL_FILETYPE_PEM) != 1) {
-        char errorstring[OV_SSL_ERROR_STRING_BUFFER_SIZE] = {0};
-        ERR_error_string_n(ERR_get_error(), errorstring,
-                           OV_SSL_ERROR_STRING_BUFFER_SIZE);
-        ov_log_error("%s failed to load key "
-                     "from %s | %s",
-                     config->domain, config->certificate.key, errorstring);
-        goto error;
-    }
-
-    if (SSL_CTX_check_private_key(ctx) != 1) {
-        ov_log_error("%s failure private key for\n"
-                     "CERT | %s\n"
-                     " KEY | %s",
-                     config->domain, config->certificate.cert,
-                     config->certificate.key);
-        goto error;
-    }
-
-    ov_log_debug("loaded SSL certificate \n file %s\n key %s\n",
-                 config->certificate.cert, config->certificate.key);
-
-    ERR_clear_error();
-    return true;
-error:
-    ERR_clear_error();
-    return false;
+    return io_load_certificate(ctx, config->domain, config->certificate.cert,
+                               config->certificate.key);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -1597,12 +1521,12 @@ static bool load_verify_locations(SSL_CTX *ctx, ov_io_ssl_config *config) {
 
     if (file || path) {
 
-        if (file && !check_regular_readable_file(file, false)) {
+        if (file && !io_check_regular_readable_file(file, false)) {
             ov_log_error("CA file %s is not a readable regular file", file);
             goto error;
         }
 
-        if (path && !check_readable_dir(path)) {
+        if (path && !io_check_readable_dir(path)) {
             ov_log_error("CA path %s is not a readable directory", path);
             goto error;
         }
@@ -1623,7 +1547,13 @@ static bool load_verify_locations(SSL_CTX *ctx, ov_io_ssl_config *config) {
             goto error;
         }
 
-        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+        /* ca.file / ca.path are there for the chain of our own certificate.
+         * Without client_ca no client certificate is asked for: an optional
+         * one was requested from every client (SSL_VERIFY_PEER without
+         * FAIL_IF_NO_PEER_CERT), its verification failed the handshake of a
+         * client with any other certificate, and nothing used the result
+         * (see client_certificate_verified). */
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
         SSL_CTX_set_verify_depth(ctx, config->verify_depth);
 
     } else if (!client_ca) {
@@ -1636,7 +1566,7 @@ static bool load_verify_locations(SSL_CTX *ctx, ov_io_ssl_config *config) {
 
     if (client_ca) {
 
-        if (!check_regular_readable_file(client_ca, false)) {
+        if (!io_check_regular_readable_file(client_ca, false)) {
             ov_log_error("client CA file %s is not a readable regular file",
                          client_ca);
             goto error;
@@ -1841,6 +1771,7 @@ OV_IO_INTERNAL bool open_listener_ctx(ov_io *self, Connection *conn) {
 
     if (!load_certificate(ctx, &conn->config.ssl))
         goto error;
+    ov_dtls_ctx_log_expiry(ctx, conn->config.ssl.certificate.cert);
     if (!load_verify_locations(ctx, &conn->config.ssl))
         goto error;
 
@@ -2166,14 +2097,14 @@ OV_IO_INTERNAL bool init_ssl_client(ov_io *self, Connection *conn) {
 
     if (file || path) {
 
-        if (file && !check_regular_readable_file(file, false)) {
+        if (file && !io_check_regular_readable_file(file, false)) {
             ov_log_error("SSL client %i CA file %s is not a readable regular "
                          "file",
                          conn->socket, file);
             goto error;
         }
 
-        if (path && !check_readable_dir(path)) {
+        if (path && !io_check_readable_dir(path)) {
             ov_log_error("SSL client %i CA path %s is not a readable directory",
                          conn->socket, path);
             goto error;
@@ -2204,25 +2135,13 @@ OV_IO_INTERNAL bool init_ssl_client(ov_io *self, Connection *conn) {
 
     if (0 != conn->config.ssl.certificate.cert[0]) {
 
-        if (!check_regular_readable_file(conn->config.ssl.certificate.cert,
-                                         false))
+        if (!io_load_certificate(conn->tls.ctx, "SSL client",
+                                 conn->config.ssl.certificate.cert,
+                                 conn->config.ssl.certificate.key))
             goto error;
 
-        if (!check_regular_readable_file(conn->config.ssl.certificate.key,
-                                         true))
-            goto error;
-
-        if (1 != SSL_CTX_use_certificate_chain_file(
-                     conn->tls.ctx, conn->config.ssl.certificate.cert))
-            goto error;
-
-        if (1 != SSL_CTX_use_PrivateKey_file(conn->tls.ctx,
-                                             conn->config.ssl.certificate.key,
-                                             SSL_FILETYPE_PEM))
-            goto error;
-
-        if (1 != SSL_CTX_check_private_key(conn->tls.ctx))
-            goto error;
+        io_client_certificate_log(self, conn->tls.ctx,
+                                  conn->config.ssl.certificate.cert);
     }
 
     SSL_CTX_set_mode(conn->tls.ctx, SSL_MODE_AUTO_RETRY);

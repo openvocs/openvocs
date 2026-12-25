@@ -125,9 +125,10 @@ static int create_log_file(char const *path) {
 
 /*----------------------------------------------------------------------------*/
 
-static ov_log_format format_from_value(ov_value const *jval) {
-
-    ov_log_format fmt = OV_LOG_TEXT;
+/* @param fmt   the one without "format" in jval, or if it is not valid: the one
+ *              around, OV_LOG_TEXT if there is none */
+static ov_log_format format_from_value(ov_value const *jval,
+                                       ov_log_format fmt) {
 
     jval = ov_value_pointer_get(jval, "/" OV_KEY_FORMAT);
 
@@ -139,24 +140,22 @@ static ov_log_format format_from_value(ov_value const *jval) {
 
     if (0 == fmt_str) {
         ov_log_error("Invalid config: " OV_KEY_FORMAT " is not a string - "
-                     "falling back to default "
-                     "format");
+                     "falling back to the format around it, or the default");
         return fmt;
     }
 
     // the keyword, not something which starts with it ("jsonx")
     if (0 == strcmp(fmt_str, OV_KEY_JSON)) {
-        fmt = OV_LOG_JSON;
-        goto finish;
+        return OV_LOG_JSON;
     }
 
-    if (0 != strcmp(fmt_str, OV_KEY_PLAIN_TEXT)) {
-        ov_log_error("Invalid config: Unkown format '%s' - falling back to "
-                     "default format",
-                     fmt_str);
+    if (0 == strcmp(fmt_str, OV_KEY_PLAIN_TEXT)) {
+        return OV_LOG_TEXT;
     }
 
-finish:
+    ov_log_error("Invalid config: Unknown format '%s' - falling back to the "
+                 "format around it, or the default",
+                 fmt_str);
 
     return fmt;
 }
@@ -286,12 +285,11 @@ ov_log_output ov_log_output_from_value(ov_value const *jval) {
         goto finish;
     }
 
-    ov_log_format format = format_from_value(jval);
+    ov_log_format format = format_from_value(jval, OV_LOG_TEXT);
 
     if (ov_value_is_object(fjval)) {
-        ov_log_format file_fmt = format_from_value(fjval);
-        if (OV_LOG_TEXT != file_fmt)
-            format = file_fmt;
+        // (its "text" replaces a "json" around it as well)
+        format = format_from_value(fjval, format);
         jval = fjval;
     }
 
@@ -379,7 +377,7 @@ static void set_output_from_value(char const *module, char const *function,
 
     if ((jval != output_jval) &&
         (0 != ov_value_pointer_get(jval, "/" OV_KEY_FORMAT)))
-        out.format = format_from_value(jval);
+        out.format = format_from_value(jval, out.format);
 
     /* The file opened here belongs to the log from now on. Scopes with the
      * same file share its descriptor and its rotation. */

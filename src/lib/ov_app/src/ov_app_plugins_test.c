@@ -42,7 +42,117 @@
 #include <stdatomic.h>
 #include <unistd.h>
 
-#define PLUGINS OPENVOCS_ROOT "/build/test/ov_app/plugins"
+/* What only has to happen gets 10 s, counted by the clock: the turns of a loop
+ * are no time, there are many of them while a thread waits for a processor */
+#define WAIT_USEC (10ULL * 1000 * 1000)
+
+#define BUILT OPENVOCS_ROOT "/build/test/ov_app"
+
+/* A plugin is loaded only from directories, up to /, nobody but root and the
+ * user may write to. Where the test runs may not be one: the GitLab docker
+ * executor builds with umask 0000, /tmp is one of all. The test plugin, and
+ * the directories of the tests, are in g_base: the build tree if it is
+ * trusted, else a directory of $HOME. Neither one: the tests which load a
+ * plugin are skipped. */
+static char g_base[PATH_MAX];    // "" for none
+static char g_plugins[PATH_MAX]; // the test plugin in it
+static bool g_base_made;         // g_base is a directory of the test
+
+#define PLUGINS g_plugins
+
+#define SKIP_UNTRUSTED()                                                       \
+    do {                                                                       \
+        if (!g_base[0]) {                                                      \
+            testrun_log("no directory found writable only by root or this "    \
+                        "user: %s skipped", __func__);                         \
+            return testrun_log_success();                                      \
+        }                                                                      \
+    } while (0)
+
+/* Whether dir and each directory above it is owned by root or the effective
+ * user and writable by nobody else: what the test expects of the place it
+ * runs in, taken apart from the code under test */
+static bool dir_chain_is_trusted(const char *dir) {
+
+    char path[PATH_MAX] = {0};
+    if (!dir || !realpath(dir, path)) return false;
+
+    for (;;) {
+
+        struct stat st = {0};
+        if ((0 != stat(path, &st)) || (0 != (st.st_mode & (S_IWGRP | S_IWOTH))) ||
+            ((0 != st.st_uid) && (geteuid() != st.st_uid)))
+            return false;
+
+        char *slash = strrchr(path, '/');
+        if (!slash || (0 == strcmp(path, "/"))) return true;
+
+        if (slash == path) {
+            slash[1] = 0;
+        } else {
+            *slash = 0;
+        }
+    }
+}
+
+static bool copy_file(const char *from, const char *to);
+
+static bool base_create(void) {
+
+    snprintf(g_plugins, sizeof(g_plugins), "%s/plugins", BUILT);
+
+    if (dir_chain_is_trusted(g_plugins)) {
+        snprintf(g_base, sizeof(g_base), "%s", BUILT);
+        return true;
+    }
+
+    const char *home = getenv("HOME");
+    if (!dir_chain_is_trusted(home)) return true;
+
+    if ((int)sizeof(g_base) <=
+            snprintf(g_base, sizeof(g_base), "%s/ov_app_plugins_XXXXXX", home) ||
+        !mkdtemp(g_base) || (0 != chmod(g_base, 0755))) {
+        g_base[0] = 0;
+        return false;
+    }
+
+    g_base_made = true;
+
+    snprintf(g_plugins, sizeof(g_plugins), "%s/plugins", g_base);
+    if (0 != mkdir(g_plugins, 0755)) return false;
+
+    const char *names[] = {"ov_app_test_plugin.so", "ov_app_test_plugin_v4.so"};
+
+    for (size_t i = 0; i < 2; i++) {
+
+        char from[PATH_MAX] = {0};
+        char to[PATH_MAX] = {0};
+        snprintf(from, sizeof(from), "%s/plugins/%s", BUILT, names[i]);
+        snprintf(to, sizeof(to), "%s/%s", g_plugins, names[i]);
+        if (!copy_file(from, to) || (0 != chmod(to, 0755))) return false;
+    }
+
+    return true;
+}
+
+static void base_free(void) {
+
+    if (g_base_made) ov_dir_tree_remove(g_base);
+    g_base[0] = 0;
+}
+
+/* A new directory of the test in g_base (or /tmp without one) to dir */
+static bool test_dir(char dir[PATH_MAX], const char *name) {
+
+    snprintf(dir, PATH_MAX, "%s/%s_XXXXXX", g_base[0] ? g_base : "/tmp", name);
+    return NULL != mkdtemp(dir);
+}
+
+/* The config of plugins of directory */
+static void config_path(ov_app_plugins_config *config, const char *directory) {
+
+    snprintf(config->path, sizeof(config->path), "%s", directory);
+}
 
 static atomic_int changes = 0;
 
@@ -61,9 +171,85 @@ static bool cb_service_admin(void *userdata, const char *user) {
 
 /*----------------------------------------------------------------------------*/
 
+/* A plugin built with the header of version 4 works as before */
+int test_version_4(void) {
+
+    testrun(!is_known_version(0));
+    testrun(!is_known_version(3));
+    testrun(is_known_version(4));
+    testrun(is_known_version(OV_APP_PLUGIN_VERSION));
+    testrun(!is_known_version(OV_APP_PLUGIN_VERSION + 1));
+
+    SKIP_UNTRUSTED();
+
+    FIXTURE(f);
+    testrun(fixture_setup(&f, NULL, 500000));
+
+    ov_value *load = ov_value_json_decode(
+        "{\"ov_app_test_plugin_v4\":{\"event\":\"test_event\","
+        "\"public\":\"test_public\",\"subscribe\":\"hello\",\"log\":true},"
+        "\"ov_app_test_plugin\":{\"event\":\"test_event_5\"}}");
+    testrun(load);
+
+    ov_app_plugins_config config = {.load = load};
+    config_path(&config, PLUGINS);
+
+    atomic_store(&changes, 0);
+    ov_app_plugins *self =
+        ov_app_plugins_create(config, OV_APP_PLUGIN_SERVICE_CONTROL, f.app,
+                              NULL, f.loop, &changes, cb_changed);
+    load = ov_value_free(load);
+    testrun(self);
+    testrun(2 == ov_app_plugins_count(self));
+
+    const Plugin *four = self->first;
+    const Plugin *five = self->first->next;
+    if (4 != four->module->version) {
+        four = self->first->next;
+        five = self->first;
+    }
+
+    testrun(4 == four->module->version);
+    testrun(5 == five->module->version);
+    testrun(sizeof(ov_app_plugin_host) == five->host.size);
+    testrun(OV_APP_PLUGIN_HOST_HAS(&five->host, licensed));
+    testrun(!OV_APP_PLUGIN_HOST_HAS(&(ov_app_plugin_host){.size = 8}, licensed));
+
+    /* A member of a later version comes after the reserved ones: a host of
+     * version 5 has none, its size ends with them */
+    testrun(sizeof(ov_app_plugin_host) ==
+            offsetof(ov_app_plugin_host, reserved) +
+                sizeof(five->host.reserved));
+    for (size_t i = 0; i < 8; i++) testrun(!five->host.reserved[i]);
+
+    // db_changed of the host, by the plugin of version 4
+    testrun(client_send(&f, "{\"event\":\"test_public\",\"uuid\":\"1\"}"));
+    ov_value *answer = client_recv(&f);
+    testrun(is_success(answer, "1"));
+    ov_value_free(answer);
+    testrun(1 == atomic_load(&changes));
+
+    int *calls = dlsym(four->handle, "ov_app_test_plugin_calls");
+    testrun(calls);
+    testrun(1 == calls[0]);
+
+    ov_app_plugins_stop(self);
+    testrun(1 == calls[1]);
+    fixture_teardown(&f);
+    testrun(!ov_app_plugins_free(self));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_create(void) {
 
-    fixture f;
+    atomic_store(&changes, 0);
+
+    SKIP_UNTRUSTED();
+
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     ov_value *load = ov_value_json_decode(
@@ -72,8 +258,8 @@ int test_create(void) {
     testrun(load);
 
     ov_app_plugins_config config = {.load = load,
-                                    .path = PLUGINS,
                                     .is_service_admin = cb_service_admin};
+    config_path(&config, PLUGINS);
     const char *service = OV_APP_PLUGIN_SERVICE_CONTROL;
 
     testrun(!ov_app_plugins_create(config, NULL, f.app, NULL, f.loop, NULL,
@@ -94,6 +280,9 @@ int test_create(void) {
     testrun(f.app == host->app);
     testrun(f.loop == host->loop);
     testrun(!host->db);
+
+    // no license store: nothing was checked
+    testrun(!host->licensed);
 
     // the admins of the service are the ones of the service
     testrun(host->is_service_admin);
@@ -134,6 +323,7 @@ int test_create(void) {
     ov_app_plugins_stop(NULL);
     testrun(!ov_app_plugins_free(NULL));
     testrun(0 == ov_app_plugins_count(NULL));
+    testrun(!ov_app_plugins_is_loaded(NULL, "some"));
 
     return testrun_log_success();
 }
@@ -142,7 +332,9 @@ int test_create(void) {
 
 int test_log(void) {
 
-    fixture f;
+    SKIP_UNTRUSTED();
+
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     ov_value *load = ov_value_json_decode(
@@ -155,7 +347,8 @@ int test_log(void) {
         "\"line\":2,\"message\":\"m\"},{\"message\":\"not valid\"}]");
     testrun(load && daemon && messages);
 
-    ov_app_plugins_config config = {.load = load, .path = PLUGINS};
+    ov_app_plugins_config config = {.load = load};
+    config_path(&config, PLUGINS);
 
     // the vocs gets none
     ov_app_plugins *self =
@@ -187,7 +380,9 @@ int test_log(void) {
     testrun(logins);
     ov_app_i_login_tell(f.app, f.conn, "alice", OV_APP_LOGIN_PASSWORD,
                         OV_APP_LOGIN_REJECTED);
-    for (int i = 0; (i < 200) && (0 == atomic_load(logins)); i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (0 == atomic_load(logins)) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         ov_event_loop_run(f.loop, 5000);
     testrun(1 == atomic_load(logins));
 
@@ -234,7 +429,9 @@ static void *tell_again_and_again(void *arg) {
  * message reaches a plugin once stop returned */
 int test_log_stop_while_telling(void) {
 
-    fixture f;
+    SKIP_UNTRUSTED();
+
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     ov_value *load = ov_value_json_decode(
@@ -247,7 +444,8 @@ int test_log_stop_while_telling(void) {
         "\"line\":2,\"message\":\"m\"}]");
     testrun(load && daemon && messages);
 
-    ov_app_plugins_config config = {.load = load, .path = PLUGINS};
+    ov_app_plugins_config config = {.load = load};
+    config_path(&config, PLUGINS);
     ov_app_plugins *self =
         ov_app_plugins_create(config, OV_APP_PLUGIN_SERVICE_CONTROL, f.app,
                               NULL, f.loop, NULL, NULL);
@@ -343,9 +541,11 @@ int test_license_gating(void) {
 
     // the key of the test is not used then
     if (ov_license_is_key_embedded()) return testrun_log_success();
+    SKIP_UNTRUSTED();
 
-    char dir[] = "/tmp/ov_app_plugins_lic_XXXXXX";
-    testrun(NULL != mkdtemp(dir));
+    char dir[PATH_MAX] = {0};
+    testrun(test_dir(dir, "lic"));
+    testrun(0 == chmod(dir, 0755));
 
     char priv_path[PATH_MAX] = {0}, pub_path[PATH_MAX] = {0};
     snprintf(priv_path, sizeof(priv_path), "%s/priv.pem", dir);
@@ -358,7 +558,7 @@ int test_license_gating(void) {
     ov_license_store *store = ov_license_store_create(lcfg);
     testrun(store);
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     ov_value *load = ov_value_json_decode(
@@ -367,8 +567,8 @@ int test_license_gating(void) {
     testrun(load);
 
     // 1. Without license: plugin MUST NOT be loaded (blocked before dlopen)
-    ov_app_plugins_config config = {
-        .load = load, .path = PLUGINS, .license = store};
+    ov_app_plugins_config config = {.load = load, .license = store};
+    config_path(&config, PLUGINS);
     ov_app_plugins *self = ov_app_plugins_create(
         config, OV_APP_PLUGIN_SERVICE_CONTROL, f.app, NULL, f.loop, NULL, NULL);
     testrun(self);
@@ -408,6 +608,7 @@ int test_license_gating(void) {
     testrun(self);
     testrun(1 == ov_app_plugins_count(self));
     testrun(ov_app_is_registered(f.app, "lic_event"));
+    testrun(self->first->host.licensed);
     ov_app_plugins_stop(self);
     fixture_teardown(&f);
     testrun(!ov_app_plugins_free(self));
@@ -415,7 +616,9 @@ int test_license_gating(void) {
     // a plugin with the name of another one, which is licensed
     char other[PATH_MAX] = {0};
     snprintf(other, sizeof(other), "%s/siem.so", dir);
-    testrun(0 == symlink(PLUGINS "/ov_app_test_plugin.so", other));
+    char target[PATH_MAX] = {0};
+    snprintf(target, sizeof(target), "%s/ov_app_test_plugin.so", PLUGINS);
+    testrun(0 == symlink(target, other));
     snprintf(lic.id, sizeof(lic.id), "LIC-PLUG-2");
     snprintf(lic.features[1], OV_LICENSE_FEATURE_MAX, "siem");
     lic.feature_count = 2;
@@ -468,7 +671,7 @@ int test_license_gating(void) {
 /* Plugins loaded from dir, by a fresh app */
 static size_t loaded_from(const char *dir) {
 
-    fixture f;
+    FIXTURE(f);
     if (!fixture_setup(&f, NULL, 500000)) return 99;
 
     ov_value *load = ov_value_json_decode(
@@ -513,12 +716,17 @@ static bool copy_file(const char *from, const char *to) {
 
 int test_file_rights(void) {
 
-    char dir[] = "/tmp/ov_app_plugins_rights_XXXXXX";
-    testrun(NULL != mkdtemp(dir));
+    SKIP_UNTRUSTED();
+
+    char dir[PATH_MAX] = {0};
+    testrun(test_dir(dir, "rights"));
+
+    char plugin[PATH_MAX] = {0};
+    snprintf(plugin, sizeof(plugin), "%s/ov_app_test_plugin.so", PLUGINS);
 
     char path[PATH_MAX] = {0};
     snprintf(path, sizeof(path), "%s/ov_app_test_plugin.so", dir);
-    testrun(copy_file(PLUGINS "/ov_app_test_plugin.so", path));
+    testrun(copy_file(plugin, path));
 
     // a file and a directory of this user, nobody else may write: loaded
     testrun(0 == chmod(dir, 0755));
@@ -551,19 +759,89 @@ int test_file_rights(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Whoever may write to a directory above the one of the plugin may replace
+ * it as well: each one up to / is checked */
+int test_parent_rights(void) {
+
+    SKIP_UNTRUSTED();
+
+    char top[PATH_MAX] = {0};
+    testrun(test_dir(top, "parents"));
+    testrun(0 == chmod(top, 0755));
+
+    char dir[PATH_MAX] = {0};
+    char path[PATH_MAX] = {0};
+    char plugin[PATH_MAX] = {0};
+    snprintf(dir, sizeof(dir), "%s/a/b", top);
+    snprintf(path, sizeof(path), "%s/a", top);
+    testrun(0 == mkdir(path, 0755));
+    testrun(0 == mkdir(dir, 0755));
+    snprintf(path, sizeof(path), "%s/ov_app_test_plugin.so", dir);
+    snprintf(plugin, sizeof(plugin), "%s/ov_app_test_plugin.so", PLUGINS);
+    testrun(copy_file(plugin, path));
+    testrun(0 == chmod(path, 0755));
+    testrun(1 == loaded_from(dir));
+
+    // the group or others may write to a parent, or to the one above it
+    snprintf(path, sizeof(path), "%s/a", top);
+    testrun(0 == chmod(path, 0775));
+    testrun(0 == loaded_from(dir));
+    testrun(0 == chmod(path, 0757));
+    testrun(0 == loaded_from(dir));
+    testrun(0 == chmod(path, 0755));
+    testrun(0 == chmod(top, 0777));
+    testrun(0 == loaded_from(dir));
+    testrun(0 == chmod(top, 0755));
+    testrun(1 == loaded_from(dir));
+
+    /* A link to the directory, in a directory others may write to: the
+     * directory linked to is the one checked and loaded from */
+    char untrusted[PATH_MAX] = {0};
+    char link[PATH_MAX] = {0};
+    snprintf(untrusted, sizeof(untrusted), "%s/open", top);
+    testrun(0 == mkdir(untrusted, 0755));
+    snprintf(link, sizeof(link), "%s/link", untrusted);
+    testrun(0 == symlink(dir, link));
+    testrun(1 == loaded_from(link));
+
+    // a link to a plugin of a directory others may write to
+    char other[PATH_MAX] = {0};
+    snprintf(other, sizeof(other), "%s/other", top);
+    testrun(0 == mkdir(other, 0755));
+    snprintf(path, sizeof(path), "%s/ov_app_test_plugin.so", untrusted);
+    testrun(copy_file(plugin, path));
+    testrun(0 == chmod(path, 0755));
+    snprintf(link, sizeof(link), "%s/ov_app_test_plugin.so", other);
+    testrun(0 == symlink(path, link));
+    testrun(1 == loaded_from(other));
+    testrun(0 == chmod(untrusted, 0777));
+    testrun(0 == loaded_from(other));
+    testrun(0 == chmod(untrusted, 0755));
+
+    testrun(ov_dir_tree_remove(top));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_two_plugins(void) {
 
-    char dir[] = "/tmp/ov_app_plugins_two_XXXXXX";
-    testrun(NULL != mkdtemp(dir));
+    SKIP_UNTRUSTED();
+
+    char dir[PATH_MAX] = {0};
+    testrun(test_dir(dir, "two"));
     testrun(0 == chmod(dir, 0755));
+
+    char plugin[PATH_MAX] = {0};
+    snprintf(plugin, sizeof(plugin), "%s/ov_app_test_plugin.so", PLUGINS);
 
     // two files, so two objects, each with its own state
     char one[PATH_MAX] = {0};
     char two[PATH_MAX] = {0};
     snprintf(one, sizeof(one), "%s/one.so", dir);
     snprintf(two, sizeof(two), "%s/two.so", dir);
-    testrun(copy_file(PLUGINS "/ov_app_test_plugin.so", one));
-    testrun(copy_file(PLUGINS "/ov_app_test_plugin.so", two));
+    testrun(copy_file(plugin, one));
+    testrun(copy_file(plugin, two));
     testrun(0 == chmod(one, 0755));
     testrun(0 == chmod(two, 0755));
 
@@ -576,7 +854,7 @@ int test_two_plugins(void) {
 
     for (size_t i = 0; i < 2; i++) {
 
-        fixture f;
+        FIXTURE(f);
         testrun(fixture_setup(&f, NULL, 500000));
 
         ov_app_plugins *self =
@@ -617,9 +895,76 @@ int test_two_plugins(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Loaded by the path (macOS, or each /proc name taken): a file which is not
+ * the one checked is not opened at all */
+static int test_load_checked_by_path(void) {
+
+    SKIP_UNTRUSTED();
+
+    char dir[PATH_MAX] = {0};
+    testrun(test_dir(dir, "swapped"));
+    testrun(0 == chmod(dir, 0755));
+
+    char plugin[PATH_MAX] = {0};
+    snprintf(plugin, sizeof(plugin), "%s/ov_app_test_plugin.so", PLUGINS);
+
+    char one[PATH_MAX] = {0};
+    char other[PATH_MAX] = {0};
+    snprintf(one, sizeof(one), "%s/checked.so", dir);
+    snprintf(other, sizeof(other), "%s/other.so", dir);
+    testrun(copy_file(plugin, one));
+    testrun(copy_file(plugin, other));
+
+    struct stat st_one = {0};
+    struct stat st_other = {0};
+    testrun(0 == stat(one, &st_one));
+    testrun(0 == stat(other, &st_other));
+
+    struct stat now = {0};
+    testrun(same_file_at(one, &st_one, &now));
+    testrun(!same_file_at(one, &st_other, &now));
+    testrun(!same_file_at(dir, &st_one, &now));
+
+#if defined(__linux__)
+    if (0 == access("/proc/self/fd", F_OK)) {
+        testrun_log("loaded by the descriptor here: %s partly skipped",
+                    __func__);
+        testrun(ov_dir_tree_remove(dir));
+        return testrun_log_success();
+    }
+#endif
+
+    int fd = -1;
+
+    // checked was other: one is not loaded, not even opened by the loader
+    testrun(NULL == load_checked(one, &fd, &st_other));
+    testrun(NULL == dlopen(one, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD));
+
+    void *handle = load_checked(one, &fd, &st_one);
+    testrun(handle);
+    dlclose(handle);
+    testrun(ov_dir_tree_remove(dir));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int all_tests(void) {
 
     testrun_init();
+    if (!base_create()) {
+        base_free();
+        return -1;
+    }
+
+    /* Not unloaded: the address sanitizer of macOS takes a plugin which is
+     * loaded where another one was before for the former one */
+    char path[PATH_MAX + 50] = {0};
+    snprintf(path, sizeof(path), "%s/ov_app_test_plugin_v4.so", PLUGINS);
+    void *kept = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+
+    testrun_test(test_version_4);
     testrun_test(test_create);
     testrun_test(test_log);
     testrun_test(test_log_stop_while_telling);
@@ -627,8 +972,12 @@ int all_tests(void) {
     testrun_test(test_is_name);
     testrun_test(test_license_gating);
     testrun_test(test_file_rights);
+    testrun_test(test_parent_rights);
     testrun_test(test_two_plugins);
+    testrun_test(test_load_checked_by_path);
 
+    if (kept) dlclose(kept);
+    base_free();
     return testrun_counter;
 }
 

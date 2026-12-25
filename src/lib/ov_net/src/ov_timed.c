@@ -111,11 +111,6 @@ ov_timed *ov_timed_free(ov_timed *self){
  * the wall clock is checked again then. */
 #define TIMED_MAX_STEP_USECS (60ULL * 1000 * 1000)
 
-/* Called when the wall clock is this close to its time, not waited for */
-#define TIMED_SLACK_USECS (1000ULL)
-
-/*----------------------------------------------------------------------------*/
-
 static uint64_t wall_clock_usecs(void) {
 
     struct timespec ts = {0};
@@ -132,12 +127,14 @@ static uint64_t (*timed_now_usecs)(void) = wall_clock_usecs;
 /*----------------------------------------------------------------------------*/
 
 /* usecs until the wall clock reaches due, at most TIMED_MAX_STEP_USECS,
- * 0 if it is reached (or no clock) */
+ * 0 if it is reached (or no clock). Never called early, not by a millisecond:
+ * a daily callback which adds itself again was called with the same second
+ * still to come, so it was called again and again until it was over. */
 static uint64_t time_left_usecs(uint64_t due_usecs) {
 
     uint64_t now = timed_now_usecs();
 
-    if ((0 == now) || (now + TIMED_SLACK_USECS >= due_usecs))
+    if ((0 == now) || (now >= due_usecs))
         return 0;
 
     uint64_t left = due_usecs - now;

@@ -40,6 +40,7 @@
 #include <ov_base/ov_random.h>
 #include <ov_base/ov_utils.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 
 #include <math.h>
@@ -138,7 +139,7 @@ static uint64_t splitmix64(uint64_t *state) {
  * memory map, but not the constant everybody can read in the source. */
 static void fallback_hash_seed(uint64_t keys[2]) {
 
-    static uint64_t calls = 0;
+    static _Atomic uint64_t calls = 0;
 
     struct timespec realtime = {0};
     struct timespec monotonic = {0};
@@ -155,7 +156,8 @@ static void fallback_hash_seed(uint64_t keys[2]) {
     state = splitmix64(&state) ^ (uint64_t)(uintptr_t)&state;
     state = splitmix64(&state) ^ (uint64_t)(uintptr_t)heap;
     state = splitmix64(&state) ^ (uint64_t)(uintptr_t)&g_hash_k0;
-    state = splitmix64(&state) ^ ++calls;
+    state = splitmix64(&state) ^
+            (atomic_fetch_add_explicit(&calls, 1, memory_order_relaxed) + 1);
 
     free(heap);
 
@@ -395,6 +397,26 @@ static void obj_index_remove(ov_value *obj, uint32_t pos, uint64_t hash) {
         hole = j;
     }
     index[hole] = OV_VALUE_HASH_EMPTY;
+
+    /* Few entries behind pos (a key added late, the usual one to remove):
+     * only their slots are renumbered, each one found from its home slot.
+     * Many of them: one pass over all slots, which is sequential memory
+     * and cheaper than a probe per entry then. Removing every key of a
+     * large object from its end was O(n^2) with the pass for each key. */
+    uint32_t behind = obj->size - 1u - pos;
+
+    if ((uint64_t)behind * 8u <= (uint64_t)mask + 1u) {
+
+        /* Ascending: the slot of entry i still holds i when it is looked
+         * for, the ones renumbered before hold a smaller number */
+        for (uint32_t i = pos + 1u; i < obj->size; i++) {
+            uint32_t slot = (uint32_t)(entries[i].hash & mask);
+            while (index[slot] != i)
+                slot = (slot + 1u) & mask;
+            index[slot] = i - 1u;
+        }
+        return;
+    }
 
     for (uint32_t i = 0; i <= mask; i++) {
         if (OV_VALUE_HASH_EMPTY != index[i] && index[i] > pos)
@@ -1004,6 +1026,10 @@ size_t ov_value_data_size(const ov_value *v, size_t limit) {
                 continue;
 
             if (sp == cap) {
+                if (cap > SIZE_MAX / (2 * sizeof(ov_value *))) {
+                    total = SIZE_MAX;
+                    break;
+                }
                 const ov_value **ns = NULL;
                 if (stack == small_stack) {
                     ns = malloc(2 * cap * sizeof(ov_value *));
@@ -1123,6 +1149,8 @@ ov_value *ov_value_clone_counted(const ov_value *src, size_t *node_count,
 
             if (child_src->size > 0) {
                 if (sp == cap) {
+                    if (cap > SIZE_MAX / (2 * sizeof(CloneFrame)))
+                        goto fail;
                     size_t new_cap = cap * 2;
                     CloneFrame *ns = NULL;
                     if (stack == small_stack) {
@@ -1285,10 +1313,24 @@ bool ov_value_equals(const ov_value *a, const ov_value *b) {
                 result = false;
                 break;
             }
+            if (va->size > SIZE_MAX - sp) {
+                result = false;
+                break;
+            }
             if (sp + va->size > cap) {
+                size_t need = sp + va->size;
                 size_t new_cap = cap;
-                while (new_cap < sp + va->size)
+                while (new_cap < need) {
+                    if (new_cap > SIZE_MAX / 2) {
+                        new_cap = need;
+                        break;
+                    }
                     new_cap *= 2;
+                }
+                if (new_cap > SIZE_MAX / sizeof(EqPair)) {
+                    result = false;
+                    break;
+                }
                 EqPair *ns = (stack == small_stack)
                                  ? malloc(new_cap * sizeof(EqPair))
                                  : realloc(stack, new_cap * sizeof(EqPair));
@@ -1311,10 +1353,24 @@ bool ov_value_equals(const ov_value *a, const ov_value *b) {
                 result = false;
                 break;
             }
+            if (va->size > SIZE_MAX - sp) {
+                result = false;
+                break;
+            }
             if (sp + va->size > cap) {
+                size_t need = sp + va->size;
                 size_t new_cap = cap;
-                while (new_cap < sp + va->size)
+                while (new_cap < need) {
+                    if (new_cap > SIZE_MAX / 2) {
+                        new_cap = need;
+                        break;
+                    }
                     new_cap *= 2;
+                }
+                if (new_cap > SIZE_MAX / sizeof(EqPair)) {
+                    result = false;
+                    break;
+                }
                 EqPair *ns = (stack == small_stack)
                                  ? malloc(new_cap * sizeof(EqPair))
                                  : realloc(stack, new_cap * sizeof(EqPair));
@@ -1677,6 +1733,10 @@ static int find_descendant(ov_value *root, const ov_value *target,
                 continue;
 
             if (sp == cap) {
+                if (cap > SIZE_MAX / (2 * sizeof(ov_value *))) {
+                    result = -1;
+                    break;
+                }
                 ov_value **ns = NULL;
                 if (stack == small_stack) {
                     ns = malloc(2 * cap * sizeof(ov_value *));
@@ -2129,6 +2189,38 @@ bool ov_value_object_for_each(
  *      ------------------------------------------------------------------------
  */
 
+/* The segment of a pointer being decoded: on the stack, unless it is long */
+typedef struct {
+    char *start;
+    size_t length;
+    size_t cap;
+    char stack[128];
+} pointer_segment;
+
+static bool segment_push(pointer_segment *seg, char c) {
+
+    if (seg->length == seg->cap) {
+
+        if (seg->cap > SIZE_MAX / 2)
+            return false;
+
+        size_t cap = 2 * seg->cap;
+        char *grown = (seg->start == seg->stack) ? malloc(cap)
+                                                 : realloc(seg->start, cap);
+        if (!grown)
+            return false;
+
+        if (seg->start == seg->stack)
+            memcpy(grown, seg->stack, seg->length);
+
+        seg->start = grown;
+        seg->cap = cap;
+    }
+
+    seg->start[seg->length++] = c;
+    return true;
+}
+
 ov_value *ov_value_pointer_get(const ov_value *root, const char *pointer) {
 
     if (!ov_value_cast(root) || !pointer)
@@ -2143,48 +2235,48 @@ ov_value *ov_value_pointer_get(const ov_value *root, const char *pointer) {
     const ov_value *cur = root;
     const char *p = pointer + 1;
 
-    ov_buffer *seg = ov_buffer_create(64);
-    if (!seg)
-        return NULL;
+    /* No allocation per call: a segment of up to 128 bytes stays on the
+     * stack (each call allocated a buffer, a lookup in a hot path) */
+    pointer_segment seg;
+    seg.start = seg.stack;
+    seg.length = 0;
+    seg.cap = sizeof(seg.stack);
 
     while (true) {
-        seg->length = 0;
+        seg.length = 0;
         while (*p && *p != '/') {
             if (*p == '~') {
                 if (p[1] == '0') {
-                    char c = '~';
-                    if (!ov_buffer_push(seg, &c, 1))
+                    if (!segment_push(&seg, '~'))
                         goto fail;
                     p += 2;
                 } else if (p[1] == '1') {
-                    char c = '/';
-                    if (!ov_buffer_push(seg, &c, 1))
+                    if (!segment_push(&seg, '/'))
                         goto fail;
                     p += 2;
                 } else {
                     goto fail;
                 }
             } else {
-                if (!ov_buffer_push(seg, (void *)p, 1))
+                if (!segment_push(&seg, *p))
                     goto fail;
                 p++;
             }
         }
 
         if (OV_VALUE_OBJECT == cur->type) {
-            cur = ov_value_object_get_len(
-                cur, seg->start ? (const char *)seg->start : "", seg->length);
+            cur = ov_value_object_get_len(cur, seg.start, seg.length);
             if (!cur)
                 goto fail;
         } else if (OV_VALUE_ARRAY == cur->type) {
-            if (0 == seg->length)
+            if (0 == seg.length)
                 goto fail;
             /* RFC 6901: no leading zeros except "0" */
-            if (seg->length > 1 && seg->start[0] == '0')
+            if (seg.length > 1 && seg.start[0] == '0')
                 goto fail;
             size_t idx = 0;
-            for (size_t i = 0; i < seg->length; i++) {
-                uint8_t c = seg->start[i];
+            for (size_t i = 0; i < seg.length; i++) {
+                uint8_t c = (uint8_t)seg.start[i];
                 if (c < '0' || c > '9')
                     goto fail;
                 if (idx > (SIZE_MAX - 9) / 10)
@@ -2203,10 +2295,12 @@ ov_value *ov_value_pointer_get(const ov_value *root, const char *pointer) {
         p++; /* skip '/' */
     }
 
-    ov_buffer_free(seg);
+    if (seg.start != seg.stack)
+        free(seg.start);
     return (ov_value *)cur;
 
 fail:
-    ov_buffer_free(seg);
+    if (seg.start != seg.stack)
+        free(seg.start);
     return NULL;
 }

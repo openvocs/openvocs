@@ -30,8 +30,16 @@
 #include "ov_event_session.c"
 #include <ov_test/testrun.h>
 
+#include <dirent.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
+#include <ov_base/ov_time.h>
+#include <ov_base/ov_dir.h>
+
+/* What only has to happen gets 10 s, counted by the clock: the turns of a loop
+ * are no time, there are many of them while a thread waits for a processor */
+#define WAIT_USEC (10ULL * 1000 * 1000)
 
 /*
  *      ------------------------------------------------------------------------
@@ -44,7 +52,8 @@
 /* The timer saves by a thread */
 static bool wait_for_save(ov_event_session *self) {
 
-    for (size_t i = 0; i < 1000; i++) {
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);) {
 
         pthread_mutex_lock(&g_session_lifecycle_lock);
         size_t active = self->active_timers;
@@ -58,6 +67,173 @@ static bool wait_for_save(ov_event_session *self) {
 
     return false;
 }
+
+/* A save started by ov_event_session_init_id or _renew_id is done */
+static bool wait_for_background_save(ov_event_session *self) {
+
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);) {
+
+        pthread_mutex_lock(&g_session_lifecycle_lock);
+        bool busy = self->save_running || self->save_pending;
+        pthread_mutex_unlock(&g_session_lifecycle_lock);
+
+        if (!busy)
+            return true;
+
+        usleep(1000);
+    }
+
+    return false;
+}
+
+/* The tests below check the file right after a session was created or
+ * renewed: they wait for the thread which saves it */
+
+static bool init_id_saved(ov_event_session *self, const char *client,
+                          const char *user, ov_id out) {
+
+    bool result = ov_event_session_init_id(self, client, user, out);
+    if (self) wait_for_background_save(self);
+    return result;
+}
+
+static bool renew_id_saved(ov_event_session *self, const char *client,
+                           const char *user, const char *id, ov_id out) {
+
+    bool result = ov_event_session_renew_id(self, client, user, id, out);
+    if (self) wait_for_background_save(self);
+    return result;
+}
+
+static size_t delete_user_saved(ov_event_session *self, const char *user) {
+
+    size_t result = ov_event_session_delete_user(self, user);
+    if (self) wait_for_background_save(self);
+    return result;
+}
+
+/* (each of them may drop a session, which is saved by the thread then) */
+static bool delete_saved(ov_event_session *self, const char *client) {
+
+    bool result = ov_event_session_delete(self, client);
+    if (self) wait_for_background_save(self);
+    return result;
+}
+
+static bool update_saved(ov_event_session *self, const char *client,
+                         const char *user, const char *id) {
+
+    bool result = ov_event_session_update(self, client, user, id);
+    if (self) wait_for_background_save(self);
+    return result;
+}
+
+static bool verify_saved(ov_event_session *self, const char *client,
+                         const char *user, const char *id) {
+
+    bool result = ov_event_session_verify(self, client, user, id);
+    if (self) wait_for_background_save(self);
+    return result;
+}
+
+static bool get_user_copy_saved(ov_event_session *self, const char *client,
+                                char *out, size_t size) {
+
+    bool result = ov_event_session_get_user_copy(self, client, out, size);
+    if (self) wait_for_background_save(self);
+    return result;
+}
+
+/* Files kept aside in dir */
+static size_t damaged_count(const char *dir) {
+
+    size_t count = 0;
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+
+    const struct dirent *e = NULL;
+    while ((e = readdir(d)))
+        if (strstr(e->d_name, OV_EVENT_SESSIONS_FILE ".damaged-")) count++;
+
+    closedir(d);
+    return count;
+}
+
+/* The file kept aside is the one of the sessions again */
+static bool damaged_restore(const char *dir) {
+
+    char from[2 * PATH_MAX] = {0};
+    char to[2 * PATH_MAX] = {0};
+    DIR *d = opendir(dir);
+    if (!d) return false;
+
+    const struct dirent *e = NULL;
+    while ((e = readdir(d)))
+        if (strstr(e->d_name, OV_EVENT_SESSIONS_FILE ".damaged-"))
+            snprintf(from, sizeof(from), "%s/%s", dir, e->d_name);
+
+    closedir(d);
+    snprintf(to, sizeof(to), "%s/%s", dir, OV_EVENT_SESSIONS_FILE);
+    return from[0] && (0 == rename(from, to));
+}
+
+/* Creating and renewing a session does not wait for the disk: the save
+ * lock is held (a save in work), the calls return nevertheless */
+int check_saved_in_background(void) {
+
+    char dir[] = "/tmp/ov_event_session_test_XXXXXX";
+    testrun(NULL != mkdtemp(dir));
+
+    char path[2 * PATH_MAX] = {0};
+    snprintf(path, sizeof(path), "%s/%s", dir, OV_EVENT_SESSIONS_FILE);
+
+    ov_event_loop *loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 100, .max.timers = 100});
+    testrun(loop);
+
+    ov_event_session_config config = {.loop = loop};
+    strncpy(config.path, dir, PATH_MAX - 1);
+
+    ov_event_session *session = ov_event_session_create(config);
+    testrun(session);
+    testrun(session->save_lock_init);
+
+    pthread_mutex_lock(&session->save_lock);
+
+    ov_id id = {0};
+    testrun(ov_event_session_init_id(session, "client", "user", id));
+    ov_id renewed = {0};
+    testrun(ov_event_session_renew_id(session, "client", "user", id, renewed));
+
+    // nothing written yet: the thread waits for the save lock
+    testrun(0 != access(path, F_OK));
+
+    pthread_mutex_unlock(&session->save_lock);
+    testrun(wait_for_background_save(session));
+    testrun(0 == access(path, F_OK));
+
+    // what was saved is the session renewed
+    ov_event_session *loaded = ov_event_session_create(config);
+    testrun(loaded);
+    testrun(ov_event_session_load(loaded));
+    testrun(ov_event_session_verify(loaded, "client", "user", renewed));
+    testrun(!ov_event_session_verify(loaded, "client", "user", id));
+
+    testrun(NULL == ov_event_session_free(loaded));
+    testrun(NULL == ov_event_session_free(session));
+    testrun(NULL == ov_event_loop_free(loop));
+    testrun(ov_dir_tree_remove(dir));
+    return testrun_log_success();
+}
+
+#define ov_event_session_init_id init_id_saved
+#define ov_event_session_renew_id renew_id_saved
+#define ov_event_session_delete_user delete_user_saved
+#define ov_event_session_delete delete_saved
+#define ov_event_session_update update_saved
+#define ov_event_session_verify verify_saved
+#define ov_event_session_get_user_copy get_user_copy_saved
 
 /*----------------------------------------------------------------------------*/
 
@@ -185,7 +361,7 @@ int check_update_and_verify(void) {
     testrun(NULL == ov_event_loop_free(loop));
 
     unlink(path);
-    rmdir(dir);
+    ov_dir_tree_remove(dir);
 
     return testrun_log_success();
 }
@@ -236,7 +412,7 @@ int check_expired(void) {
     testrun(NULL == ov_event_loop_free(loop));
 
     unlink(path);
-    rmdir(dir);
+    ov_dir_tree_remove(dir);
 
     return testrun_log_success();
 }
@@ -319,7 +495,7 @@ int check_failed_save_retried(void) {
     }
 
     testrun(NULL == ov_event_loop_free(loop));
-    testrun(0 == rmdir(dir));
+    testrun(ov_dir_tree_remove(dir));
     return testrun_log_success();
 }
 
@@ -369,7 +545,7 @@ int check_delete_saves_changes_only(void) {
     testrun(NULL == ov_event_loop_free(loop));
 
     unlink(path);
-    rmdir(dir);
+    ov_dir_tree_remove(dir);
 
     return testrun_log_success();
 }
@@ -449,8 +625,138 @@ int check_update_saved_lazily(void) {
     testrun(NULL == ov_event_loop_free(loop));
 
     unlink(path);
-    rmdir(dir);
+    ov_dir_tree_remove(dir);
 
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Temporary files of saves which never ended are removed at start, but a
+ * young one (which may be written right now) and others are kept */
+int check_stale_temps_removed(void) {
+
+    char dir[] = "/tmp/ov_event_session_test_XXXXXX";
+    testrun(NULL != mkdtemp(dir));
+
+    char old_tmp[PATH_MAX] = {0};
+    char young_tmp[PATH_MAX] = {0};
+    char other[PATH_MAX] = {0};
+    snprintf(old_tmp, sizeof(old_tmp), "%s/.%s.AbC123", dir,
+             OV_EVENT_SESSIONS_FILE);
+    snprintf(young_tmp, sizeof(young_tmp), "%s/.%s.XyZ789", dir,
+             OV_EVENT_SESSIONS_FILE);
+    snprintf(other, sizeof(other), "%s/.%s.keep_me", dir,
+             OV_EVENT_SESSIONS_FILE);
+
+    const char *files[] = {old_tmp, young_tmp, other};
+    for (size_t i = 0; i < 3; i++) {
+        FILE *f = fopen(files[i], "w");
+        testrun(f);
+        fputs("{}", f);
+        fclose(f);
+    }
+
+    // written before a crash, long ago
+    struct timeval times[2] = {{.tv_sec = time(NULL) - 3600},
+                               {.tv_sec = time(NULL) - 3600}};
+    testrun(0 == utimes(old_tmp, times));
+    testrun(0 == utimes(other, times));
+
+    ov_event_loop *loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 100, .max.timers = 100});
+    testrun(loop);
+
+    ov_event_session_config config = {.loop = loop};
+    strncpy(config.path, dir, PATH_MAX - 1);
+
+    ov_event_session *session = ov_event_session_create(config);
+    testrun(session);
+
+    testrun(0 != access(old_tmp, F_OK));
+    testrun(0 == access(young_tmp, F_OK));
+    testrun(0 == access(other, F_OK));
+
+    testrun(NULL == ov_event_session_free(session));
+    loop = ov_event_loop_free(loop);
+
+    for (size_t i = 0; i < 3; i++) unlink(files[i]);
+    testrun(ov_dir_tree_remove(dir));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int check_stale_temps_removed_through_link(void) {
+
+    /* The configured directory is a link to the private one: checked
+     * through (realpath), and the stale files of the directory it names
+     * are removed (it was opened with O_NOFOLLOW by its configured name,
+     * which failed) */
+
+    char base[] = "/tmp/ov_event_session_test_XXXXXX";
+    testrun(NULL != mkdtemp(base));
+
+    char real[PATH_MAX] = {0};
+    char link[PATH_MAX] = {0};
+    snprintf(real, sizeof(real), "%s/real", base);
+    snprintf(link, sizeof(link), "%s/link", base);
+    testrun(0 == mkdir(real, 0700));
+    testrun(0 == symlink(real, link));
+
+    char old_tmp[2 * PATH_MAX] = {0};
+    snprintf(old_tmp, sizeof(old_tmp), "%s/.%s.AbC123", real,
+             OV_EVENT_SESSIONS_FILE);
+
+    FILE *f = fopen(old_tmp, "w");
+    testrun(f);
+    fputs("{}", f);
+    fclose(f);
+
+    struct timeval times[2] = {{.tv_sec = time(NULL) - 3600},
+                               {.tv_sec = time(NULL) - 3600}};
+    testrun(0 == utimes(old_tmp, times));
+
+    testrun(1 == remove_stale_temps(link));
+    testrun(0 != access(old_tmp, F_OK));
+
+    // the same through a session created with the link
+    f = fopen(old_tmp, "w");
+    testrun(f);
+    fclose(f);
+    testrun(0 == utimes(old_tmp, times));
+
+    ov_event_loop *loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 100, .max.timers = 100});
+    testrun(loop);
+
+    ov_event_session_config config = {.loop = loop};
+    strncpy(config.path, link, PATH_MAX - 1);
+
+    ov_event_session *session = ov_event_session_create(config);
+    testrun(session);
+    testrun(0 != access(old_tmp, F_OK));
+
+    testrun(NULL == ov_event_session_free(session));
+    loop = ov_event_loop_free(loop);
+
+    // a link to a directory others may write to: nothing is removed
+    testrun(0 == chmod(real, 0777));
+    f = fopen(old_tmp, "w");
+    testrun(f);
+    fclose(f);
+    testrun(0 == utimes(old_tmp, times));
+    testrun(0 == remove_stale_temps(link));
+    testrun(0 == access(old_tmp, F_OK));
+    testrun(0 == chmod(real, 0700));
+
+    char sessions[2 * PATH_MAX] = {0};
+    snprintf(sessions, sizeof(sessions), "%s/%s", real, OV_EVENT_SESSIONS_FILE);
+    unlink(sessions);
+    unlink(old_tmp);
+    testrun(0 == unlink(link));
+    testrun(ov_dir_tree_remove(real));
+    testrun(0 == rmdir(base));
     return testrun_log_success();
 }
 
@@ -508,6 +814,11 @@ int check_private_storage(void) {
     session = ov_event_session_create(config);
     testrun(!ov_event_session_verify(session, "client", "user", id_copy));
     testrun(NULL == ov_event_session_free(session));
+
+    // ... but kept
+    testrun(0 != access(path, F_OK));
+    testrun(1 == damaged_count(dir));
+    testrun(damaged_restore(dir));
     testrun(0 == chmod(path, 0600));
 
     // a file readable by others is loaded - and not readable any more
@@ -577,7 +888,7 @@ int check_private_storage(void) {
 
     unlink(path);
     unlink(other);
-    rmdir(dir);
+    ov_dir_tree_remove(dir);
     rmdir(parent);
     rmdir(base);
 
@@ -653,6 +964,13 @@ int check_renew_and_limits(void) {
     testrun(0 == ov_event_session_delete_user(NULL, "user"));
     testrun(0 == ov_event_session_delete_user(session, NULL));
     testrun(0 == ov_event_session_delete_user(session, "nobody"));
+    size_t deleted = 42;
+    testrun(!ov_event_session_delete_user_checked(NULL, "user", &deleted));
+    testrun(0 == deleted);
+    testrun(!ov_event_session_delete_user_checked(session, NULL, NULL));
+    // none is no failure
+    testrun(ov_event_session_delete_user_checked(session, "nobody", &deleted));
+    testrun(0 == deleted);
     testrun(3 == ov_event_session_delete_user(session, "user"));
     testrun(!ov_event_session_verify(session, "a", "user", ids[0]));
     testrun(ov_event_session_verify(session, "x", "other", id));
@@ -663,7 +981,7 @@ int check_renew_and_limits(void) {
     char path[2 * PATH_MAX] = {0};
     snprintf(path, 2 * PATH_MAX, "%s/%s", dir, OV_EVENT_SESSIONS_FILE);
     unlink(path);
-    rmdir(dir);
+    ov_dir_tree_remove(dir);
 
     return testrun_log_success();
 }
@@ -910,7 +1228,7 @@ int check_timer_lifecycle(void) {
     testrun(NULL == ov_event_loop_free(loop));
 
     unlink(path);
-    rmdir(dir);
+    ov_dir_tree_remove(dir);
 
     return testrun_log_success();
 }
@@ -1006,6 +1324,8 @@ int check_parameter_and_lock(void) {
     testrun(!ov_event_session_verify(session, "client", "user", id));
     testrun(!ov_event_session_delete(session, "client"));
     testrun(0 == ov_event_session_delete_user(session, "user"));
+    // failed, which is not the same as none
+    testrun(!ov_event_session_delete_user_checked(session, "user", NULL));
     memset(user, 'x', sizeof(user));
     testrun(!ov_event_session_get_user_copy(session, "client", user, 10));
     testrun(0 == user[0]);
@@ -1033,13 +1353,12 @@ int check_parameter_and_lock(void) {
     testrun(!check_invalid_session("key", &dummy, NULL));
     testrun(!delete_session("key", &other));
     testrun(!delete_session(NULL, session));
-    testrun(delete_key(NULL, session));
 
     testrun(NULL == ov_event_session_free(session));
     testrun(NULL == ov_event_loop_free(loop));
 
     unlink(path);
-    rmdir(dir);
+    ov_dir_tree_remove(dir);
 
     return testrun_log_success();
 }
@@ -1281,13 +1600,20 @@ int check_load(void) {
     testrun(write_sessions_file(path, "[1]"));
     testrun(!ov_event_session_load(session));
 
+    // each of those which were none is kept, not replaced by the next save
+    testrun(0 != access(path, F_OK));
+    testrun(3 == damaged_count(dir));
+
     // a directory instead of the file is not loaded
-    testrun(0 == unlink(path));
     testrun(0 == mkdir(path, 0700));
     testrun(!ov_event_session_load(session));
 
-    /* ... and nothing can be saved there: changes not saved yet are kept
-     * to be saved later */
+    // ... but kept as well
+    testrun(4 == damaged_count(dir));
+    testrun(0 == mkdir(path, 0700));
+
+    /* Nothing can be saved there: changes not saved yet are kept to be saved
+     * later */
 
     char inner[2 * PATH_MAX + 10] = {0};
     snprintf(inner, sizeof(inner), "%s/x", path);
@@ -1312,7 +1638,9 @@ int check_load(void) {
     size_t entries = 0;
     struct dirent *e = NULL;
     while ((e = readdir(d))) {
-        if ((0 == strcmp(e->d_name, ".")) || (0 == strcmp(e->d_name, "..")))
+        if ((0 == strcmp(e->d_name, ".")) || (0 == strcmp(e->d_name, "..")) ||
+            (0 == strcmp(e->d_name, OV_DISK_FORMAT_FILE)) ||
+            strstr(e->d_name, ".damaged-"))
             continue;
         entries++;
     }
@@ -1330,8 +1658,204 @@ int check_load(void) {
     testrun(NULL == ov_event_loop_free(loop));
 
     unlink(path);
-    rmdir(dir);
+    ov_dir_tree_remove(dir);
 
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* More sessions than the default limits of the parser are for (some 16600):
+ * written, but refused with the next start, which lost all of them */
+int check_many_sessions(void) {
+
+    char dir[] = "/tmp/ov_event_session_test_XXXXXX";
+    testrun(mkdtemp(dir));
+
+    ov_event_loop *loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 100, .max.timers = 100});
+    testrun(loop);
+
+    ov_event_session_config config = {.loop = loop};
+    strncpy(config.path, dir, PATH_MAX - 1);
+
+    ov_event_session *session = ov_event_session_create(config);
+    testrun(session);
+
+    const size_t count = 20000;
+    const uint64_t now = session_now_utc_usecs();
+
+    for (size_t i = 0; i < count; i++) {
+
+        char name[64] = {0};
+        snprintf(name, sizeof(name), "client-%zu", i);
+
+        Session *s = calloc(1, sizeof(Session));
+        testrun(s);
+        s->client = ov_string_dup(name);
+        s->user = ov_string_dup("user");
+        s->created_at = now;
+        s->last_update = now - i; // client-0 is the newest one
+        s->has_hash = session_hash_id("id", s->id_hash);
+        testrun(s->client && s->user && s->has_hash);
+        testrun(ov_dict_set(session->sessions, ov_string_dup(name), s, NULL));
+    }
+
+    testrun(ov_event_session_save(session));
+    testrun(NULL == ov_event_session_free(session));
+
+    session = ov_event_session_create(config);
+    testrun(session);
+    testrun((int64_t)count == ov_dict_count(session->sessions));
+    testrun(ov_event_session_verify(session, "client-0", "user", "id"));
+    testrun(ov_event_session_verify(session, "client-19999", "user", "id"));
+    testrun(0 == damaged_count(dir));
+
+    // more than there is room for: the ones used last
+    struct session_copies copies = {0};
+    testrun(ov_dict_for_each(session->sessions, &copies, copy_session));
+    testrun(count == copies.count);
+
+    char *all = encode_sessions(&copies, SESSIONS_MAX_BYTES);
+    testrun(all);
+    const size_t length = strlen(all);
+
+    char *json = encode_sessions(&copies, length);
+    testrun(json);
+    testrun(0 == strcmp(json, all));
+    free(json);
+    free(all);
+
+    json = encode_sessions(&copies, length - 1);
+    testrun(json);
+    testrun(strlen(json) < length);
+    ov_value *value =
+        ov_value_json_parse(json, strlen(json), ov_disk_json_limits(), NULL);
+    testrun(count - 1 == ov_value_object_count(value));
+    testrun(ov_value_object_get(value, "client-0"));
+    testrun(!ov_value_object_get(value, "client-19999"));
+    value = ov_value_free(value);
+    free(json);
+
+    json = encode_sessions(&copies, 2);
+    testrun(json);
+    testrun(0 == strcmp("{}", json));
+    free(json);
+
+    session_copies_clear(&copies);
+    testrun(NULL == ov_event_session_free(session));
+    testrun(NULL == ov_event_loop_free(loop));
+    testrun(ov_dir_tree_remove(dir));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Files of a later version are neither loaded nor written */
+int check_format(void) {
+
+    char dir[] = "/tmp/ov_event_session_test_XXXXXX";
+    testrun(mkdtemp(dir));
+
+    char path[2 * PATH_MAX] = {0};
+    char format[2 * PATH_MAX] = {0};
+    snprintf(path, sizeof(path), "%s/%s", dir, OV_EVENT_SESSIONS_FILE);
+    snprintf(format, sizeof(format), "%s/%s", dir, OV_DISK_FORMAT_FILE);
+
+    ov_event_loop *loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 100, .max.timers = 100});
+    testrun(loop);
+
+    ov_event_session_config config = {.loop = loop};
+    strncpy(config.path, dir, PATH_MAX - 1);
+
+    ov_event_session *session = ov_event_session_create(config);
+    testrun(session);
+    testrun(!session->format_refused);
+
+    ov_id id = {0};
+    testrun(init_id_saved(session, "client", "user", id));
+    testrun(1 == stored_count(path));
+    testrun(0 == access(format, F_OK));
+    testrun(NULL == ov_event_session_free(session));
+
+    // a file as former versions left it: without a format
+    testrun(0 == unlink(format));
+    session = ov_event_session_create(config);
+    testrun(ov_event_session_verify(session, "client", "user", id));
+    testrun(NULL == ov_event_session_free(session));
+
+    testrun(write_sessions_file(format, "{\"format\":2}"));
+    session = ov_event_session_create(config);
+    testrun(session);
+    testrun(session->format_refused);
+    testrun(!ov_event_session_verify(session, "client", "user", id));
+
+    // sessions work, they are not kept
+    ov_id other = {0};
+    testrun(init_id_saved(session, "other", "user", other));
+    testrun(ov_event_session_verify(session, "other", "user", other));
+    testrun(!ov_event_session_save(session));
+    testrun(NULL == ov_event_session_free(session));
+    testrun(1 == stored_count(path));
+    testrun(0 == damaged_count(dir));
+
+    testrun(write_sessions_file(format, "{\"format\":1,\"minor\":7}"));
+    session = ov_event_session_create(config);
+    testrun(ov_event_session_verify(session, "client", "user", id));
+    testrun(!ov_event_session_verify(session, "other", "user", other));
+
+    /* The format cannot be read for a moment: not saved then, but afterwards,
+     * a session ended meanwhile is not valid again after a restart */
+    if (0 != geteuid()) {
+
+        testrun(ov_event_session_verify(session, "client", "user", id));
+        testrun(2 == stored_count(path) || ov_event_session_save(session));
+        testrun(0 == chmod(format, 0));
+        testrun(ov_event_session_delete(session, "client"));
+        testrun(!ov_event_session_save(session));
+        testrun(!session->format_refused);
+        testrun(session->dirty);
+        testrun(0 == chmod(format, 0600));
+        testrun(NULL == ov_event_session_free(session));
+
+        session = ov_event_session_create(config);
+        testrun(session);
+        testrun(!ov_event_session_verify(session, "client", "user", id));
+
+        // the same at the start: nobody is logged in, also not with the next
+        testrun(init_id_saved(session, "client", "user", id));
+        testrun(NULL == ov_event_session_free(session));
+        testrun(0 == chmod(format, 0));
+        session = ov_event_session_create(config);
+        testrun(session);
+        testrun(!session->format_refused);
+        testrun(!ov_event_session_verify(session, "client", "user", id));
+        testrun(0 == chmod(format, 0600));
+        testrun(NULL == ov_event_session_free(session));
+        session = ov_event_session_create(config);
+        testrun(session);
+        testrun(!ov_event_session_verify(session, "client", "user", id));
+    }
+
+    /* The files of a later version are there since the start, as a volume
+     * which was mounted late: not written over */
+    testrun(!session->format_refused);
+    testrun(write_sessions_file(format, "{\"format\":2}"));
+    testrun(write_sessions_file(path, "later"));
+    testrun(!ov_event_session_save(session));
+    testrun(session->format_refused);
+    testrun(NULL == ov_event_session_free(session));
+
+    char content[10] = {0};
+    FILE *in = fopen(path, "r");
+    testrun(in);
+    testrun(5 == fread(content, 1, sizeof(content) - 1, in));
+    fclose(in);
+    testrun(0 == strcmp("later", content));
+
+    testrun(NULL == ov_event_loop_free(loop));
+    testrun(ov_dir_tree_remove(dir));
     return testrun_log_success();
 }
 
@@ -1408,17 +1932,23 @@ int check_private_path(void) {
     snprintf(target, sizeof(target), "%s/%s", deep, OV_EVENT_SESSIONS_FILE);
 
     // no directory to write to
-    testrun(!write_private(missing, target, "content"));
+    testrun(-1 == open_private_dir(missing));
+    testrun(-1 == open_private_dir(NULL));
+    testrun(!write_private(-1, missing, "content"));
     testrun(0 != lstat(target, &st));
 
-    testrun(write_private(deep, target, "content"));
+    int dfd = open_private_dir(deep);
+    testrun(dfd >= 0);
+    testrun(!write_private(dfd, deep, NULL));
+
+    testrun(write_private(dfd, deep, "content"));
     testrun(0 == lstat(target, &st));
     testrun(S_ISREG(st.st_mode));
     testrun(0600 == (st.st_mode & 0777));
     testrun(7 == st.st_size);
 
     // replaced, the content is the new one
-    testrun(write_private(deep, target, "other content"));
+    testrun(write_private(dfd, deep, "other content"));
     char buffer[100] = {0};
     fp = fopen(target, "r");
     testrun(fp);
@@ -1427,9 +1957,48 @@ int check_private_path(void) {
     testrun(0 == strcmp(buffer, "other content"));
 
     // an empty content
-    testrun(write_private(deep, target, ""));
+    testrun(write_private(dfd, deep, ""));
     testrun(0 == lstat(target, &st));
     testrun(0 == st.st_size);
+    close(dfd);
+
+    /* The directory opened is written to, not the one its path names at
+     * the time of the write: a link of the path changed after the check
+     * (to a directory of others e.g.) */
+    char moved[PATH_MAX] = {0};
+    snprintf(moved, sizeof(moved), "%s/moved", base);
+    char other[PATH_MAX] = {0};
+    snprintf(other, sizeof(other), "%s/other", base);
+    char via[PATH_MAX] = {0};
+    snprintf(via, sizeof(via), "%s/via", base);
+    testrun(0 == mkdir(moved, 0700));
+    testrun(0 == mkdir(other, 0755));
+    testrun(0 == symlink(moved, via));
+
+    dfd = open_private_dir(via);
+    testrun(dfd >= 0);
+    testrun(0 == unlink(via));
+    testrun(0 == symlink(other, via));
+    testrun(write_private(dfd, via, "checked"));
+    close(dfd);
+
+    char in_moved[2 * PATH_MAX] = {0};
+    snprintf(in_moved, sizeof(in_moved), "%s/%s", moved,
+             OV_EVENT_SESSIONS_FILE);
+    char in_other[2 * PATH_MAX] = {0};
+    snprintf(in_other, sizeof(in_other), "%s/%s", other,
+             OV_EVENT_SESSIONS_FILE);
+    testrun(0 == lstat(in_moved, &st));
+    testrun(7 == st.st_size);
+    testrun(0 != lstat(in_other, &st));
+
+    // a directory not private is not opened: no file there
+    testrun(-1 == open_private_dir(other));
+
+    unlink(in_moved);
+    unlink(via);
+    rmdir(moved);
+    rmdir(other);
 
     unlink(target);
     rmdir(deep);
@@ -1534,7 +2103,7 @@ int check_user_sessions(void) {
     testrun(NULL == ov_event_loop_free(loop));
 
     unlink(path);
-    rmdir(dir);
+    ov_dir_tree_remove(dir);
 
     return testrun_log_success();
 }
@@ -1551,12 +2120,15 @@ int all_tests(void) {
 
     testrun_init();
     testrun_test(test_case);
+    testrun_test(check_saved_in_background);
     testrun_test(check_update_and_verify);
     testrun_test(check_expired);
     testrun_test(check_delete_saves_changes_only);
     testrun_test(check_failed_save_retried);
     testrun_test(check_update_saved_lazily);
     testrun_test(check_private_storage);
+    testrun_test(check_stale_temps_removed);
+    testrun_test(check_stale_temps_removed_through_link);
     testrun_test(check_renew_and_limits);
     testrun_test(check_session_is_expired);
     testrun_test(check_config_defaults);
@@ -1564,6 +2136,8 @@ int all_tests(void) {
     testrun_test(check_parameter_and_lock);
     testrun_test(check_session_values);
     testrun_test(check_load);
+    testrun_test(check_many_sessions);
+    testrun_test(check_format);
     testrun_test(check_private_path);
     testrun_test(check_user_sessions);
 

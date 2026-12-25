@@ -124,6 +124,15 @@ static bool pending_prepend(OggIn *self, uint8_t const *octets,
     if (length > SIZE_MAX - have) {
         return false;
     }
+
+    // mostly it is where it was: what is pending is not copied then
+    if ((0 < have) && (length <= self->pending.start)) {
+
+        self->pending.start -= length;
+        memcpy(self->pending.data + self->pending.start, octets, length);
+        return true;
+    }
+
     uint8_t *data = malloc(have + length);
 
     if (0 == data) {
@@ -201,10 +210,10 @@ static bool get_octets(ov_format *format, OggIn *self, size_t num_octets) {
         ov_buffer buf = ov_format_payload_read_chunk_nocopy(format, num_octets);
 
         if ((0 == buf.start) || (0 == buf.length)) {
-
-            ov_log_debug("End of stream reached");
             return false;
         }
+
+        self->resync.octets_read += buf.length;
 
         if (buf.length > num_octets) {
             if (!pending_append(self, buf.start + num_octets,
@@ -227,16 +236,10 @@ static bool get_octets(ov_format *format, OggIn *self, size_t num_octets) {
 
 static bool decode_base_header(Page *page) {
 
-    if ((!ov_ptr_valid(page, "Cannot decode header - invalid page")) ||
-            (!ov_cond_valid(page->bitstream.len_octets > 26,
-                            "Cannot decode header - not enough data")) ||
-            (!ov_cond_valid(0 == memcmp("OggS", page->bitstream.data, 4),
-                            "Cannot decode ogg header, magic bytes 'OggS' not "
-                            "found")) ||
-            (!ov_cond_valid(0 == page->bitstream.data[4],
-                            "Cannot decode Ogg header - invalid ogg format, "
-                            "expect "
-                            "version 0"))) {
+    /* (nothing is logged: see read_next_page for a page which is refused) */
+    if ((0 == page) || (page->bitstream.len_octets <= 26) ||
+        (0 != memcmp("OggS", page->bitstream.data, 4)) ||
+        (0 != page->bitstream.data[4])) { // version 0
 
         return false;
 
@@ -353,13 +356,6 @@ static bool check_check_sum(Page *page) {
 
         memcpy(page->bitstream.data + OFFSET_CRC32, field, 4);
 
-        if (page->header.crc32 != crc32) {
-
-            ov_log_error("CRC32 check failed: In Header: %" PRIu32
-                         ", calculated: %" PRIu32,
-                         page->header.crc32, crc32);
-        }
-
         return page->header.crc32 == crc32;
     }
 }
@@ -382,6 +378,32 @@ static bool reset_bitstream(Page *page) {
  * a few pages of maximum size */
 #define MAX_RESYNC_OCTETS ((size_t)4 * MAX_LEN_PAGE_OCTETS)
 #define MAX_RESYNC_ATTEMPTS 256
+
+/* What the searches of a stream may cost in all: a page which is refused is
+ * read once more behind its first octet. A capture pattern each few octets,
+ * with a header of a page of maximum size behind it, let each octet be read
+ * some 1000 times, and the limits above are the ones of one search only: a
+ * valid page now and then began the next one.
+ *
+ * A damaged page is put back about once, whatever its size is. This is
+ * far beyond it: any single search up to its limits, and some pages refused
+ * for each one read. */
+#define RESYNC_OCTETS_FREE ((uint64_t)MAX_RESYNC_ATTEMPTS * MAX_LEN_PAGE_OCTETS)
+#define RESYNC_OCTETS_PER_READ 8
+
+/* @param octets of the page which is to be put back */
+static bool resync_is_allowed(OggIn *self, size_t octets) {
+
+    self->resync.octets_reread += octets;
+
+    if (self->resync.octets_reread >
+        RESYNC_OCTETS_FREE + RESYNC_OCTETS_PER_READ * self->resync.octets_read)
+        self->resync.exhausted = true;
+
+    return !self->resync.exhausted;
+}
+
+/*----------------------------------------------------------------------------*/
 
 /**
  * Drops pending octets up to the next capture pattern "OggS", reading from
@@ -422,6 +444,8 @@ static bool seek_capture_pattern(ov_format *format, OggIn *self,
             pending_drop(self, pending_octets(self));
             return false;
         }
+
+        self->resync.octets_read += buf.length;
 
         if (!pending_append(self, buf.start, buf.length)) {
             return false;
@@ -465,10 +489,18 @@ static bool read_next_page(ov_format *format, OggIn *self) {
     /* A page which is refused (checksum, garbage between pages, a page
      * cut off) does not end the stream for good. The next page is searched
      * for: the capture pattern "OggS" with a page behind it whose checksum
-     * fits, within MAX_RESYNC_OCTETS. */
+     * fits, within MAX_RESYNC_OCTETS.
+     *
+     * One line is logged for a search, whatever its end is, not one for each
+     * capture pattern on the way. */
 
     size_t skipped = 0;
     size_t attempts = 0;
+
+    // (it was logged)
+    if (self->resync.exhausted) {
+        return false;
+    }
 
     while (true) {
 
@@ -477,8 +509,11 @@ static bool read_next_page(ov_format *format, OggIn *self) {
         if (PAGE_END == result) {
 
             if (0 < skipped) {
-                ov_log_error("OGG: no page found in the last %zu octets",
-                             skipped);
+                ov_log_error("OGG: no page found in the last %zu octets, "
+                             "%zu refused (header, checksum or cut off)",
+                             skipped, attempts);
+            } else {
+                ov_log_debug("End of stream reached");
             }
 
             return false;
@@ -486,8 +521,9 @@ static bool read_next_page(ov_format *format, OggIn *self) {
         } else if (PAGE_OK == result) {
 
             if (0 < skipped) {
-                ov_log_warning("OGG: skipped %zu octets to the next page",
-                               skipped);
+                ov_log_warning("OGG: skipped %zu octets to the next page, "
+                               "%zu refused (header, checksum or cut off)",
+                               skipped, attempts);
             }
 
             self->current_segment = 0;
@@ -503,6 +539,13 @@ static bool read_next_page(ov_format *format, OggIn *self) {
         if (++attempts > MAX_RESYNC_ATTEMPTS) {
             ov_log_error("OGG: exceeded %u resync attempts",
                          MAX_RESYNC_ATTEMPTS);
+            return false;
+        }
+
+        if (!resync_is_allowed(self, self->page.bitstream.len_octets)) {
+            ov_log_error("OGG: too much of the stream is damaged, it ends "
+                         "after %" PRIu64 " octets read",
+                         self->resync.octets_read);
             return false;
         }
 
@@ -880,6 +923,13 @@ static ov_buffer *read_chunk(ov_format *format, OggIn *self) {
     }
 
     return chunk;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_format_ogg_i_in_exhausted(OggIn const *self) {
+
+    return (0 != self) && self->resync.exhausted;
 }
 
 /*----------------------------------------------------------------------------*/

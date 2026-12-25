@@ -38,6 +38,7 @@
  *      ------------------------------------------------------------------------
  */
 
+#include <ov_app/ov_app_protocol.h>
 #include <ov_base/ov_config_keys.h>
 
 int test_ov_vad_app_msg_register(void) {
@@ -51,6 +52,7 @@ int test_ov_vad_app_msg_register(void) {
 
     // A request, not a response
     testrun(0 == ov_value_api_get_response(msg));
+    testrun(OV_APP_PROTOCOL_SAME == ov_app_protocol_check(msg, "x", 1));
 
     msg = ov_value_free(msg);
 

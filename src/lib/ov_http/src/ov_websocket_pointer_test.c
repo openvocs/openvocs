@@ -29,8 +29,8 @@
 */
 #include "ov_websocket_pointer.c"
 
-#include <time.h>
 #include <ov_test/testrun.h>
+#include <time.h>
 
 /*
  *      ------------------------------------------------------------------------
@@ -238,7 +238,8 @@ int test_ov_websocket_process_handshake_request(void) {
     testrun(is_handshake == false);
     testrun(NULL == out);
 
-    // NOT upgrade request (carries Sec-WebSocket-* headers -> malformed handshake)
+    // NOT upgrade request (carries Sec-WebSocket-* headers -> malformed
+    // handshake)
     is_handshake = false;
     in = ov_http_message_free(in);
     in = ov_http_create_request_string(config, version, "GET", "/");
@@ -258,7 +259,8 @@ int test_ov_websocket_process_handshake_request(void) {
     testrun(is_handshake == true);
     testrun(NULL == out);
 
-    // Plain non-WS GET (no Upgrade: websocket, no Sec-WebSocket-*): not a handshake
+    // Plain non-WS GET (no Upgrade: websocket, no Sec-WebSocket-*): not a
+    // handshake
     is_handshake = true;
     in = ov_http_message_free(in);
     in = ov_http_create_request_string(config, version, "GET", "/");
@@ -808,6 +810,136 @@ int check_parse_payload_length(void) {
     }
 
     testrun(NULL == ov_websocket_frame_free(frame));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool handshake_with_upgrade(const char *upgrade, bool *is_handshake) {
+
+    uint8_t key[OV_WEBSOCKET_SECURE_KEY_SIZE + 1] = {0};
+    if (!ov_websocket_generate_secure_websocket_key(
+            key, OV_WEBSOCKET_SECURE_KEY_SIZE))
+        return false;
+
+    ov_http_message *out = NULL;
+    ov_http_message *in = ov_http_create_request_string(
+        (ov_http_message_config){0}, (ov_http_version){.major = 1, .minor = 1},
+        "GET", "/");
+
+    bool ok =
+        in && ov_http_message_add_header_string(in, OV_HTTP_KEY_HOST, "host") &&
+        ov_http_message_add_header_string(in, OV_HTTP_KEY_UPGRADE, upgrade) &&
+        ov_http_message_add_header_string(in, OV_HTTP_KEY_CONNECTION,
+                                          OV_HTTP_KEY_UPGRADE) &&
+        ov_http_message_add_header_string(in, OV_WEBSOCKET_KEY_SECURE,
+                                          (char *)key) &&
+        ov_http_message_add_header_string(in, OV_WEBSOCKET_KEY_SECURE_VERSION,
+                                          "13") &&
+        ov_http_message_close_header(in) &&
+        (OV_HTTP_PARSER_SUCCESS == ov_http_pointer_parse_message(in, NULL));
+
+    ok = ok && ov_websocket_process_handshake_request(in, &out, is_handshake) &&
+         (NULL != out) &&
+         (OV_HTTP_PARSER_SUCCESS == ov_http_pointer_parse_message(out, NULL)) &&
+         (101 == out->status.code);
+
+    out = ov_http_message_free(out);
+    in = ov_http_message_free(in);
+    return ok;
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_handshake_upgrade_token_list(void) {
+
+    bool is_handshake = false;
+
+    testrun(handshake_with_upgrade("websocket", &is_handshake));
+    testrun(is_handshake);
+    testrun(handshake_with_upgrade("WebSocket", &is_handshake));
+    testrun(handshake_with_upgrade("h2c, websocket", &is_handshake));
+    testrun(handshake_with_upgrade("WEBSOCKET ,foo", &is_handshake));
+    testrun(handshake_with_upgrade("foo,websocket,bar", &is_handshake));
+
+    is_handshake = false;
+    testrun(!handshake_with_upgrade("websockets", &is_handshake));
+    testrun(!handshake_with_upgrade("h2c, foo", &is_handshake));
+    testrun(!handshake_with_upgrade("websocket/2x", &is_handshake));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Upgrade and Connection, each as one or two header lines (NULL: none) */
+static bool handshake_with_lines(const char *upgrade1, const char *upgrade2,
+                                 const char *connection1,
+                                 const char *connection2) {
+
+    uint8_t key[OV_WEBSOCKET_SECURE_KEY_SIZE + 1] = {0};
+    if (!ov_websocket_generate_secure_websocket_key(
+            key, OV_WEBSOCKET_SECURE_KEY_SIZE))
+        return false;
+
+    ov_http_message *out = NULL;
+    ov_http_message *in = ov_http_create_request_string(
+        (ov_http_message_config){0}, (ov_http_version){.major = 1, .minor = 1},
+        "GET", "/");
+
+    bool ok =
+        in && ov_http_message_add_header_string(in, OV_HTTP_KEY_HOST, "host");
+
+    const char *lines[][2] = {{OV_HTTP_KEY_UPGRADE, upgrade1},
+                              {OV_HTTP_KEY_CONNECTION, connection1},
+                              {OV_HTTP_KEY_UPGRADE, upgrade2},
+                              {OV_HTTP_KEY_CONNECTION, connection2}};
+
+    for (size_t i = 0; ok && (i < 4); i++) {
+        if (lines[i][1])
+            ok = ov_http_message_add_header_string(in, lines[i][0],
+                                                   lines[i][1]);
+    }
+
+    ok = ok &&
+         ov_http_message_add_header_string(in, OV_WEBSOCKET_KEY_SECURE,
+                                           (char *)key) &&
+         ov_http_message_add_header_string(in, OV_WEBSOCKET_KEY_SECURE_VERSION,
+                                           "13") &&
+         ov_http_message_close_header(in) &&
+         (OV_HTTP_PARSER_SUCCESS == ov_http_pointer_parse_message(in, NULL));
+
+    bool is_handshake = false;
+    ok = ok && ov_websocket_process_handshake_request(in, &out, &is_handshake) &&
+         (NULL != out) &&
+         (OV_HTTP_PARSER_SUCCESS == ov_http_pointer_parse_message(out, NULL)) &&
+         (101 == out->status.code);
+
+    out = ov_http_message_free(out);
+    in = ov_http_message_free(in);
+    return ok;
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_handshake_upgrade_header_lines(void) {
+
+    // one line each
+    testrun(handshake_with_lines("websocket", NULL, "Upgrade", NULL));
+
+    // a list sent as several lines (RFC 9110 5.3)
+    testrun(handshake_with_lines("websocket", NULL, "keep-alive", "Upgrade"));
+    testrun(handshake_with_lines("websocket", NULL, "Upgrade", "keep-alive"));
+    testrun(handshake_with_lines("h2c", "websocket", "Upgrade", NULL));
+    testrun(handshake_with_lines("h2c", "websocket", "keep-alive",
+                                 "upgrade"));
+
+    // the token is in none of the lines
+    testrun(!handshake_with_lines("h2c", "foo", "Upgrade", NULL));
+    testrun(!handshake_with_lines("websocket", NULL, "keep-alive", "close"));
+    testrun(!handshake_with_lines("websocket", NULL, NULL, NULL));
+    testrun(!handshake_with_lines(NULL, NULL, "Upgrade", NULL));
+
     return testrun_log_success();
 }
 
@@ -1904,10 +2036,10 @@ int test_ov_websocket_frame_config_to_value(void) {
     testrun(ov_value_pointer_get(out, "/" OV_KEY_BUFFER "/" OV_KEY_SIZE));
     testrun(ov_value_pointer_get(out, "/" OV_KEY_BUFFER "/" OV_KEY_MAX_CACHE));
 
-    testrun(0 == ov_value_get_number(
-                     ov_value_pointer_get(out, "/" OV_KEY_BUFFER "/" OV_KEY_SIZE)));
-    testrun(0 == ov_value_get_number(
-                     ov_value_pointer_get(out, "/" OV_KEY_BUFFER "/" OV_KEY_MAX_CACHE)));
+    testrun(0 == ov_value_get_number(ov_value_pointer_get(
+                     out, "/" OV_KEY_BUFFER "/" OV_KEY_SIZE)));
+    testrun(0 == ov_value_get_number(ov_value_pointer_get(
+                     out, "/" OV_KEY_BUFFER "/" OV_KEY_MAX_CACHE)));
     out = ov_value_free(out);
 
     config.buffer.default_size = 4;
@@ -1915,10 +2047,10 @@ int test_ov_websocket_frame_config_to_value(void) {
 
     out = ov_websocket_frame_config_to_value(config);
     testrun(out);
-    testrun(4 == ov_value_get_number(
-                     ov_value_pointer_get(out, "/" OV_KEY_BUFFER "/" OV_KEY_SIZE)));
-    testrun(5 == ov_value_get_number(
-                     ov_value_pointer_get(out, "/" OV_KEY_BUFFER "/" OV_KEY_MAX_CACHE)));
+    testrun(4 == ov_value_get_number(ov_value_pointer_get(
+                     out, "/" OV_KEY_BUFFER "/" OV_KEY_SIZE)));
+    testrun(5 == ov_value_get_number(ov_value_pointer_get(
+                     out, "/" OV_KEY_BUFFER "/" OV_KEY_MAX_CACHE)));
     out = ov_value_free(out);
 
     return testrun_log_success();
@@ -1999,9 +2131,8 @@ int test_regression_frame_length_bounds(void) {
             regression_parse_exact(frame64_small, 10, &next));
 
     // max length: nothing wraps, the content is waited for
-    uint8_t frame64_max[] = {0x82, 0xff, 0x7f, 0xff, 0xff, 0xff, 0xff,
-                             0xff, 0xff, 0xff, 1,    2,    3,    4,
-                             5,    6};
+    uint8_t frame64_max[] = {0x82, 0xff, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff,
+                             0xff, 0xff, 1,    2,    3,    4,    5,    6};
     for (size_t i = 10; i <= sizeof(frame64_max); i++) {
         testrun(OV_WEBSOCKET_PARSER_PROGRESS ==
                 regression_parse_exact(frame64_max, i, &next));
@@ -2159,8 +2290,7 @@ int test_regression_set_data_length(void) {
      * and parsed again. 0xffff bytes were written with 64 bit of length,
      * which the parser refuses. */
 
-    size_t lengths[] = {0,      1,      125,     126,    127,
-                        0xfffe, 0xffff, 0x10000, 0x10001};
+    size_t lengths[] = {0, 1, 125, 126, 127, 0xfffe, 0xffff, 0x10000, 0x10001};
 
     uint8_t *data = calloc(1, 0x10001);
     testrun(data);
@@ -2256,8 +2386,8 @@ int test_ov_websocket_frame_pop_at(void) {
 
     /* masked empty ping, masked text, and some frame with RSV1 set */
 
-    uint8_t bytes[] = {0x89, 0x80, 1,    2,    3,   4,   0x81, 0x83, 1,
-                       2,    3,    4,    'a',  'b', 'c', 0xC1, 0x01, 'x'};
+    uint8_t bytes[] = {0x89, 0x80, 1, 2,   3,   4,   0x81, 0x83, 1,
+                       2,    3,    4, 'a', 'b', 'c', 0xC1, 0x01, 'x'};
 
     ov_buffer *input = ov_buffer_create(100);
     testrun(input);
@@ -2365,8 +2495,8 @@ int test_ov_websocket_frame_pop(void) {
 
     /* masked empty close, masked text, and some frame with RSV1 set */
 
-    uint8_t bytes[] = {0x89, 0x80, 1,    2,    3,   4,   0x81, 0x83, 1,
-                       2,    3,    4,    'a',  'b', 'c', 0xC1, 0x01, 'x'};
+    uint8_t bytes[] = {0x89, 0x80, 1, 2,   3,   4,   0x81, 0x83, 1,
+                       2,    3,    4, 'a', 'b', 'c', 0xC1, 0x01, 'x'};
 
     input = ov_buffer_create(100);
     testrun(input);
@@ -2529,7 +2659,8 @@ int test_regression_handshake_version(void) {
 
             } else if (valid_method) {
 
-                // wrong version: upgrade required (still recognized as handshake)
+                // wrong version: upgrade required (still recognized as
+                // handshake)
                 testrun(!result);
                 testrun(is_handshake);
                 testrun(out);
@@ -2555,8 +2686,9 @@ int test_regression_handshake_version(void) {
 
 static int test_regression_max_payload_bytes(void) {
 
-    /* Frames declaring a payload length exceeding config.buffer.max_payload_bytes
-     * MUST be rejected immediately upon header decode (before waiting for body). */
+    /* Frames declaring a payload length exceeding
+     * config.buffer.max_payload_bytes MUST be rejected immediately upon header
+     * decode (before waiting for body). */
     ov_websocket_frame_config cfg = {.buffer.max_payload_bytes = 1024};
 
     // 16-bit extended length = 2048 > 1024 (only 4 header bytes present)
@@ -2578,7 +2710,8 @@ static int test_regression_max_payload_bytes(void) {
     testrun(OV_WEBSOCKET_PARSER_ERROR == state);
     buf = ov_buffer_free(buf);
 
-    // 16-bit extended length = 512 <= 1024 still returns PROGRESS while incomplete
+    // 16-bit extended length = 512 <= 1024 still returns PROGRESS while
+    // incomplete
     uint8_t hdr_ok[4] = {0x81, 0x80 | 126, 0x02, 0x00};
     buf = ov_buffer_create(sizeof(hdr_ok));
     testrun(ov_buffer_set(buf, hdr_ok, sizeof(hdr_ok)));
@@ -2613,8 +2746,8 @@ static ov_http_message *handshake_request(const char *upgrade,
         !ov_http_message_add_header_string(in, OV_HTTP_KEY_CONNECTION,
                                            connection) ||
         !ov_http_message_add_header_string(in, OV_WEBSOCKET_KEY_SECURE, key) ||
-        !ov_http_message_add_header_string(
-            in, OV_WEBSOCKET_KEY_SECURE_VERSION, version) ||
+        !ov_http_message_add_header_string(in, OV_WEBSOCKET_KEY_SECURE_VERSION,
+                                           version) ||
         !ov_http_message_close_header(in) ||
         (OV_HTTP_PARSER_SUCCESS != ov_http_pointer_parse_message(in, NULL)))
         return ov_http_message_free(in);
@@ -2647,14 +2780,14 @@ int check_handshake_request_details(void) {
     testrun(out);
     testrun(OV_HTTP_PARSER_SUCCESS == ov_http_pointer_parse_message(out, NULL));
     testrun(101 == out->status.code);
-    const ov_http_header *header = ov_http_header_get_unique(
-        out->header, out->config.header.capacity,
-        OV_WEBSOCKET_KEY_SECURE_ACCEPT);
+    const ov_http_header *header =
+        ov_http_header_get_unique(out->header, out->config.header.capacity,
+                                  OV_WEBSOCKET_KEY_SECURE_ACCEPT);
     testrun(header);
     testrun(strlen(accept) == header->value.length);
     testrun(0 == memcmp(accept, header->value.start, header->value.length));
-    header = ov_http_header_get_unique(
-        out->header, out->config.header.capacity, OV_HTTP_KEY_UPGRADE);
+    header = ov_http_header_get_unique(out->header, out->config.header.capacity,
+                                       OV_HTTP_KEY_UPGRADE);
     testrun(header);
     testrun(0 == memcmp("websocket", header->value.start, 9));
     out = ov_http_message_free(out);
@@ -2750,12 +2883,10 @@ int check_handshake_request_details(void) {
     /* malformed upgrade with Sec-WebSocket-* or Upgrade: websocket:
      * flagged as handshake so caller returns 400 instead of falling through */
 
-    const char *upgrades[][2] = {{"websockets", "Upgrade"},
-                                 {"websocke", "Upgrade"},
-                                 {"websockez", "Upgrade"},
-                                 {"h2c", "Upgrade"},
-                                 {"websocket", "keep-alive"},
-                                 {"websocket", "keep-alive, Upgrades"}};
+    const char *upgrades[][2] = {
+        {"websockets", "Upgrade"},   {"websocke", "Upgrade"},
+        {"websockez", "Upgrade"},    {"h2c", "Upgrade"},
+        {"websocket", "keep-alive"}, {"websocket", "keep-alive, Upgrades"}};
 
     for (size_t i = 0; i < sizeof(upgrades) / sizeof(upgrades[0]); i++) {
 
@@ -2783,8 +2914,8 @@ int check_handshake_request_details(void) {
             (ov_http_message_config){0},
             (ov_http_version){.major = 1, .minor = 1}, "GET", "/");
         testrun(in);
-        testrun(ov_http_message_add_header_string(in, OV_HTTP_KEY_HOST,
-                                                  "host"));
+        testrun(
+            ov_http_message_add_header_string(in, OV_HTTP_KEY_HOST, "host"));
         testrun(ov_http_message_add_header_string(in, OV_HTTP_KEY_UPGRADE,
                                                   OV_WEBSOCKET_KEY));
         testrun(ov_http_message_add_header_string(in, OV_HTTP_KEY_CONNECTION,
@@ -2870,9 +3001,9 @@ int check_handshake_request_details(void) {
 
 int check_frame_buffer_handling(void) {
 
-    ov_websocket_frame *frame = ov_websocket_frame_create(
-        (ov_websocket_frame_config){.buffer.default_size = 8,
-                                    .buffer.max_bytes_recache = 64});
+    ov_websocket_frame *frame =
+        ov_websocket_frame_create((ov_websocket_frame_config){
+            .buffer.default_size = 8, .buffer.max_bytes_recache = 64});
     testrun(frame);
     testrun(frame->buffer);
     testrun(8 == frame->buffer->capacity);
@@ -2971,29 +3102,32 @@ int check_frame_buffer_handling(void) {
     // next is optional
     testrun(OV_WEBSOCKET_PARSER_SUCCESS == parse_payload_length(frame, NULL));
     testrun(3 == frame->content.length);
-    testrun(OV_WEBSOCKET_PARSER_SUCCESS == ov_websocket_parse_frame(frame, NULL));
+    testrun(OV_WEBSOCKET_PARSER_SUCCESS ==
+            ov_websocket_parse_frame(frame, NULL));
 
     buffer = frame->buffer;
     frame->buffer = NULL;
     testrun(OV_WEBSOCKET_PARSER_ERROR == parse_payload_length(frame, &next));
-    testrun(OV_WEBSOCKET_PARSER_ERROR == ov_websocket_parse_frame(frame, &next));
+    testrun(OV_WEBSOCKET_PARSER_ERROR ==
+            ov_websocket_parse_frame(frame, &next));
     testrun(NULL == next);
 
     /* shift trailing bytes */
 
     ov_websocket_frame *dest = NULL;
-    testrun(!ov_websocket_frame_shift_trailing_bytes(frame, buffer->start,
-                                                     &dest));
+    testrun(
+        !ov_websocket_frame_shift_trailing_bytes(frame, buffer->start, &dest));
     frame->buffer = buffer;
-    testrun(!ov_websocket_frame_shift_trailing_bytes(NULL, buffer->start,
-                                                     &dest));
+    testrun(
+        !ov_websocket_frame_shift_trailing_bytes(NULL, buffer->start, &dest));
     testrun(!ov_websocket_frame_shift_trailing_bytes(frame, NULL, &dest));
-    testrun(!ov_websocket_frame_shift_trailing_bytes(frame, buffer->start,
-                                                     NULL));
+    testrun(
+        !ov_websocket_frame_shift_trailing_bytes(frame, buffer->start, NULL));
     uint8_t *start = buffer->start;
     buffer->start = NULL;
     testrun(!ov_websocket_frame_shift_trailing_bytes(frame, start, &dest));
-    testrun(OV_WEBSOCKET_PARSER_ERROR == ov_websocket_parse_frame(frame, &next));
+    testrun(OV_WEBSOCKET_PARSER_ERROR ==
+            ov_websocket_parse_frame(frame, &next));
     buffer->start = start;
     testrun(NULL == dest);
 
@@ -3055,7 +3189,8 @@ int check_frame_buffer_handling(void) {
     testrun(NULL == ov_websocket_frame_pop_at(input, &offset, &config, NULL));
 
     ov_buffer empty = {.magic_byte = OV_BUFFER_MAGIC_BYTE, .length = 4};
-    testrun(NULL == ov_websocket_frame_pop_at(&empty, &offset, &config, &state));
+    testrun(NULL ==
+            ov_websocket_frame_pop_at(&empty, &offset, &config, &state));
     testrun(OV_WEBSOCKET_PARSER_ERROR == state);
 
     offset = 5;
@@ -3124,14 +3259,15 @@ int check_frame_config_values(void) {
     config.buffer.max_payload_bytes = 0;
     value = ov_websocket_frame_config_to_value(config);
     testrun(value);
-    testrun(NULL == ov_value_pointer_get(
-                        value, "/" OV_KEY_BUFFER "/max_payload_bytes"));
+    testrun(NULL == ov_value_pointer_get(value, "/" OV_KEY_BUFFER
+                                                "/max_payload_bytes"));
     value = ov_value_free(value);
 
     /* values which are no size are 0 */
 
-    double numbers[] = {-1, -0.5, (double)INFINITY, (double)-INFINITY,
-                        (double)NAN, 1e300, (double)SIZE_MAX * 2};
+    double numbers[] = {
+        -1,          -0.5,  (double)INFINITY,    (double)-INFINITY,
+        (double)NAN, 1e300, (double)SIZE_MAX * 2};
 
     for (size_t i = 0; i < sizeof(numbers) / sizeof(numbers[0]); i++) {
 
@@ -3157,7 +3293,8 @@ int check_frame_config_values(void) {
     value = ov_value_object();
     testrun(ov_value_object_set(buffer, OV_KEY_SIZE, ov_value_string("10")));
     testrun(ov_value_object_set(buffer, OV_KEY_MAX_CACHE, ov_value_true()));
-    testrun(ov_value_object_set(buffer, "max_payload_bytes", ov_value_object()));
+    testrun(
+        ov_value_object_set(buffer, "max_payload_bytes", ov_value_object()));
     testrun(ov_value_object_set(value, OV_KEY_BUFFER, buffer));
     out = ov_websocket_frame_config_from_value(value);
     testrun(0 == out.buffer.default_size);
@@ -3166,8 +3303,8 @@ int check_frame_config_values(void) {
 
     // fractions are cut
     testrun(ov_value_object_set(buffer, OV_KEY_SIZE, ov_value_number(10.9)));
-    testrun(ov_value_object_set(buffer, "max_payload_bytes",
-                                ov_value_number(7)));
+    testrun(
+        ov_value_object_set(buffer, "max_payload_bytes", ov_value_number(7)));
     out = ov_websocket_frame_config_from_value(value);
     testrun(10 == out.buffer.default_size);
     testrun(0 == out.buffer.max_bytes_recache);
@@ -3207,6 +3344,8 @@ int all_tests(void) {
     testrun_test(test_ov_websocket_frame_free_uncached);
 
     testrun_test(test_ov_websocket_process_handshake_request);
+    testrun_test(test_handshake_upgrade_token_list);
+    testrun_test(test_handshake_upgrade_header_lines);
     testrun_test(check_fragmentation_state);
     testrun_test(check_parse_payload_length);
     testrun_test(test_ov_websocket_parse_frame);

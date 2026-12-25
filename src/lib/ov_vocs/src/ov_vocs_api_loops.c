@@ -150,13 +150,27 @@ static void loop_done_unlocked(ov_vocs_api *self, Conn *conn, Request *request,
         // also after an error: a request may fail halfway
         out =
             ov_vocs_api_i_loop_to_value_unlocked(self, loop->name, loop->state);
-        if (loop->state != request->start) par = ov_value_clone(out);
+        // joined again: back where it was, but it was told none meanwhile
+        if ((loop->state != request->start) || request->rejoined)
+            par = ov_value_clone(out);
+
+        /* The steps of the server on the way were not stored (see
+         * ov_vocs_api_i_loop_answered_unlocked): where it ended is, e.g. with
+         * a right taken away meanwhile, or left by the client. */
+        if (!code && (request->input || request->rejoined) &&
+            !ov_vocs_db_set_state(self->config.db, conn->user, conn->role,
+                                  loop->name, loop->state))
+            ov_log_error("failed to store the state of %s", loop->name);
     }
 
-    /* Clients ignore what they did themselves. This one did not ask for it: it
-     * is told as well. */
-    Conn other = *conn;
-    if (!request->input) other.client = NULL;
+    /* Came to the loop, maybe halfway: who talks there already. Told by the
+     * thread of the event loop, as the voices are: what a worker sends may be
+     * overtaken by the end of a voice. */
+    if (request->input && (REQUEST_LOOP == request->type) &&
+        (OV_VOCS_NONE == request->start) && (OV_VOCS_NONE != loop->state)) {
+        loop->came = true;
+        self->came = true;
+    }
 
     /* A right was taken away, but the mixer or the proxy did not do it: the
      * user went on talking or listening. Nobody asks for it again, the
@@ -169,9 +183,19 @@ static void loop_done_unlocked(ov_vocs_api *self, Conn *conn, Request *request,
     if (close)
         ov_log_error("failed to take %s from %s, its connection is closed",
                      loop->name, conn->user);
+    else if (code && !request->input && (REQUEST_LOOP == request->type))
+        // nobody gets an answer: joined again with another group, which failed
+        ov_log_error("%s at %i %s loop %s: %s", conn->user, conn->socket,
+                     (OV_VOCS_NONE == loop->state)
+                         ? "failed to join again the"
+                         : "stays in the former group of",
+                     loop->name, desc ? desc : "failed");
 
-    if (par)
-        ov_vocs_api_i_broadcast_unlocked(self, &other, event,
+    // Nobody asked for it: each connection has a request of its own
+    if (par && !request->input)
+        ov_vocs_api_i_tell_unlocked(self, conn, event, par);
+    else if (par)
+        ov_vocs_api_i_broadcast_unlocked(self, conn, event,
                                          OV_BROADCAST_KEY_USER_BROADCAST,
                                          INTEREST_USER, conn->user, par);
 
@@ -212,6 +236,7 @@ static bool loop_continue_unlocked(ov_vocs_api *self, Conn *conn,
             self->config.db, conn->role, loop->name);
 
         request->rejoin = false;
+        request->rejoined = true;
         request->state =
             (request->start < allowed) ? request->start : allowed;
         done = (request->state == loop->state);
@@ -290,9 +315,24 @@ void ov_vocs_api_i_loop_answered_unlocked(ov_vocs_api *self, Conn *conn,
         ov_vocs_permission former = loop->state;
         loop->state = request->next;
 
-        if (!ov_vocs_db_set_state(self->config.db, conn->user, conn->role,
+        /* Joined again by the server: the steps on the way are not stored. If
+         * the connection is lost meanwhile the DB has what the user wanted. */
+        const bool again = request->rejoin ||
+                           (request->rejoined && (loop->state != request->state));
+
+        if (!again &&
+            !ov_vocs_db_set_state(self->config.db, conn->user, conn->role,
                                   loop->name, loop->state))
             ov_log_error("failed to store the state of %s", loop->name);
+
+        /* It is not heard any more, but the client did not tell: the right was
+         * taken away, or the group changed. The others would show it as
+         * talking until they leave the loop. */
+        if (loop->talking && (OV_VOCS_SEND != loop->state)) {
+            loop->talking = false;
+            loop->ended = true;
+            ov_vocs_api_i_tell_talking_unlocked(self, conn, loop->name, false);
+        }
 
         // joined or left
         if ((OV_VOCS_NONE == former) || (OV_VOCS_NONE == loop->state))

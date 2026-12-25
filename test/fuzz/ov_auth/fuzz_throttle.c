@@ -43,6 +43,41 @@ static void build_ip(uint8_t mode, uint8_t a, uint8_t b, char out[64]) {
     }
 }
 
+/* Spellings of "user<n>" (styles 0 .. USER_STYLES_EQUIVALENT - 1 share the
+ * key of "user<n>") and other non-ASCII names */
+#define USER_STYLES_EQUIVALENT 6
+
+static void build_user(uint8_t style, unsigned n, char out[64]) {
+
+    switch (style % 8) {
+    case 0:
+        snprintf(out, 64, " User%u ", n);
+        break;
+    case 1: // fullwidth USER
+        snprintf(out, 64, "\xef\xbc\xb5\xef\xbc\xb3\xef\xbc\xa5\xef\xbc\xb2%u",
+                 n);
+        break;
+    case 2: // zero width space, BOM
+        snprintf(out, 64, "\xef\xbb\xbfus\xe2\x80\x8b" "er%u", n);
+        break;
+    case 3: // u + combining acute, ideographic space
+        snprintf(out, 64, "\xe3\x80\x80u\xcc\x81ser%u", n);
+        break;
+    case 4: // Ú, soft hyphen
+        snprintf(out, 64, "\xc3\x9aS\xc2\xad" "ER%u", n);
+        break;
+    case 5: // ù of Latin Extended Additional (ụ), variation selector
+        snprintf(out, 64, "\xe1\xbb\xa5s\xef\xb8\x8f" "er%u", n);
+        break;
+    case 6: // Greek with final sigma
+        snprintf(out, 64, "\xce\x8c\xce\x94\xce\xa5\xcf\x82%u", n);
+        break;
+    default: // no UTF-8
+        snprintf(out, 64, "us\xff\xc3" "er%u", n);
+        break;
+    }
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
     fuzz_setup();
@@ -79,10 +114,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             ip = ip_buf;
         }
 
-        char user_buf[32] = {0};
+        char user_buf[64] = {0};
+        char canon_buf[16] = {0};
         const char *user = NULL;
+        uint8_t style = (uint8_t)(sock_b >> 5);
         if ((ip_b & 0x80) == 0) {
-            snprintf(user_buf, sizeof(user_buf), " User%u ",
+            build_user(style, (unsigned)(ip_b % 20), user_buf);
+            snprintf(canon_buf, sizeof(canon_buf), "user%u",
                      (unsigned)(ip_b % 20));
             user = user_buf;
         }
@@ -129,6 +167,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
         FUZZ_CHECK(ov_auth_throttle_user_count(t) <=
                    cfg.max_entries_per_bucket);
+
+        /* Spellings of one name share one bucket */
+        if (user && (style < USER_STYLES_EQUIVALENT))
+            FUZZ_CHECK(ov_auth_throttle_has_user(t, user) ==
+                       ov_auth_throttle_has_user(t, canon_buf));
     }
 
     /* Also exercise JSON secret sanitization on raw bytes */

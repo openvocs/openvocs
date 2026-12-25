@@ -23,56 +23,22 @@
 
     @ingroup        ov_lib
 
-    @brief          implements openvocs auth protocol and wraps it
-                    around a list of ov_websocket
+    @brief          Implements openvocs auth protocol for the signaling
+                    connection.
 
     ---------------------------------------------------------------------------
 */
 
 import ov_Websocket from "./ov_websocket.js";
-import * as ov_Websockets from "./ov_websocket_list.js";
+import * as ov_Connection from "./ov_connection.js";
 import * as ov_Web_Storage from "./ov_utils/ov_web_storage.js";
-import * as ov_DB from "/lib/ov_db.js";
+import { config } from "./ov_config.js";
 
-export async function connect(websocket) {
-    if (websocket)
-        return await ws_connect(websocket);
-
-    let lead_promise;
-    let lead_is_resolved = false;
-    let promises = [];
-
-    for (let ws of ov_Websockets.list) {
-        let promise = ws_connect(ws);
-        promises.push(promise);
-        if (ws === ov_Websockets.prime_websocket) {
-            lead_promise = promise;
-            promise.then(async (value) => {
-                lead_is_resolved = value;
-            });
-        } else {
-            promise.then(async (value) => {
-                if (value && !lead_is_resolved) {
-                    lead_is_resolved = true;
-                    lead_promise = promise;
-                    console.log("switch server to", ws.server_name);
-                    ov_Websockets.switch_lead_websocket(ws);
-                }
-            });
-        }
-    }
-
-    await Promise.any(promises);
-
-    if (!lead_is_resolved)
-        await Promise.allSettled(promises);
-
-    return await lead_promise;
-}
-
-async function ws_connect(websocket) {
+export async function connect(websocket = ov_Connection.websocket) {
+    if (!websocket)
+        return false;
     let result = websocket.connected;
-    if (!result && !websocket.connecting) {
+    if (!result) {
         try {
             console.log(log_prefix(websocket) + "connect to server...");
             result = await websocket.connect();
@@ -84,27 +50,8 @@ async function ws_connect(websocket) {
     return result;
 }
 
-export async function login(username, password, websocket) {
-    if (websocket)
-        return await ws_login(username, password, websocket);
-
-    let result = await ws_login(username, password, ov_Websockets.current_lead_websocket);
-    if (result.authenticated) {
-        const others = ov_Websockets.list.filter(
-            ws => ws !== ov_Websockets.current_lead_websocket);
-        // one after the other: with MFA each asks for the authenticator
-        (async () => {
-            for (let ws of others)
-                await ws_login(username, password, ws);
-        })();
-    }
-    // failed login attempt is handled in disconnect,
-    // but only if connect attempt before was successful
-    return result;
-}
-
-async function ws_login(username, password, websocket) {
-    if (!await ws_connect(websocket))
+export async function login(username, password, websocket = ov_Connection.websocket) {
+    if (!await connect(websocket))
         return { authenticated: false, error: { description: "Not connected to server." } };
 
     if (!websocket.authenticated) {
@@ -131,60 +78,66 @@ async function ws_login(username, password, websocket) {
         console.log(log_prefix(websocket) + "received user information for user " + websocket.user.id);
         return { authenticated: true };
     } catch (error) {
-        console.warn(log_prefix(websocket) + " collect user information failed.", error.error);
-        return { authenticated: false, error: error.error };
+        const reason = (error && error.error) || { description: (error && error.message) || String(error) };
+        console.warn(log_prefix(websocket) + "collect user information failed.", reason);
+        return { authenticated: false, error: reason };
     }
 }
 
-export async function authorize_role(role_id, websocket) {
-    websocket = websocket ? websocket : ov_Websockets.current_lead_websocket;
+export async function authorize_role(role_id, websocket = ov_Connection.websocket) {
+    if (!websocket)
+        return { authorized: false, error: { description: "Not connected to server." } };
     try {
         console.log(log_prefix(websocket) + "authorize role...");
         if (!role_id)
-            role_id = websocket.session.role;
+            role_id = websocket.session ? websocket.session.role : undefined;
+        if (!role_id)
+            return { authorized: false, error: { description: "No role specified." } };
         await websocket.send_event(ov_Websocket.EVENT.AUTHORIZE_ROLE, { role: role_id });
         console.log(log_prefix(websocket) + "role " + websocket.user.role + " authorized");
         return { authorized: true };
     } catch (error) {
-        console.warn(log_prefix(websocket) + " authorize role failed.", error.error);
-        return { authorized: false, error: error.error };
+        const reason = (error && error.error) || { description: (error && error.message) || String(error) };
+        console.warn(log_prefix(websocket) + "authorize role failed.", reason);
+        return { authorized: false, error: reason };
     }
 }
 
-export async function logout(websocket) {
-    if (websocket)
-        return await ws_logout(websocket);
-
-    let promises = []
-    for (let ws of ov_Websockets.list)
-        promises.push(ws_logout(ws));
-    await Promise.allSettled(promises);
-    clear_session();
-    return true;
+// The session is of no use any more. Without an answer, or if the server is busy or
+// cannot check it now, it is to be tried again: the user would have to log in.
+export function is_session_refused(error) {
+    if (typeof error === "string") // (no answer, or the connection is lost)
+        return false;
+    const code = error && error.code;
+    return !code || (code >= 5000 && code <= 5005);
 }
 
-async function ws_logout(websocket) {
+export async function logout(websocket = ov_Connection.websocket) {
+    if (!websocket)
+        return true;
     try {
         await websocket.logout();
     } catch (error) {
         if (error.error !== "server disconnected")
             console.error(error.error);
     }
-    if (!websocket.authenticated)
-        return true;
+    clear_session(websocket);
+    return !websocket.authenticated;
 }
 
-export function clear_session(ws) {
-    if (ws) {
-        ov_Web_Storage.clear(APP, ws.websocket_url);
-        return;
+export function clear_session(websocket = ov_Connection.websocket) {
+    if (websocket) {
+        if (typeof websocket.clear_session === "function")
+            websocket.clear_session();
+        else
+            ov_Web_Storage.clear(config.APP, websocket.websocket_url);
     }
-    for (let ws of ov_Websockets.list)
-        ov_Web_Storage.clear(APP, ws.websocket_url);
 }
 
-export function has_valid_session(ws) {
-    return ov_Web_Storage.get_session(APP, ws.websocket_url) !== null;
+export function has_valid_session(websocket = ov_Connection.websocket) {
+    if (!websocket)
+        return false;
+    return Boolean(websocket.session || ov_Web_Storage.get_session(config.APP, websocket.websocket_url) !== null);
 }
 
 //-----------------------------------------------------------------------------

@@ -57,7 +57,7 @@ LIBS         := ov_arch ov_log ov_base ov_value ov_net ov_sdp ov_rtp \
                 ov_interconnect
 
 LIB_SOURCES  := $(foreach lib,$(LIBS),\
-                $(filter-out %_test.c %_test_fixture.c %_test_interface.c %/ov_mc_test_common.c %/ov_test_event_loop.c %/ov_test_net.c %/ov_vocs_test_db.c,$(shell find $(ROOT)/src/lib/$(lib) -name '*.c')))
+                $(filter-out %_test.c %_test_fixture.c %_test_interface.c %/ov_mc_test_common.c %/ov_test_event_loop.c %/ov_test_net.c %/ov_vocs_test_db.c,$(shell find $(ROOT)/src/lib/$(lib) -name '*.c' ! -path '*/test_plugin/*')))
 LIB_OBJECTS  := $(patsubst $(ROOT)/src/lib/%.c,$(OBJ)/lib/%.o,$(LIB_SOURCES))
 
 PKG_CFLAGS   := $(shell pkg-config --cflags openssl libsrtp2 opus 2>/dev/null)

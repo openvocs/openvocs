@@ -180,6 +180,19 @@ static int test_ov_thread_pool_create(void) {
     testrun(buf2);
     config.userdata = buf2;
 
+    /* Worker pools require incoming.lock (ov_ringbuffer is not thread-safe) */
+    testrun(0 == ov_thread_pool_create(incoming, put_into_buffer, config));
+    testrun(0 == ov_thread_pool_create(
+                     incoming, put_into_buffer,
+                     (ov_thread_pool_config){.num_threads = 1}));
+    testrun(0 == ov_thread_pool_create(
+                     incoming, put_into_buffer,
+                     (ov_thread_pool_config){.num_threads = 3}));
+
+    ov_thread_lock create_lock = {0};
+    testrun(ov_thread_lock_init(&create_lock, 1000000));
+    incoming.lock = &create_lock;
+
     thread = ov_thread_pool_create(incoming, put_into_buffer, config);
 
     testrun(thread);
@@ -259,6 +272,7 @@ static int test_ov_thread_pool_create(void) {
     testrun(internal->incoming.queue == buf1);
 
     thread = thread->free(thread);
+    ov_thread_lock_clear(&create_lock);
     buf1 = buf1->free(buf1);
     buf2 = buf2->free(buf2);
     testrun(0 == thread);
@@ -355,9 +369,11 @@ static int test_thread_stop(void) {
 
     ov_ringbuffer *b1 = 0;
     ov_ringbuffer *b2 = 0;
+    ov_thread_lock l1 = {0};
+    testrun(ov_thread_lock_init(&l1, 1000000));
     ov_thread_queue queue = {0};
 
-    ov_thread_pool *thread = create_test_pool(&b1, 0, &queue);
+    ov_thread_pool *thread = create_test_pool(&b1, &l1, &queue);
     testrun(thread);
     testrun(b1);
 
@@ -388,6 +404,7 @@ static int test_thread_stop(void) {
     testrun(STOPPED == internal->pool_state);
 
     thread = thread->free(thread);
+    ov_thread_lock_clear(&l1);
     b1 = b1->free(b1);
     b2 = b2->free(b2);
 
@@ -639,8 +656,12 @@ static int test_ov_thread_pool_free(void) {
     ov_ringbuffer *buf1 = ov_ringbuffer_create(3, 0, 0);
     testrun(buf1);
 
+    ov_thread_lock lock = {0};
+    testrun(ov_thread_lock_init(&lock, 1000000));
+
     ov_thread_queue incoming = {
         .queue = buf1,
+        .lock = &lock,
     };
 
     ov_thread_pool *thread = ov_thread_pool_create(incoming, put_into_buffer,
@@ -651,6 +672,7 @@ static int test_ov_thread_pool_free(void) {
     thread = thread->free(thread);
     testrun(0 == thread);
 
+    ov_thread_lock_clear(&lock);
     buf1 = buf1->free(buf1);
 
     testrun(0 == buf1);
@@ -783,20 +805,32 @@ static int check_pool_without_threads(void) {
     ov_thread_lock lock = {0};
     testrun(ov_thread_lock_init(&lock, 1000));
 
-    // the number of threads has an upper limit, and a default
+    // more than the former 10-thread cap is now supported without clamping
+    ov_thread_pool *pool16 =
+        ov_thread_pool_create((ov_thread_queue){.queue = buffer, .lock = &lock},
+                              dummy_process_function,
+                              (ov_thread_pool_config){.num_threads = 16});
+    testrun(pool16);
+    internal_pool *internal16 = as_internal_pool(pool16);
+    testrun(internal16);
+    testrun(16 == internal16->config.num_threads);
+    testrun(NULL == pool16->free(pool16));
+
+    // the number of threads still has a high safety upper limit, and a default
     ov_thread_pool *pool =
-        ov_thread_pool_create((ov_thread_queue){.queue = buffer},
+        ov_thread_pool_create((ov_thread_queue){.queue = buffer, .lock = &lock},
                               dummy_process_function,
                               (ov_thread_pool_config){.num_threads = 1000});
     testrun(pool);
 
     internal_pool *internal = as_internal_pool(pool);
     testrun(internal);
+    testrun(OV_THREAD_POOL_MAX_THREADS == internal->config.num_threads);
     testrun(MAX_NUM_THREADS == internal->config.num_threads);
     testrun(STOPPED == atomic_load(&internal->pool_state));
     testrun(dummy_process_function == internal->process_func);
     testrun(buffer == internal->incoming.queue);
-    testrun(NULL == internal->incoming.lock);
+    testrun(&lock == internal->incoming.lock);
 
     for (size_t i = 0; i < MAX_NUM_THREADS; i++) {
         testrun(STOPPED == internal->threads[i].state);

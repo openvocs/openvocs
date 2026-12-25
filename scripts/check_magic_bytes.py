@@ -16,8 +16,6 @@ PATTERN = re.compile(
 def main():
     seen = {}
     for root, _, files in os.walk(LIB):
-        if "/ov_vocs/" in root or root.endswith("/ov_vocs"):
-            continue
         for name in sorted(files):
             if not name.endswith((".c", ".h")) or name.endswith("_test.c"):
                 continue

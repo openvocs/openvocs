@@ -436,6 +436,15 @@ static int test_ov_codec_decode(void) {
 
     testrun((test_input_len * 3) == result);
 
+    // any length: at most what a codec decodes to
+    testrun(c->resampling);
+    const size_t most = decode_capacity(c->resampling, 16000, SIZE_MAX);
+    testrun(0 < most);
+    testrun(OV_CODEC_MAX_DECODED_OCTETS >= most);
+    testrun(most == decode_capacity(c->resampling, UINT32_MAX, SIZE_MAX));
+    testrun(sizeof(resample_output) >=
+            decode_capacity(c->resampling, 16000, sizeof(resample_output)));
+
     c = ov_codec_free(c);
     testrun(0 == c);
 
@@ -1525,6 +1534,65 @@ static int test_overlap_rules(void) {
 
 /*----------------------------------------------------------------------------*/
 
+static const char *plugin_opus_id(const ov_codec *codec) {
+    UNUSED(codec);
+    return "opus";
+}
+
+static int test_plugin_under_builtin_id(void) {
+
+    /* A plugin installed under the id of a built-in codec ("opus") with
+     * another rate must not be checked by the size check of the built-in
+     * codec (which refuses anything not built-in, so every encode would
+     * fail) nor get the reduced decode capacity of the built-in codec */
+
+    ov_codec *c = get_test_codec();
+    c->type = 0x12345678;
+    c->type_id = plugin_opus_id;
+    c->get_samplerate_hertz = get_samplerate_hertz_16k;
+
+    testrun(0 == strcmp("opus", ov_codec_type_id(c)));
+    testrun(ov_codec_enable_resampling(c));
+    testrun(0 != c->resampling);
+    testrun(0 == c->resampling->encode_size_ok);
+    testrun(!c->resampling->decode_refuses_beyond);
+
+    // 20 ms at 48 kHz -> 320 samples at 16 kHz
+    static int16_t pcm[960] = {0};
+    static uint8_t out[2000] = {0};
+
+    testrun(640 == ov_codec_encode(c, (uint8_t *)pcm, sizeof(pcm), out,
+                                   sizeof(out)));
+
+    c = ov_codec_free(c);
+    testrun(0 == c);
+
+    // The real opus at 16 kHz keeps its own size check
+    ov_codec_factory *factory = ov_codec_factory_create_standard();
+    testrun(0 != factory);
+
+    c = overlap_codec(factory, ov_codec_opus_id(), 16000);
+    testrun(0 != c);
+    testrun(0 != c->resampling);
+    testrun(ov_codec_opus_encode_size_ok == c->resampling->encode_size_ok);
+    testrun(c->resampling->decode_refuses_beyond);
+    testrun(ov_codec_opus_is_builtin(c));
+    testrun(!ov_codec_g711_is_builtin(c));
+    testrun(!ov_codec_amr_wb_is_builtin(c));
+    testrun(!ov_codec_mp3_is_builtin(c));
+    testrun(!ov_codec_opus_is_builtin(0));
+
+    c = ov_codec_free(c);
+    testrun(0 == c);
+
+    factory = ov_codec_factory_free(factory);
+    testrun(0 == factory);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 OV_TEST_RUN("ov_codec", test_ov_codec_free, test_ov_codec_type_id,
             test_ov_codec_encode, test_ov_codec_decode,
             test_ov_codec_get_parameters, test_ov_codec_get_samplerate_hertz,
@@ -1538,6 +1606,7 @@ OV_TEST_RUN("ov_codec", test_ov_codec_free, test_ov_codec_type_id,
             test_resampling_stereo, test_resampling_stereo_broken_state,
             test_resampled_codec_arguments, test_ov_codec_get_channels,
             test_ov_codec_to_value_errors, test_sample_rate_limits,
-            test_ov_codec_parameters_channels, test_overlap_rules);
+            test_ov_codec_parameters_channels, test_overlap_rules,
+            test_plugin_under_builtin_id);
 
 /*----------------------------------------------------------------------------*/

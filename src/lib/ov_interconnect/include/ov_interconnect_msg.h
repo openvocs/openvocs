@@ -36,6 +36,43 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
+/** Version of the signaling this library speaks: 2. A remote
+ * which sends none (as former versions of this library) speaks version 1.
+ * It is raised if some later message means something else to a
+ * remote which knows it; what a remote does not know it ignores. */
+#define OV_INTERCONNECT_MSG_PROTOCOL 2
+
+/** Optional key of the parameter of a register, and of the response to it:
+ * OV_INTERCONNECT_MSG_PROTOCOL of the sender, a number. */
+#define OV_INTERCONNECT_MSG_VERSION "version"
+
+/** Optional key beside OV_INTERCONNECT_MSG_VERSION: what the sender is able
+ * to do, an array of strings. An unknown one is to be ignored. */
+#define OV_INTERCONNECT_MSG_CAPABILITIES "capabilities"
+
+/** Capability: keepalives with MESSAGE-INTEGRITY
+ * (OV_INTERCONNECT_MSG_KEEPALIVE_KEY) */
+#define OV_INTERCONNECT_CAPABILITY_SIGNED_KEEPALIVE "signed_keepalive"
+
+/** Set version and capabilities of this library at the parameter of a
+ * register, or the response to it. */
+bool ov_interconnect_msg_set_capabilities(ov_value *object);
+
+/** The version of the signaling of the sender of object (parameter of a
+ * register, or the response to it). 1 if it tells none, or no valid one. */
+uint32_t ov_interconnect_msg_get_version(const ov_value *object);
+
+/** Does the sender of object tell that it has the capability? A remote
+ * of version 1 tells none, whatever it is able to do. */
+bool ov_interconnect_msg_has_capability(const ov_value *object,
+                                        const char *capability);
+
+/*----------------------------------------------------------------------------*/
+
 /** Create a signaling register message with instance name and password. */
 ov_value *ov_interconnect_msg_register(const char *name, const char *pass);
 
@@ -93,5 +130,10 @@ bool ov_interconnect_msg_get_keepalive_key(const ov_value *object,
 
 /** Create a signaling connect_loops message to announce loops to a peer. */
 ov_value *ov_interconnect_msg_connect_loops(void);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_interconnect_msg_h */

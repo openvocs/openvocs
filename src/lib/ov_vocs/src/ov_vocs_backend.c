@@ -40,8 +40,10 @@
 #include <ov_log/ov_log.h>
 
 #include <ov_app/ov_app.h>
+#include <ov_app/ov_app_protocol.h>
 #include <ov_auth/ov_auth_throttle.h>
 #include <ov_value/ov_value_api.h>
+#include <ov_net/ov_timer_keep.h>
 
 #include <stdlib.h>
 #include <string.h>
@@ -490,8 +492,18 @@ static void close_broken(ov_vocs_backend *self) {
         unlock(self);
 
         // calls cb_close. Nobody else closes the socket meanwhile.
-        if (select.found && !ov_app_close(self->app, socket))
-            ov_log_error("failed to close the mixer at socket %i", socket);
+        if (select.found && !ov_app_close(self->app, socket)) {
+
+            ov_log_error("failed to close the mixer at socket %i, tried again",
+                         socket);
+
+            // with the next check
+            if (!lock(self)) return;
+            Mixer *mixer = ov_dict_get(self->mixers, (void *)(intptr_t)socket);
+            if (mixer) mixer->closing = false;
+            unlock(self);
+            return;
+        }
 
     } while (select.found);
 }
@@ -601,12 +613,9 @@ static void timer_set(ov_vocs_backend *self, uint64_t usec) {
 
     ov_event_loop *loop = self->config.loop;
 
-    if (OV_TIMER_INVALID != self->timer)
-        loop->timer.unset(loop, self->timer, NULL);
+    ov_timer_keep_unset(loop, self->timer, self, cb_check);
 
-    self->timer = loop->timer.set(loop, usec, self, cb_check);
-
-    if (OV_TIMER_INVALID == self->timer)
+    if (!ov_timer_keep_set(loop, usec, self, cb_check, &self->timer))
         ov_log_error("failed to set the timer of the backend");
 }
 
@@ -625,10 +634,14 @@ static bool cb_check(uint32_t id, void *userdata) {
     close_broken(self);
     tell_lost(self);
 
-    if (!lock(self)) return false;
-    ov_dict_for_each(self->mixers, self, check_mixer);
-    bool waiting = (0 < ov_list_count(self->lost));
-    unlock(self);
+    // (not locked: with the next check)
+    bool waiting = true;
+
+    if (lock(self)) {
+        ov_dict_for_each(self->mixers, self, check_mixer);
+        waiting = (0 < ov_list_count(self->lost));
+        unlock(self);
+    }
 
     uint64_t usec = self->config.limits.request_usec / 4;
 
@@ -662,7 +675,9 @@ static void cb_close(void *userdata, int socket) {
 
     if (mixer) {
         set_broken_unlocked(self, mixer);
-        ov_list_push(self->lost, mixer);
+        if (!ov_list_push(self->lost, mixer))
+            ov_log_error("no memory, the loss of the mixer at %i is not told",
+                         socket);
     }
 
     unlock(self);
@@ -808,6 +823,8 @@ static void cb_register(void *userdata, const char *name, int socket,
         return;
     }
 
+    ov_app_protocol_check(input, "mixer", socket);
+
     uint64_t code = OV_ERROR_CODE_AUTH;
 
     if (!lock(self)) {
@@ -942,6 +959,22 @@ ov_vocs_backend *ov_vocs_backend_create(ov_vocs_backend_config config) {
         goto error;
     }
 
+    // refused by each mixer: they would come and go without end
+    if (config.mixer.configure) {
+
+        const ov_mixer_config *mixer = &config.mixer.config;
+
+        if (mixer->agc.enabled && !ov_pcm_agc_config_valid(mixer->agc)) {
+            ov_log_error("backend config with an invalid agc of the mixers");
+            goto error;
+        }
+
+        if (0 < mixer->comfort_noise_max_amplitude) {
+            ov_log_error("backend config with a noise of the mixers above 0 dB");
+            goto error;
+        }
+    }
+
     if (0 == config.limits.request_usec)
         config.limits.request_usec = DEFAULT_REQUEST_USEC;
 
@@ -1002,9 +1035,7 @@ ov_vocs_backend *ov_vocs_backend_free(ov_vocs_backend *self) {
 
     if (!ov_vocs_backend_cast(self)) return self;
 
-    if (OV_TIMER_INVALID != self->timer)
-        self->config.loop->timer.unset(self->config.loop, self->timer, NULL);
-
+    ov_timer_keep_unset(self->config.loop, self->timer, self, cb_check);
     self->timer = OV_TIMER_INVALID;
 
     /* Waits for the workers, and does not call cb_close. They call back with

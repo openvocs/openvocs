@@ -40,6 +40,10 @@ Copyright   2018        German Aerospace Center DLR e.V.,
 #include <stdbool.h>
 #include <unistd.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /******************************************************************************
  *
  *  TYPEDEFS
@@ -61,6 +65,7 @@ struct ov_thread_lock_struct {
     _Atomic(pthread_t) owner;
 #endif
 };
+/* The layout is frozen: no member is added to it. */
 
 typedef struct ov_thread_lock_struct ov_thread_lock;
 
@@ -143,4 +148,9 @@ bool ov_thread_lock_notify(ov_thread_lock *lock);
 bool ov_thread_lock_notify_all(ov_thread_lock *lock);
 
 /*---------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif /* ov_thread_lock.h */

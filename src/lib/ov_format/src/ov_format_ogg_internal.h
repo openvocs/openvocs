@@ -143,6 +143,14 @@ typedef struct {
         size_t capacity;
     } pending;
 
+    /* What the search for the next page may cost in all, see
+     * resync_is_allowed() */
+    struct {
+        uint64_t octets_read;   // from the lower layer
+        uint64_t octets_reread; // put back of pages which were refused
+        bool exhausted;         // for good
+    } resync;
+
     ov_buffer *chunk;
     Page page;
 
@@ -205,6 +213,9 @@ OggIn *ov_format_ogg_i_in_free(OggIn *self);
 ov_buffer ov_format_ogg_i_impl_next_chunk(ov_format *f, size_t requested_bytes,
                                           void *data);
 bool ov_format_ogg_i_in_has_unread(OggIn const *self);
+
+/** True if the stream ended as its searches for a page reached their limit */
+bool ov_format_ogg_i_in_exhausted(OggIn const *self);
 
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC visibility pop

@@ -43,6 +43,10 @@
 #include <pthread.h>
 #include <time.h>
 
+/* What only has to happen gets 10 s, counted by the clock: the turns of a loop
+ * are no time, there are many of them while a thread waits for a processor */
+#define WAIT_USEC (10ULL * 1000 * 1000)
+
 static bool fake_resolve(ov_socket_async *self, const char *host,
                          uint16_t port, ov_socket_transport transport,
                          int preferred_family, void *userdata,
@@ -316,7 +320,6 @@ static void fake_reset(void) { memset(&fake, 0, sizeof(fake)); }
 #include <time.h>
 
 #define TEST_SLICE_USEC 3000
-#define TEST_SLICES_MAX 2000
 
 #define TEST_MESSAGES_MAX 16
 #define TEST_DOMAIN "openvocs.test"
@@ -469,7 +472,9 @@ static void run_slices(ov_event_loop *loop, size_t slices) {
 
 static bool wait_messages(struct fixture *f, size_t count) {
 
-    for (size_t i = 0; (i < TEST_SLICES_MAX) && (f->count < count); i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (f->count < count) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         ov_event_loop_run(f->loop, TEST_SLICE_USEC);
 
     return f->count >= count;
@@ -479,7 +484,9 @@ static bool wait_messages(struct fixture *f, size_t count) {
 
 static bool wait_closed(struct fixture *f, size_t count) {
 
-    for (size_t i = 0; (i < TEST_SLICES_MAX) && (f->closed_count < count); i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (f->closed_count < count) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         ov_event_loop_run(f->loop, TEST_SLICE_USEC);
 
     return f->closed_count >= count;
@@ -595,7 +602,8 @@ static int raw_tcp_connect(uint16_t port, uint16_t *own_port) {
 
 static int raw_tcp_accept(ov_event_loop *loop, int listener) {
 
-    for (size_t i = 0; i < TEST_SLICES_MAX; i++) {
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);) {
 
         int fd = accept(listener, NULL, NULL);
 
@@ -640,7 +648,8 @@ static bool raw_write(int fd, const char *data, size_t length) {
 static ssize_t raw_recv(ov_event_loop *loop, int fd, char *buffer,
                         size_t size) {
 
-    for (size_t i = 0; i < TEST_SLICES_MAX; i++) {
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);) {
 
         ssize_t bytes = recv(fd, buffer, size, 0);
 
@@ -872,9 +881,14 @@ static bool write_certificate(const char *name, const char *cert_path,
         goto done;
     fclose(fp);
 
-    fp = fopen(key_path, "w");
-    if (!fp)
+    // a private key others may read is refused (ov_io)
+    int key_fd = open(key_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    fp = (0 <= key_fd) ? fdopen(key_fd, "w") : NULL;
+    if (!fp) {
+        if (0 <= key_fd)
+            close(key_fd);
         goto done;
+    }
     if (1 != PEM_write_PrivateKey(fp, pkey, NULL, NULL, 0, NULL, NULL))
         goto done;
 
@@ -1264,11 +1278,41 @@ int test_ov_sip_transport_resolve(void) {
     testrun(ov_sip_uri_parse_string("sip:192.0.2.1;transport=sctp", &uri));
     testrun(!ov_sip_transport_resolve(f.transport, &uri, &peer));
 
-    // multicast maddr in place of the host is honored
+    // a multicast or unspecified maddr (of a Contact of anybody) refuses
+    // the URI: no requests to a group
     testrun(ov_sip_uri_parse_string("sip:alice@example.invalid;maddr=224.2.0.1",
                                     &uri));
-    testrun(ov_sip_transport_resolve(f.transport, &uri, &peer));
-    testrun(peer_is(&peer, OV_SIP_TRANSPORT_UDP, "224.2.0.1", 5060));
+    testrun(!ov_sip_transport_resolve(f.transport, &uri, &peer));
+    testrun(ov_sip_uri_parse_string("sip:alice@192.0.2.1;maddr=224.0.0.1",
+                                    &uri));
+    testrun(!ov_sip_transport_resolve(f.transport, &uri, &peer));
+    testrun(!ov_sip_transport_resolve_numeric(f.transport, &uri, &peer));
+    testrun(ov_sip_uri_parse_string("sip:alice@192.0.2.1;maddr=[ff02::1]",
+                                    &uri));
+    testrun(!ov_sip_transport_resolve(f.transport, &uri, &peer));
+    testrun(ov_sip_uri_parse_string("sip:alice@192.0.2.1;maddr=0.0.0.0",
+                                    &uri));
+    testrun(!ov_sip_transport_resolve(f.transport, &uri, &peer));
+
+    // nor is the host of the URI one
+    // the same address, written as IPv6
+    const char *mapped[] = {"sip:alice@[::ffff:224.0.0.1]",
+                            "sip:alice@[::ffff:0.0.0.0]",
+                            "sip:alice@192.0.2.1;maddr=[::ffff:224.0.0.1]"};
+    for (size_t i = 0; i < sizeof(mapped) / sizeof(mapped[0]); i++) {
+        testrun(ov_sip_uri_parse_string(mapped[i], &uri));
+        testrun(!ov_sip_transport_resolve_numeric(f.transport, &uri, &peer));
+    }
+    testrun(ov_sip_uri_parse_string("sip:alice@[::ffff:192.0.2.1]", &uri));
+    testrun(ov_sip_transport_resolve_numeric(f.transport, &uri, &peer));
+
+    testrun(ov_sip_uri_parse_string("sip:alice@224.0.0.1", &uri));
+    testrun(!ov_sip_transport_resolve(f.transport, &uri, &peer));
+    testrun(!ov_sip_transport_resolve_numeric(f.transport, &uri, &peer));
+    testrun(ov_sip_uri_parse_string("sip:alice@0.0.0.0", &uri));
+    testrun(!ov_sip_transport_resolve(f.transport, &uri, &peer));
+    testrun(ov_sip_uri_parse_string("sip:alice@[::]", &uri));
+    testrun(!ov_sip_transport_resolve(f.transport, &uri, &peer));
 
     // non-multicast / hostname maddr is ignored (falls back to uri host, anti-SSRF)
     testrun(ov_sip_uri_parse_string("sip:alice@192.0.2.1;maddr=192.0.2.9",
@@ -1731,6 +1775,27 @@ int test_udp_receive_invalid(void) {
     testrun(0 == strncmp(buffer, "SIP/2.0 400 ", 12));
     testrun(NULL != strstr(buffer, "bad-two"));
 
+    // a response of status 000 is no message at all: dropped, not taken for
+    // a request which gets a 400. The next answer is the one to bad-two.
+    const char *zero = "SIP/2.0 000 x\r\n"
+                       "Via: SIP/2.0/UDP 10.0.0.1;branch=z9hG4bK2\r\n"
+                       "From: <sip:alice@example.com>;tag=1\r\n"
+                       "To: <sip:bob@example.com>\r\n"
+                       "Call-ID: bad-zero\r\n"
+                       "CSeq: 1 OPTIONS\r\n"
+                       "Content-Length: 0\r\n"
+                       "\r\n";
+
+    testrun(raw_udp_send(raw, port, zero, strlen(zero)));
+    testrun(raw_udp_send(raw, port, no_tag, strlen(no_tag)));
+    bytes = raw_recv(f.loop, raw, buffer, sizeof(buffer) - 1);
+    testrun(bytes > 0);
+    buffer[bytes] = 0;
+    testrun(0 == strncmp(buffer, "SIP/2.0 400 ", 12));
+    testrun(NULL != strstr(buffer, "bad-two"));
+    testrun(NULL == strstr(buffer, "bad-zero"));
+    testrun(0 == f.count);
+
     // some other version of SIP: 505
     const char *version = "OPTIONS sip:bob@127.0.0.1 SIP/3.0\r\n"
                           "Via: SIP/2.0/UDP 10.0.0.1;branch=z9hG4bK2\r\n"
@@ -1969,7 +2034,8 @@ int test_udp_send(void) {
     struct sockaddr_in from = {0};
     socklen_t from_len = sizeof(from);
 
-    for (size_t i = 0; i < TEST_SLICES_MAX; i++) {
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);) {
 
         bytes = recvfrom(raw1, buffer, sizeof(buffer), 0,
                          (struct sockaddr *)&from, &from_len);
@@ -2432,6 +2498,24 @@ int test_tcp_receive(void) {
 
     fixture_drop_messages(&f);
 
+    // a response of status 7xx with its Content-Length: just that one is
+    // dropped, the connection and the messages behind it stay
+    len = make_response(buffer, sizeof(buffer), via, "seven");
+    testrun(len > 12);
+    memcpy(buffer + 8, "799", 3);
+    char own[1024] = {0};
+    size_t own_len = make_response(own, sizeof(own), via, "after-seven");
+    testrun(own_len && (len + own_len < sizeof(buffer)));
+    memcpy(buffer + len, own, own_len + 1);
+    testrun(raw_write(raw, buffer, len + own_len));
+    testrun(wait_messages(&f, 1));
+    run_slices(f.loop, 3);
+    testrun(1 == f.count);
+    testrun(msg_is(f.msg[0], own));
+    testrun(0 == f.closed_count);
+
+    fixture_drop_messages(&f);
+
     // (7) the callback of a message closes the connection: the messages
     //     behind it are gone with the connection
     f.close_on_message = true;
@@ -2508,6 +2592,92 @@ int test_tcp_receive(void) {
     testrun(msg_is(f.msg[1], two));
     close(raw);
 
+    fixture_clear(&f);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static size_t make_options_with_body(char *out, size_t size, const char *via,
+                                     const char *call_id, size_t body) {
+
+    int bytes = snprintf(out, size,
+                         "OPTIONS sip:bob@127.0.0.1 SIP/2.0\r\n"
+                         "Via: %s\r\n"
+                         "Max-Forwards: 70\r\n"
+                         "From: <sip:alice@example.com>;tag=1928301774\r\n"
+                         "To: <sip:bob@example.com>\r\n"
+                         "Call-ID: %s\r\n"
+                         "CSeq: 1 OPTIONS\r\n"
+                         "Content-Type: text/plain\r\n"
+                         "Content-Length: %zu\r\n"
+                         "\r\n",
+                         via, call_id, body);
+
+    if ((bytes < 1) || ((size_t)bytes + body >= size))
+        return 0;
+
+    memset(out + bytes, 'x', body);
+    return (size_t)bytes + body;
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_tcp_default_stream_limit(void) {
+
+    /* Without message.buffer.max_size, a message of a stream is at most
+     * OV_SIP_TRANSPORT_STREAM_MAX_MESSAGE, not the 1 MiB of the parser */
+
+    struct fixture f = {0};
+    testrun(fixture_init(&f, true, true));
+
+    uint16_t port = local_port(&f, OV_SIP_TRANSPORT_TCP);
+    testrun(0 != port);
+
+    // UDP keeps the parser default (a datagram limits it anyway)
+    testrun(OV_SIP_TRANSPORT_STREAM_MAX_MESSAGE <
+            f.transport->message.buffer.max_size);
+
+    const size_t size = 2 * OV_SIP_TRANSPORT_STREAM_MAX_MESSAGE;
+    char *buffer = calloc(1, size);
+    testrun(buffer);
+
+    char via[512] = {0};
+    uint16_t raw_port = 0;
+
+    // below the limit: delivered
+    int raw = raw_tcp_connect(port, &raw_port);
+    testrun(raw >= 0);
+    snprintf(via, sizeof(via), "SIP/2.0/TCP 127.0.0.1:%u;branch=z9hG4bK1",
+             raw_port);
+
+    size_t len = make_options_with_body(
+        buffer, size, via, "small", OV_SIP_TRANSPORT_STREAM_MAX_MESSAGE / 2);
+    testrun(0 != len);
+    testrun(raw_write(raw, buffer, len));
+    testrun(wait_messages(&f, 1));
+    testrun(0 == f.closed_count);
+    close(raw);
+    testrun(wait_closed(&f, 1));
+    fixture_drop_messages(&f);
+
+    // a body announced beyond the limit closes the connection at once,
+    // without waiting for the body
+    raw = raw_tcp_connect(port, &raw_port);
+    testrun(raw >= 0);
+    snprintf(via, sizeof(via), "SIP/2.0/TCP 127.0.0.1:%u;branch=z9hG4bK2",
+             raw_port);
+
+    len = make_options_with_body(buffer, size, via, "large",
+                                 OV_SIP_TRANSPORT_STREAM_MAX_MESSAGE);
+    testrun(0 != len);
+    // the header only
+    testrun(raw_write(raw, buffer, len - OV_SIP_TRANSPORT_STREAM_MAX_MESSAGE));
+    testrun(wait_closed(&f, 1));
+    testrun(0 == f.count);
+    close(raw);
+
+    free(buffer);
     fixture_clear(&f);
     return testrun_log_success();
 }
@@ -3153,6 +3323,13 @@ int test_tls(void) {
     bad = config;
     bad.ssl.ca.file[0] = 0;
     testrun(!ov_sip_transport_create(bad));
+
+    // none is needed if no client certificates are used
+    bad.ssl.no_client_cert = true;
+    a.transport = ov_sip_transport_create(bad);
+    testrun(a.transport);
+    testrun(ov_sip_transport_has(a.transport, OV_SIP_TRANSPORT_TLS));
+    testrun(NULL == ov_sip_transport_free(a.transport));
 
     a.transport = ov_sip_transport_create(config);
     testrun(a.transport);
@@ -4524,7 +4701,8 @@ static bool udp_settled(int fd) {
 
     int last = -1;
 
-    for (size_t i = 0; i < 1000; i++) {
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);) {
 
         int bytes = 0;
 
@@ -5091,7 +5269,9 @@ int test_impl_connected_background(void) {
     raw2 = raw_tcp_accept(f.loop, second);
     testrun(raw2 >= 0);
 
-    for (size_t i = 0; (i < TEST_SLICES_MAX) && !idle->connected; i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         !idle->connected &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         ov_event_loop_run(f.loop, TEST_SLICE_USEC);
 
     testrun(idle->connected);
@@ -5560,21 +5740,22 @@ int test_impl_resolve_and_send_checks(void) {
     ov_sip_uri uri = {0};
     ov_sip_peer peer = {0};
 
-    /* resolve: maddr is used if it is a multicast address, of IPv6 with
-     * or without brackets */
+    /* resolve: a multicast maddr refuses the URI, of IPv6 with or without
+     * brackets */
 
     testrun(ov_sip_uri_parse_string("sip:alice@192.0.2.1;maddr=224.0.0.9",
                                     &uri));
     testrun(1 == uri.params.count);
+    testrun(!ov_sip_transport_resolve(self, &uri, &peer));
 
     uri.params.item[0].value = ov_sip_pointer_from_string("[ff02::9]");
-    testrun(ov_sip_transport_resolve(self, &uri, &peer));
-    testrun(peer_is(&peer, OV_SIP_TRANSPORT_UDP, "ff02::9", 5060));
-    testrun(0 == peer.domain[0]);
+    testrun(!ov_sip_transport_resolve(self, &uri, &peer));
 
     uri.params.item[0].value = ov_sip_pointer_from_string("ff02::9");
-    testrun(ov_sip_transport_resolve(self, &uri, &peer));
-    testrun(peer_is(&peer, OV_SIP_TRANSPORT_UDP, "ff02::9", 5060));
+    testrun(!ov_sip_transport_resolve(self, &uri, &peer));
+
+    uri.params.item[0].value = ov_sip_pointer_from_string("[::]");
+    testrun(!ov_sip_transport_resolve(self, &uri, &peer));
 
     // no multicast address, no address, nothing
     uri.params.item[0].value = ov_sip_pointer_from_string("[2001:db8::9]");
@@ -6140,7 +6321,9 @@ static int test_ov_sip_transport_resolve_async(void) {
     testrun(ov_sip_transport_resolve_async(
         f.transport, &uri, &ctx, cb_test_async_resolve, cb_test_async_cancel));
 
-    for (size_t i = 0; (i < 200) && !ctx.called; i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         !ctx.called &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         f.loop->run(f.loop, 10 * 1000);
 
     testrun(ctx.called);
@@ -6352,7 +6535,9 @@ int test_impl_lookup_budget(void) {
     testrun(!f.transport->lookup.busy);
     testrun(0 == waited.called);
 
-    for (size_t i = 0; (i < 200) && (0 == waited.called); i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (0 == waited.called) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         ov_event_loop_run(f.loop, TEST_SLICE_USEC);
 
     testrun(1 == waited.called);
@@ -6489,7 +6674,9 @@ int test_impl_lookup_response_counted(void) {
 
     /* the deadline: all are given up, the slot of the one the resolver
      * has stays taken, those which waited are never handed on */
-    for (size_t i = 0; (i < 400) && (app.called < IMPL_PENDING_MAX - 1); i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (app.called < IMPL_PENDING_MAX - 1) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         ov_event_loop_run(f.loop, TEST_SLICE_USEC);
 
     testrun(IMPL_PENDING_MAX - 1 == app.called);
@@ -6646,7 +6833,9 @@ int test_impl_lookup_timeout(void) {
     testrun(1 == f.transport->lookup.held_peer);
     testrun(!f.transport->lookup.busy_peer);
 
-    for (size_t i = 0; (i < 200) && (0 == discarded.called); i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (0 == discarded.called) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         ov_event_loop_run(f.loop, TEST_SLICE_USEC);
 
     testrun(1 == discarded.called);
@@ -6667,7 +6856,9 @@ int test_impl_lookup_timeout(void) {
     testrun(1 == f.transport->lookup.held);
 
     // too long: failed, but the slot stays taken until it is returned
-    for (size_t i = 0; (i < 400) && (0 == slow.called); i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (0 == slow.called) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         ov_event_loop_run(f.loop, TEST_SLICE_USEC);
 
     testrun(1 == slow.called);
@@ -6695,7 +6886,9 @@ int test_impl_lookup_timeout(void) {
     LookupCount stuck = {0};
     testrun(ov_sip_transport_resolve_async(f.transport, &uri, &stuck,
                                            cb_lookup_count, cb_lookup_cancel));
-    for (size_t i = 0; (i < 400) && (0 == stuck.called); i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (0 == stuck.called) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         ov_event_loop_run(f.loop, TEST_SLICE_USEC);
     testrun(1 == stuck.called);
 
@@ -6752,7 +6945,9 @@ int test_impl_lookup_peer_hostile(void) {
     testrun(0 == strcmp(fake.lookup[0].host, "evil.test"));
 
     // evil.test runs long: the next name goes to another worker
-    for (size_t i = 0; (i < 400) && (fake.count < 2) && (0 == a.called); i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (fake.count < 2) && (0 == a.called) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         ov_event_loop_run(f.loop, TEST_SLICE_USEC);
 
     testrun(2 == fake.count);
@@ -6774,8 +6969,9 @@ int test_impl_lookup_peer_hostile(void) {
 
     // the deadline: both lookups of evil.test fail, the second one was
     // never handed on
-    for (size_t i = 0;
-         (i < 400) && ((0 == evil.called) || (0 == evil_again.called)); i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         ((0 == evil.called) || (0 == evil_again.called)) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         ov_event_loop_run(f.loop, TEST_SLICE_USEC);
 
     testrun(1 == evil.called);
@@ -6789,7 +6985,9 @@ int test_impl_lookup_peer_hostile(void) {
     testrun(resolve_peer_name(f.transport, "EVIL.test", &repeated));
     testrun(0 == repeated.called);
 
-    for (size_t i = 0; (i < 200) && (0 == repeated.called); i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (0 == repeated.called) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         ov_event_loop_run(f.loop, TEST_SLICE_USEC);
 
     testrun(1 == repeated.called);
@@ -6809,7 +7007,9 @@ int test_impl_lookup_peer_hostile(void) {
     LookupCount cached = {0};
     testrun(resolve_peer_name(f.transport, "evil.test", &cached));
     testrun(4 == fake.count);
-    for (size_t i = 0; (i < 200) && (0 == cached.called); i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (0 == cached.called) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         ov_event_loop_run(f.loop, TEST_SLICE_USEC);
     testrun(1 == cached.failed);
 
@@ -6862,7 +7062,9 @@ int test_impl_lookup_peer_hostile(void) {
     testrun(resolve_peer_name(f.transport, "s4.test", &stuck));
     testrun(resolve_peer_name(f.transport, "next.test", &waits));
 
-    for (size_t i = 0; (i < 400) && (fake.count < 9); i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (fake.count < 9) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         ov_event_loop_run(f.loop, TEST_SLICE_USEC);
 
     testrun(9 == fake.count);
@@ -7100,6 +7302,96 @@ int test_impl_reject_limit(void) {
  *      ------------------------------------------------------------------------
  */
 
+/* The loop has no timer for a while: for the next ones asked for (refuse), or
+ * for none at all (none) */
+static struct {
+
+    uint32_t (*set)(ov_event_loop *, uint64_t, void *,
+                    bool (*)(uint32_t, void *));
+    bool none;
+    size_t refuse;
+    size_t refused;
+
+} gate;
+
+static uint32_t gate_set(ov_event_loop *l, uint64_t usec, void *data,
+                         bool (*callback)(uint32_t, void *)) {
+
+    if (gate.none || (0 < gate.refuse)) {
+
+        if (0 < gate.refuse)
+            gate.refuse--;
+        gate.refused++;
+        return OV_TIMER_INVALID;
+    }
+
+    return gate.set(l, usec, data, callback);
+}
+
+static void gate_open(ov_event_loop *l) {
+
+    memset(&gate, 0, sizeof(gate));
+    gate.set = l->timer.set;
+    l->timer.set = gate_set;
+}
+
+static void gate_close(ov_event_loop *l) { l->timer.set = gate.set; }
+
+/*----------------------------------------------------------------------------*/
+
+static int check_lookup_without_timer(void) {
+
+    // 0: the spare timer stands in, 1: there is none until some event
+    for (int round = 0; round < 2; round++) {
+
+        struct fixture f = {0};
+        testrun(fixture_init(&f, true, false));
+        fake_reset();
+        fake.hold = true;
+
+        f.transport->lookup.timeout_usec = 30 * 1000;
+        f.transport->lookup.tick_usec = 5 * 1000;
+
+        ov_sip_uri uri = {0};
+        testrun(ov_sip_uri_parse_string("sip:registrar.test", &uri));
+        LookupCount app = {0};
+
+        gate_open(f.loop);
+        gate.refuse = 1;
+        gate.none = (1 == round);
+
+        testrun(ov_sip_transport_resolve_async(
+            f.transport, &uri, &app, cb_lookup_count, cb_lookup_cancel));
+        testrun(0 < gate.refused);
+
+        if (1 == round) {
+
+            run_slices(f.loop, 20);
+            testrun(0 == app.called);
+
+            gate.none = false;
+            enter(f.transport);
+            leave(f.transport);
+        }
+
+        for (uint64_t start_ = ov_time_get_current_time_usecs();
+             (0 == app.called) &&
+             (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
+            ov_event_loop_run(f.loop, TEST_SLICE_USEC);
+
+        testrun(1 == app.called);
+        testrun(1 == app.failed);
+
+        gate_close(f.loop);
+        fixture_clear(&f);
+        fake_reset();
+    }
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int all_tests(void) {
 
     testrun_init();
@@ -7120,6 +7412,7 @@ int all_tests(void) {
     testrun_test(test_udp_send);
 
     testrun_test(test_tcp_receive);
+    testrun_test(test_tcp_default_stream_limit);
     testrun_test(test_tcp_send);
     testrun_test(test_tcp_connect_failure);
 
@@ -7148,6 +7441,7 @@ int all_tests(void) {
     testrun_test(test_impl_lookup_response_counted);
     testrun_test(test_impl_lookup_resolver_not_freed);
     testrun_test(test_impl_lookup_timeout);
+    testrun_test(check_lookup_without_timer);
     testrun_test(test_impl_lookup_peer_hostile);
     testrun_test(test_impl_lookup_free_stall);
     testrun_test(test_impl_dscp);

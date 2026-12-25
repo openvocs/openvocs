@@ -70,6 +70,7 @@ OV_LIB_DIRS      += ov_license
 OV_LIB_DIRS      += ov_app
 OV_LIB_DIRS      += ov_interconnect
 OV_LIB_DIRS      += ov_vad
+OV_LIB_DIRS      += ov_merge
 OV_LIB_DIRS      += ov_ice_proxy
 OV_LIB_DIRS      += ov_mixer
 OV_LIB_DIRS      += ov_vocs

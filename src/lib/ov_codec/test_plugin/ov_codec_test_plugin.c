@@ -86,11 +86,30 @@ static ov_value *plugin_get_parameters(const ov_codec *codec) {
                                   Plugin hooks
  ****************************************************************************/
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("default")))
+#endif
 char const *openvocs_plugin_codec_id(void);
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("default")))
+#endif
 ov_codec *openvocs_plugin_codec_create(uint32_t ssid,
                                        const ov_value *parameters);
 
 char const *openvocs_plugin_codec_id(void) { return "test_codec"; }
+
+/* Built without a version it is one of openvocs up to 4.7.0, which had none */
+#if defined(OV_CODEC_TEST_PLUGIN_VERSION)
+
+__attribute__((visibility("default"))) uint32_t
+openvocs_plugin_codec_version(void);
+
+uint32_t openvocs_plugin_codec_version(void) {
+
+    return OV_CODEC_TEST_PLUGIN_VERSION;
+}
+
+#endif
 
 /*----------------------------------------------------------------------------*/
 

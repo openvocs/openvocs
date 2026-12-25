@@ -36,6 +36,10 @@
 #ifndef ov_turn_attr_address_error_code_h
 #define ov_turn_attr_address_error_code_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define TURN_ADDRESS_ERROR_CODE 0x8001 /**< TURN ADDRESS-ERROR-CODE attribute type (RFC 8656). */
 #define OV_TURN_PHRASE_MAX 500         /**< Maximum length of a TURN error reason phrase in bytes. */
 
@@ -104,5 +108,10 @@ bool ov_turn_attr_address_error_code_decode(const uint8_t *buffer,
                                             uint16_t *code,
                                             const uint8_t **phrase,
                                             size_t *len);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_turn_attr_address_error_code_h */

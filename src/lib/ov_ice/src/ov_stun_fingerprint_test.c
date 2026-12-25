@@ -113,6 +113,15 @@ int test_ov_stun_add_fingerprint(void) {
     // < min
     testrun(!ov_stun_add_fingerprint(head, 27, ptr, NULL));
 
+    /* The length of the header has 16 bit: a fingerprint behind more than
+     * 65535 + 20 - 8 bytes is refused, the length was cut */
+    uint8_t *large = calloc(1, 70000);
+    testrun(large);
+    testrun(!ov_stun_add_fingerprint(large, 70000, large + 65548, NULL));
+    testrun(ov_stun_add_fingerprint(large, 70000, large + 65544, NULL));
+    testrun(65535 - 3 == ((large[2] << 8) | large[3]));
+    free(large);
+
     memset(buffer, 0, 100);
     memset(expect, 0, 100);
     // min

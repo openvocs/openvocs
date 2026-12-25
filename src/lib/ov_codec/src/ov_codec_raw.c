@@ -30,6 +30,7 @@ Copyright   2017        German Aerospace Center DLR e.V.,
  **/
 
 #include "../include/ov_codec_raw.h"
+#include "ov_codec_internal.h"
 #include <ov_base/ov_utils.h>
 
 /*---------------------------------------------------------------------------*/
@@ -103,7 +104,7 @@ static ov_codec *impl_codec_create(uint32_t ssid,
                                    const ov_value *parameters) {
 
     UNUSED(ssid);
-    UNUSED(parameters);
+    ov_codec_warn_sample_rate(ov_codec_raw_id(), parameters);
 
     struct ov_codec_raw_struct *raw =
         calloc(1, sizeof(struct ov_codec_raw_struct));

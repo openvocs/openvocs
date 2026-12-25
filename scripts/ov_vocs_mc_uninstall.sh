@@ -34,6 +34,7 @@
 
 systemctl disable ov_cc_mixer.target
 systemctl disable ov_cc_vad.service
+systemctl disable ov_cc_merge.service
 systemctl disable ov_cc_ice_proxy.service
 systemctl disable ov_cc_vocs.service
 systemctl disable ov_cc.service

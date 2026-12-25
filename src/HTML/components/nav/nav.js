@@ -27,7 +27,7 @@
 
     ---------------------------------------------------------------------------
 */
-import * as CSS from "/css/css.js";
+import * as OV_CSS from "../../css/css.js";
 
 export default class ov_Nav extends HTMLElement {
     constructor() {
@@ -85,24 +85,32 @@ export default class ov_Nav extends HTMLElement {
     }
 
     update_item(value, new_name, new_value) {
-        let element = this.querySelector("input[value='" + value + "']");
+        let element = this.querySelector('input[value="' + CSS.escape(String(value)) + '"]');
+        if (!element)
+            return;
         if (new_value)
             element.value = new_value;
         if (new_name) {
-            let label = this.querySelector("label[for=" + element.id + "]");
-            label.querySelector("span").innerText = new_name;
+            let label = this.querySelector('label[for="' + CSS.escape(element.id) + '"]');
+            let span = label ? label.querySelector("span") : null;
+            if (span)
+                span.innerText = new_name;
         }
     }
 
     remove_item(value) {
         let selected = this.value === value;
-        let element = this.querySelector("input[value='" + value + "']");
+        let element = this.querySelector('input[value="' + CSS.escape(String(value)) + '"]');
         if (element) {
-            let label = this.querySelector("label[for=" + element.id + "]");
+            let label = this.querySelector('label[for="' + CSS.escape(element.id) + '"]');
             this.removeChild(element);
-            this.removeChild(label);
-            if (selected)
-                this.value = this.querySelector("input").value;
+            if (label)
+                this.removeChild(label);
+            if (selected) {
+                let first = this.querySelector("input");
+                if (first)
+                    this.value = first.value;
+            }
         }
     }
 
@@ -114,8 +122,9 @@ export default class ov_Nav extends HTMLElement {
     }
 
     highlight(id, value) {
-        let element = this.querySelector("#" + id);
-        if (element) {
+        let element = this.querySelector("#" + CSS.escape(String(id)));
+        // (the end is shown for a while: only if there was something)
+        if (element && (value || element.classList.contains("highlight"))) {
             element.classList.toggle("highlight", value);
             void element.offsetWidth;
             element.classList.toggle("highlight_end", !value);
@@ -123,7 +132,9 @@ export default class ov_Nav extends HTMLElement {
     }
 
     indicate_loading(id, value) {
-        let element = this.querySelector("#" + id + "+label");
+        let element = this.querySelector("#" + CSS.escape(String(id)) + "+label");
+        if (!element)
+            return;
         if (value)
             element.classList.add("loading");
         else
@@ -131,7 +142,7 @@ export default class ov_Nav extends HTMLElement {
     }
 
     set value(value) {
-        let element = this.querySelector("input[value='" + value + "']");
+        let element = this.querySelector('input[value="' + CSS.escape(String(value)) + '"]');
         if (element) {
             element.checked = true;
             element.dispatchEvent(new Event('change', { bubbles: true }));
@@ -146,12 +157,8 @@ export default class ov_Nav extends HTMLElement {
         return undefined;
     }
 
-    static style_sheet = CSS.fetch_style_sheet("/components/nav/nav.css");
-    static template = async function () {
-        const response = await fetch('/components/nav/nav.html');
-        let dom = new DOMParser().parseFromString(await response.text(), 'text/html');
-        return dom.querySelector('template');
-    }();
+    static style_sheet = OV_CSS.fetch_style_sheet("/components/nav/nav.css");
+    static template = OV_CSS.fetch_template('/components/nav/nav.html');
 }
 
 customElements.define('ov-nav', ov_Nav);

@@ -50,6 +50,10 @@
 #include "ov_list.h"
 #include "ov_memory_pointer.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define OV_STRING_DEFAULT_SIZE 255 /**< Default buffer size for strings. */
 #define OV_DEFAULT_LINEBREAK "\n"  /**< Default line break sequence. */
 
@@ -449,5 +453,10 @@ char *ov_string_from_memory_pointer(const ov_memory_pointer *ptr);
 
 /*----------------------------------------------------------------------------*/
 
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_string_h */

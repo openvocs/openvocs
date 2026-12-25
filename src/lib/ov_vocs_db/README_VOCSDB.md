@@ -61,7 +61,7 @@ Snapshots are configurable with timeframe of a 1 sec resolution. Maximum perform
 ### ov_vocs_db_api
 
 This component implements the remote API used for RBAC control and management.
-It initeracts with the inmemory database as well as the persitance layer and provides functionaly to store and reload the dataset from disk.
+It interacts with the inmemory database as well as the persistance layer. There is no event to store or reload the dataset: each change is saved at once, except the ones of `db_set_layout` and `db_set_keyset_layout`, which are saved with the next change or snapshot. A change which is done, but could not be written to the disk, is answered without an error, the response has `"errors" : { "db" : "<reason>" }` then.
 
 Within the remote API functions to get, create, delete and update data is implemented. Data is clustered in ov_vocs_db_entity types, which are:
 
@@ -77,7 +77,7 @@ In addition subitems of the entities may be managed CRUD based, with access over
 #### Implementation overview
 
 1. any (sub) object must be created before content may be set
-2. any update will add data, but not delete some (sub) keys of data
+2. any update keeps the keys which are not part of it, and replaces the value of each key given (see [UPDATE](#update))
 3. to delete some (sub) key use the provided delete functionality
 4. administration is level in project access and domain access
 
@@ -85,7 +85,14 @@ In addition subitems of the entities may be managed CRUD based, with access over
 
 The events are provided by ov_core (ov_cc) at its websocket, ov_vocs provides
 the ones which read data and those of the user itself. See include/ov_vocs_db_api.h
-for all of them, and for who may use which one.
+for who provides which kind of event, and the table at the end of
+src/ov_vocs_db_api.c for all events and their kind.
+
+The events which read data, and those of the user itself (`db_get_user_data` and
+`db_set_user_data`, at ov_vocs only), are described in
+[docs/api.md](../../../docs/api.md#data-of-the-db). The ones which change data are
+described below: [CREATE](#create), [UPDATE](#update), [DELETE](#delete),
+[UPDATE KEY](#update-key), [DELETE KEY](#delete-key) and [OTHER CHANGES](#other-changes).
 
 #### Login
 
@@ -113,19 +120,25 @@ Login to the system as some user, project admin or domain admin.
 		"event":"login",
 		"parameter":
 		{
-			"password":"user11",
 			"user":"user11"
 		},
 		"uuid":"1-2-3-4"
 	},
 	"response":
 	{
-		"id":"user11"
+		"mfa_required":true,
+		"mfa":
+		{
+			"challenge":"<challenge>",
+			"rpId":"<domain>",
+			"allowCredentials":[]
+		}
 	},
-	"type":"unicast",
 	"uuid":"1-2-3-4"
 }
 ```
+
+ov_cc always requires the second factor, which has to follow. `mfa` is missing if the user has no authenticator yet. Without a second factor (ov_vocs, if not configured) the response is `{ "session" : "<session id>" }`. See [docs/api.md](../../../docs/api.md#session) for both.
 
 #### Logout
 
@@ -143,7 +156,7 @@ Logout from the system.
 
 Create some new object. Each object MUST be created in some scope, which is either a domain or some project. For example a user object may be set as domain user or project user. Scope of a project MUST be domain. Projects are managed under domains only.
 
-**NOTE** Create a new domain is currently not supported and MUST be done externaly within the filesystem before loading the data.
+**NOTE** A new domain is created with some existing domain as scope, which the user has to be admin of. The user becomes the admin of the new domain. ov_cc allows it to its own admins (`admins` of its configuration) only. The first domain MUST be created externally within the filesystem before loading the data.
 
 ##### request
 ```json
@@ -182,7 +195,6 @@ Create some new object. Each object MUST be created in some scope, which is eith
 		"uuid":"1-2-3-4"
 	},
 	"response":{},
-	"type":"unicast",
 	"uuid":"1-2-3-4"
 }
 ```
@@ -198,7 +210,7 @@ Get some entire entity object from the database. The result will contain the who
 	"parameter" :
 	{
 		"type" : "<domain | project | user | role | loop>",
-		"id" : "<id to get>",
+		"id" : "<id to get>"
 	},
 	"uuid":"1-2-3-4"
 }
@@ -220,7 +232,7 @@ Get some entire entity object from the database. The result will contain the who
 	},
 	"response":
 	{
-		"result":
+		"data":
 		{
 			"id":"loop11",
 			"roles":
@@ -234,14 +246,28 @@ Get some entire entity object from the database. The result will contain the who
 		},
 		"type":"loop"
 	},
-	"type":"unicast",
 	"uuid":"1-2-3-4"
 }
 ```
 
 #### UPDATE
 
-Update some entity with the content provided. Will add new keys to the stored dataset, but not delete previously set keys.
+Update some entity with the content provided. Keys of the entity which are not part of `data` stay as they are, the value of each key given replaces the one stored:
+
+| entity | key | what is replaced |
+|---|---|---|
+| domain, project | `users` | Users missing in it are deleted, except the user `admin`. Of a user who is there already the keys given are replaced, the others are kept. New users are added, without a password. |
+| domain, project | `roles`, `loops` | All of them: roles or loops missing in it are deleted, and of each one the keys which are not given. |
+| domain | `projects` | All of them, as `roles`: projects missing in it are deleted with their users, roles and loops. |
+| any | any other | The value as a whole, e.g. `users` of a role. |
+
+Never changed with it are:
+
+- `id`: it has to be the one of the entity, if given
+- `password`: refused for a user, role or loop, ignored within `users` and `projects` (the passwords stored are kept, with `projects` those of users who stay in their project), see `db_update_password`
+- `ldap` of a user and `ldap_users` of a role: set by the import from LDAP only
+
+If the data is refused nothing is changed, and the response may tell why: `{ "errors" : { "<id or key>" : "<reason>" } }`. `db_verify` has the same parameter, and tells whether the data is valid without a change.
 
 ##### request
 ```json
@@ -275,7 +301,6 @@ Update some entity with the content provided. Will add new keys to the stored da
 		"uuid":"1-2-3-4"
 	},
 	"response":{},
-	"type":"unicast",
 	"uuid":"1-2-3-4"
 }
 ```
@@ -311,7 +336,6 @@ Delete some entity from the DB.
 		"uuid":"1-2-3-4"
 	},
 	"response":{},
-	"type":"unicast",
 	"uuid":"1-2-3-4"
 }
 ```
@@ -354,14 +378,13 @@ Get some key of some entity e.g. the users of some project.
 		"result":"loop11",
 		"type":"loop"
 	},
-	"type":"unicast",
 	"uuid":"1-2-3-4"
 }
 ```
 
 #### UPDATE KEY
 
-Update some key of some entity with some data. E.g. update the users object of some role.
+Update some key of some entity with some data. E.g. update the users object of some role. The value is replaced as with [UPDATE](#update). The keys `id` and `password`, `ldap` of a user and `ldap_users` of a role are refused.
 
 ##### request
 ```json
@@ -369,7 +392,7 @@ Update some key of some entity with some data. E.g. update the users object of s
     "event" : "db_update_key",
     "parameter" :
     {
-        "type"  : "<domain | project | user>",
+        "type"  : "<domain | project | user | role | loop>",
         "id"    : "<id to update>",
         "key"   : "<key to update>",
         "data"  : { "<data to update>" }
@@ -394,14 +417,13 @@ Update some key of some entity with some data. E.g. update the users object of s
 		"uuid":"1-2-3-4"
 	},
 	"response":{},
-	"type":"unicast",
 	"uuid":"1-2-3-4"
 }
 ```
 
 #### DELETE KEY
 
-Delete some key of some entity.
+Delete some key of some entity. The keys refused are the ones of [UPDATE KEY](#update-key).
 
 ##### request
 ```json
@@ -409,9 +431,9 @@ Delete some key of some entity.
     "event" : "db_delete_key",
     "parameter" :
     {
-        "type"  : "<domain | project | user>",
+        "type"  : "<domain | project | user | role | loop>",
         "id"    : "<id to update>",
-        "key"   : "<key to update>"
+        "key"   : "<key to delete>"
     }
 }
 ```
@@ -432,11 +454,22 @@ Delete some key of some entity.
 		"uuid":"1-2-3-4"
 	},
 	"response":{},
-	"type":"unicast",
 	"uuid":"1-2-3-4"
 }
 ```
 
+#### OTHER CHANGES
+
+Provided by ov_cc only, as all events which change data. The response is empty, or has `errors`.
+
+| event | parameter | who | |
+|---|---|---|---|
+| `db_set_layout` | `role`, `layout` | admins of its project or domain | layout of the role |
+| `db_set_keyset_layout` | `domain`, `name`, `layout` | admins of the domain | layout `name` of the domain |
+| `db_add_domain_admin` | `domain`, `user` | admins of the domain | the user has to be one of the domain or its projects |
+| `db_add_project_admin` | `project`, `user` | admins of the project | the user has to be one of the project or its domain |
+| `db_update_password` | `user`, `password`, `current_password` | the user itself, and its admins | `current_password` is required for the own password only. 5005 if the users are the ones of LDAP |
+| `db_ldap_import` | `domain` | admins of the domain | imports from LDAP, only to the domain of the LDAP configuration (else 5000). 1003 if LDAP is not configured |
 
 #### ADMIN DOMAINS
 
@@ -445,16 +478,18 @@ Get a list of the domains the currently logged in user is admin of.
 ##### request
 ```json
 {
-    "event" : "db_get_admin_domains",
+    "event" : "db_get_admin_domains"
 }
 ```
 
 ##### response
 ```json
-"domains": 
-[
-	"localhost"
-]
+{
+	"event":"db_get_admin_domains",
+	"request": { "event":"db_get_admin_domains", "uuid":"1-2-3-4" },
+	"response": { "domains": [ "localhost" ] },
+	"uuid":"1-2-3-4"
+}
 ```
 
 #### ADMIN PROJECTS
@@ -464,12 +499,11 @@ Get a list of the projects the currently logged in user is admin of.
 ##### request
 ```json
 {
-    "event" : "db_get_admin_projects",
+    "event" : "db_get_admin_projects"
 }
 ```
 ##### response
 ```json
-"domains": 
 {
 	"event": "db_get_admin_projects",
 	"request": {
@@ -479,13 +513,12 @@ Get a list of the projects the currently logged in user is admin of.
   "response": {
     "projects": {
       "project@localhost": {
-        "domain": "project@localhost",
+        "domain": "localhost",
         "id": "project@localhost",
         "name": null
       }
     }
   },
-  "type": "unicast",
   "uuid": "d49f6f4a-ce6f-6aee-83b6-547f55b758b1"
 }
 ```

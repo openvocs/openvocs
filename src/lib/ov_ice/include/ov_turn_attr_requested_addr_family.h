@@ -36,6 +36,10 @@
 #ifndef ov_turn_attr_requested_addr_family_h
 #define ov_turn_attr_requested_addr_family_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define TURN_REQUESTED_ADDRESS_FAMILY 0x0017 /**< TURN REQUESTED-ADDRESS-FAMILY attribute type (RFC 8656). */
 #include "ov_stun_attribute.h"
 
@@ -92,5 +96,10 @@ bool ov_turn_attr_requested_addr_family_encode(uint8_t *buffer, size_t length,
 */
 bool ov_turn_attr_requested_addr_family_decode(const uint8_t *buffer,
                                                size_t length, uint16_t *number);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_turn_attr_requested_addr_family_h */

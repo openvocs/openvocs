@@ -39,12 +39,13 @@
 
 #include "../../include/ov_registered_cache.h"
 #include "../../include/ov_utils.h"
+#include <stdatomic.h>
 
 #define OV_RINGBUFFER_MAGIC_BYTES 0x52694e00
 
 /*----------------------------------------------------------------------------*/
 
-static ov_registered_cache *g_cache = 0;
+static _Atomic(ov_registered_cache *) g_cache = NULL;
 
 /******************************************************************************
  *
@@ -310,7 +311,8 @@ ov_ringbuffer *ov_ringbuffer_create(size_t capacity,
     if ((0 == capacity) || (capacity > SIZE_MAX / sizeof(void *) - 1))
         goto error;
 
-    struct internal_ringbuffer *buffer = ov_registered_cache_get(g_cache);
+    struct internal_ringbuffer *buffer = ov_registered_cache_get(
+        atomic_load_explicit(&g_cache, memory_order_acquire));
 
     if (0 == buffer) {
 
@@ -404,7 +406,8 @@ static ov_ringbuffer *ringbuffer_free(ov_ringbuffer *self) {
     /* Free linked list infrastructure */
     struct internal_ringbuffer *internal = (struct internal_ringbuffer *)self;
 
-    if (0 != ov_registered_cache_put(g_cache, self)) {
+    if (0 != ov_registered_cache_put(
+                 atomic_load_explicit(&g_cache, memory_order_acquire), self)) {
 
         free(internal->content);
         internal->content = 0;
@@ -524,7 +527,7 @@ void ov_ringbuffer_enable_caching(size_t capacity) {
     // (NULL: the one which is there stays)
     ov_registered_cache *cache = ov_registered_cache_extend("ringbuffer", cfg);
     if (cache)
-        g_cache = cache;
+        atomic_store_explicit(&g_cache, cache, memory_order_release);
 }
 
 /*----------------------------------------------------------------------------*/

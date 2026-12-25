@@ -67,6 +67,10 @@
 #include <ov_value/ov_value.h>
 #include <ov_base/ov_node.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Magic byte identifying an ov_sdp_session structure. */
 #define OV_SDP_SESSION_MAGIC_BYTE 0x5E50
 
@@ -95,6 +99,8 @@ typedef struct ov_sdp_description ov_sdp_description;
 
 /**
  * Linked-list node storing SDP string items or key/value attributes.
+ *
+ * The layout is frozen: no member is added within version 4.
  */
 typedef struct {
 
@@ -108,6 +114,8 @@ typedef struct {
 
 /**
  * SDP timing description ("t=", optional "r=" and "z=" fields).
+ *
+ * The layout is frozen: no member is added within version 4.
  */
 typedef struct {
 
@@ -125,6 +133,8 @@ typedef struct {
 
 /**
  * SDP connection data ("c=" field or origin address).
+ *
+ * The layout is frozen: no member is added within version 4.
  */
 typedef struct {
 
@@ -185,6 +195,9 @@ struct ov_sdp_session {
 
     ov_sdp_list *attributes;         /**< Optional session-level attributes ("a="). */
     ov_sdp_description *description; /**< Linked list of media descriptions ("m="). */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 };
 
 /*----------------------------------------------------------------------------*/
@@ -223,6 +236,9 @@ struct ov_sdp_description {
 
     ov_dict *bandwidth;      /**< Optional media-level bandwidth map ("b=", char* to intptr_t). */
     ov_sdp_list *attributes; /**< Optional media-level attributes ("a="). */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 };
 
 /*
@@ -252,8 +268,19 @@ bool ov_sdp_validate(const char *string, size_t size);
         This method will generate the session. The session will
         host all information required.
 
+        The string is copied into a buffer of the session: the caller's
+        string may be freed after the call. The strings of the session
+        (name, origin, attribute keys and values, ...) point INTO that
+        buffer, they are not allocated one by one: do not free them, and
+        do not keep them beyond ov_sdp_session_free. A string the caller
+        sets (session->name = "x", ov_sdp_add_* with memory of the caller)
+        is borrowed: call ov_sdp_session_persist before that memory is
+        gone, it copies the session into a new buffer (and invalidates the
+        pointers into the old one).
+
         @param string   string to validate
         @param length   length of the string
+        @returns        session or NULL; free with ov_sdp_session_free
 */
 ov_sdp_session *ov_sdp_parse(const char *string, size_t length);
 
@@ -319,6 +346,12 @@ ov_value *ov_sdp_to_value(const ov_sdp_session *session);
         lines are created key by key, not in the order of some SDP the
         value was made of.
 
+        The session is built with pointers to the strings of the value
+        (borrowed), then written and parsed again: the session returned
+        holds its own copy (see ov_sdp_parse), the value may be freed
+        after the call. Do not change the value from another thread
+        during the call.
+
         @param session          session to convert
 */
 ov_sdp_session *ov_sdp_from_value(const ov_value *session);
@@ -336,6 +369,9 @@ ov_sdp_session *ov_sdp_from_value(const ov_value *session);
 
     Line ends may be CRLF, a bare LF (as ov_sdp_parse takes them) or the
     escaped "\\r\\n". A last line end is added if there is none.
+
+    The session returned holds its own copy of the SDP (see
+    ov_sdp_parse), the value may be freed after the call.
 
 */
 ov_sdp_session *ov_sdp_session_from_value(const ov_value *value);
@@ -457,8 +493,8 @@ bool ov_sdp_session_clear(ov_sdp_session *session);
         Free a session,
 
         @param session  session to free
-        @returns        true if the session was freed.
-                        false if the session was unexpected input
+        @returns        NULL if the session was freed.
+                        session itself if it was unexpected input
 */
 void *ov_sdp_session_free(void *session);
 
@@ -499,5 +535,10 @@ ov_sdp_session *ov_sdp_session_copy(const ov_sdp_session *session);
 
 #include "ov_sdp_attribute.h"
 #include "ov_sdp_grammar.h"
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_sdp_h */

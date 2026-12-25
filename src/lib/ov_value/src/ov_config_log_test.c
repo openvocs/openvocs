@@ -1102,6 +1102,47 @@ static int check_output_not_named(void) {
 
 /*----------------------------------------------------------------------------*/
 
+static ov_log_format format_of(char const *config) {
+
+    return log_output_from_string(config).format;
+}
+
+/* The format of the object of "file" counts, not only if it is "json" */
+static int check_format_scopes(void) {
+
+    static char const *outer[] = {"", "\"format\":\"text\",",
+                                  "\"format\":\"json\","};
+    static char const *inner[] = {"", ",\"format\":\"text\"",
+                                  ",\"format\":\"json\"",
+                                  ",\"format\":\"jsonx\"",
+                                  ",\"format\":5"};
+
+    for (size_t o = 0; o < 3; o++) {
+        for (size_t i = 0; i < 5; i++) {
+
+            const ov_log_format around = (2 == o) ? OV_LOG_JSON : OV_LOG_TEXT;
+            ov_log_format want = around;
+            if (1 == i) want = OV_LOG_TEXT;
+            if (2 == i) want = OV_LOG_JSON;
+
+            char config[200] = {0};
+            snprintf(config, sizeof(config),
+                     "{%s\"file\":{\"file\":\"stdout\"%s}}", outer[o],
+                     inner[i]);
+            testrun(want == format_of(config), "%s", config);
+        }
+    }
+
+    // next to "file"
+    testrun(OV_LOG_JSON ==
+            format_of("{\"format\":\"json\",\"file\":\"stdout\"}"));
+    testrun(OV_LOG_TEXT == format_of("{\"file\":\"stdout\"}"));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 static int tear_down(void) {
 
     ov_dir_tree_remove(OUR_TEMP_DIR);
@@ -1113,4 +1154,4 @@ static int tear_down(void) {
 OV_TEST_RUN("ov_config_log", init, test_ov_log_output_from_value,
             test_ov_config_log_from_value, check_log_output_limits,
             check_scopes_share_file, check_file_not_opened,
-            check_output_not_named, tear_down);
+            check_output_not_named, check_format_scopes, tear_down);

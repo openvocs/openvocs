@@ -20,8 +20,9 @@
 	<div>
 		<input type="text" id="username" placeholder="user" autocomplete="username">
 		<input type="password" id="password" placeholder="password" autocomplete="current-password">
-		<button id="register" onclick="ov_mfa.register()">Register another authenticator</button>
-		<button id="login" onclick="let pw=document.getElementById('password');ov_mfa.login(document.getElementById('username').value,pw.value);pw.value='';">Login</button>
+		<!-- (no onclick: the CSP allows no inline script, see ov_mfa.js) -->
+		<button id="register">Register another authenticator</button>
+		<button id="login">Login</button>
 	</div>
 
 	<div id="status" role="status"></div>

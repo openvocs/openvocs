@@ -30,6 +30,10 @@
 #ifndef ov_turn_attr_xor_relayed_address_h
 #define ov_turn_attr_xor_relayed_address_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define TURN_XOR_RELAYED_ADDRESS 0x0016 /**< TURN XOR-RELAYED-ADDRESS attribute type (RFC 8656). */
 #include "ov_stun_attribute.h"
 
@@ -93,5 +97,10 @@ bool ov_turn_attr_xor_relayed_address_encode(
 bool ov_turn_attr_xor_relayed_address_decode(const uint8_t *buffer,
                                              size_t length, const uint8_t *head,
                                              struct sockaddr_storage **address);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_turn_attr_xor_relayed_address_h */

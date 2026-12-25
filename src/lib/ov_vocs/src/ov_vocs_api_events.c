@@ -222,7 +222,10 @@ static uint64_t event_role_loops(ov_vocs_api *self, Conn *conn,
 
     UNUSED(input);
 
-    if (!conn->role) return OV_ERROR_CODE_AUTH;
+    // it may have been taken away meanwhile
+    if (!conn->role ||
+        !ov_vocs_db_authorize(self->config.db, conn->user, conn->role))
+        return OV_ERROR_CODE_AUTH;
 
     ov_value *loops = ov_vocs_db_get_user_role_loops(self->config.db,
                                                      conn->user, conn->role);
@@ -349,23 +352,123 @@ static uint64_t event_talking(ov_vocs_api *self, Conn *conn,
     if (on && ((OV_VOCS_SEND != permission) || !sending))
         return OV_ERROR_CODE_AUTH_PERMISSION;
 
-    if (!on && !sending && !(loop && loop->talking))
+    if (!on && !sending && !(loop && (loop->talking || loop->ended)))
         return OV_ERROR_CODE_AUTH_PERMISSION;
 
     loop->talking = on;
+    loop->ended = false;
 
-    ov_value *par = ov_value_object();
-    ov_vocs_api_i_set(par, OV_KEY_LOOP, ov_value_string(name));
-    ov_vocs_api_i_set(par, OV_KEY_STATE, ov_value_clone(state));
-
-    *out = ov_value_clone(par);
+    *out = ov_value_object();
+    ov_vocs_api_i_set(*out, OV_KEY_LOOP, ov_value_string(name));
+    ov_vocs_api_i_set(*out, OV_KEY_STATE, ov_value_clone(state));
     ov_vocs_api_i_set(*out, OV_KEY_USER, ov_value_string(conn->user));
     ov_vocs_api_i_set(*out, OV_KEY_ROLE, ov_value_string(conn->role));
 
-    ov_vocs_api_i_broadcast_unlocked(self, conn, OV_VALUE_API_TALKING,
-                                     OV_BROADCAST_KEY_LOOP_BROADCAST,
-                                     INTEREST_LOOP, name, par);
+    ov_vocs_api_i_tell_talking_unlocked(self, conn, name, on);
     return 0;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Whoever has the permission to talk in both loops may merge them: the user
+ * could say in one of them whatever is said in the other one as well */
+static uint64_t event_merge_loops(ov_vocs_api *self, Conn *conn,
+                                  const ov_value *input, ov_value **out) {
+
+    // it may have been taken away meanwhile
+    if (!conn->role ||
+        !ov_vocs_db_authorize(self->config.db, conn->user, conn->role))
+        return OV_ERROR_CODE_AUTH;
+
+    const ov_value *list = ov_value_object_get(
+        ov_value_api_get_parameter(input), OV_KEY_LOOPS);
+
+    if (!ov_value_is_array(list) || (2 != ov_value_array_count(list)))
+        return OV_ERROR_CODE_PARAMETER_ERROR;
+
+    const char *loops[2] = {ov_value_get_string(ov_value_array_get(list, 0)),
+                            ov_value_get_string(ov_value_array_get(list, 1))};
+
+    if (!loops[0] || !loops[1] || (0 == strcmp(loops[0], loops[1])))
+        return OV_ERROR_CODE_PARAMETER_ERROR;
+
+    for (size_t i = 0; i < 2; i++)
+        if (OV_VOCS_SEND != ov_vocs_db_get_permission(self->config.db,
+                                                      conn->role, loops[i]))
+            return OV_ERROR_CODE_AUTH_PERMISSION;
+
+    ov_id id = {0};
+    const uint64_t code =
+        ov_vocs_merge_add(self->merge, loops, conn->user, conn->role, id);
+    if (code) return code;
+
+    *out = ov_value_object();
+    ov_vocs_api_i_set(*out, OV_KEY_ID, ov_value_string(id));
+
+    ov_vocs_api_i_broadcast_merges_unlocked(self);
+    return 0;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Any user may end any merge, also of loops the role does not have */
+static uint64_t event_unmerge_loops(ov_vocs_api *self, Conn *conn,
+                                    const ov_value *input, ov_value **out) {
+
+    if (!conn->role ||
+        !ov_vocs_db_authorize(self->config.db, conn->user, conn->role))
+        return OV_ERROR_CODE_AUTH;
+
+    const char *id = ov_vocs_api_i_parameter(input, OV_KEY_ID);
+
+    const uint64_t code = ov_vocs_merge_remove(self->merge, id, conn->user);
+    if (code) return code;
+
+    *out = ov_value_object();
+    ov_vocs_api_i_set(*out, OV_KEY_ID, ov_value_string(id));
+
+    ov_vocs_api_i_broadcast_merges_unlocked(self);
+    return 0;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* All merges. From now on the client is told whenever they are changed */
+static uint64_t event_loop_merges(ov_vocs_api *self, Conn *conn,
+                                  const ov_value *input, ov_value **out) {
+
+    UNUSED(input);
+
+    if (!conn->role ||
+        !ov_vocs_db_authorize(self->config.db, conn->user, conn->role))
+        return OV_ERROR_CODE_AUTH;
+
+    if (!ov_app_set_interest(self->app, conn->socket, INTEREST_MERGES, true))
+        return OV_ERROR_CODE_PROCESSING_ERROR;
+
+    *out = ov_vocs_merge_to_value(self->merge);
+    return *out ? 0 : OV_ERROR_CODE_PROCESSING_ERROR;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Whether a module is loaded. Any user who is logged in may ask, before the
+ * role is chosen as well. One which is unknown is not enabled. */
+static uint64_t event_is_module_enabled(ov_vocs_api *self, Conn *conn,
+                                        const ov_value *input, ov_value **out) {
+
+    UNUSED(conn);
+
+    const char *name = ov_vocs_api_i_parameter(input, OV_KEY_NAME);
+    if (!name || !name[0]) return OV_ERROR_CODE_PARAMETER_ERROR;
+
+    *out = ov_value_object();
+    const bool ok =
+        ov_vocs_api_i_set(*out, OV_KEY_NAME, ov_value_string(name)) &&
+        ov_vocs_api_i_set(
+            *out, OV_KEY_ENABLED,
+            ov_value_bool(ov_app_plugins_is_loaded(self->plugins, name)));
+    return ok ? 0 : OV_ERROR_CODE_PROCESSING_ERROR;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -471,6 +574,7 @@ const ov_vocs_api_event ov_vocs_api_i_events[] = {
     {OV_VALUE_API_AUTHORIZE, false, event_authorize},
     {OV_VALUE_API_AUTHORISE, false, event_authorize},
     {OV_VALUE_API_REGISTER, false, event_register},
+    {OV_VALUE_API_IS_MODULE_ENABLED, false, event_is_module_enabled},
 
     {OV_VALUE_API_MEDIA, false, event_media},
     {OV_ICE_STRING_CANDIDATE, false, event_candidate},
@@ -480,6 +584,10 @@ const ov_vocs_api_event ov_vocs_api_i_events[] = {
     {OV_VALUE_API_SWITCH_LOOP_STATE, false, event_switch_state},
     {OV_VALUE_API_SWITCH_LOOP_VOLUME, false, event_switch_volume},
     {OV_VALUE_API_TALKING, false, event_talking},
+
+    {OV_VALUE_API_MERGE_LOOPS, false, event_merge_loops},
+    {OV_VALUE_API_UNMERGE_LOOPS, false, event_unmerge_loops},
+    {OV_VALUE_API_LOOP_MERGES, false, event_loop_merges},
 
     {"log", false, ov_vocs_api_i_event_log},
 
@@ -726,14 +834,15 @@ static void cb_is_ldap_enabled(void *userdata, const char *name, int socket,
     bool roles = users && self->config.ldap.config.roles;
 
     ov_value *out = ov_value_object();
-    ov_vocs_api_i_set(out, OV_KEY_USERS, ov_value_bool(users));
-    ov_vocs_api_i_set(out, OV_KEY_ROLES, ov_value_bool(roles));
+    const bool ok = ov_vocs_api_i_set(out, OV_KEY_USERS, ov_value_bool(users)) &&
+                    ov_vocs_api_i_set(out, OV_KEY_ROLES, ov_value_bool(roles));
 
     if (!ov_vocs_api_i_lock(self)) {
         ov_value_free(out);
         return;
     }
-    ov_vocs_api_i_answer_unlocked(self, socket, input, 0, NULL, out);
+    ov_vocs_api_i_answer_unlocked(
+        self, socket, input, ok ? 0 : OV_ERROR_CODE_PROCESSING_ERROR, NULL, out);
     ov_vocs_api_i_unlock(self);
 }
 

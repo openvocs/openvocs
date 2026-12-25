@@ -52,6 +52,10 @@
 #include <stdbool.h>
 #include <stdlib.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Magic byte identifying an ov_data header. */
 #define OV_DATA_MAGIC_BYTE 0xDDDD
 
@@ -67,6 +71,7 @@ struct ov_data {
 
     ov_data *(*free)(ov_data *self); /**< Custom free method. */
 };
+/* The layout is frozen: no member is added to it. */
 
 /*----------------------------------------------------------------------------*/
 
@@ -100,5 +105,10 @@ void *ov_data_free(void *data);
         @returns        initialized ov_data with OV_DATA_MAGIC_BYTE set
 */
 ov_data *ov_data_init(void *data, size_t size);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_data_h */

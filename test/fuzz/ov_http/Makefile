@@ -32,6 +32,13 @@ FUZZ_SECONDS ?= 60
 FUZZ_JOBS    ?= 1
 FUZZ_MAX_LEN ?= 8192
 
+# fuzz_pointer streams inputs of up to 64 KiB (FUZZ_STREAM_MAX) through the
+# parser and compares them to the parse at once: with the default length and
+# len_control (which grows inputs slowly) the long streams were never made
+FUZZ_MAX_LEN_pointer ?= 65536
+FUZZ_ARGS_pointer    ?= -len_control=0
+fuzz_max_len = $(or $(FUZZ_MAX_LEN_$(1)),$(FUZZ_MAX_LEN))
+
 TARGETS      := http pointer websocket imf
 
 OUT          := $(ROOT)/build/fuzz/ov_http/$(FUZZ_ENGINE)
@@ -49,10 +56,10 @@ SAN_LINK     := -fsanitize=address,undefined
 DRIVER       := $(OBJ)/standalone.o
 endif
 
-LIBS         := ov_arch ov_log ov_base ov_value ov_encryption ov_http
+LIBS         := ov_arch ov_log ov_base ov_value ov_net ov_encryption ov_http
 
 LIB_SOURCES  := $(foreach lib,$(LIBS),\
-                $(filter-out %_test.c %_test_fixture.c %_test_interface.c,$(shell find $(ROOT)/src/lib/$(lib) -name '*.c')))
+                $(filter-out %_test.c %_test_fixture.c %_test_interface.c,$(shell find $(ROOT)/src/lib/$(lib) -name '*.c' ! -path '*/test_plugin/*')))
 LIB_OBJECTS  := $(patsubst $(ROOT)/src/lib/%.c,$(OBJ)/lib/%.o,$(LIB_SOURCES))
 
 PKG_CFLAGS   := $(shell pkg-config --cflags openssl libsrtp2 2>/dev/null)
@@ -115,7 +122,8 @@ $(addprefix run-,$(TARGETS)): run-%: check_headers $(BIN)/fuzz_%
 	@mkdir -p $(CORPUS)/$* $(OUT)/findings/$*
 	@echo "[FUZZ   ] $* for $(FUZZ_SECONDS) s"
 	@cd $(OUT)/findings/$* && $(BIN)/fuzz_$* \
-		-max_total_time=$(FUZZ_SECONDS) -max_len=$(FUZZ_MAX_LEN) \
+		-max_total_time=$(FUZZ_SECONDS) -max_len=$(call fuzz_max_len,$*) \
+		$(FUZZ_ARGS_$*) \
 		-timeout=10 -rss_limit_mb=2048 -print_final_stats=1 \
 		$(if $(wildcard $(HERE)/dict/$*.dict),-dict=$(HERE)/dict/$*.dict) \
 		$(if $(filter-out 1,$(FUZZ_JOBS)),-jobs=$(FUZZ_JOBS) -workers=$(FUZZ_JOBS)) \
@@ -133,7 +141,7 @@ $(addprefix replay-,$(TARGETS)): replay-%: check_headers $(BIN)/fuzz_%
 $(addprefix smoke-,$(TARGETS)): smoke-%: check_headers $(BIN)/fuzz_%
 	@mkdir -p $(CORPUS)/$* $(OUT)/findings/$* $(OUT)/logs
 	@cd $(OUT)/findings/$* && log="$(OUT)/logs/$*.smoke.log" && \
-		if $(BIN)/fuzz_$* -runs=$(FUZZ_MUTATE) -max_len=$(FUZZ_MAX_LEN) -timeout=10 $(CORPUS)/$* $(HERE)/seeds/$* > "$$log" 2>&1; then \
+		if $(BIN)/fuzz_$* -runs=$(FUZZ_MUTATE) -max_len=$(call fuzz_max_len,$*) $(FUZZ_ARGS_$*) -timeout=10 $(CORPUS)/$* $(HERE)/seeds/$* > "$$log" 2>&1; then \
 			tail -1 "$$log"; \
 		else \
 			rc=$$?; tail -n 40 "$$log"; exit $$rc; \

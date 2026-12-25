@@ -23,8 +23,8 @@
 
 #include <ov_test/testrun.h>
 
-#define TEST_CERT OPENVOCS_ROOT "/resources/certificate/openvocs.test.crt"
-#define TEST_KEY OPENVOCS_ROOT "/resources/certificate/openvocs.test.key"
+#define TEST_CERT OV_TEST_CERT
+#define TEST_KEY OV_TEST_CERT_KEY
 
 /*----------------------------------------------------------------------------*/
 

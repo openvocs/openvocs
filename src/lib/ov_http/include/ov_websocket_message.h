@@ -57,6 +57,10 @@
 #include "ov_websocket_pointer.h"
 #include <ov_base/ov_memory_pointer.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /**
@@ -86,6 +90,8 @@ typedef struct {
     /** Callback invoked when the WebSocket connection socket is closed. */
     void (*close)(void *userdata, int socket);
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 } ov_websocket_message_config;
 
 /*----------------------------------------------------------------------------*/
@@ -109,5 +115,10 @@ ov_http_message *ov_websocket_upgrade_request(const char *host, const char *uri,
  */
 bool ov_websocket_is_upgrade_response(const ov_http_message *msg,
                                       ov_memory_pointer sec_key);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_websocket_message_h */

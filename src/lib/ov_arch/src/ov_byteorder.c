@@ -35,7 +35,7 @@
 
 #endif
 
-#define __UNUSED(x)                                                            \
+#define OV_BYTEORDER_UNUSED(x)                                                 \
     do {                                                                       \
         (void)(x);                                                             \
     } while (0)
@@ -74,7 +74,7 @@ bool ov_byteorder_from_little_endian_16_bit(int16_t *array,
 
 #else
 
-    __UNUSED(number_16_bit_words);
+    OV_BYTEORDER_UNUSED(number_16_bit_words);
 
     return true;
 
@@ -95,7 +95,7 @@ bool ov_byteorder_from_big_endian_16_bit(int16_t *array,
 
 #else
 
-    __UNUSED(number_16_bit_words);
+    OV_BYTEORDER_UNUSED(number_16_bit_words);
 
     return true;
 
@@ -116,7 +116,7 @@ bool ov_byteorder_to_little_endian_16_bit(int16_t *array,
 
 #else
 
-    __UNUSED(number_16_bit_words);
+    OV_BYTEORDER_UNUSED(number_16_bit_words);
 
     return true;
 
@@ -137,7 +137,7 @@ bool ov_byteorder_to_big_endian_16_bit(int16_t *array,
 
 #else
 
-    __UNUSED(number_16_bit_words);
+    OV_BYTEORDER_UNUSED(number_16_bit_words);
 
     return true;
 
@@ -146,4 +146,4 @@ bool ov_byteorder_to_big_endian_16_bit(int16_t *array,
 
 /*----------------------------------------------------------------------------*/
 
-#undef __UNUSED
+#undef OV_BYTEORDER_UNUSED

@@ -58,3 +58,15 @@ authenticated with the keys of the stream gives its SSRC
     local.policy for any SSRC until  local.policy.ssrc is the entry
     an answer announces one          within libsrtp, removed by
     (stream_set_remote_ssrc)         stream_update_remote_ssrc
+
+Outbound sequence: ov_ice_stream_send_stream rewrites the sequence numbers
+and timestamps of the RTP it protects (ov_ice_rtp_sender, ov_ice_stream.h):
+libsrtp refuses (replay_old) every packet behind its window, so a sender
+which restarts, a second sender, or one packet far ahead had silenced the
+stream. Jumps back of more than OV_ICE_RTP_SENDER_MAX_REORDER or forward of
+more than OV_ICE_RTP_SENDER_MAX_FORWARD are rebased so that the sequence
+sent stays continuous; the libsrtp stream is never added again. The
+multiplexing proxy of ov_ice_proxy uses the same.
+
+ov_ice_free MUST NOT be called from within a callback of the ICE: it is
+refused there (returns the instance), see ov_ice.h.

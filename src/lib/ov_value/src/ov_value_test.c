@@ -1038,6 +1038,57 @@ static bool index_is_consistent(const ov_value *obj) {
     return true;
 }
 
+/* Removal from the end renumbers only the entries behind the key removed,
+ * from the front all slots: index and order stay consistent either way */
+int check_object_remove_orders(void) {
+
+    const size_t count = 3000;
+
+    for (int order = 0; order < 3; order++) {
+
+        ov_value *obj = ov_value_object();
+        testrun(obj);
+
+        char key[32];
+        for (size_t i = 0; i < count; i++) {
+            snprintf(key, sizeof(key), "key%zu", i);
+            testrun(ov_value_object_set(obj, key, ov_value_int((int64_t)i)));
+        }
+
+        for (size_t n = 0; n < count - 20; n++) {
+
+            // 0: from the end, 1: from the front, 2: near the end
+            size_t i = (0 == order)   ? count - 1 - n
+                       : (1 == order) ? n
+                                      : count - 21 - n;
+            snprintf(key, sizeof(key), "key%zu", i);
+            testrun(ov_value_object_del(obj, key));
+            testrun(NULL == ov_value_object_get(obj, key));
+            testrun(0 != (n % 211) || index_is_consistent(obj));
+        }
+
+        testrun(20 == ov_value_object_count(obj));
+        testrun(index_is_consistent(obj));
+
+        // the ones left, in the order they were added
+        int64_t last = -1;
+        for (uint32_t i = 0; i < obj->size; i++) {
+            int64_t v = ov_value_get_int(obj->as.obj.entries[i].val);
+            snprintf(key, sizeof(key), "key%" PRIi64, v);
+            testrun(0 == strcmp(key, obj->as.obj.entries[i].key));
+            testrun(v > last);
+            testrun(obj->as.obj.entries[i].val == ov_value_object_get(obj, key));
+            last = v;
+        }
+
+        testrun(NULL == ov_value_free(obj));
+    }
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_object_hash_flooding(void) {
 
     /* Keys that all share the low 13 bits under the unkeyed FNV-1a hash
@@ -1208,8 +1259,7 @@ int test_numbers_ignore_locale(void) {
     }
 
     if (!used) {
-        fprintf(stderr, "no locale with a decimal comma, test skipped\n");
-        return testrun_log_success();
+        return testrun_log_skipped("no locale with a decimal comma");
     }
 
     /* the locale is active: printf would write a comma */
@@ -2762,6 +2812,7 @@ int test_find_entry_hash_collision(void) {
     o = ov_value_free(o);
 
     o = ov_value_object();
+    testrun(o);
     testrun(-1 == obj_find_entry(o, "cd", 2, hash));
     o = ov_value_free(o);
 
@@ -3139,6 +3190,51 @@ int test_free_of_child_aborts(void) {
 
 /*----------------------------------------------------------------------------*/
 
+int check_pointer_get_long_segment(void) {
+
+    /* a segment longer than the buffer on the stack, escapes within */
+    char key[300];
+    memset(key, 'k', sizeof(key) - 1);
+    key[sizeof(key) - 1] = 0;
+    key[150] = '/';
+    key[250] = '~';
+
+    char pointer[2 * sizeof(key) + 8] = "/";
+    size_t len = 1;
+    for (size_t i = 0; key[i]; i++) {
+        if ('/' == key[i]) {
+            memcpy(pointer + len, "~1", 2);
+            len += 2;
+        } else if ('~' == key[i]) {
+            memcpy(pointer + len, "~0", 2);
+            len += 2;
+        } else {
+            pointer[len++] = key[i];
+        }
+    }
+    memcpy(pointer + len, "/0", 3);
+
+    ov_value *root = ov_value_object();
+    ov_value *arr = ov_value_array();
+    ov_value *x = ov_value_int(7);
+    testrun(root && arr && x);
+    testrun(ov_value_array_push(arr, x));
+    testrun(ov_value_object_set(root, key, arr));
+
+    testrun(x == ov_value_pointer_get(root, pointer));
+    pointer[len] = 0;
+    testrun(arr == ov_value_pointer_get(root, pointer));
+
+    // short ones as before
+    testrun(NULL == ov_value_pointer_get(root, "/k"));
+    testrun(NULL == ov_value_pointer_get(root, "/~2"));
+
+    testrun(NULL == ov_value_free(root));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_pointer_get_edge_cases(void) {
 
     char junk[sizeof(ov_value)] = {0};
@@ -3280,6 +3376,8 @@ int all_tests(void) {
     testrun_test(test_replace_with_distant_descendant);
     testrun_test(test_free_wide_and_deep);
     testrun_test(test_pointer_get_edge_cases);
+    testrun_test(check_pointer_get_long_segment);
+    testrun_test(check_object_remove_orders);
     testrun_test(test_one_parent);
     testrun_test(test_no_cycle);
     testrun_test(test_free_refuses_child);

@@ -38,6 +38,10 @@
 #include <stdbool.h>
 #include <stdlib.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -130,5 +134,10 @@ bool ov_base64_decode(const uint8_t *buffer, size_t length, uint8_t **result,
 */
 bool ov_base64_url_decode(const uint8_t *buffer, size_t length,
                           uint8_t **result, size_t *result_length);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_base64_h */

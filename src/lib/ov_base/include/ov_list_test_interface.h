@@ -37,6 +37,10 @@
 #include "ov_list.h"
 #include <ov_test/testrun.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*---------------------------------------------------------------------------*/
 
 extern ov_list *(*list_creator)(ov_list_config);
@@ -93,4 +97,9 @@ int test_impl_list_iter(void);
 int test_impl_list_next(void);
 
 /*---------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif

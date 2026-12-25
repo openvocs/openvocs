@@ -1,0 +1,1 @@
+{"event":"configure","uuid":"c2","parameter":{"agc":{"enabled":"yes","target_level_dbfs":1e+308,"min_gain_db":-1e+308,"max_gain_db":"x","attack_ms":-1,"release_ms":0},"vad":{"zero_crossings_rate_hertz":-1,"powerlevel_density_dbfs":1000000000.0},"sample_rate_hz":4294967296,"noise":-40000,"max_num_frames":-5,"frame_buffer":1e+20,"streams_per_sender":0}}

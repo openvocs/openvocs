@@ -178,6 +178,50 @@ int test_ov_interconnect_msg_keepalive_key(void) {
 
 /*----------------------------------------------------------------------------*/
 
+int test_ov_interconnect_msg_capabilities(void) {
+
+    testrun(!ov_interconnect_msg_set_capabilities(NULL));
+    testrun(1 == ov_interconnect_msg_get_version(NULL));
+    testrun(!ov_interconnect_msg_has_capability(NULL, "signed_keepalive"));
+
+    // a remote of version 1 tells nothing
+    ov_value *object = ov_value_object();
+    testrun(1 == ov_interconnect_msg_get_version(object));
+    testrun(!ov_interconnect_msg_has_capability(object, "signed_keepalive"));
+
+    testrun(ov_interconnect_msg_set_capabilities(object));
+    testrun(2 == ov_interconnect_msg_get_version(object));
+    testrun(ov_interconnect_msg_has_capability(object, "signed_keepalive"));
+    testrun(!ov_interconnect_msg_has_capability(object, "signed"));
+    testrun(!ov_interconnect_msg_has_capability(object, NULL));
+
+    // whatever the remote sends
+    const char *version[] = {"0", "-1", "1.5", "1e300", "\"2\"", "[]", "null"};
+
+    for (size_t i = 0; i < sizeof(version) / sizeof(version[0]); i++) {
+
+        char text[128] = {0};
+        snprintf(text, sizeof(text),
+                 "{\"version\":%s,\"capabilities\":[1,{},\"x\"]}", version[i]);
+        ov_value *other = ov_value_json_decode(text);
+        testrun(other);
+        testrun(1 == ov_interconnect_msg_get_version(other));
+        testrun(!ov_interconnect_msg_has_capability(other, "signed_keepalive"));
+        testrun(ov_interconnect_msg_has_capability(other, "x"));
+        other = ov_value_free(other);
+    }
+
+    ov_value *next = ov_value_json_decode("{\"version\":7,\"capabilities\":{}}");
+    testrun(7 == ov_interconnect_msg_get_version(next));
+    testrun(!ov_interconnect_msg_has_capability(next, "x"));
+    next = ov_value_free(next);
+
+    object = ov_value_free(object);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -193,6 +237,7 @@ int all_tests(void) {
     testrun_test(test_ov_interconnect_msg_connect_media);
     testrun_test(test_ov_interconnect_msg_connect_loops);
     testrun_test(test_ov_interconnect_msg_keepalive_key);
+    testrun_test(test_ov_interconnect_msg_capabilities);
 
     return testrun_counter;
 }

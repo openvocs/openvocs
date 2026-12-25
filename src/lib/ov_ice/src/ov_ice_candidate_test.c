@@ -1386,6 +1386,74 @@ int test_ov_ice_candidate_free_without_session(void) {
 
 /*----------------------------------------------------------------------------*/
 
+int test_ov_ice_candidate_address_canonical(void) {
+
+    const struct {
+
+        const char *addr;
+        const char *expect;
+
+    } cases[] = {
+        {"192.0.2.1", "192.0.2.1"},
+        {"::1", "::1"},
+        {"0:0:0:0:0:0:0:1", "::1"},
+        {"0000:0000:0000:0000:0000:0000:0000:0001", "::1"},
+        {"::0001", "::1"},
+        {"::0.0.0.1", "::1"},
+        {"2001:DB8::00AB", "2001:db8::ab"},
+        {"2001:db8:0:0:1:0:0:1", "2001:db8::1:0:0:1"},
+        // mapped: stays IPv6, as the peers of an IPv6 socket
+        {"::ffff:192.0.2.1", "::ffff:192.0.2.1"},
+        {"::FFFF:C000:0201", "::ffff:192.0.2.1"},
+        {"0:0:0:0:0:ffff:192.0.2.1", "::ffff:192.0.2.1"},
+        // no plain IP address: as it is
+        {"", ""},
+        {"fe80::0001%lo0", "fe80::0001%lo0"},
+        {"FE80::0001%1", "FE80::0001%1"},
+        {"Host.example.com", "Host.example.com"},
+        {"6CB8B4A2-0000-4000-8000-000000000000.local",
+         "6CB8B4A2-0000-4000-8000-000000000000.local"},
+        {"1.2.3", "1.2.3"},
+        {"::0001::", "::0001::"},
+        {"[::0001]", "[::0001]"},
+        {" ::0001", " ::0001"},
+    };
+
+    char out[OV_HOST_NAME_MAX] = {0};
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+
+        testrun(ov_ice_candidate_address_canonical(cases[i].addr, out,
+                                                   sizeof(out)));
+        testrun(0 == strcmp(cases[i].expect, out));
+
+        // in place, and once more changes nothing
+        testrun(ov_ice_candidate_address_canonical(out, out, sizeof(out)));
+        testrun(0 == strcmp(cases[i].expect, out));
+
+        // the filter sees the address it saw before
+        testrun(ov_ice_candidate_ip_is_allowed(cases[i].addr, true) ==
+                ov_ice_candidate_ip_is_allowed(out, true));
+        testrun(ov_ice_candidate_ip_is_allowed(cases[i].addr, false) ==
+                ov_ice_candidate_ip_is_allowed(out, false));
+    }
+
+    testrun(!ov_ice_candidate_address_canonical(NULL, out, sizeof(out)));
+    testrun(!ov_ice_candidate_address_canonical("::1", NULL, sizeof(out)));
+
+    // does not fit: unchanged
+    strcpy(out, "x");
+    testrun(!ov_ice_candidate_address_canonical("::1", out, 3));
+    testrun(!ov_ice_candidate_address_canonical("::1", out, 0));
+    testrun(0 == strcmp("x", out));
+    testrun(ov_ice_candidate_address_canonical("0:0:0:0:0:0:0:1", out, 4));
+    testrun(0 == strcmp("::1", out));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_ov_ice_candidate_ip_is_allowed(void) {
 
     testrun(!ov_ice_candidate_ip_is_allowed(NULL, false));
@@ -1460,6 +1528,50 @@ int test_ov_ice_candidate_ip_is_allowed(void) {
     return testrun_log_success();
 }
 
+int test_ov_ice_candidate_ufrag(void) {
+
+    const char *line = "1 1 udp 1000 127.0.0.1 5001 typ host";
+    ov_ice_candidate *c = ov_ice_candidate_from_string(line, strlen(line));
+    testrun(c);
+
+    // none is named
+    testrun(!ov_ice_candidate_is_of_ufrag(NULL, "abcd"));
+    testrun(ov_ice_candidate_is_of_ufrag(c, NULL));
+    testrun(ov_ice_candidate_is_of_ufrag(c, ""));
+    testrun(ov_ice_candidate_is_of_ufrag(c, "abcd"));
+
+    testrun(!ov_ice_candidate_set_ufrag(NULL, "abcd"));
+    testrun(!ov_ice_candidate_set_ufrag(c, NULL));
+    testrun(!ov_ice_candidate_set_ufrag(c, ""));
+    testrun(!ov_ice_candidate_set_ufrag(c, "ab cd"));
+    testrun(!ov_ice_candidate_set_ufrag(c, "ab\r\n"));
+    testrun(NULL == c->ext);
+
+    testrun(ov_ice_candidate_set_ufrag(c, "abcd"));
+    testrun(ov_ice_candidate_is_of_ufrag(c, "abcd"));
+    testrun(ov_ice_candidate_is_of_ufrag(c, ""));
+    testrun(!ov_ice_candidate_is_of_ufrag(c, "abc"));
+    testrun(!ov_ice_candidate_is_of_ufrag(c, "abcde"));
+    testrun(!ov_ice_candidate_is_of_ufrag(c, "ABCD"));
+
+    // the one of the candidate stays
+    testrun(ov_ice_candidate_set_ufrag(c, "wxyz"));
+    testrun(1 == ov_node_count(c->ext));
+    testrun(ov_ice_candidate_is_of_ufrag(c, "abcd"));
+    testrun(NULL == ov_ice_candidate_free(c));
+
+    line = "1 1 udp 1000 127.0.0.1 5001 typ host generation 0 ufrag Ab+/";
+    c = ov_ice_candidate_from_string(line, strlen(line));
+    testrun(c);
+    testrun(ov_ice_candidate_is_of_ufrag(c, "Ab+/"));
+    testrun(!ov_ice_candidate_is_of_ufrag(c, "Ab+"));
+    testrun(NULL == ov_ice_candidate_free(c));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -1471,11 +1583,13 @@ int test_ov_ice_candidate_ip_is_allowed(void) {
 int all_tests(void) {
 
     testrun_init();
+    testrun_test(test_ov_ice_candidate_ufrag);
     testrun_test(test_ov_ice_candidate_from_string);
     testrun_test(test_ov_ice_candidate_type_from_string);
     testrun_test(test_ov_ice_candidate_to_string);
     testrun_test(test_ov_ice_candidate_copy);
     testrun_test(test_ov_ice_candidate_address_family);
+    testrun_test(test_ov_ice_candidate_address_canonical);
     testrun_test(test_ov_ice_candidate_ip_is_allowed);
     testrun_test(test_ov_ice_candidate_from_value);
     testrun_test(test_ov_ice_candidate_to_value);

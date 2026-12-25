@@ -23,28 +23,65 @@
 
     @ingroup        ov_lib
 
-    @brief          save to local web storage
+    @brief          Tab-scoped sessionStorage wrapper with TTL expiry.
 
     ---------------------------------------------------------------------------
 */
 
-const SESSION_ID_DURATION = 3000000;//ms = 50min
+const SESSION_ID_DURATION = 3000000; // ms = 50 min
 
-/* The session id logs in whoever knows it, for as long as the server keeps
- * the session (24 h): it is kept in the storage of this tab, which is gone
- * with the tab, not on the disk of the console for whoever uses it next.
- * Ids of former versions there are removed. */
-const session_store = window.sessionStorage;
+function get_store() {
+    try {
+        if (typeof window !== "undefined" && window.sessionStorage)
+            return window.sessionStorage;
+        if (typeof globalThis.sessionStorage !== "undefined")
+            return globalThis.sessionStorage;
+    } catch (error) {
+        // Storage unavailable (e.g. private mode / sandbox)
+    }
+    return null;
+}
 
 function remove_former(id) {
     try {
-        window.localStorage.removeItem(id);
+        if (typeof window !== "undefined" && window.localStorage)
+            window.localStorage.removeItem(id);
     } catch (error) {
         // no storage: nothing kept
     }
 }
 
-/* based on https://www.sohamkamani.com/javascript/localstorage-with-ttl-expiry/ */
+function read_json(store, id) {
+    if (!store)
+        return null;
+    try {
+        const item_string = store.getItem(id);
+        if (!item_string)
+            return null;
+        const parsed = JSON.parse(item_string);
+        if (!parsed || typeof parsed !== "object") {
+            store.removeItem(id);
+            return null;
+        }
+        return parsed;
+    } catch (error) {
+        try {
+            store.removeItem(id);
+        } catch (e) { }
+        return null;
+    }
+}
+
+function write_json(store, id, item) {
+    if (!store)
+        return;
+    try {
+        store.setItem(id, JSON.stringify(item));
+    } catch (error) {
+        console.warn("(ov) web_storage: failed to write session", error);
+    }
+}
+
 export function set_session(app, url, client_id, user_id, session_id) {
     let id = app + "_" + url;
     // not the session id: whoever knows it is logged in
@@ -55,22 +92,24 @@ export function set_session(app, url, client_id, user_id, session_id) {
         session: session_id,
         client: client_id,
         expiration: current_time + SESSION_ID_DURATION
-    }
-    session_store.setItem(id, JSON.stringify(item));
+    };
+    write_json(get_store(), id, item);
     return item;
 }
 
-/* based on https://www.sohamkamani.com/javascript/localstorage-with-ttl-expiry/ */
 export function get_session(app, url) {
     let id = app + "_" + url;
     remove_former(id);
-    let item_string = session_store.getItem(id);
-    if (!item_string)
+    const store = get_store();
+    let item = read_json(store, id);
+    if (!item)
         return null;
-    let item = JSON.parse(item_string);
     let current_time = new Date().getTime();
-    if (current_time > item.expiration) {
-        session_store.removeItem(id);
+    if (typeof item.expiration !== "number" || current_time > item.expiration) {
+        try {
+            if (store)
+                store.removeItem(id);
+        } catch (e) { }
         return null;
     }
     console.log("got session", id, item.client, item.user);
@@ -80,43 +119,31 @@ export function get_session(app, url) {
 export function extend_session(app, url, client_id, user_id, session_id) {
     let id = app + "_" + url;
     let session = get_session(app, url);
-    if (session === null)
+    if (session === null) {
         session = set_session(app, url, client_id, user_id, session_id);
-    else {
+    } else {
         let current_time = new Date().getTime();
+        if (session.user !== user_id)
+            delete session.role; // (the one of another user)
         session.user = user_id;
         session.session = session_id;
         session.client = client_id;
         session.expiration = current_time + SESSION_ID_DURATION;
         console.log("new session information", id, client_id, user_id);
-        session_store.setItem(id, JSON.stringify(session));
+        write_json(get_store(), id, session);
     }
     return session;
 }
 
 export function add_role_to_session(app, url, role_id) {
     let id = app + "_" + url;
-    let item_string = session_store.getItem(id);
-    if (!item_string)
+    const store = get_store();
+    let item = read_json(store, id);
+    if (!item)
         return null;
-    let item = JSON.parse(item_string);
     item.role = role_id;
     console.log("new session information", id, item.client, item.user, item.role);
-    session_store.setItem(id, JSON.stringify(item));
-    return item;
-}
-
-export function add_anchor_to_session(app, url, domain, project, page) {
-    let id = app + "_" + url;
-    let item_string = session_store.getItem(id);
-    if (!item_string)
-        return null;
-    let item = JSON.parse(item_string);
-    item.project = project;
-    item.domain = domain;
-    item.page = page;
-    console.log("new session information", id, item.client, item.user, domain, project, page);
-    session_store.setItem(id, JSON.stringify(item));
+    write_json(store, id, item);
     return item;
 }
 
@@ -124,5 +151,10 @@ export function clear(app, url) {
     let id = app + "_" + url;
     remove_former(id);
     console.log("clear session", id);
-    session_store.removeItem(id);
+    const store = get_store();
+    if (store) {
+        try {
+            store.removeItem(id);
+        } catch (e) { }
+    }
 }

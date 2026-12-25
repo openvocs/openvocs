@@ -48,6 +48,10 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /**
@@ -91,5 +95,10 @@ bool ov_dump_socket_sockaddr_in(FILE *stream, struct sockaddr_in *addr);
         Dump the content of the sockaddr_in6 to stream.
 */
 bool ov_dump_socket_sockaddr_in6(FILE *stream, struct sockaddr_in6 *addr);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_dump_h */

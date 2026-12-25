@@ -27,8 +27,8 @@
     	
     ---------------------------------------------------------------------------
 */
-import ov_Parse_Exception from "/lib/ov_exception/ov_parse_exception.js";
-import create_uuid from "/lib/ov_utils/ov_uuid.js";
+import ov_Parse_Exception from "../ov_exception/ov_parse_exception.js";
+import create_uuid from "../ov_utils/ov_uuid.js";
 
 export default class ov_Role {
     #id;
@@ -115,11 +115,9 @@ export default class ov_Role {
         if (!id)
             throw new ov_Parse_Exception("no role id");
 
-        let name = json.hasOwnProperty("name") ? json.name : id;
+        const data = (json && typeof json === "object") ? json : {};
+        let name = Object.prototype.hasOwnProperty.call(data, "name") ? data.name : id;
 
-        /*if (!json.hasOwnProperty("color")) // optional
-            json.color = "#909090"; // grey*/
-
-        return new this(id, name, json.layout, json.color, json.project, json.domain);
+        return new this(id, name, data.layout, data.color, data.project, data.domain);
     }
 }

@@ -27,54 +27,53 @@
         @ingroup        ov_socket
 
         @brief          Non-blocking asynchronous DNS resolution and socket
-                        connect helper backed by ov_thread_loop.
+                        connect helper with non-blocking teardown (bounded
+                        worker join + safe detach for hung resolver threads).
 
         ------------------------------------------------------------------------
 */
 #include "../include/ov_socket_async.h"
-#include "../include/ov_thread_loop.h"
-#include "../include/ov_thread_message.h"
+#include "../include/ov_thread_pool.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <netdb.h>
+#include <ov_arch/ov_arch_pthread.h>
 #include <ov_arch/ov_arch_socket.h>
 #include <ov_base/ov_time.h>
 #include <ov_log/ov_log.h>
 #include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define ASYNC_DEFAULT_MAX_PENDING 256
 #define ASYNC_DEFAULT_THREADS 2
 #define ASYNC_DEFAULT_TIMEOUT_MSEC 5000
+#define ASYNC_FREE_JOIN_WAIT_MSEC 50
 
 /*----------------------------------------------------------------------------*/
 
 typedef enum {
-    ASYNC_REQ_RESOLVE = OV_THREAD_MESSAGE_START_USER_TYPES + 1,
+    ASYNC_REQ_RESOLVE = 1,
     ASYNC_REQ_CONNECT
 } AsyncReqType;
 
 /*----------------------------------------------------------------------------*/
 
-struct ov_socket_async {
-    ov_event_loop *loop;
-    ov_thread_loop *threads;
-    size_t max_pending;
-    atomic_size_t pending;
-    atomic_bool stopping;
-};
+typedef struct AsyncMsg AsyncMsg;
 
-/*----------------------------------------------------------------------------*/
-
-typedef struct {
-    ov_thread_message public;
+struct AsyncMsg {
+    AsyncMsg *next;
+    AsyncReqType type;
     ov_socket_async *owner;
 
     ov_socket_configuration config;
@@ -93,7 +92,50 @@ typedef struct {
     char ip[OV_HOST_NAME_MAX];
     int result_socket;
     ov_socket_error err;
-} AsyncMsg;
+};
+
+/*----------------------------------------------------------------------------*/
+
+typedef struct {
+    pthread_t tid;
+    bool created;
+    bool exited;
+    ov_socket_async *owner;
+    AsyncMsg *active_msg;
+} AsyncWorker;
+
+/*----------------------------------------------------------------------------*/
+
+struct ov_socket_async {
+    ov_event_loop *loop;
+    int notify_fds[2];
+
+    pthread_mutex_t lock;
+    pthread_cond_t work_cond;
+    pthread_cond_t done_cond;
+
+    AsyncMsg *in_head;
+    AsyncMsg *in_tail;
+    AsyncMsg *out_head;
+    AsyncMsg *out_tail;
+    AsyncMsg *cancel_head;
+
+    AsyncWorker *workers;
+    size_t num_workers;
+    size_t alive_workers;
+
+    size_t max_pending;
+    atomic_size_t pending;
+    atomic_bool stopping;
+
+    bool owner_gone;
+    bool notify_pending;
+    bool *in_cb_freed;
+    AsyncMsg **in_cb_batch;
+
+    /* Optional test hook: artificial worker delay before running request */
+    uint32_t test_worker_delay_msec;
+};
 
 /*----------------------------------------------------------------------------*/
 
@@ -215,10 +257,9 @@ int ov_socket_connect_nonblocking_literal(ov_socket_configuration config,
         goto error;
     }
 
-    int rc = 0;
-    do {
-        rc = connect(fd, (const struct sockaddr *)&sa, sa_len);
-    } while ((0 != rc) && (EINTR == errno));
+    /* Non-blocking connect(): on EINTR the kernel continues the handshake
+     * asynchronously; retrying connect() violates POSIX (returns EALREADY). */
+    int rc = connect(fd, (const struct sockaddr *)&sa, sa_len);
 
     if (0 == rc) {
         if (err_return)
@@ -226,7 +267,7 @@ int ov_socket_connect_nonblocking_literal(ov_socket_configuration config,
         return fd;
     }
 
-    if (EINPROGRESS == errno) {
+    if ((EINPROGRESS == errno) || (EINTR == errno)) {
         if (in_progress)
             *in_progress = true;
         if (err_return)
@@ -246,12 +287,10 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-static ov_thread_message *async_msg_free(ov_thread_message *msg) {
+static void async_msg_free(AsyncMsg *m) {
 
-    if (!msg)
-        return NULL;
-
-    AsyncMsg *m = (AsyncMsg *)msg;
+    if (!m)
+        return;
 
     if (m->result_socket >= 0) {
         close(m->result_socket);
@@ -269,7 +308,43 @@ static ov_thread_message *async_msg_free(ov_thread_message *msg) {
     }
 
     free(m);
-    return NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static void async_msg_list_cancel(AsyncMsg *head, bool detach_owner) {
+
+    while (head) {
+        AsyncMsg *next = head->next;
+        head->next = NULL;
+        if (detach_owner)
+            head->owner = NULL;
+        async_msg_free(head);
+        head = next;
+    }
+}
+
+/*----------------------------------------------------------------------------*/
+
+static void async_destroy(ov_socket_async *self) {
+
+    if (!self)
+        return;
+
+    if (self->notify_fds[0] >= 0) {
+        close(self->notify_fds[0]);
+        self->notify_fds[0] = -1;
+    }
+    if (self->notify_fds[1] >= 0) {
+        close(self->notify_fds[1]);
+        self->notify_fds[1] = -1;
+    }
+
+    pthread_cond_destroy(&self->done_cond);
+    pthread_cond_destroy(&self->work_cond);
+    pthread_mutex_destroy(&self->lock);
+    free(self->workers);
+    free(self);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -417,17 +492,16 @@ static bool connect_worker(AsyncMsg *m, ov_socket_async *self) {
             continue;
         }
 
-        int rc = 0;
-        do {
-            rc = connect(fd, cur->ai_addr, cur->ai_addrlen);
-        } while ((0 != rc) && (EINTR == errno));
+        /* On EINTR the kernel continues the connect asynchronously; poll for
+         * POLLOUT + SO_ERROR instead of calling connect() a second time. */
+        int rc = connect(fd, cur->ai_addr, cur->ai_addrlen);
 
         if (0 == rc) {
             m->err.err = 0;
             break;
         }
 
-        if (EINPROGRESS == errno) {
+        if ((EINPROGRESS == errno) || (EINTR == errno)) {
             struct pollfd pfd = {.fd = fd, .events = POLLOUT};
             uint64_t deadline = ov_time_get_current_time_usecs() +
                                 (uint64_t)timeout_msec * 1000ULL;
@@ -490,30 +564,174 @@ static bool connect_worker(AsyncMsg *m, ov_socket_async *self) {
 
 /*----------------------------------------------------------------------------*/
 
-static bool handle_in_thread(ov_thread_loop *tl, ov_thread_message *msg) {
+static void *worker_main(void *arg) {
 
-    ov_socket_async *self = ov_thread_loop_get_data(tl);
-    AsyncMsg *m = (AsyncMsg *)msg;
+    AsyncWorker *w = arg;
+    ov_socket_async *self = w->owner;
 
-    if (!self || !m) {
-        ov_thread_message_free(msg);
+    for (;;) {
+        pthread_mutex_lock(&self->lock);
+        while (!self->in_head && !atomic_load(&self->stopping)) {
+            pthread_cond_wait(&self->work_cond, &self->lock);
+        }
+
+        if (atomic_load(&self->stopping)) {
+            pthread_mutex_unlock(&self->lock);
+            break;
+        }
+
+        AsyncMsg *m = self->in_head;
+        self->in_head = m->next;
+        if (!self->in_head)
+            self->in_tail = NULL;
+        m->next = NULL;
+        w->active_msg = m;
+
+        uint32_t delay_ms = self->test_worker_delay_msec;
+        pthread_mutex_unlock(&self->lock);
+
+        if (delay_ms > 0)
+            (void)poll(NULL, 0, (int)delay_ms);
+
+        if (!atomic_load(&self->stopping)) {
+            if (ASYNC_REQ_RESOLVE == m->type)
+                resolve_worker(m);
+            else if (ASYNC_REQ_CONNECT == m->type)
+                connect_worker(m, self);
+        }
+
+        bool free_here = false;
+        pthread_mutex_lock(&self->lock);
+        w->active_msg = NULL;
+        if (!atomic_load(&self->stopping) && !self->owner_gone) {
+            if (self->out_tail)
+                self->out_tail->next = m;
+            else
+                self->out_head = m;
+            self->out_tail = m;
+
+            if (!self->notify_pending && (self->notify_fds[1] >= 0)) {
+                uint8_t byte = 1;
+                ssize_t wr = 0;
+                int flags = MSG_DONTWAIT;
+#if defined(MSG_NOSIGNAL)
+                flags |= MSG_NOSIGNAL;
+#endif
+                do {
+                    wr = send(self->notify_fds[1], &byte, 1, flags);
+                } while ((-1 == wr) && (EINTR == errno));
+                if (1 == wr)
+                    self->notify_pending = true;
+            }
+        } else if (!self->owner_gone) {
+            /* Owner is inside ov_socket_async_free(): defer cancellation to
+             * the caller's thread so cancel_cb never runs on a worker thread. */
+            m->next = self->cancel_head;
+            self->cancel_head = m;
+        } else {
+            /* Owner already cancelled active_msg on the caller thread before
+             * detaching; only close any result socket and free m here. */
+            free_here = true;
+        }
+        pthread_mutex_unlock(&self->lock);
+
+        if (free_here)
+            async_msg_free(m);
+    }
+
+    bool should_destroy = false;
+    pthread_mutex_lock(&self->lock);
+    w->exited = true;
+    self->alive_workers--;
+    pthread_cond_signal(&self->done_cond);
+    if ((0 == self->alive_workers) && self->owner_gone)
+        should_destroy = true;
+    pthread_mutex_unlock(&self->lock);
+
+    if (should_destroy)
+        async_destroy(self);
+
+    return NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool on_notify_readable(int fd, uint8_t events, void *userdata) {
+
+    (void)events;
+
+    ov_socket_async *self = userdata;
+    if (!self)
         return false;
-    }
 
-    if (atomic_load(&self->stopping)) {
-        ov_thread_message_free(msg);
-        return true;
+    /* Drain wakeup socket and steal completed batch under lock. */
+    pthread_mutex_lock(&self->lock);
+    uint8_t drain[64];
+    for (;;) {
+        ssize_t r = recv(fd, drain, sizeof(drain), MSG_DONTWAIT);
+        if (r > 0)
+            continue;
+        if ((-1 == r) && (EINTR == errno))
+            continue;
+        break;
     }
+    self->notify_pending = false;
 
-    if (ASYNC_REQ_RESOLVE == msg->type) {
-        resolve_worker(m);
-    } else if (ASYNC_REQ_CONNECT == msg->type) {
-        connect_worker(m, self);
-    }
+    AsyncMsg *batch = self->out_head;
+    self->out_head = NULL;
+    self->out_tail = NULL;
+    pthread_mutex_unlock(&self->lock);
 
-    if (atomic_load(&self->stopping) ||
-        !ov_thread_loop_send_message(tl, msg, OV_RECEIVER_EVENT_LOOP)) {
-        ov_thread_message_free(msg);
+    while (batch) {
+        AsyncMsg *m = batch;
+        batch = m->next;
+        m->next = NULL;
+
+        if (atomic_load(&self->stopping)) {
+            async_msg_free(m);
+            continue;
+        }
+
+        m->delivered = true;
+
+        /* Count down BEFORE invoking the callback: the callback MAY call
+         * ov_socket_async_free(self), after which self must not be touched. */
+        if (m->owner) {
+            atomic_fetch_sub(&m->owner->pending, 1);
+            m->owner = NULL;
+        }
+
+        bool freed = false;
+        self->in_cb_freed = &freed;
+        self->in_cb_batch = &batch;
+
+        if (ASYNC_REQ_RESOLVE == m->type) {
+            if (m->resolve_cb) {
+                m->resolve_cb(m->userdata, m->ok, m->ok ? &m->addr : NULL,
+                              m->ok ? m->addrlen : 0, m->ok ? m->ip : NULL,
+                              m->config.port, m->err);
+            }
+        } else if (ASYNC_REQ_CONNECT == m->type) {
+            int sock = m->result_socket;
+            m->result_socket = -1; /* ownership transfers to callback */
+            if (m->connect_cb) {
+                m->connect_cb(m->userdata, sock, m->err);
+            } else if (sock >= 0) {
+                close(sock);
+            }
+        }
+
+        async_msg_free(m);
+
+        if (freed) {
+            /* self was freed inside the callback; ov_socket_async_free()
+             * already stole and cancelled any remaining messages in batch
+             * before returning to the caller. */
+            return true;
+        }
+
+        self->in_cb_freed = NULL;
+        self->in_cb_batch = NULL;
     }
 
     return true;
@@ -521,52 +739,40 @@ static bool handle_in_thread(ov_thread_loop *tl, ov_thread_message *msg) {
 
 /*----------------------------------------------------------------------------*/
 
-static bool handle_in_loop(ov_thread_loop *tl, ov_thread_message *msg) {
+static bool create_nonblocking_socketpair(int fds[2]) {
 
-    ov_socket_async *self = ov_thread_loop_get_data(tl);
-    AsyncMsg *m = (AsyncMsg *)msg;
+    fds[0] = -1;
+    fds[1] = -1;
 
-    if (!m)
+    if (0 != socketpair(AF_UNIX, SOCK_STREAM, 0, fds))
         return false;
 
-    if (!self || atomic_load(&self->stopping)) {
-        ov_thread_message_free(msg);
-        return true;
+    for (int i = 0; i < 2; i++) {
+        int fdflags = fcntl(fds[i], F_GETFD, 0);
+        if ((fdflags < 0) ||
+            (0 != fcntl(fds[i], F_SETFD, fdflags | FD_CLOEXEC)))
+            goto error;
+
+        int fl = fcntl(fds[i], F_GETFL, 0);
+        if ((fl < 0) || (0 != fcntl(fds[i], F_SETFL, fl | O_NONBLOCK)))
+            goto error;
+
+#if defined(SO_NOSIGPIPE)
+        int one = 1;
+        (void)setsockopt(fds[i], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
     }
 
-    m->delivered = true;
-
-    /* The request is done for the handle BEFORE its callback is called:
-     * the callback MAY free the handle (ov_socket_async_free), and neither
-     * the release of the message below nor anything else here touches the
-     * handle afterwards. Counted down when the callback returned, it was
-     * counted down at a freed handle. */
-
-    if (m->owner) {
-        atomic_fetch_sub(&m->owner->pending, 1);
-        m->owner = NULL;
-    }
-
-    self = NULL;
-
-    if (ASYNC_REQ_RESOLVE == msg->type) {
-        if (m->resolve_cb) {
-            m->resolve_cb(m->userdata, m->ok, m->ok ? &m->addr : NULL,
-                          m->ok ? m->addrlen : 0, m->ok ? m->ip : NULL,
-                          m->config.port, m->err);
-        }
-    } else if (ASYNC_REQ_CONNECT == msg->type) {
-        int fd = m->result_socket;
-        m->result_socket = -1; /* ownership transfers to callback */
-        if (m->connect_cb) {
-            m->connect_cb(m->userdata, fd, m->err);
-        } else if (fd >= 0) {
-            close(fd);
-        }
-    }
-
-    ov_thread_message_free(msg);
     return true;
+
+error:
+    if (fds[0] >= 0)
+        close(fds[0]);
+    if (fds[1] >= 0)
+        close(fds[1]);
+    fds[0] = -1;
+    fds[1] = -1;
+    return false;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -582,41 +788,73 @@ ov_socket_async *ov_socket_async_create(ov_event_loop *loop, size_t max_pending,
         return NULL;
 
     self->loop = loop;
+    self->notify_fds[0] = -1;
+    self->notify_fds[1] = -1;
     self->max_pending = max_pending ? max_pending : ASYNC_DEFAULT_MAX_PENDING;
     atomic_init(&self->pending, 0);
     atomic_init(&self->stopping, false);
 
-    ov_thread_loop_callbacks cbs = {
-        .handle_message_in_thread = handle_in_thread,
-        .handle_message_in_loop = handle_in_loop,
-    };
-
-    self->threads = ov_thread_loop_create(loop, cbs, self);
-    if (!self->threads)
-        goto error;
-
     size_t threads = num_threads ? num_threads : ASYNC_DEFAULT_THREADS;
-    size_t qcap = self->max_pending + threads + 16;
+    if (threads > OV_THREAD_POOL_MAX_THREADS)
+        threads = OV_THREAD_POOL_MAX_THREADS;
 
-    ov_thread_loop_config tcfg = {
-        .disable_to_loop_queue = false,
-        .message_queue_capacity = qcap,
-        .lock_timeout_usecs = 100 * 1000,
-        .num_threads = threads,
-    };
+    if (0 != pthread_mutex_init(&self->lock, NULL)) {
+        free(self);
+        return NULL;
+    }
+    if (0 != pthread_cond_init(&self->work_cond, NULL)) {
+        pthread_mutex_destroy(&self->lock);
+        free(self);
+        return NULL;
+    }
+    if (0 != ov_arch_pthread_cond_init(&self->done_cond)) {
+        pthread_cond_destroy(&self->work_cond);
+        pthread_mutex_destroy(&self->lock);
+        free(self);
+        return NULL;
+    }
 
-    if (!ov_thread_loop_reconfigure(self->threads, tcfg))
+    if (!create_nonblocking_socketpair(self->notify_fds))
         goto error;
 
-    if (!ov_thread_loop_start_threads(self->threads))
+    self->workers = calloc(threads, sizeof(AsyncWorker));
+    if (!self->workers)
         goto error;
+    self->num_workers = threads;
+
+    if (!loop->callback.set(loop, self->notify_fds[0], OV_EVENT_IO_IN, self,
+                            on_notify_readable))
+        goto error;
+
+    pthread_mutex_lock(&self->lock);
+    for (size_t i = 0; i < threads; i++) {
+        self->workers[i].owner = self;
+        // signals are for the threads of the service
+        sigset_t all;
+        sigset_t old;
+        sigfillset(&all);
+        pthread_sigmask(SIG_SETMASK, &all, &old);
+        const int failed = pthread_create(&self->workers[i].tid, NULL,
+                                          worker_main, &self->workers[i]);
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
+
+        if (0 != failed) {
+            pthread_mutex_unlock(&self->lock);
+            goto error_stop;
+        }
+        self->workers[i].created = true;
+        self->alive_workers++;
+    }
+    pthread_mutex_unlock(&self->lock);
 
     return self;
 
+error_stop:
+    ov_socket_async_free(self);
+    return NULL;
+
 error:
-    if (self->threads)
-        ov_thread_loop_free(self->threads);
-    free(self);
+    async_destroy(self);
     return NULL;
 }
 
@@ -629,13 +867,135 @@ ov_socket_async *ov_socket_async_free(ov_socket_async *self) {
 
     atomic_store(&self->stopping, true);
 
-    if (self->threads) {
-        self->threads = ov_thread_loop_free(self->threads);
-        if (self->threads)
-            return self;
+    AsyncMsg *cancel_batch = NULL;
+    if (self->in_cb_freed) {
+        *self->in_cb_freed = true;
+        self->in_cb_freed = NULL;
+    }
+    if (self->in_cb_batch) {
+        cancel_batch = *self->in_cb_batch;
+        *self->in_cb_batch = NULL;
+        self->in_cb_batch = NULL;
     }
 
-    free(self);
+    /* Detach from event loop immediately so the caller may free loop right
+     * after ov_socket_async_free() returns, even if a worker is detached. */
+    if (self->loop && (self->notify_fds[0] >= 0)) {
+        self->loop->callback.unset(self->loop, self->notify_fds[0], NULL);
+    }
+    self->loop = NULL;
+
+    pthread_mutex_lock(&self->lock);
+    AsyncMsg *cancel_in = self->in_head;
+    self->in_head = NULL;
+    self->in_tail = NULL;
+    AsyncMsg *cancel_out = self->out_head;
+    self->out_head = NULL;
+    self->out_tail = NULL;
+    pthread_cond_broadcast(&self->work_cond);
+    pthread_mutex_unlock(&self->lock);
+
+    /* Cancel queued, undelivered, and in-flight batch requests outside the lock
+     * so all cancel callbacks complete before ov_socket_async_free() returns. */
+    async_msg_list_cancel(cancel_batch, false);
+    async_msg_list_cancel(cancel_in, false);
+    async_msg_list_cancel(cancel_out, false);
+
+    /* Wait briefly (on monotonic clock) for idle/finishing workers to exit. */
+    struct timespec start_ts = {0};
+    clock_gettime(CLOCK_MONOTONIC, &start_ts);
+    const uint64_t wait_usec = (uint64_t)ASYNC_FREE_JOIN_WAIT_MSEC * 1000ULL;
+
+    pthread_mutex_lock(&self->lock);
+    while (self->alive_workers > 0) {
+        struct timespec now_ts = {0};
+        clock_gettime(CLOCK_MONOTONIC, &now_ts);
+        uint64_t elapsed_usec = 0;
+        int64_t dsec = (int64_t)now_ts.tv_sec - (int64_t)start_ts.tv_sec;
+        int64_t dnsec = (int64_t)now_ts.tv_nsec - (int64_t)start_ts.tv_nsec;
+        if (dsec >= (int64_t)(wait_usec / 1000000ULL + 2)) {
+            elapsed_usec = wait_usec;
+        } else {
+            int64_t elapsed_signed = dsec * 1000000LL + dnsec / 1000LL;
+            if (elapsed_signed > 0)
+                elapsed_usec = (uint64_t)elapsed_signed;
+        }
+        if (elapsed_usec >= wait_usec)
+            break;
+
+        int rc = ov_arch_pthread_cond_wait_usec(
+            &self->done_cond, &self->lock, wait_usec - elapsed_usec);
+        if ((0 != rc) && (EINTR != rc))
+            break;
+    }
+
+    AsyncMsg *cancel_late = self->cancel_head;
+    self->cancel_head = NULL;
+
+    if (0 == self->alive_workers) {
+        pthread_mutex_unlock(&self->lock);
+        async_msg_list_cancel(cancel_late, false);
+        for (size_t i = 0; i < self->num_workers; i++) {
+            if (self->workers[i].created)
+                pthread_join(self->workers[i].tid, NULL);
+        }
+        async_destroy(self);
+        return NULL;
+    }
+
+    /* At least one worker is still blocked (e.g. inside getaddrinfo): capture
+     * any in-flight cancel callbacks synchronously so they run on the caller's
+     * thread before ov_socket_async_free() returns, then detach all workers
+     * and hand ownership of self to the last exiting worker. */
+    typedef struct {
+        ov_socket_async_cancel_cb cb;
+        void *userdata;
+    } PendingCancel;
+
+    PendingCancel inflight[OV_THREAD_POOL_MAX_THREADS];
+    size_t inflight_count = 0;
+
+    for (size_t i = 0; i < self->num_workers; i++) {
+        AsyncMsg *m = self->workers[i].active_msg;
+        if (m && !m->delivered) {
+            m->delivered = true;
+            if (m->cancel_cb && (inflight_count < OV_THREAD_POOL_MAX_THREADS)) {
+                inflight[inflight_count].cb = m->cancel_cb;
+                inflight[inflight_count].userdata = m->userdata;
+                inflight_count++;
+            }
+            m->cancel_cb = NULL;
+        }
+        if (self->workers[i].created)
+            pthread_detach(self->workers[i].tid);
+    }
+    /* Messages finished inside the join window are cancelled below, after
+     * the unlock. Settle their pending count here and detach them from self:
+     * async_msg_free() must not touch self once the last worker may have
+     * freed it. */
+    for (AsyncMsg *m = cancel_late; m; m = m->next) {
+        if (m->owner) {
+            atomic_fetch_sub(&self->pending, 1);
+            m->owner = NULL;
+        }
+    }
+
+    /* self belongs to the last worker from the unlock on: it may be freed
+     * at once, so nothing of it is read after that */
+    const size_t detached_workers = self->alive_workers;
+    self->owner_gone = true;
+    pthread_mutex_unlock(&self->lock);
+
+    /* Never touch self after unlocking once owner_gone is true. */
+    async_msg_list_cancel(cancel_late, true);
+    for (size_t i = 0; i < inflight_count; i++) {
+        inflight[i].cb(inflight[i].userdata);
+    }
+
+    ov_log_warning("ov_socket_async_free: detached %zu busy resolver worker(s) "
+                   "to avoid blocking event loop",
+                   detached_workers);
+
     return NULL;
 }
 
@@ -659,6 +1019,27 @@ static bool reserve_slot(ov_socket_async *self) {
             return true;
     }
     return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool enqueue_request(ov_socket_async *self, AsyncMsg *m) {
+
+    pthread_mutex_lock(&self->lock);
+    if (atomic_load(&self->stopping) || self->owner_gone) {
+        pthread_mutex_unlock(&self->lock);
+        return false;
+    }
+
+    if (self->in_tail)
+        self->in_tail->next = m;
+    else
+        self->in_head = m;
+    self->in_tail = m;
+
+    pthread_cond_signal(&self->work_cond);
+    pthread_mutex_unlock(&self->lock);
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -688,9 +1069,7 @@ bool ov_socket_async_resolve(ov_socket_async *self, const char *host,
         return false;
     }
 
-    m->public.magic_bytes = OV_THREAD_MESSAGE_MAGIC_BYTES;
-    m->public.type = ASYNC_REQ_RESOLVE;
-    m->public.free = async_msg_free;
+    m->type = ASYNC_REQ_RESOLVE;
     m->owner = self;
     memcpy(m->config.host, host, hlen + 1);
     m->config.port = port;
@@ -701,10 +1080,9 @@ bool ov_socket_async_resolve(ov_socket_async *self, const char *host,
     m->cancel_cb = on_cancel;
     m->result_socket = -1;
 
-    if (!ov_thread_loop_send_message(self->threads, (ov_thread_message *)m,
-                                     OV_RECEIVER_THREAD)) {
+    if (!enqueue_request(self, m)) {
         m->delivered = true; /* caller sees false return, do not fire cancel */
-        ov_thread_message_free((ov_thread_message *)m);
+        async_msg_free(m);
         return false;
     }
 
@@ -748,9 +1126,7 @@ bool ov_socket_async_connect(ov_socket_async *self,
         return false;
     }
 
-    m->public.magic_bytes = OV_THREAD_MESSAGE_MAGIC_BYTES;
-    m->public.type = ASYNC_REQ_CONNECT;
-    m->public.free = async_msg_free;
+    m->type = ASYNC_REQ_CONNECT;
     m->owner = self;
     m->config = config;
     m->timeout_msec = timeout_msec;
@@ -759,10 +1135,9 @@ bool ov_socket_async_connect(ov_socket_async *self,
     m->cancel_cb = on_cancel;
     m->result_socket = -1;
 
-    if (!ov_thread_loop_send_message(self->threads, (ov_thread_message *)m,
-                                     OV_RECEIVER_THREAD)) {
+    if (!enqueue_request(self, m)) {
         m->delivered = true;
-        ov_thread_message_free((ov_thread_message *)m);
+        async_msg_free(m);
         return false;
     }
 

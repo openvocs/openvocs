@@ -54,7 +54,8 @@ At the web page of ov_cc ("Voice detection"), or with the event
 - socket: the VAD socket of the manager, "vad/socket" of ov_cc_vocs (REQUIRED). If the manager is not
   there (yet), or the connection is lost, the service connects again. Once
   back, the manager is told what it missed.
-- login/path: the file with the password of the manager (REQUIRED), at the host
+- login/path: ignored, see "Login at the manager" below. The file with the
+  password of the manager is the one of the local config, at the host
   of ov_cc_vad. The manager only listens to a VAD which logged in with it. The
   VAD is not started if the file cannot be read. If the manager refuses the
   register (e.g. a wrong password), the error is logged, the connection is
@@ -66,6 +67,23 @@ At the web page of ov_cc ("Voice detection"), or with the event
   holds in a loop at most, default all 32. The ICE proxy sends for all its
   clients from one address: a share below the talkers it carries leaves some
   of them unheard.
+
+## Login at the manager
+
+Password and plaintext of the login at the manager are taken from the local
+config file only, never from the configuration at ov_cc: whoever controls ov_cc
+must not send the password to a host of its choice, or in the clear.
+
+    control:
+      service:
+        login:
+          path: /etc/openvocs/services/password_media   # the default
+        plaintext: false                              # the default
+
+"login" and "plaintext" of the configuration at ov_cc are ignored (a warning is
+logged if they differ). A manager it assigns is reached over TCP at a loopback
+address only, unless "control/service/plaintext" is true. TLS is not available
+for this connection: set "plaintext" within a protected network or a tunnel only.
 
 ## Copyright
 

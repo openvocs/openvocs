@@ -27,6 +27,7 @@
 */
 #include "../include/ov_core_client.h"
 #include "../include/ov_app.h"
+#include "../include/ov_app_protocol.h"
 #include "../include/ov_core_admin.h"
 #include "../include/ov_peer_login.h"
 
@@ -45,10 +46,12 @@
 #include <ov_value/ov_value_api.h>
 #include <ov_os/ov_host.h>
 #include <ov_value/ov_log_value.h>
+#include <ov_net/ov_timer_keep.h>
 
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -62,9 +65,9 @@
 /* Longest password, with the newline of the file and the terminating 0 */
 #define PASSWORD_MAX 1024
 
-/* Longest message of the control: the users of a large DB do not fit into the
- * 1 MB of a connection of ov_app, which was closed and opened again forever */
-#define MESSAGE_MAX (64 * 1024 * 1024)
+/* (the users of a large DB do not fit into the 1 MB of a connection of ov_app,
+ * which was closed and opened again forever) */
+#define MESSAGE_MAX OV_CORE_CLIENT_MESSAGE_MAX
 
 /* Data of the socket, set once "register" was sent. It is bound to the
  * connection by ov_app, and gone with it. */
@@ -114,6 +117,10 @@ struct ov_core_client {
     uint32_t timer;
     bool configured; // the last one returned by callback.configuration
 
+    /* Something of the control was lost for want of memory: the connection is
+     * closed, the control sends everything with the next one */
+    atomic_bool lost;
+
     /* Received by a thread of the app, until the event loop takes it: the
      * callbacks are called there only */
     struct {
@@ -144,6 +151,7 @@ struct ov_core_client {
     struct {
 
         // used by the thread of the event loop only
+        bool started; // sent at all
         uint32_t timer;
         ov_log_entry *sent;
         uint64_t sent_usec; // 0: to be sent (again)
@@ -239,6 +247,8 @@ static bool send_register(ov_core_client *self, int socket) {
         ov_value_free(info);
         goto done;
     }
+
+    if (!ov_app_protocol_set(par)) goto done;
 
     // the control sends the events of the admins to those which tell so
     ov_value *version = self->config.callback.admin
@@ -357,9 +367,7 @@ static bool is_registered(ov_core_client *self, int socket) {
 
 static void timer_unset(ov_core_client *self) {
 
-    if (OV_TIMER_INVALID != self->timer)
-        self->config.loop->timer.unset(self->config.loop, self->timer, NULL);
-
+    ov_timer_keep_unset(self->config.loop, self->timer, self, cb_retry);
     self->timer = OV_TIMER_INVALID;
 }
 
@@ -369,10 +377,8 @@ static void timer_set(ov_core_client *self, uint64_t usec) {
 
     timer_unset(self);
 
-    self->timer =
-        self->config.loop->timer.set(self->config.loop, usec, self, cb_retry);
-
-    if (OV_TIMER_INVALID == self->timer)
+    if (!ov_timer_keep_set(self->config.loop, usec, self, cb_retry,
+                           &self->timer))
         ov_log_error("failed to set the timer of the login");
 }
 
@@ -402,6 +408,10 @@ static bool cb_retry(uint32_t id, void *userdata) {
 
     if (-1 == self->socket) return true;
 
+    // not closed at once, see start_over (cb_close resets the socket)
+    if (atomic_load(&self->lost) && ov_app_close(self->app, self->socket))
+        return true;
+
     if (!is_registered(self, self->socket))
         sign_on(self);
     else if (!is_set(self, self->socket, KEY_ACCEPTED))
@@ -429,6 +439,7 @@ static void cb_connected(void *userdata, int socket) {
 
     self->socket = socket;
     self->log.sent_usec = 0;
+    atomic_store(&self->lost, false);
 
     // it may have changed meanwhile: asked for until it is there
     self->configured = false;
@@ -476,11 +487,10 @@ static void log_refused(const char *what, const ov_value *input) {
 /* With received.lock locked */
 static bool set_received_timer(ov_core_client *self) {
 
-    if (OV_TIMER_INVALID == self->received.timer)
-        self->received.timer = self->config.loop->timer.set(
-            self->config.loop, 1, self, cb_received);
-
-    return OV_TIMER_INVALID != self->received.timer;
+    // (without one it may wait to be set, which stays so)
+    return (OV_TIMER_INVALID != self->received.timer) ||
+           ov_timer_keep_set(self->config.loop, 1, self, cb_received,
+                             &self->received.timer);
 }
 
 /* Tell the event loop about something received, flag is one of received */
@@ -748,10 +758,22 @@ static bool receive(ov_core_client *self, ov_value **slot,
 
 /*----------------------------------------------------------------------------*/
 
+/* What the control sent could not be taken (no memory). It is not asked for
+ * again, and the control sends an update only once: users, roles and loops
+ * were the ones before until the next change. */
+static void start_over(ov_core_client *self, int socket, const char *what) {
+
+    ov_log_error("failed to take the %s of the control, the connection is "
+                 "closed: it is sent again with the next one", what);
+
+    // else with the next cb_retry
+    if (!ov_app_close(self->app, socket)) atomic_store(&self->lost, true);
+}
+
+/*----------------------------------------------------------------------------*/
+
 static void cb_get_configuration(void *userdata, const char *name, int socket,
                                  const ov_value *input) {
-
-    UNUSED(socket);
 
     ov_core_client *self = ov_core_client_cast(userdata);
     if (!self || !name || !input) return;
@@ -766,7 +788,7 @@ static void cb_get_configuration(void *userdata, const char *name, int socket,
     if (!ov_value_is_object(response)) return;
 
     if (!receive(self, &self->received.config, response))
-        ov_log_error("failed to take the configuration of the control");
+        start_over(self, socket, "configuration");
 }
 
 /*----------------------------------------------------------------------------*/
@@ -775,14 +797,13 @@ static void cb_update_configuration(void *userdata, const char *name,
                                     int socket, const ov_value *input) {
 
     UNUSED(name);
-    UNUSED(socket);
 
     ov_core_client *self = ov_core_client_cast(userdata);
     const ov_value *par = ov_value_api_get_parameter(input);
     if (!self || !ov_value_is_object(par)) return;
 
     if (!receive(self, &self->received.update, par))
-        ov_log_error("failed to take the update of the control");
+        start_over(self, socket, "update");
 }
 
 /*----------------------------------------------------------------------------*/
@@ -889,8 +910,10 @@ static void cb_admin(void *userdata, const char *name, int socket,
         full = (OV_CORE_CLIENT_ADMIN_QUEUE_MAX <=
                 ov_value_array_count(self->received.admin));
 
-        ok = !full && ov_value_array_push(self->received.admin, item) &&
-             set_received_timer(self);
+        /* The timer first: once queued, the event is run by whatever sets the
+         * timer the next time, though its sender was told that it failed */
+        ok = !full && set_received_timer(self) &&
+             ov_value_array_push(self->received.admin, item);
         if (ok) item = NULL;
 
         ov_thread_lock_unlock(&self->received.lock);
@@ -1027,10 +1050,8 @@ static bool cb_forward_log(uint32_t id, void *userdata) {
 
     forward_log(self, false);
 
-    self->log.timer = self->config.loop->timer.set(
-        self->config.loop, LOG_CHECK_USEC, self, cb_forward_log);
-
-    if (OV_TIMER_INVALID == self->log.timer)
+    if (!ov_timer_keep_set(self->config.loop, LOG_CHECK_USEC, self,
+                           cb_forward_log, &self->log.timer))
         ov_log_error("log messages are not sent to the control any more");
 
     ov_log_forward_pause(false);
@@ -1292,6 +1313,7 @@ ov_core_client *ov_core_client_create(ov_core_client_config config) {
         self->log.timer = config.loop->timer.set(config.loop, LOG_CHECK_USEC,
                                                  self, cb_forward_log);
         if (OV_TIMER_INVALID == self->log.timer) goto error;
+        self->log.started = true;
     }
 
     /* Not connected is no error: the io tries again, and cb_connected tells
@@ -1313,11 +1335,12 @@ ov_core_client *ov_core_client_free(ov_core_client *self) {
 
     timer_unset(self);
 
-    if (OV_TIMER_INVALID != self->log.timer) {
+    if (self->log.started) {
 
-        self->config.loop->timer.unset(self->config.loop, self->log.timer,
-                                       NULL);
+        ov_timer_keep_unset(self->config.loop, self->log.timer, self,
+                            cb_forward_log);
         self->log.timer = OV_TIMER_INVALID;
+        self->log.started = false;
         if (self->app) forward_last_log(self);
     }
 
@@ -1326,9 +1349,8 @@ ov_core_client *ov_core_client_free(ov_core_client *self) {
     if (self->app) return self;
 
     // set by the threads of the app, which are gone now
-    if (OV_TIMER_INVALID != self->received.timer)
-        self->config.loop->timer.unset(self->config.loop, self->received.timer,
-                                       NULL);
+    ov_timer_keep_unset(self->config.loop, self->received.timer, self,
+                        cb_received);
     self->received.timer = OV_TIMER_INVALID;
 
     self->received.config = ov_value_free(self->received.config);

@@ -34,6 +34,10 @@
 #include "ov_socket.h"
 #include <ov_base/ov_memory_pointer.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Opaque multicast per-sender JSON I/O reassembly buffer. */
@@ -41,8 +45,10 @@ typedef struct ov_mc_io_buffer ov_mc_io_buffer;
 
 /*----------------------------------------------------------------------------*/
 
-/** Default maximum bytes buffered per remote sender for an incomplete JSON value (64 MiB). */
-#define OV_MC_IO_BUFFER_DEFAULT_MAX_BYTES (64 * 1024 * 1024)
+/** Default maximum bytes buffered per remote sender for an incomplete JSON
+ * value (1 MiB). Whoever reaches the group can send, with any address: all of
+ * the entries may be in use, with 1 GiB together. */
+#define OV_MC_IO_BUFFER_DEFAULT_MAX_BYTES (1024 * 1024)
 /** Default maximum simultaneous remote sender entries tracked. */
 #define OV_MC_IO_BUFFER_DEFAULT_MAX_ENTRIES 1024
 
@@ -75,6 +81,8 @@ typedef struct ov_mc_io_buffer_config {
 
     } callback; /**< Callbacks invoked upon JSON parse completion or error. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 } ov_mc_io_buffer_config;
 
 /*
@@ -123,5 +131,10 @@ bool ov_mc_io_buffer_push(ov_mc_io_buffer *self, ov_socket_data remote,
     @param remote   remote id
 */
 bool ov_mc_io_buffer_drop(ov_mc_io_buffer *self, ov_socket_data remote);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_mc_io_buffer_h */

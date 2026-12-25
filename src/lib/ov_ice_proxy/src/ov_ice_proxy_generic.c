@@ -132,8 +132,36 @@ ssize_t ov_ice_proxy_generic_stream_send(ov_ice_proxy_generic *self,
 static uint64_t json_number_to_uint(const ov_value *val, uint64_t max) {
 
     uint64_t out = 0;
-    return ov_value_get_uint64(val, max, &out) ? out : 0;
+    if (ov_value_get_uint64(val, max, &out))
+        return out;
+
+    if (val && !ov_value_is_null(val))
+        ov_log_warning("ICE proxy config: a limit is no valid number - the "
+                       "default is used");
+    return 0;
 }
+
+/*----------------------------------------------------------------------------*/
+
+/* STUN and TURN are asked by UDP only: with another type there were no
+ * candidates of the server, and nothing told why */
+static ov_socket_configuration ice_server(const ov_value *value,
+                                          const char *name) {
+
+    ov_socket_configuration out =
+        ov_socket_configuration_from_value(value, (ov_socket_configuration){0});
+
+    if ((0 != out.host[0]) && (UDP != out.type)) {
+        ov_log_warning("ICE proxy config: the %s server %s is used with UDP, "
+                       "whatever its type is",
+                       name, out.host);
+        out.type = UDP;
+    }
+
+    return out;
+}
+
+/*----------------------------------------------------------------------------*/
 
 ov_ice_proxy_generic_config
 ov_ice_proxy_generic_config_from_value(const ov_value *input) {
@@ -147,15 +175,15 @@ ov_ice_proxy_generic_config_from_value(const ov_value *input) {
     out.external = ov_socket_configuration_from_value(
         ov_value_pointer_get(config, "/" OV_KEY_EXTERNAL), (ov_socket_configuration){0});
 
-    out.dynamic.stun.server = ov_socket_configuration_from_value(
-        ov_value_pointer_get(config,
-                    "/" OV_KEY_DYNAMIC "/" OV_KEY_STUN "/" OV_KEY_SERVER),
-        (ov_socket_configuration){0});
+    out.dynamic.stun.server = ice_server(
+        ov_value_pointer_get(config, "/" OV_KEY_DYNAMIC "/" OV_KEY_STUN
+                                     "/" OV_KEY_SERVER),
+        "STUN");
 
-    out.dynamic.turn.server = ov_socket_configuration_from_value(
-        ov_value_pointer_get(config,
-                    "/" OV_KEY_DYNAMIC "/" OV_KEY_TURN "/" OV_KEY_SERVER),
-        (ov_socket_configuration){0});
+    out.dynamic.turn.server = ice_server(
+        ov_value_pointer_get(config, "/" OV_KEY_DYNAMIC "/" OV_KEY_TURN
+                                     "/" OV_KEY_SERVER),
+        "TURN");
 
     const char *turn_user = ov_value_get_string(ov_value_pointer_get(
         config, "/" OV_KEY_DYNAMIC "/" OV_KEY_TURN "/" OV_KEY_USER));

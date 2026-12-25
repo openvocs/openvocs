@@ -47,10 +47,10 @@ TEST_HEADER = re.compile(
     r"ov_vocs_test_db\.h)")
 
 # Functions which are not called: they do not return, end or signal
-# processes, or wait for something by design
+# processes, wait for something by design, or restart the services of the host
 SKIP = re.compile(
     r"(daemonize|_exit$|_abort|_kill|_fork|_spawn|_exec|_sleep|_wait_for|"
-    r"_run$|_run_|_main$|signal|_shutdown$|^main$)")
+    r"_run$|_run_|_main$|signal|_shutdown$|_restart_services$|^main$)")
 
 # (function, index of the parameter) -> expression, see something_of()
 SOMETHING = {}
@@ -64,6 +64,9 @@ PROGRAM_HEAD = r"""
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -117,6 +120,12 @@ int main(int argc, char **argv) {
 
             setsid();
             alarm(%(seconds)i);
+
+#ifdef __linux__
+            /* no sudo: nothing a call runs changes the host */
+            if (0 != prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
+                _exit(3);
+#endif
 
             struct rlimit limit = {.rlim_cur = 1 << 20, .rlim_max = 1 << 20};
             setrlimit(RLIMIT_FSIZE, &limit);
@@ -566,6 +575,11 @@ def check(lib, args):
 
     left_out = unusable + len(disabled)
 
+    if disabled:
+        with open(os.path.join(out, "left_out.txt"), "w") as f:
+            for name in sorted(disabled):
+                f.write(name + "\n")
+
     return lib, count, left_out, findings, None
 
 
@@ -582,6 +596,8 @@ def main():
     parser.add_argument("--variants", action="store_true",
                         help="call with other arguments than zeros, too")
     parser.add_argument("--known")
+    parser.add_argument("--max-left-out", type=int, default=None,
+                        help="fail if more than N functions are left out")
     args = parser.parse_args()
 
     libraries = args.libraries
@@ -609,6 +625,7 @@ def main():
                     known.add((parts[0], parts[1]))
 
     new = []
+    errors = 0
     calls = 0
     left_out = 0
 
@@ -621,6 +638,7 @@ def main():
             left_out += skipped
 
             if error:
+                errors += 1
                 print("[NULL   ] %s: %s, see %s" %
                       (lib, error, os.path.join(args.out, lib, "compile.log")))
                 continue
@@ -634,7 +652,12 @@ def main():
     print("[NULL   ] %i functions called with zero arguments, %i left out, "
           "%i findings" % (calls, left_out, len(new)))
 
-    return 1 if new else 0
+    if args.max_left_out is not None and left_out > args.max_left_out:
+        print("[NULL   ] left out %i exceeds --max-left-out %i" %
+              (left_out, args.max_left_out))
+        return 1
+
+    return 1 if (new or errors) else 0
 
 
 if __name__ == "__main__":

@@ -233,6 +233,13 @@ static ov_codec *impl_free(ov_codec *self) {
 
 /*---------------------------------------------------------------------------*/
 
+bool ov_codec_mp3_is_builtin(ov_codec const *codec) {
+
+    return (0 != codec) && (MAGIC_NUMBER == codec->type);
+}
+
+/*---------------------------------------------------------------------------*/
+
 bool ov_codec_mp3_encode_size_ok(ov_codec const *codec, size_t length,
                                  size_t max_out_length) {
 

@@ -421,6 +421,12 @@ static bool client_handshake_start(ov_interconnect_session *self) {
         (1 != SSL_use_PrivateKey(ssl, key)))
         goto error;
 
+    // the intermediates of its file as well, for a peer which has the root only
+    STACK_OF(X509) *chain = NULL;
+    if ((1 == SSL_CTX_get0_chain_certs(local, &chain)) && chain &&
+        (1 != SSL_set1_chain(ssl, chain)))
+        goto error;
+
     if (!ssl_set_up(self, ssl))
         goto error;
 

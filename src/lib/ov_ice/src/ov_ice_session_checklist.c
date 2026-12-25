@@ -20,11 +20,16 @@
 
         ------------------------------------------------------------------------
 */
+#include "ov_ice_internal.h"
 #include "ov_ice_session_internal.h"
 
 /* A pair which succeeded is checked again after this time without answer
  * (RFC 8489 6.2.1 RTO) */
 #define RETRANSMIT_USECS 500000
+
+/* Checks without an answer after which our nomination of a pair is withdrawn,
+ * some 3 s: as the multiplexing proxy does */
+#define NOMINATION_CHECKS_MAX 6
 
 static bool perform_connectivity_check(ov_ice_stream *stream);
 
@@ -685,6 +690,22 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+/* A peer reflexive pair is formed with a request of an address which was no
+ * candidate, whose source may be spoofed. Never answered, its check is sent
+ * once more only (the first one may be lost), not until the pair fails with
+ * its many checks: whoever spoofed the sources made each address it named
+ * get all of them. A request of the peer at the pair triggers a check of it
+ * again. */
+#define PRFLX_UNANSWERED_CHECKS_MAX 2
+
+static bool is_unanswered_prflx(const ov_ice_pair *pair) {
+
+    return pair->remote && (OV_ICE_PEER_REFLEXIVE == pair->remote->type) &&
+           (0 == pair->success_count);
+}
+
+/*----------------------------------------------------------------------------*/
+
 /* A check of a pair which succeeded before may be lost, too: the successes
  * needed to be nominated were never reached, or the nomination never
  * answered, and the session ended with its timeout */
@@ -693,7 +714,10 @@ static bool wants_check_again(const ov_ice_pair *pair, uint64_t now) {
     switch (pair->state) {
 
     case OV_ICE_PAIR_PROGRESS:
-        return true;
+        // its last checks could not be sent
+        return (0 == pair->send.not_before_usec) ||
+               (now >= pair->send.not_before_usec) ||
+               (now < pair->last_check_usec);
 
     case OV_ICE_PAIR_SUCCESS:
         return (0 != pair->progress_count) &&
@@ -718,10 +742,10 @@ static bool schedule_connectivity_check(ov_ice_session *session,
     if (!loop)
         return false;
 
-    ov_ice_config config = ov_ice_get_config(session->ice);
+    const ov_ice_config *config = ov_ice_config_of(session->ice);
 
     session->timer.connectivity =
-        loop->timer.set(loop, config.limits.stun.connectivity_pace_usecs,
+        loop->timer.set(loop, config->limits.stun.connectivity_pace_usecs,
                         stream, connectivity_check_send_next);
 
     return (OV_TIMER_INVALID != session->timer.connectivity);
@@ -813,6 +837,27 @@ static bool perform_connectivity_check(ov_ice_stream *stream) {
         if (((OV_ICE_PAIR_SUCCESS == pair->state) ||
              (OV_ICE_PAIR_PROGRESS == pair->state)) &&
             (pair->progress_count > 100)) {
+
+            pair->state = OV_ICE_PAIR_FAILED;
+            stream = session->streams;
+            continue;
+        }
+
+        /* We nominated the pair, and it does not answer any more: another
+         * valid one is nominated, or this one once it answers again. It
+         * blocked all others until the timeout of the session. */
+        if (session->controlling && pair->nominated &&
+            (pair != stream->selected) &&
+            (pair->progress_count >= NOMINATION_CHECKS_MAX)) {
+
+            pair->nominated = false;
+            pair->success_count = 0;
+            ov_ice_stream_update(stream);
+        }
+
+        if ((OV_ICE_PAIR_PROGRESS == pair->state) &&
+            is_unanswered_prflx(pair) &&
+            (pair->progress_count >= PRFLX_UNANSWERED_CHECKS_MAX)) {
 
             pair->state = OV_ICE_PAIR_FAILED;
             stream = session->streams;

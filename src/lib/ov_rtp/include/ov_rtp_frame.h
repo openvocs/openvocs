@@ -41,16 +41,8 @@
 
 #include <ov_base/ov_utils.h>
 
-/*----------------------------------------------------------------------------*/
-
-#if defined(DEBUG) && !defined(__cplusplus)
-
-/* Debug builds only: frames allocated / released so far (frames taken from
- * or put to the cache are not counted). Atomic: read with atomic_load.
- * Not for C++, which has no _Atomic (std::atomic is no type of C). */
-extern _Atomic uint64_t num_frames_created;
-extern _Atomic uint64_t num_frames_freed;
-
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
 #endif
 
 /*---------------------------------------------------------------------------*/
@@ -101,14 +93,16 @@ typedef uint8_t ov_rtp_payload_type;
  * data to easily transfer frame data to functions, e.g.:
  *
  * ov_rtp_frame_encode( (ov_rtp_frame_expansion) {
- *                       .payload_data    = &payload,
- *                       .payload_length  = 143,
- *                       .src_id          = src_id,
+ *                       .version         = RTP_VERSION_2,
+ *                       .payload.data    = payload,
+ *                       .payload.length  = 143,
+ *                       .ssrc            = ssrc,
  *                       .timestamp       = timestamp,
  *                       .sequence_number = seq,
  * });
  *
  *
+ * The layout is frozen: no member is added within version 4.
  */
 struct ov_rtp_frame_expansion_struct {
 
@@ -211,6 +205,8 @@ struct ov_rtp_frame_expansion_struct {
  *   You can safely cast a pointer to ov_rtp_frame to a pointer to
  *   ov_rtp_frame_extension, i.e. you can safely pass a pointer to
  *   an ov_rtp_frame to a function expecting a ov_rtp_frame_extension.
+ *
+ * The layout is frozen: no member is added within version 4.
  */
 struct ov_rtp_frame_struct {
 
@@ -258,8 +254,10 @@ ov_rtp_frame *ov_rtp_frame_encode(const ov_rtp_frame_expansion *input_frame);
 
 /**
  * Creates a frame by parsing the bytes in raw.
- * This new frame wraps the bytes array, therefore if parsing has been
- * successful,
+ * The bytes are copied: the caller keeps `bytes`, and may free or reuse it.
+ *
+ * @return the frame, to be freed with ov_rtp_frame_free. NULL if the bytes are
+ *         no valid RTP frame, or without memory.
  */
 ov_rtp_frame *ov_rtp_frame_decode(const uint8_t *bytes, const size_t length);
 
@@ -280,5 +278,10 @@ ov_rtp_frame *ov_rtp_frame_free(ov_rtp_frame *frame);
  * Write a human-readable dump of an expanded RTP frame to stream.
  */
 bool ov_rtp_frame_dump(const ov_rtp_frame_expansion *frame, FILE *stream);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_rtp_frame_h */

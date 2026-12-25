@@ -281,22 +281,19 @@ static bool timer_auth_snapshot(uint32_t id, void *data) {
         return false;
     }
 
-    uint32_t new_id =
-        ov_event_loop_timer_set(loop, interval_usec, self, timer_auth_snapshot);
+    // (none: set as soon as the loop has one, to be unset as any other)
+    uint32_t new_id = OV_TIMER_INVALID;
+    ov_timer_keep_set(loop, interval_usec, self, timer_auth_snapshot, &new_id);
 
-    if (OV_TIMER_INVALID == new_id) {
-        ov_log_error("DB failed to re-arm auth snapshot timer");
-    } else {
-        pthread_mutex_lock(&self->ref_lock);
-        if (self->freeing) {
-            pthread_mutex_unlock(&self->ref_lock);
-            ov_event_loop_timer_unset(loop, new_id, NULL);
-            ov_vocs_db_persistance_i_leave(self);
-            return false;
-        }
-        self->timer.auth_snapshot = new_id;
+    pthread_mutex_lock(&self->ref_lock);
+    if (self->freeing) {
         pthread_mutex_unlock(&self->ref_lock);
+        ov_timer_keep_unset(loop, new_id, self, timer_auth_snapshot);
+        ov_vocs_db_persistance_i_leave(self);
+        return false;
     }
+    self->timer.auth_snapshot = new_id;
+    pthread_mutex_unlock(&self->ref_lock);
 
     ov_vocs_db_persistance_i_leave(self);
     return true;
@@ -335,22 +332,19 @@ static bool timer_state_snapshot(uint32_t id, void *data) {
         return false;
     }
 
-    uint32_t new_id = ov_event_loop_timer_set(loop, interval_usec, self,
-                                              timer_state_snapshot);
+    // (none: set as soon as the loop has one, to be unset as any other)
+    uint32_t new_id = OV_TIMER_INVALID;
+    ov_timer_keep_set(loop, interval_usec, self, timer_state_snapshot, &new_id);
 
-    if (OV_TIMER_INVALID == new_id) {
-        ov_log_error("DB failed to re-arm state snapshot timer");
-    } else {
-        pthread_mutex_lock(&self->ref_lock);
-        if (self->freeing) {
-            pthread_mutex_unlock(&self->ref_lock);
-            ov_event_loop_timer_unset(loop, new_id, NULL);
-            ov_vocs_db_persistance_i_leave(self);
-            return false;
-        }
-        self->timer.state_snapshot = new_id;
+    pthread_mutex_lock(&self->ref_lock);
+    if (self->freeing) {
         pthread_mutex_unlock(&self->ref_lock);
+        ov_timer_keep_unset(loop, new_id, self, timer_state_snapshot);
+        ov_vocs_db_persistance_i_leave(self);
+        return false;
     }
+    self->timer.state_snapshot = new_id;
+    pthread_mutex_unlock(&self->ref_lock);
 
     ov_vocs_db_persistance_i_leave(self);
     return true;
@@ -567,12 +561,8 @@ ov_vocs_db_persistance_free(ov_vocs_db_persistance *self) {
 
     /* Cancel snapshot timers before waiting for active_ops so no new timer
      * callback can fire during teardown. */
-    if (loop && OV_TIMER_INVALID != state_timer) {
-        loop->timer.unset(loop, state_timer, NULL);
-    }
-    if (loop && OV_TIMER_INVALID != auth_timer) {
-        loop->timer.unset(loop, auth_timer, NULL);
-    }
+    ov_timer_keep_unset(loop, state_timer, self, timer_state_snapshot);
+    ov_timer_keep_unset(loop, auth_timer, self, timer_auth_snapshot);
 
     /* Detach from the DB before taking self->lock so lock ordering matches
      * db->lock -> persistance->lock and no dangling pointer remains in db. */

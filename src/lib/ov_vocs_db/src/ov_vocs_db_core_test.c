@@ -190,6 +190,11 @@ int test_ov_vocs_db_eject(void) {
     ov_vocs_db *db = ov_vocs_db_create((ov_vocs_db_config){0});
     testrun(db);
 
+    // nothing within is no failure
+    errno = EINVAL;
+    testrun(!ov_vocs_db_eject(db, OV_VOCS_DB_TYPE_AUTH));
+    testrun(0 == errno);
+
     testrun(create_test_db(db));
 
     // ov_vocs_db_dump(stdout, db);
@@ -733,6 +738,15 @@ static int check_config_from_value(void) {
             db->config.password.params.workfactor);
     testrun(NULL == ov_vocs_db_free(db));
 
+    // no password could be hashed with them: the defaults
+    config = (ov_vocs_db_config){.password.params.blocksize = 2000,
+                                 .password.length = 32};
+    db = ov_vocs_db_create(config);
+    testrun(db);
+    testrun(0 == db->config.password.params.blocksize);
+    testrun(IMPL_DEFAULT_PASSWORD_LENGTH == db->config.password.length);
+    testrun(NULL == ov_vocs_db_free(db));
+
     return testrun_log_success();
 }
 
@@ -969,32 +983,37 @@ static int check_index_helpers(void) {
     ov_dict *dict = ov_dict_create(ov_dict_string_key_config(255));
     testrun(dict);
 
-    testrun(!index_add(dict, "a/b", child, OV_KEY_USER));
-    testrun(!index_add(dict, NULL, child, OV_KEY_USER));
-    testrun(!index_add(dict, "user", NULL, OV_KEY_USER));
+    testrun(!index_add(NULL, dict, "a/b", child, OV_KEY_USER));
+    testrun(!index_add(NULL, dict, NULL, child, OV_KEY_USER));
+    testrun(!index_add(NULL, dict, "user", NULL, OV_KEY_USER));
 
     ov_value *string = ov_value_string("user");
-    testrun(!index_add(dict, "user", string, OV_KEY_USER));
+    testrun(!index_add(NULL, dict, "user", string, OV_KEY_USER));
     string = ov_value_free(string);
     testrun(0 == ov_dict_count(dict));
     testrun(!ov_value_object_get(child, OV_KEY_ID));
 
     // without a dict the id is set only
-    testrun(index_add(NULL, "user", child, OV_KEY_USER));
+    testrun(index_add(NULL, NULL, "user", child, OV_KEY_USER));
     testrun(0 == strcmp("user", ov_value_get_string(
                                     ov_value_object_get(child, OV_KEY_ID))));
 
     // an id which is not the key is replaced
     testrun(ov_value_object_set(parent, OV_KEY_ID, ov_value_string("other")));
-    testrun(index_add(dict, "user", parent, OV_KEY_USER));
+    testrun(index_add(NULL, dict, "user", parent, OV_KEY_USER));
     testrun(0 == strcmp("user", ov_value_get_string(
                                     ov_value_object_get(parent, OV_KEY_ID))));
     testrun(parent == ov_dict_get(dict, "user"));
 
     testrun(ov_value_object_set(child, OV_KEY_ID, ov_value_number(5)));
-    testrun(!index_add(dict, "user", child, OV_KEY_USER));
+    testrun(!index_add(NULL, dict, "user", child, OV_KEY_USER));
+
+    // an id used twice is counted for the index
+    db_index counted = {0};
+    testrun(!index_add(&counted, dict, "user", child, OV_KEY_USER));
+    testrun(1 == counted.duplicates);
     testrun(parent == ov_dict_get(dict, "user"));
-    testrun(index_add(dict, "user2", child, OV_KEY_USER));
+    testrun(index_add(NULL, dict, "user2", child, OV_KEY_USER));
     testrun(0 == strcmp("user2", ov_value_get_string(
                                      ov_value_object_get(child, OV_KEY_ID))));
     testrun(2 == ov_dict_count(dict));
@@ -1279,9 +1298,396 @@ static int check_persistance_of_db(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Ids of domains, and of projects of a domain, are names of directories of
+ * the persistance: one which differs from another only in case is refused
+ * (a file system without case took both for one, every save failed), ones
+ * loaded are kept. */
+int check_case_collisions(void) {
+
+    ov_vocs_db *db = ov_vocs_db_create((ov_vocs_db_config){0});
+    testrun(db);
+
+    testrun(ov_vocs_db_create_entity(db, OV_VOCS_DB_DOMAIN, "D",
+                                     OV_VOCS_DB_SCOPE_DOMAIN, NULL));
+    testrun(!ov_vocs_db_create_entity(db, OV_VOCS_DB_DOMAIN, "d",
+                                      OV_VOCS_DB_SCOPE_DOMAIN, NULL));
+    testrun(ov_vocs_db_create_entity(db, OV_VOCS_DB_DOMAIN, "D2",
+                                     OV_VOCS_DB_SCOPE_DOMAIN, NULL));
+
+    testrun(ov_vocs_db_create_entity(db, OV_VOCS_DB_PROJECT, "P",
+                                     OV_VOCS_DB_SCOPE_DOMAIN, "D"));
+    testrun(!ov_vocs_db_create_entity(db, OV_VOCS_DB_PROJECT, "p",
+                                      OV_VOCS_DB_SCOPE_DOMAIN, "D"));
+    testrun(!ov_vocs_db_create_entity(db, OV_VOCS_DB_PROJECT, "P",
+                                      OV_VOCS_DB_SCOPE_DOMAIN, "D2"));
+    // another directory: no collision
+    testrun(ov_vocs_db_create_entity(db, OV_VOCS_DB_PROJECT, "pp",
+                                     OV_VOCS_DB_SCOPE_DOMAIN, "D2"));
+    testrun(ov_vocs_db_create_entity(db, OV_VOCS_DB_PROJECT, "Pp2",
+                                     OV_VOCS_DB_SCOPE_DOMAIN, "D"));
+    testrun(!ov_vocs_db_create_entity(db, OV_VOCS_DB_PROJECT, "PP2",
+                                      OV_VOCS_DB_SCOPE_DOMAIN, "D"));
+
+    // users, roles, loops are no directories: their case is theirs
+    testrun(ov_vocs_db_create_entity(db, OV_VOCS_DB_USER, "U",
+                                     OV_VOCS_DB_SCOPE_DOMAIN, "D"));
+    testrun(ov_vocs_db_create_entity(db, OV_VOCS_DB_USER, "u",
+                                     OV_VOCS_DB_SCOPE_DOMAIN, "D"));
+
+    testrun(!db->index.case_collisions);
+    testrun(!ov_dict_get(db->index.domains, "d"));
+    testrun(!ov_dict_get(db->index.projects, "p"));
+
+    /* Loaded with collisions (e.g. of a file system with case): kept, a
+     * change which adds none is taken, one which adds one is not. */
+
+    ov_value *data = ov_value_json_decode(
+        "{\"A\":{\"id\":\"A\"},\"a\":{\"id\":\"a\"},"
+        "\"B\":{\"id\":\"B\",\"projects\":{\"X\":{\"id\":\"X\"},"
+        "\"x\":{\"id\":\"x\"}}}}");
+    testrun(data);
+    testrun(ov_vocs_db_inject(db, OV_VOCS_DB_TYPE_AUTH, data));
+    testrun(4 == ov_dict_count(db->index.case_collisions));
+    testrun(ov_dict_is_set(db->index.case_collisions, "A"));
+    testrun(ov_dict_is_set(db->index.case_collisions, "a"));
+    testrun(ov_dict_is_set(db->index.case_collisions, "B/X"));
+    testrun(ov_dict_is_set(db->index.case_collisions, "B/x"));
+    testrun(ov_dict_get(db->index.domains, "a"));
+    testrun(ov_dict_get(db->index.projects, "x"));
+
+    testrun(ov_vocs_db_create_entity(db, OV_VOCS_DB_PROJECT, "Y",
+                                     OV_VOCS_DB_SCOPE_DOMAIN, "B"));
+    testrun(!ov_vocs_db_create_entity(db, OV_VOCS_DB_PROJECT, "y",
+                                      OV_VOCS_DB_SCOPE_DOMAIN, "B"));
+    testrun(!ov_vocs_db_create_entity(db, OV_VOCS_DB_DOMAIN, "b",
+                                      OV_VOCS_DB_SCOPE_DOMAIN, NULL));
+    testrun(4 == ov_dict_count(db->index.case_collisions));
+
+    // one of them deleted: fewer, and not to be created again
+    testrun(ov_vocs_db_delete_entity(db, OV_VOCS_DB_DOMAIN, "a"));
+    testrun(2 == ov_dict_count(db->index.case_collisions));
+    testrun(!ov_vocs_db_create_entity(db, OV_VOCS_DB_DOMAIN, "a",
+                                      OV_VOCS_DB_SCOPE_DOMAIN, NULL));
+
+    // replaced by somebody (ov_vocs_db_i_replace_auth): none added
+    data = ov_value_json_decode(
+        "{\"A\":{\"id\":\"A\"},\"a\":{\"id\":\"a\"},"
+        "\"B\":{\"id\":\"B\",\"projects\":{\"X\":{\"id\":\"X\"},"
+        "\"x\":{\"id\":\"x\"}}}}");
+    testrun(data);
+    testrun(!ov_vocs_db_i_replace_auth(db, data));
+    data = ov_value_free(data);
+    testrun(!ov_dict_get(db->index.domains, "a"));
+
+    testrun(NULL == ov_vocs_db_free(db));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* One collision removed and another one added: as many as before, but the new
+ * one was taken */
+int check_case_collisions_swapped(void) {
+
+    ov_vocs_db *db = ov_vocs_db_create((ov_vocs_db_config){0});
+    testrun(db);
+
+    ov_value *data = ov_value_json_decode(
+        "{\"d\":{\"id\":\"d\",\"projects\":{\"pa\":{},\"PA\":{},\"pb\":{}}},"
+        "\"e\":{},\"E\":{}}");
+    testrun(ov_vocs_db_inject(db, OV_VOCS_DB_TYPE_AUTH, data));
+
+    ov_value *swap =
+        ov_value_json_decode("{\"pa\":{},\"pb\":{},\"PB\":{}}");
+    testrun(!ov_vocs_db_update_entity_key(db, OV_VOCS_DB_DOMAIN, "d",
+                                          OV_KEY_PROJECTS, swap));
+    testrun(0 == strcmp(OV_VOCS_DB_REFUSED_CASE, ov_vocs_db_refused(db)));
+    testrun(!ov_dict_get(db->index.projects, "PB"));
+    testrun(ov_dict_get(db->index.projects, "PA"));
+    swap = ov_value_free(swap);
+
+    // another spelling of the same id is a new one
+    swap = ov_value_json_decode("{\"pa\":{},\"Pa\":{},\"pb\":{}}");
+    testrun(!ov_vocs_db_update_entity_key(db, OV_VOCS_DB_DOMAIN, "d",
+                                          OV_KEY_PROJECTS, swap));
+    swap = ov_value_free(swap);
+
+    // the ones there are kept, without them it is taken
+    swap = ov_value_json_decode("{\"PA\":{},\"pa\":{},\"pc\":{}}");
+    testrun(ov_vocs_db_update_entity_key(db, OV_VOCS_DB_DOMAIN, "d",
+                                         OV_KEY_PROJECTS, swap));
+    testrun(!ov_vocs_db_refused(db));
+    testrun(!ov_vocs_db_refused(NULL));
+    swap = ov_value_free(swap);
+
+    // the same with all of the data (ov_vocs_db_i_replace_auth)
+    const char *refused[] = {
+        "{\"d\":{},\"D\":{},\"e\":{}}",
+        "{\"d\":{\"projects\":{\"pc\":{},\"PC\":{}}},\"e\":{}}",
+        "{\"e\":{\"projects\":{\"pa\":{},\"PA\":{}}}}", // another domain
+    };
+
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        data = ov_value_json_decode(refused[i]);
+        testrun(data);
+        testrun(!ov_vocs_db_i_replace_auth(db, data));
+        testrun(0 == strcmp(OV_VOCS_DB_REFUSED_CASE, ov_vocs_db_refused(db)));
+        data = ov_value_free(data);
+    }
+
+    data = ov_value_json_decode(
+        "{\"d\":{\"projects\":{\"pa\":{},\"PA\":{}}},\"E\":{},\"e\":{}}");
+    testrun(ov_vocs_db_i_replace_auth(db, data));
+    testrun(!ov_vocs_db_refused(db));
+
+    testrun(NULL == ov_vocs_db_free(db));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* What is refused at a change is not told to be free, or OK, before */
+int check_case_of_checks(void) {
+
+    ov_vocs_db *db = ov_vocs_db_create((ov_vocs_db_config){0});
+    testrun(db);
+    testrun(ov_vocs_db_inject(
+        db, OV_VOCS_DB_TYPE_AUTH,
+        ov_value_json_decode("{\"d\":{\"projects\":{\"pa\":{},\"q\":{},"
+                             "\"Q\":{}},\"users\":{\"bob\":{}},"
+                             "\"loops\":{\"l\":{}}}}")));
+
+    testrun(ov_vocs_db_check_id_exists(db, "pa"));
+    testrun(ov_vocs_db_check_id_exists(db, "PA"));
+    testrun(ov_vocs_db_check_id_exists(db, "D"));
+    testrun(!ov_vocs_db_check_id_exists(db, "pab"));
+    testrun(!ov_vocs_db_check_id_exists(db, "P"));
+    // no directory: its case is its own
+    testrun(!ov_vocs_db_check_id_exists(db, "BOB"));
+    testrun(ov_vocs_db_check_id_exists(db, NULL));
+
+    testrun(ov_vocs_db_check_entity_id_exists(db, OV_VOCS_DB_PROJECT, "Pa"));
+    testrun(ov_vocs_db_check_entity_id_exists(db, OV_VOCS_DB_DOMAIN, "D"));
+    testrun(!ov_vocs_db_check_entity_id_exists(db, OV_VOCS_DB_DOMAIN, "PA"));
+    testrun(!ov_vocs_db_check_entity_id_exists(db, OV_VOCS_DB_USER, "BOB"));
+    testrun(!ov_vocs_db_check_entity_id_exists(db, OV_VOCS_DB_LOOP, "L"));
+
+    // exactly this one, still
+    testrun(!ov_vocs_db_entity_exists(db, OV_VOCS_DB_PROJECT, "PA"));
+
+    const char *item[] = {
+        "{\"projects\":{\"pa\":{},\"PA\":{}}}",
+        "{\"projects\":{\"n\":{},\"N\":{}}}",
+        "{\"projects\":{\"pa\":{},\"q\":{},\"Q\":{}}}", // there already
+        "{\"projects\":{\"PA\":{}}}",                    // instead of pa
+    };
+
+    for (size_t i = 0; i < sizeof(item) / sizeof(item[0]); i++) {
+
+        ov_value *val = ov_value_json_decode(item[i]);
+        ov_value *errors = NULL;
+        testrun(val);
+
+        const bool ok = (2 <= i);
+        testrun(ok == ov_vocs_db_verify_entity_item(db, OV_VOCS_DB_DOMAIN, "d",
+                                                    val, &errors));
+        testrun(ok == (NULL == errors));
+        if (!ok) {
+            testrun(1 == ov_value_object_count(errors));
+            const ov_value *text = ov_value_object_get(errors, i ? "N" : "PA");
+            if (!text)
+                text = ov_value_object_get(errors, i ? "n" : "pa");
+            testrun(text);
+            testrun(0 == strcmp(OV_VOCS_DB_REFUSED_CASE,
+                                ov_value_get_string(text)));
+        }
+        errors = ov_value_free(errors);
+
+        // as the change does
+        testrun(ok == ov_vocs_db_update_entity_item(db, OV_VOCS_DB_DOMAIN, "d",
+                                                    val, NULL));
+        val = ov_value_free(val);
+    }
+
+    // a domain which is not there yet
+    ov_value *val = ov_value_object();
+    ov_value *errors = NULL;
+    testrun(!ov_vocs_db_verify_entity_item(db, OV_VOCS_DB_DOMAIN, "D", val,
+                                           &errors));
+    testrun(ov_value_object_get(errors, "D"));
+    errors = ov_value_free(errors);
+    testrun(ov_vocs_db_verify_entity_item(db, OV_VOCS_DB_DOMAIN, "d2", val,
+                                          &errors));
+    testrun(!errors);
+    val = ov_value_free(val);
+
+    testrun(NULL == ov_vocs_db_free(db));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Data which is refused stays the one of the caller, as it was: the users of
+ * LDAP with a reserved name were taken out of it */
+int check_inject_refused_unchanged(void) {
+
+    ov_vocs_db *db = ov_vocs_db_create((ov_vocs_db_config){0});
+    testrun(db);
+
+    ov_value *reserved = ov_value_json_decode("[\"alice\"]");
+    testrun(ov_vocs_db_set_ldap_reserved_users(db, reserved));
+    reserved = ov_value_free(reserved);
+
+#define USERS "\"users\":{\"alice\":{\"id\":\"alice\",\"ldap\":true}}"
+#define ROLES                                                                  \
+    "\"roles\":{\"r\":{\"id\":\"r\",\"users\":{\"alice\":true}}}"
+
+    // a role used twice: refused
+    ov_value *data = ov_value_json_decode(
+        "{\"d\":{\"id\":\"d\"," USERS "," ROLES "},"
+        "\"e\":{\"id\":\"e\"," ROLES "}}");
+    ov_value *copy = ov_value_clone(data);
+    testrun(data);
+    testrun(!ov_vocs_db_inject(db, OV_VOCS_DB_TYPE_AUTH, data));
+    testrun(ov_value_equals(data, copy));
+    data = ov_value_free(data);
+    copy = ov_value_free(copy);
+
+    // by one of the checks of a change
+    data = ov_value_json_decode("{\"d\":{\"id\":\"d\"," USERS "," ROLES
+                                "},\"D\":{\"id\":\"D\"}}");
+    copy = ov_value_clone(data);
+    testrun(!ov_vocs_db_i_replace_auth(db, data));
+    testrun(ov_value_equals(data, copy));
+    copy = ov_value_free(copy);
+
+    // taken: dropped, with its references
+    testrun(ov_vocs_db_inject(db, OV_VOCS_DB_TYPE_AUTH, data));
+    testrun(!ov_dict_get(db->index.users, "alice"));
+    testrun(!ov_value_pointer_get(db->data.domains, "/d/users/alice"));
+    testrun(!ov_value_pointer_get(db->data.domains, "/d/roles/r/users/alice"));
+
+#undef USERS
+#undef ROLES
+    testrun(NULL == ov_vocs_db_free(db));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The log tells where an id is which keeps ov_cc from its start */
+/* The state of a role or loop goes with it: a new one with its id got it */
+int check_state_of_deleted(void) {
+
+    const char *auth =
+        "{\"d\":{\"id\":\"d\",\"users\":{\"u\":{\"id\":\"u\"}},"
+        "\"roles\":{\"r\":{\"id\":\"r\",\"users\":{\"u\":null}},"
+        "\"r2\":{\"id\":\"r2\",\"users\":{\"u\":null}}},"
+        "\"loops\":{\"l\":{\"id\":\"l\",\"roles\":{\"r\":true,\"r2\":true}},"
+        "\"l2\":{\"id\":\"l2\",\"roles\":{\"r\":true,\"r2\":true}}},"
+        "\"projects\":{\"p\":{\"id\":\"p\","
+        "\"roles\":{\"pr\":{\"id\":\"pr\",\"users\":{\"u\":null}}},"
+        "\"loops\":{\"pl\":{\"id\":\"pl\",\"roles\":{\"r\":true}}}}}},"
+        "\"e\":{\"id\":\"e\","
+        "\"loops\":{\"el\":{\"id\":\"el\",\"roles\":{\"r\":true}}}}}";
+
+    const char *state =
+        "{\"u\":{\"r\":{\"l\":{\"state\":\"send\"},\"l2\":{\"state\":\"recv\"},"
+        "\"pl\":{\"state\":\"recv\"},\"el\":{\"state\":\"recv\"},"
+        "\"gone\":{\"state\":\"send\"}},"
+        "\"r2\":{\"l\":{\"state\":\"recv\"}},"
+        "\"pr\":{\"l\":{\"state\":\"recv\"}},"
+        "\"gone\":{\"l\":{\"state\":\"send\"}},"
+        "\"data\":{\"any\":{\"thing\":1}}},"
+        "\"other\":{\"r\":{\"l\":{\"state\":\"recv\"}}}}";
+
+    ov_vocs_db *db = ov_vocs_db_create((ov_vocs_db_config){0});
+    testrun(db);
+
+    // pruned with the load
+    testrun(ov_vocs_db_inject(db, OV_VOCS_DB_TYPE_AUTH,
+                              ov_value_json_decode(auth)));
+    testrun(ov_vocs_db_inject(db, OV_VOCS_DB_TYPE_STATE,
+                              ov_value_json_decode(state)));
+
+    const ov_value *now = db->data.state;
+    testrun(!ov_value_pointer_get(now, "/other"));
+    testrun(!ov_value_pointer_get(now, "/u/gone"));
+    testrun(!ov_value_pointer_get(now, "/u/r/gone"));
+    testrun(4 == ov_value_object_count(ov_value_pointer_get(now, "/u/r")));
+    testrun(ov_value_pointer_get(now, "/u/r2/l"));
+    testrun(ov_value_pointer_get(now, "/u/data/any/thing"));
+
+    // a loop: of each role
+    testrun(ov_vocs_db_delete_entity(db, OV_VOCS_DB_LOOP, "l"));
+    testrun(!ov_value_pointer_get(now, "/u/r/l"));
+    testrun(!ov_value_pointer_get(now, "/u/r2/l"));
+    testrun(ov_value_pointer_get(now, "/u/r/l2"));
+    testrun(ov_vocs_db_create_entity(db, OV_VOCS_DB_LOOP, "l",
+                                     OV_VOCS_DB_SCOPE_DOMAIN, "e"));
+    testrun(OV_VOCS_NONE == ov_vocs_db_get_state(db, "u", "r", "l"));
+
+    // a role
+    testrun(ov_vocs_db_delete_entity(db, OV_VOCS_DB_ROLE, "r2"));
+    testrun(!ov_value_pointer_get(now, "/u/r2"));
+
+    // with their project, their domain
+    testrun(ov_value_pointer_get(now, "/u/pr"));
+    testrun(ov_vocs_db_delete_entity(db, OV_VOCS_DB_PROJECT, "p"));
+    testrun(!ov_value_pointer_get(now, "/u/pr"));
+    testrun(!ov_value_pointer_get(now, "/u/r/pl"));
+    testrun(ov_vocs_db_delete_entity(db, OV_VOCS_DB_DOMAIN, "e"));
+    testrun(!ov_value_pointer_get(now, "/u/r/el"));
+
+    testrun(1 == ov_value_object_count(ov_value_pointer_get(now, "/u/r")));
+    testrun(OV_VOCS_RECV == ov_vocs_db_get_state(db, "u", "r", "l2"));
+    testrun(ov_value_pointer_get(now, "/u/data/any/thing"));
+
+    testrun(NULL == ov_vocs_db_free(db));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int check_scope_names(void) {
+
+    db_index index = {0};
+    char name[SCOPE_NAME_MAX] = {0};
+
+    ov_value *domains = ov_value_json_decode(
+        "{\"D\":{\"users\":{\"u\":{}},"
+        "\"projects\":{\"P\":{\"users\":{\"v\":{}}}}}}");
+    testrun(domains);
+    testrun(index_build(&index, domains));
+
+    testrun(0 == strcmp("domain D",
+                        scope_name(&index,
+                                   ov_value_pointer_get(domains, "/D/users"),
+                                   name, sizeof(name))));
+    testrun(0 == strcmp("project P of domain D",
+                        scope_name(&index,
+                                   ov_value_pointer_get(
+                                       domains, "/D/projects/P/users"),
+                                   name, sizeof(name))));
+    testrun(0 == strcmp("domain D",
+                        scope_name(&index,
+                                   ov_value_pointer_get(domains, "/D/projects"),
+                                   name, sizeof(name))));
+    testrun(0 == strcmp("the DB",
+                        scope_name(&index, domains, name, sizeof(name))));
+
+    index_free(&index);
+    domains = ov_value_free(domains);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int all_tests(void) {
 
     testrun_init();
+    testrun_test(check_scope_names);
+    testrun_test(check_state_of_deleted);
 
     testrun_test(test_ov_vocs_db_create);
     testrun_test(test_ov_vocs_db_cast);
@@ -1299,6 +1705,10 @@ int all_tests(void) {
     testrun_test(check_index_helpers);
     testrun_test(check_config_and_dump);
     testrun_test(check_persistance_of_db);
+    testrun_test(check_case_collisions);
+    testrun_test(check_case_collisions_swapped);
+    testrun_test(check_case_of_checks);
+    testrun_test(check_inject_refused_unchanged);
 
     return testrun_counter;
 }

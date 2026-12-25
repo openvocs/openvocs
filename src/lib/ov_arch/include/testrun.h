@@ -42,6 +42,7 @@
 #ifndef testrun_h
 #define testrun_h
 
+#include <dirent.h>
 #include <errno.h>  /* C89/C90 */
 #include <stdio.h>  /* C89/C90 */
 #include <stdlib.h> /* C89/C90 */
@@ -51,6 +52,10 @@
 
 #include <stdbool.h>
 #include "ov_arch_compile.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 /*----------------------------------------------------------------------------*/
 
@@ -83,6 +88,30 @@
 /** Log a passing test case to stdout and return the positive fprintf result. */
 #define testrun_log_success(msg, ...)                                          \
     fprintf(stdout, "\t[OK] \t%s " msg "\n", __FUNCTION__, ##__VA_ARGS__)
+
+/*----------------------------------------------------------------------------*/
+
+/**
+        What a test returns which was not run (see testrun_log_skipped). It is
+        positive: whoever does not know it takes the test as passed. No
+        message has such a length, it is not the result of
+        testrun_log_success.
+*/
+#define TESTRUN_SKIPPED 0x534b4950 /* "SKIP" */
+
+/**
+        Log that a test cannot be run here (no root, no such device ...), to be
+        returned by the test:
+
+            return testrun_log_skipped("needs root");
+
+        The test is no failure, but it is counted as skipped, not as passed
+        without a word. If a part of the test was run, log it and return
+        testrun_log_success instead.
+*/
+#define testrun_log_skipped(msg, ...)                                          \
+    (fprintf(stdout, "\t[SKIP] \t%s " msg "\n", __FUNCTION__, ##__VA_ARGS__),  \
+     TESTRUN_SKIPPED)
 
 /*----------------------------------------------------------------------------*/
 
@@ -158,10 +187,77 @@
             testrun_failed++;                                                  \
         else                                                                   \
             testrun_counter++;                                                 \
+        if (TESTRUN_SKIPPED == result)                                         \
+            testrun_skipped++;                                                 \
     } while (0)
 
 /** Tests which failed, see testrun_test */
 static __attribute__((unused)) int testrun_failed = 0;
+
+/** Tests which were skipped, part of testrun_counter */
+static __attribute__((unused)) int testrun_skipped = 0;
+
+/*----------------------------------------------------------------------------*/
+
+/** The state directory of an installation, see testrun_installation */
+static __attribute__((unused)) const char *testrun_installation_path =
+    "/var/lib/openvocs";
+
+/**
+        A test never writes to the state directory of an installation, but
+        sets paths of its own: run as root it overwrites the files there, and
+        whatever sets no path uses it.
+
+        Checked by testrun_run, RUN_TESTS and OV_TEST_RUN: no test is run if
+        there are files a test may overwrite, and a run fails if it left some.
+
+        @returns true if the directory holds something and may be written
+*/
+static __attribute__((unused)) bool testrun_installation(void) {
+
+    const struct dirent *entry = NULL;
+
+    DIR *dir = (0 == access(testrun_installation_path, W_OK))
+                   ? opendir(testrun_installation_path)
+                   : NULL;
+
+    while (dir && (entry = readdir(dir)) &&
+           ((0 == strcmp(".", entry->d_name)) ||
+            (0 == strcmp("..", entry->d_name))))
+        ;
+
+    if (entry)
+        fprintf(stderr, "\t[ERROR]\t%s holds %s\n", testrun_installation_path,
+                entry->d_name);
+
+    const bool used = (NULL != entry);
+    if (dir) closedir(dir);
+
+    errno = 0;
+    return used;
+}
+
+/** Exit if a test may overwrite the files of an installation */
+#define testrun_installation_before()                                          \
+    do {                                                                       \
+        if (testrun_installation()) {                                          \
+            testrun_log_failure("NO TEST RUN: files of an installation may "   \
+                                "be overwritten. Use another user, or a "      \
+                                "mount namespace.");                           \
+            exit(EXIT_FAILURE);                                                \
+        }                                                                      \
+    } while (0)
+
+/** Exit if a test left files where the ones of an installation are */
+#define testrun_installation_after()                                           \
+    do {                                                                       \
+        if (testrun_installation()) {                                          \
+            testrun_log_failure("A TEST USED THE PATHS OF AN INSTALLATION");   \
+            exit(EXIT_FAILURE);                                                \
+        }                                                                      \
+    } while (0)
+
+/*----------------------------------------------------------------------------*/
 
 /**
         Runs a function pointer, which SHALL contain the test function pointers
@@ -176,6 +272,9 @@ static __attribute__((unused)) int testrun_failed = 0;
         A run fails if one of the tests in the testcluster failed.
         A testcluster which ran no test at all (returned 0) fails as well:
         a test file whose tests were all left out by mistake is no success.
+        Tests which were skipped (testrun_log_skipped) are told apart in the
+        summary, they are no failure: "2/3 tests, 1 skipped" are 2 which
+        passed of 3, counted as RUN_TESTS and OV_TEST_RUN do.
 
         @param testcluster      function pointer to be executed.
 */
@@ -185,24 +284,30 @@ static __attribute__((unused)) int testrun_failed = 0;
         clock_t start1_t, end1_t;                                              \
         start1_t = clock();                                                    \
         testrun_log("\ntestrun\t%s", argv[0]);                                 \
+        testrun_installation_before();                                         \
         int result = testcluster();                                            \
         if (0 < testrun_failed) {                                              \
             testrun_log_failure("%i TESTS FAILED", testrun_failed);            \
             result = -1;                                                       \
         }                                                                      \
-        if (result > 0)                                                        \
+        if ((result > 0) && (0 < testrun_skipped))                             \
+            testrun_log("ALL TESTS RUN SUCCESSFUL (%i/%i tests, %i skipped)",  \
+                        result - testrun_skipped, result, testrun_skipped);    \
+        else if (result > 0)                                                   \
             testrun_log("ALL TESTS RUN SUCCESSFUL (%i tests)", result);        \
         if (0 == result)                                                       \
             testrun_log_failure("NO TEST RUN");                                \
         end1_t = clock();                                                      \
         testrun_log_clock(start1_t, end1_t);                                   \
         testrun_log("");                                                       \
+        testrun_installation_after();                                          \
         result > 0 ? exit(EXIT_SUCCESS) : exit(EXIT_FAILURE);                  \
     }
 
 /**
  * Define main() that runs each listed test function in sequence, prints a
- * summary with elapsed CPU time, and exits with EXIT_FAILURE if any failed.
+ * summary with elapsed CPU time, and exits with EXIT_FAILURE if any failed, or
+ * if there was none. Skipped tests are counted in the summary.
  */
 #define RUN_TESTS(test_name, ...)                                              \
     int main(int argc, char *argv[]) {                                         \
@@ -210,22 +315,32 @@ static __attribute__((unused)) int testrun_failed = 0;
         (void)(test_name);                                                     \
         size_t tests_run = 0;                                                  \
         size_t tests_failed = 0;                                               \
+        size_t tests_skipped = 0;                                              \
         clock_t start_t, end_t;                                                \
         start_t = clock();                                                     \
         testrun_log("............................................");           \
         testrun_log("RUNNING\t%s", argv[0]);                                   \
+        testrun_installation_before();                                         \
         int (**tests)(void) = (int (*[])(void)){__VA_ARGS__, 0};               \
         for (; 0 != *tests; ++tests) {                                         \
-            if (0 >= (*tests)()) {                                             \
+            const int test_result = (*tests)();                                \
+            if (0 >= test_result) {                                            \
                 ++tests_failed;                                                \
+            } else if (TESTRUN_SKIPPED == test_result) {                       \
+                ++tests_skipped;                                               \
             }                                                                  \
             tests_run++;                                                       \
         }                                                                      \
         end_t = clock();                                                       \
-        testrun_log("ALL TESTS RUN - %zu/%zu succeeded",                       \
-                    tests_run - tests_failed, tests_run);                      \
+        testrun_log("ALL TESTS RUN - %zu/%zu succeeded, %zu skipped",          \
+                    tests_run - tests_failed - tests_skipped, tests_run,       \
+                    tests_skipped);                                            \
+        if (0 == tests_run)                                                    \
+            testrun_log_failure("NO TEST RUN");                                \
         testrun_log_clock(start_t, end_t);                                     \
-        exit((0 != tests_failed) ? EXIT_FAILURE : EXIT_SUCCESS);               \
+        testrun_installation_after();                                          \
+        exit(((0 != tests_failed) || (0 == tests_run)) ? EXIT_FAILURE          \
+                                                       : EXIT_SUCCESS);        \
     }
 
 /**     -----------------------------------------------------------------------
@@ -305,5 +420,10 @@ static __attribute__((unused)) int testrun_failed = 0;
         @endcode
 
 */
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* testrun_h */

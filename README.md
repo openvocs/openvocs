@@ -4,7 +4,7 @@ SPDX-License-Identifier: Apache-2.0
 -->
 
 # **O P E N V O C S ®** 
-##### Last Update 2026-12-20 - OPENVOCS® 4.5.7
+##### Last Update 2026-12-25 - OPENVOCS® 4.8.0
 
 [![CI](https://github.com/openvocs/openvocs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/openvocs/openvocs/actions/workflows/ci.yml)
 [![Packages](https://github.com/openvocs/openvocs/actions/workflows/packages.yml/badge.svg?branch=main)](https://github.com/openvocs/openvocs/actions/workflows/packages.yml)
@@ -56,12 +56,13 @@ OPENVOCS® is built as a set of collaborating services that can run on a single 
 
 At a high level, the services interact across three separated planes:
 
-1. **Control & Configuration (`ov_cc`):** All services (`ov_cc_vocs`, `ov_cc_ice_proxy`, `ov_cc_mixer`, `ov_cc_vad`, and `ov_cc_interconnect`) connect out to `ov_cc` over mTLS (`:11600`) to fetch their configuration and forward logs. Administrators manage configurations, users, roles, loops, layouts, and LDAP imports via the `ov_cc` web interface (`:1445`). Once running, services keep operating even if `ov_cc` is temporarily offline.
-2. **Signaling & Orchestration (`ov_cc_vocs`):** Voice clients connect to `ov_cc_vocs` over HTTPS/WebSocket (`:443 /api`) to authenticate, select a role, and join or talk on voice loops. `ov_cc_vocs` enforces permissions based on the database received from `ov_cc` and coordinates the worker services (`ov_cc_ice_proxy` on `:11601`, `ov_cc_mixer` on `:11602`, and `ov_cc_vad` on `:11603`) — it never processes audio itself.
-3. **Decoupled Audio & Media (`ov_cc_ice_proxy`, `ov_cc_mixer`, `ov_cc_vad`, `ov_cc_interconnect`):**
+1. **Control & Configuration (`ov_cc`):** All services (`ov_cc_vocs`, `ov_cc_ice_proxy`, `ov_cc_mixer`, `ov_cc_vad`, `ov_cc_merge`, and `ov_cc_interconnect`) connect out to `ov_cc` over mTLS (`:11600`) to fetch their configuration and forward logs. Administrators manage configurations, users, roles, loops, layouts, and LDAP imports via the `ov_cc` web interface (`:1445`). Once running, services keep operating even if `ov_cc` is temporarily offline.
+2. **Signaling & Orchestration (`ov_cc_vocs`):** Voice clients connect to `ov_cc_vocs` over HTTPS/WebSocket (`:443 /api`) to authenticate, select a role, and join or talk on voice loops. `ov_cc_vocs` enforces permissions based on the database received from `ov_cc` and coordinates the worker services (`ov_cc_ice_proxy` on `:11601`, `ov_cc_mixer` on `:11602`, `ov_cc_vad` on `:11603`, and `ov_cc_merge` on `:11614`) — it never processes audio itself.
+3. **Decoupled Audio & Media (`ov_cc_ice_proxy`, `ov_cc_mixer`, `ov_cc_vad`, `ov_cc_merge`, `ov_cc_interconnect`):**
    - **WebRTC ingress/egress (`ov_cc_ice_proxy`):** Terminates each browser's WebRTC connection (ICE + DTLS-SRTP). Incoming speech from a user is forwarded as plain Opus RTP to the multicast group(s) of the loop(s) the user is currently talking on; outgoing audio from the user's mixer is encrypted and sent back to the browser.
    - **Per-user mixing (`ov_cc_mixer`):** One mixer process is assigned per active user. It joins the multicast groups of all loops the user listens to, mixes all other talkers every 20 ms (applying AGC and loop volume while filtering out the user's own SSRC), and sends the resulting personal mix via unicast RTP to the user's session socket on `ov_cc_ice_proxy`.
    - **Voice Activity Detection (`ov_cc_vad`):** Listens to all multicast loop groups and notifies `ov_cc_vocs` whenever speech starts or stops on a loop so clients can display live activity indicators.
+   - **Merging loops (`ov_cc_merge`):** Forwards the audio of two loops to each other for as long as users have merged them. Whoever may talk in both loops can merge them, every client shows it, and every user can end it.
    - **Instance bridging (`ov_cc_interconnect`, optional):** Connects selected multicast loops between two OPENVOCS® instances using TLS signaling (`:11606`), DTLS-SRTP media (`:11607`), and dedicated per-loop mixer processes.
 
 Because every voice loop is an independent multicast RTP group, additional components (such as recorders, SIP gateways, or PBX integrations) can participate in loops without modifying the core services. For an in-depth walkthrough, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -104,7 +105,7 @@ Building OPENVOCS® is straight forward and requires 3 steps:
 #### Installing required libraries
 
 To build OPENVOCS® some libraries must be present.
-There are lists of them for Debian, Ubuntu, Raspberry Pi OS and openSUSE Leap 15 and 16. For other distros you may install the required libraries manually.
+There are lists of them for Debian, Ubuntu, Raspberry Pi OS and openSUSE Leap 16. For other distros you may install the required libraries manually.
 To show required libraries you may use:
 
 ```
@@ -118,14 +119,13 @@ To install all required libraries use:
 for item in `./scripts/show_packages.sh debian`; do sudo apt install -y $item; done
 ```
 
-Ubuntu, and openSUSE Leap 16 (Leap 15: `suse leap15`):
+Ubuntu, and openSUSE Leap 16:
 
 ```
 for item in `./scripts/show_packages.sh debian ubuntu`; do sudo apt install -y $item; done
 for item in `./scripts/show_packages.sh suse leap`; do sudo zypper install -y $item; done
 ```
 
-The gcc of Leap 15 is too old: build with `make CC=gcc-13` there.
 
 
 
@@ -159,7 +159,7 @@ make clean
 ---
 
 ### [3.2 Installation - Base system][toc] {#Installation_baselinux}
-To install the base system you should build a package for your distribution. Supported distributions are Debian 12 and 13, Ubuntu 24.04 and openSUSE Leap 15.6 and 16.0. Build it on the distribution it is for: it depends on the versions of the libraries found there.
+To install the base system you should build a package for your distribution. Supported distributions are Debian 13, Ubuntu 24.04 and 26.04, and openSUSE Leap 16.0. Build it on the distribution it is for: it depends on the versions of the libraries found there.
 
 #### Build the packages
 
@@ -179,10 +179,11 @@ server, or only some of them on each host.
 |---|---|---|
 | `openvocs-common` | libraries, tools (ov_password, ov_cc_log, LDAP import ...), /etc/openvocs/ov_config.sh, the user openvocs, openvocs.target | the libraries of the distribution |
 | `openvocs-cc` | ov_cc, ov_cc.service, its web page (/srv/openvocs/ov_cc), the example users (/usr/share/openvocs/ov_cc/auth) | openvocs-common |
-| `openvocs-vocs` | ov_cc_vocs, ov_cc_vocs.service, the web client (/srv/openvocs/HTML with config_vocs.js) | openvocs-common |
+| `openvocs-vocs` | ov_cc_vocs, ov_cc_vocs.service, the web client (/srv/openvocs/HTML) | openvocs-common |
 | `openvocs-ice-proxy` | ov_cc_ice_proxy, ov_cc_ice_proxy.service | openvocs-common |
 | `openvocs-mixer` | ov_cc_mixer, ov_cc_mixer.target, ov_cc_mixer@.service | openvocs-common |
 | `openvocs-vad` | ov_cc_vad, ov_cc_vad.service | openvocs-common |
+| `openvocs-merge` | ov_cc_merge, ov_cc_merge.service | openvocs-common |
 | `openvocs-interconnect` | ov_cc_interconnect, ov_cc_interconnect.target and the units of its mixers | openvocs-common, openvocs-mixer |
 | `openvocs` | nothing, it installs all packages above | all of them |
 | `openvocs-services`, `openvocs-config` | nothing, transitional (deb) for an update from 4.4.2 and before; may be removed | openvocs |
@@ -194,20 +195,23 @@ All of them need the same version of openvocs-common.
 Everything on one server:
 
 ```
-sudo apt install ./build/openvocs*_<version>-<build_id>_*.deb             # Debian, Ubuntu
-sudo zypper install --allow-unsigned-rpm build/openvocs*-<version>-<build_id>.*.rpm   # SUSE
+sudo apt install ./build/openvocs*_<version>-<release>_*.deb             # Debian, Ubuntu
+sudo zypper install --allow-unsigned-rpm build/openvocs*-<version>-<release>.*.rpm   # SUSE
 ```
 
-From a repository with the packages it is `sudo apt install openvocs` or
+(`--allow-unsigned-rpm` is for packages built without a key. How to verify and install the
+signed ones of a release is told in [docs/Installation.md](docs/Installation.md), section 5.)
+
+From a repository of your own with the packages it is `sudo apt install openvocs` or
 `sudo zypper install openvocs`.
 
 A single service, e.g. only the mixers on a media host:
 
 ```
-sudo apt install ./build/openvocs-common_<version>-<build_id>_<arch>.deb \
-    ./build/openvocs-mixer_<version>-<build_id>_<arch>.deb
-sudo zypper install --allow-unsigned-rpm build/openvocs-common-<version>-<build_id>.*.rpm \
-    build/openvocs-mixer-<version>-<build_id>.*.rpm
+sudo apt install ./build/openvocs-common_<version>-<release>_<arch>.deb \
+    ./build/openvocs-mixer_<version>-<release>_<arch>.deb
+sudo zypper install --allow-unsigned-rpm build/openvocs-common-<version>-<release>.*.rpm \
+    build/openvocs-mixer-<version>-<release>.*.rpm
 ```
 
 or `sudo apt install openvocs-mixer` (`zypper install openvocs-mixer`) from a repository.
@@ -220,7 +224,7 @@ installed or updated, if there is none:
 - An existing configuration is kept as it is, nothing is created or changed, the owners
   of its files neither.
 - A missing one is created by `/etc/openvocs/ov_config.sh --service <name>` (cc, vocs,
-  ice_proxy, mixer, vad or interconnect), with the name of the last run of ov_config.sh,
+  ice_proxy, mixer, vad, merge or interconnect), with the name of the last run of ov_config.sh,
   or else the name of the host (`hostname -f`). It creates only missing files, and never
   replaces one: the certificates and passwords the service needs, and its config files.
   What it creates in /etc/openvocs belongs to root:openvocs (the services read it, none
@@ -240,13 +244,14 @@ installed or updated, if there is none:
   sudo cat /var/lib/openvocs-config/admin_password
   sudo rm /var/lib/openvocs-config/admin_password
   ```
-- ov_cc_vocs, ov_cc_ice_proxy, ov_cc_mixer, ov_cc_vad, ov_cc_interconnect share
+- ov_cc_vocs, ov_cc_ice_proxy, ov_cc_mixer, ov_cc_vad, ov_cc_merge, ov_cc_interconnect share
   /etc/openvocs/config.yaml, which tells them how to connect to ov_cc: the second of them
   finds it and changes nothing. ov_cc_vocs also gets ov_cc_vocs/domains/domain.json, ov_cc_vocs
   and the ICE proxy the certificate /etc/openvocs/certificate/`<name>`.crt and .key.
 - The services are neither enabled nor started. An update does not restart the services
   which run: restart them to use the new version,
-  `sudo systemctl restart openvocs.target` (or the unit of the service).
+  `sudo systemctl restart openvocs.target` (or the unit of the service), and
+  `ov_cc_interconnect.target` where it is installed.
 - `OV_CONFIG_SKIP=1` (e.g. `sudo OV_CONFIG_SKIP=1 apt install openvocs`) creates no
   configuration at all, e.g. when an image is built for several hosts: it would contain
   the keys and passwords of one. Run ov_config.sh on each host then.
@@ -256,7 +261,7 @@ server, run ov_config.sh by hand, see below. Details are in
 [docs/configuration.md](docs/configuration.md#packages-and-the-default-configuration).
 
 The package of a module with a daemon of ov_cc, which reads /etc/openvocs/config.yaml,
-depends on `openvocs-common (>= 4.5.0)` and creates that file in its postinst (%post) if
+depends on `openvocs-common` (`>= 4.8.0`, `<< 4.9`) and creates that file in its postinst (%post) if
 it is missing, as the mixer does:
 
 ```
@@ -266,6 +271,9 @@ it is missing, as the mixer does:
 
 #### Update from 4.4.2 and before
 
+This is about the packages only. The configurations of 4.6 and older are not supported any
+more, they are created anew: see [docs/Upgrade.md](docs/Upgrade.md).
+
 Up to version 4.4.2 there were three packages: `openvocs` (the software),
 `openvocs-services` (the units of systemd) and `openvocs-config` (ov_config.sh and the files
 it starts with). An update (`apt install ./build/openvocs*.deb`, `apt upgrade`,
@@ -274,7 +282,7 @@ package now. The files move to the new packages, the configuration stays as it w
 
 - programs, libraries and tools: to openvocs-common and the package of each service
 - the units of systemd: to the package of their service (openvocs.target to openvocs-common)
-- ov_config.sh: to openvocs-common; config_vocs.js to openvocs-vocs (changes are kept)
+- ov_config.sh: to openvocs-common
 - the DB of ov_cc (/etc/openvocs/ov_cc/auth up to 4.5.7, with the example users) stays as
   it is, no package has it any more; ov_config.sh moves it to /var/lib/openvocs/ov_cc/db
 
@@ -320,7 +328,7 @@ Use the name of the server the users type in, not its IP address: the login at o
 This will preconfigure all of the configuration files:
 
 - /etc/openvocs/ov_cc/config.json
-- /etc/openvocs/config.yaml (shared by ov_cc_vocs, ov_cc_ice_proxy, ov_cc_mixer, ov_cc_vad and ov_cc_interconnect)
+- /etc/openvocs/config.yaml (shared by ov_cc_vocs, ov_cc_ice_proxy, ov_cc_mixer, ov_cc_vad, ov_cc_merge and ov_cc_interconnect)
 - /var/lib/openvocs/ov_cc/config_store.json
 
 In addition it will generate a certificate, which may be used for OPENVOCS® operations.
@@ -343,7 +351,7 @@ sudo SETUP_RECORDER=yes ./ov_config.sh <name of the server>
 
 The SIP gateway and the PBX use /etc/openvocs/config.yaml, and are configured at ov_cc.
 
-ov_cc_vocs, ov_cc_ice_proxy, ov_cc_mixer, ov_cc_vad and ov_cc_interconnect connect to ov_cc and get their
+ov_cc_vocs, ov_cc_ice_proxy, ov_cc_mixer, ov_cc_vad, ov_cc_merge and ov_cc_interconnect connect to ov_cc and get their
 configuration from there. /etc/openvocs/config.yaml only tells them how to connect. ov_cc keeps the
 configurations in config_store.json, an admin may change them at the
 web page of ov_cc. If the script runs again with the same parameters, all configuration
@@ -356,8 +364,8 @@ The certificates and the passwords the services use at ov_cc are created in
 /etc/openvocs/services, once: `password_vocs` is the one of ov_cc_vocs, which gets the
 password hashes of all users, `password` the one of all other services. ov_cc is available at `https://<name of the server>:1445`.
 
-It creates /etc/openvocs/services/password_media (readable by the user openvocs only): the
-services (mixers, VAD, ICE proxy) log in at ov_cc_vocs with it. It is created
+It creates /etc/openvocs/services/password_media (`root:openvocs`, mode 0640): the
+services (mixers, VAD, merge service, ICE proxy) log in at ov_cc_vocs with it. It is created
 once and kept, if the script runs again.
 
 The script sets a random password for the user admin, and shows it once at its end
@@ -381,7 +389,7 @@ sudo systemctl enable --now openvocs.target
 
 It is started with each boot then (`start` instead of `enable --now` starts it once).
 
-This is the final target for OPENVOCS® within your systemd configuration. openvocs.target will start all subtargets and subservices.
+This is the final target for OPENVOCS® within your systemd configuration. openvocs.target will start all subtargets and subservices, but the interconnect, which is optional: `ov_cc_interconnect.target`.
 
 Then the system is available at:
 
@@ -392,26 +400,30 @@ Then the system is available at:
 
 ov_config.sh configures all services of one host, connected over 127.0.0.1. Services on
 other hosts work, but need some changes by hand. Here host A has ov_cc, ov_cc_vocs, the
-ICE proxy and the VAD, host B the mixers (A and B are the names of the hosts, `<A>` the
+ICE proxy, the VAD and the merge service, host B the mixers (A and B are the names of the hosts, `<A>` the
 network address of A):
 
-1. On A: `sudo apt install openvocs-cc openvocs-vocs openvocs-ice-proxy openvocs-vad`
+1. On A: `sudo apt install openvocs-cc openvocs-vocs openvocs-ice-proxy openvocs-vad openvocs-merge`
    (creates the configuration with the name of A).
 2. On B: `sudo apt install openvocs-mixer` (creates /etc/openvocs/config.yaml and
    /etc/openvocs/services with certificates and passwords of its own).
 3. Copy from A to B, into /etc/openvocs/services: `control.crt`, `services.crt`,
-   `services.key`, `password` and `password_media` (owner openvocs, mode 0600 for keys and
-   passwords). Then both hosts trust each other, and B logs in with the user of A.
+   `services.key`, `password` and `password_media` (`root:openvocs`, mode 0640, as
+   ov_config.sh makes them). Then both hosts trust each other, and B logs in with the user of A.
 4. ov_cc listens at 127.0.0.1:11600, with a certificate for 127.0.0.1: set
    `control/socket/host` of /etc/openvocs/ov_cc/config.json to `<A>`, create a new
    `services/control.crt` and `control.key` for that address (`subjectAltName = IP:<A>`,
    e.g. remove both and change `IP:$CONTROL_HOST` in ov_config.sh, or use openssl), and
-   copy the certificate to B again. On B set `control/socket/host` of config.yaml to `<A>`.
+   copy the certificate to B again. On A and on B set `control/socket/host` of
+   /etc/openvocs/config.yaml to `<A>`: 127.0.0.1 is not served any more.
 5. At the web page of ov_cc (`https://A:1445`): add a configuration of type mixer with the
    name of B (`control/name` of its config.yaml) as the one of A, and set the socket of the
-   mixers of the vocs (`backend/socket`) and `mixer/manager` of B to `<A>`. A TCP socket on
-   another address than 127.0.0.1 needs `"plaintext" : true` (or TLS), see
-   [docs/configuration.md](docs/configuration.md).
+   mixers of the vocs (`backend/socket`) and `mixer/manager` of B to `<A>`. TLS is not
+   available for this connection: the password and the messages are in the clear, use a
+   protected network or a tunnel (e.g. WireGuard) between the hosts. It is refused unless both
+   ends allow it: `"plaintext" : true` next to `backend/socket` of the vocs, and
+   `plaintext: true` in `control/service` of /etc/openvocs/config.yaml of B (one which is set
+   at ov_cc is ignored), see [docs/configuration.md](docs/configuration.md).
 6. On A `sudo systemctl enable --now openvocs.target`, on B
    `sudo systemctl enable --now ov_cc_mixer.target`.
 
@@ -431,9 +443,9 @@ make && make target_install_lib
 
 This will build the whole project and install the library packages at:
 
-- /usr/include/openvocs/
-- /usr/lib/openvocs/
-- /usr/lib/pkgconfig/
+- /usr/local/include/openvocs/
+- /usr/local/lib/openvocs/
+- /usr/local/lib/pkgconfig/
 
 ### [3.3 Tests][toc] {#Tests}
 
@@ -452,9 +464,9 @@ scripts/ci.sh e2e
 ```
 
 - `smoke` (scripts/smoke_test.py): each service starts and ends. ov_cc is started with a DB and the configurations of its services, which connect to it with their certificates, get their configuration and find each other.
-- `e2e` (scripts/e2e_test.py): ov_cc, ov_cc_vocs, ov_cc_ice_proxy, ov_cc_vad and three ov_cc_mixer work together for voice clients. A client of the test is a websocket of the [Client API](#client_api) and, for its audio, test/e2e/ov_e2e_media_client.c instead of a browser (ICE, DTLS, SRTP, Opus). It checks login, roles, loops and their permissions, the messages the other clients get, that the audio of one client reaches the multicast group of the loop, the voice detection and the ears of another client, and what happens if ov_cc, a mixer or the ICE proxy is gone and back.
+- `e2e` (scripts/e2e_test.py): ov_cc, ov_cc_vocs, ov_cc_ice_proxy, ov_cc_vad, ov_cc_merge, three ov_cc_mixer and two ov_cc_interconnect work together for voice clients. A client of the test is a websocket of the [Client API](#client_api) and, for its audio, test/e2e/ov_e2e_media_client.c instead of a browser (ICE, DTLS, SRTP, Opus). It checks login, roles, loops and their permissions, the messages the other clients get, that the audio of one client reaches the multicast group of the loop, the voice detection and the ears of another client, that two loops are merged and separated again, that two connected interconnects carry the audio of a loop in both directions, and what happens if ov_cc, a mixer or the ICE proxy is gone and back.
 
-The audio between the services is multicast: where it is not delivered (some containers) `e2e` skips these checks, with a line `[SKIPPED]` for each one. `OV_TEST_KEEP=1` keeps the configs and logs of the services. The mixer, the ICE proxy and the voice detection read the password of their manager below /etc/openvocs/services only; for these tests test/e2e/ov_e2e_password_dir.c, loaded into the services, makes this a directory of the test.
+The audio between the services is multicast: where it is not delivered (some containers) `e2e` skips these checks, with a line `[SKIPPED]` for each one; with `OV_E2E_MULTICAST=1` it fails instead. `OV_TEST_KEEP=1` keeps the configs and logs of the services. The interconnect takes password files named by ov_cc below /etc/openvocs/services only, and the default file of the mixer, the ICE proxy, the voice detection and the merge service is there; for these tests test/e2e/ov_e2e_password_dir.c, loaded into the services, makes this a directory of the test.
 
 `test/benchmark/json/run.sh` compares the speed of the JSON parser with the ones of other libraries, see the README there.
 
@@ -467,6 +479,7 @@ openvocs.target
 |__ ov_cc.service
 |__ ov_cc_vocs.service
 |__ ov_cc_vad.service
+|__ ov_cc_merge.service
 |__ ov_cc_ice_proxy.service
 |__ ov_cc_mixer.target
     |__ ov_cc_mixer@.service
@@ -474,19 +487,22 @@ openvocs.target
 ov_mfa, a login with a second factor (WebAuthn), is built with the project, but not part of the packages.
 
 ### openvocs.target
-Main target for OPENVOCS®. Should be used to start, stop, restart the whole system.
+Main target for OPENVOCS®. Should be used to start, stop, restart the whole system. (Where the interconnect is installed, ov_cc_interconnect.target as well.)
 
 ### ov_cc.service
-The control of OPENVOCS®. The services ov_cc_vocs, ov_cc_ice_proxy, ov_cc_mixer, ov_cc_vad and ov_cc_interconnect log in there, get their configuration and send their log messages. Users, roles, loops, layouts and passwords are changed there only, the import from LDAP included.
+The control of OPENVOCS®. The services ov_cc_vocs, ov_cc_ice_proxy, ov_cc_mixer, ov_cc_vad, ov_cc_merge and ov_cc_interconnect log in there, get their configuration and send their log messages. Users, roles, loops, layouts and passwords are changed there only, the import from LDAP included.
 
 ### ov_cc_vocs.service
-The main service of OPENVOCS®: the web server and the API of the clients, the users, roles and loops it gets from ov_cc, and the manager of the ICE proxies, the mixers and the voice detection. It starts them with the configuration it gets from ov_cc.
+The main service of OPENVOCS®: the web server and the API of the clients, the users, roles and loops it gets from ov_cc, and the manager of the ICE proxies, the mixers, the voice detection and the merge service. It starts them with the configuration it gets from ov_cc.
 
 ### ov_cc_interconnect.target
 Not part of openvocs.target: connects loops with another OPENVOCS® instance, see src/service/ov_cc_interconnect/README. It gets its configuration from ov_cc and starts its mixers itself.
 
 ### ov_cc_vad.service
 This service is the voice activity indication service and used exclusively for this purpose. It gets its configuration from ov_cc. If voice activity indication is not working as expected you may reset this service.
+
+### ov_cc_merge.service
+This service forwards the audio between loops the users have merged. It gets its configuration from ov_cc, and the merges from ov_cc_vocs. While it is not running the clients show merged loops without audio exchange, see src/service/ov_cc_merge/README.
 
 ### ov_cc_ice_proxy.service
 This is one instance of the ice proxy, the WebRTC Endpoint within OPENVOCS®. For simplicity only one ICE service is started by default, but you may start several ICE services in parallel e.g. for load balancing.
@@ -497,7 +513,7 @@ The ICE service is responsible for audio distribution within the system. It will
 One instance of the mixer, which serves one user. It gets its configuration from ov_cc, and connects to ov_cc_vocs, which assigns the users. The more mixers the system starts, the more users are supported. A mixer may be started on different hardware or cloud based systems.
 
 ### ov_cc_mixer.target
-The mixer definition of the current machine. This target defines how many mixer instances shall be started.
+The mixer definition of the current machine. This target defines how many mixer instances shall be started: 10, for 10 users at the same time. How to start more is told in [docs/Installation.md](docs/Installation.md#7-set-up-and-start), section 7.
 
 ## [5. The OPENVOCS® API][toc] {#OV_api}
 The OPENVOCS® API is the client interface for OPENVOCS® communication. Using the API allows to build dedicated clients. Implementing the API allows to build dedicated servers. The API is the minimum information exchange definition required to run OPENVOCS® services.
@@ -566,11 +582,16 @@ Openvocs is maintained by https://spacecomms.com
 - Falk Schiffner
 
 ## [8. Contact][toc] {#Contact}
-http://openvocs.org
+- Project website: https://openvocs.org
+- Maintainer & commercial support: https://spacecomms.com
+- Support & lifecycle policy: [SUPPORT.md](SUPPORT.md)
+- Release policy, SemVer & signed tags: [RELEASE_POLICY.md](RELEASE_POLICY.md)
+- Contributing & CI: [CONTRIBUTING.md](CONTRIBUTING.md)
+- Security architecture & vulnerability disclosure: [docs/SECURITY.md](docs/SECURITY.md), [docs/CVD_POLICY.md](docs/CVD_POLICY.md)
 
 
 ## [9. License][toc] {#Licenses}
-OPENVOCS® is licensed under the Apache License 2.0, see LICENSE. Please see LICENSES for further information about how the content is licensed.
+OPENVOCS® is licensed under the Apache License 2.0, see LICENSE. Please see LICENSES for further information about how the content is licensed. The packages have all of these texts which concern them in one file (scripts/copyright.sh): `/usr/share/doc/<package>/copyright` (.deb), `/usr/share/licenses/openvocs-common/copyright` (.rpm).
 
 
 

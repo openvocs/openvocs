@@ -37,6 +37,10 @@
 
 #include <ov_net/ov_socket.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Opaque store managing rotating DTLS stateless cookie HMAC keys. */
 typedef struct ov_ice_proxy_generic_dtls_cookie_store
     ov_ice_proxy_generic_dtls_cookie_store;
@@ -133,5 +137,10 @@ int ov_ice_proxy_generic_dtls_cookie_verify(SSL *ssl,
  */
 int ov_ice_proxy_generic_dtls_cookie_generate(SSL *ssl, unsigned char *cookie,
                                               unsigned int *cookie_len);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_ice_proxy_generic_dtls_cookie_h */

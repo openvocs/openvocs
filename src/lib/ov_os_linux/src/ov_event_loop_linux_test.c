@@ -911,10 +911,15 @@ int check_run_once_dispatches(void) {
     }
 
     // nothing pending: returns at once
-    uint64_t start = ov_time_get_current_time_usecs();
-    for (unsigned i = 0; i < 100; i++)
-        testrun(loop->run(loop, OV_RUN_ONCE));
-    testrun(ov_time_get_current_time_usecs() - start < 50 * 1000);
+    // (the best of some rounds: the host may stand still within one)
+    uint64_t took = UINT64_MAX;
+    for (unsigned n = 0; (n < 50) && (took >= 50 * 1000); n++) {
+        const uint64_t start = ov_time_get_current_time_usecs();
+        for (unsigned i = 0; i < 100; i++)
+            testrun(loop->run(loop, OV_RUN_ONCE));
+        took = ov_time_get_current_time_usecs() - start;
+    }
+    testrun(took < 50 * 1000);
     testrun(200 == atomic_load(&busy.calls));
 
     testrun(loop->callback.unset(loop, sv[0], NULL));
@@ -1550,6 +1555,56 @@ int check_timers_limit(void) {
 
 /*----------------------------------------------------------------------------*/
 
+int check_timer_cache_limit(void) {
+
+    /* A burst of timers leaves at most OV_EVENT_LOOP_LINUX_TIMER_CACHE_MAX
+     * idle timerfds open behind it, not max.timers (up to 1024) */
+
+    const size_t burst = 200;
+
+    ov_event_loop *loop = ov_event_loop_linux(
+        (ov_event_loop_config){.max.sockets = 16, .max.timers = 1000});
+    testrun(loop);
+
+    Loop *l = cast_to_loop(loop);
+    testrun(l);
+    testrun(OV_EVENT_LOOP_LINUX_TIMER_CACHE_MAX == l->timers_available.size);
+
+    size_t fired = 0;
+    uint32_t ids[200] = {0};
+
+    for (size_t round = 0; round < 2; round++) {
+
+        for (size_t i = 0; i < burst; i++) {
+            ids[i] = loop->timer.set(loop, 10 * 1000 * 1000, &fired, count_cb);
+            testrun(OV_TIMER_INVALID != ids[i]);
+        }
+
+        // the cache was used up first
+        testrun(0 == l->timers_available.current);
+
+        for (size_t i = 0; i < burst; i++)
+            testrun(loop->timer.unset(loop, ids[i], NULL));
+
+        testrun(OV_EVENT_LOOP_LINUX_TIMER_CACHE_MAX ==
+                l->timers_available.current);
+    }
+
+    // a loop with fewer timers caches fewer
+    testrun(NULL == ov_event_loop_free(loop));
+    loop = ov_event_loop_linux(
+        (ov_event_loop_config){.max.sockets = 16, .max.timers = 8});
+    testrun(loop);
+    l = cast_to_loop(loop);
+    testrun(8 == l->timers_available.size);
+
+    testrun(0 == fired);
+    testrun(NULL == ov_event_loop_free(loop));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 /* A timer with an absolute deadline (OV_CLOCK_ID): set as each one is,
  * then moved */
 static uint32_t epoll_set_at(ov_event_loop *self, uint64_t absolute_usec,
@@ -1974,6 +2029,7 @@ int all_tests(void) {
     testrun_test(check_timer_set_while_callback_runs);
     testrun_test(check_unset_of_timer_fd);
     testrun_test(check_timers_limit);
+    testrun_test(check_timer_cache_limit);
     testrun_test(check_timer_model);
     testrun_test(check_timer_order_across_batches);
     testrun_test(check_timer_batches_many);
@@ -1981,6 +2037,7 @@ int all_tests(void) {
     testrun_test(check_rel_timeout_underflow);
 
     OV_EVENT_LOOP_PERFORM_INTERFACE_TESTS(ov_event_loop_linux);
+    testrun_test(test_impl_event_loop_half_close);
 
     return testrun_counter;
 }

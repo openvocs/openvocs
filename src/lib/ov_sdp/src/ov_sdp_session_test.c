@@ -27,6 +27,21 @@
 
         ------------------------------------------------------------------------
 */
+/* What ov_sdp_string_free_wiped frees: each byte of it MUST be 0 */
+#include <stdbool.h>
+#include <stdlib.h>
+static size_t wiped_frees = 0;
+static size_t wiped_nonzero = 0;
+static void wiped_free(char *string, size_t size) {
+    for (size_t i = 0; i < size; i++) {
+        if (0 != string[i])
+            wiped_nonzero++;
+    }
+    wiped_frees++;
+    free(string);
+}
+#define OV_SDP_STRING_FREE(string, size) wiped_free((string), (size))
+
 /* The parser which reads a persisted session back: it may be made to
  * fail after it parsed (a value which is written but refused) */
 #include <stdbool.h>
@@ -1093,6 +1108,46 @@ int test_ov_sdp_session_copy(void) {
 }
 /*----------------------------------------------------------------------------*/
 
+/*----------------------------------------------------------------------------*/
+
+static int check_persist_and_copy_wipe_strings(void) {
+
+    /* The SDP written for persist and copy holds ICE credentials and DTLS
+     * fingerprints: it is set to 0 before it is freed. */
+
+    const char *in = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+                     "a=ice-pwd:secretsecretsecretsecret00\r\n";
+
+    ov_sdp_session *session = ov_sdp_parse(in, strlen(in));
+    testrun(session);
+
+    wiped_frees = 0;
+    wiped_nonzero = 0;
+
+    ov_sdp_session *copy = ov_sdp_session_copy(session);
+    testrun(copy);
+    testrun(1 == wiped_frees);
+    testrun(0 == wiped_nonzero);
+
+    session->name = "changed";
+    testrun(ov_sdp_session_persist(session));
+    testrun(2 == wiped_frees);
+    testrun(0 == wiped_nonzero);
+    testrun(0 == strcmp("changed", session->name));
+
+    // a failed persist frees (and wipes) the string too
+    fake_parse_fails = true;
+    session->name = "again";
+    testrun(!ov_sdp_session_persist(session));
+    fake_parse_fails = false;
+    testrun(3 == wiped_frees);
+    testrun(0 == wiped_nonzero);
+
+    ov_sdp_session_free(copy);
+    ov_sdp_session_free(session);
+    return testrun_log_success();
+}
+
 /*
  *      ROUND TRIP PROPERTY
  *
@@ -1940,6 +1995,7 @@ int all_tests(void) {
     testrun_test(test_ov_sdp_session_persist);
     testrun_test(test_ov_sdp_session_copy);
     testrun_test(check_round_trip_property);
+    testrun_test(check_persist_and_copy_wipe_strings);
 
     return testrun_counter;
 }

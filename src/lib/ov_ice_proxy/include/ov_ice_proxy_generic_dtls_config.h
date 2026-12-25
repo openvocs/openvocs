@@ -32,6 +32,10 @@
 
 #include <ov_net/ov_socket.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define OV_ICE_PROXY_SSL_KEY "ssl" /**< JSON config key for SSL/TLS settings. */
 #define OV_ICE_PROXY_SSL_KEY_CERTIFICATE_FILE "certificate" /**< JSON config key for certificate file path. */
 #define OV_ICE_PROXY_SSL_KEY_CERTIFICATE_KEY "key" /**< JSON config key for private key file path. */
@@ -125,6 +129,8 @@ typedef struct ov_ice_proxy_generic_dtls_config {
 
     uint64_t reconnect_interval_usec; /**< DTLS handshake retry interval in microseconds. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 } ov_ice_proxy_generic_dtls_config;
 
 /*
@@ -138,5 +144,10 @@ typedef struct ov_ice_proxy_generic_dtls_config {
 /** Parse an ov_ice_proxy_generic_dtls_config from a configuration ov_value object. */
 ov_ice_proxy_generic_dtls_config
 ov_ice_proxy_generic_dtls_config_from_value(const ov_value *v);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_ice_proxy_generic_dtls_config_h */

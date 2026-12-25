@@ -28,12 +28,18 @@ Copyright   2017        German Aerospace Center DLR e.V.,
 
      {"endianness" : "little_endian" }
 
+     `sample_rate_hz` is not looked at (a warning is logged): never resampled.
+
 
  **/
 
 #ifndef ov_codec_pcm16_signed_h
 #define ov_codec_pcm16_signed_h
 #include "ov_codec_factory.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 /******************************************************************************
  *  FUNCTIONS
@@ -48,4 +54,9 @@ const char *ov_codec_pcm16_signed_id(void);
  */
 ov_codec_generator ov_codec_pcm16_signed_install(ov_codec_factory *factory);
 
-#endif /* ov_codec_raw_h */
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
+#endif /* ov_codec_pcm16_signed_h */

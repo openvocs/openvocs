@@ -13,8 +13,12 @@
 # public functions with zeros (scripts/null_args.py) and runs the inputs of
 # the fuzzers (scripts/fuzz_coverage.py). Measured with clang on macOS:
 # the tests alone lines 83.5, branches 73.1; with all of it lines 89.4,
-# branches 81.6. The minimum is the one of the tests alone, as the fault
-# injection was not run on Linux yet: raise it after the first run there.
+# branches 81.6.
+#
+# Measured by the pipelines (Ubuntu 24.04, gcc) from 2026-12-18 to 2026-12-22:
+# lines 93.0 to 93.2, branches 85.9 to 86.3 (pipeline 708: 93.0 and 85.9). The
+# minimum is about one percent below: how far the fault injection comes within
+# its budget depends on the load of the runner.
 
-lines 80
-branches 70
+lines 92
+branches 85

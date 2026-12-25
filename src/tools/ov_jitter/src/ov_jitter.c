@@ -28,14 +28,14 @@
         ## 2 ov_rtp_cli instances with emulated shaky connection:
 
         Send a file (PCM):
-           build/bin/ov_rtp_cli -p 20002 -H 224.0.0.1 -a in.pcm
+           build/bin/ov_rtp_cli -p 20002 -H 239.255.0.1 -a in.pcm
 
         Receive to a file (PCM):
-           build/bin/ov_rtp_cli -o out.pcm -M 224.0.0.2 -q 20003
+           build/bin/ov_rtp_cli -o out.pcm -M 239.255.0.2 -q 20003
 
 
         Linking both:
-build/bin/ov_jitter -m -r 0.4,10 -d 0.5,3000 224.0.0.1 20002 224.0.0.2 20003
+build/bin/ov_jitter -m -r 0.4,10 -d 0.5,3000 239.255.0.1 20002 239.255.0.2 20003
 
 
         ## 1 test_mc instance
@@ -45,10 +45,10 @@ build/bin/ov_jitter -m -r 0.4,10 -d 0.5,3000 224.0.0.1 20002 224.0.0.2 20003
                   <-----------
 
         Generator
-        build/bin/ov_test_mc 224.0.0.10 224.0.0.4 20003
+        build/bin/ov_test_mc 239.255.0.10 239.255.0.4 20003
 
         Jitter Gen
-        build/bin/ov_jitter -m r 0.4,10 -d 0.5,3000 224.0.0.4 20003 224.0.0.10 20003
+        build/bin/ov_jitter -m r 0.4,10 -d 0.5,3000 239.255.0.4 20003 239.255.0.10 20003
 
 
         ## 2 test_mc instances
@@ -61,17 +61,17 @@ build/bin/ov_jitter -m -r 0.4,10 -d 0.5,3000 224.0.0.1 20002 224.0.0.2 20003
                  Loopback
 
         Generator:
-        build/bin/ov_test_mc 224.0.0.10 224.0.0.4 20003
+        build/bin/ov_test_mc 239.255.0.10 239.255.0.4 20003
 
         This test_mc sends packets on regular intervals, and receives them
         back.
         Connectivity / packet ordering can be checkt visually.
 
         Loopback:
-        build/bin/ov_test_mc 224.0.0.3 224.0.0.10 20003 --Loopback
+        build/bin/ov_test_mc 239.255.0.3 239.255.0.10 20003 --Loopback
 
         Linking both:
-        build/bin/ov_jitter -m -r 0.4,10 -d 0.5,3000 224.0.0.4 20003 224.0.0.3 20003
+        build/bin/ov_jitter -m -r 0.4,10 -d 0.5,3000 239.255.0.4 20003 239.255.0.3 20003
 
 
 

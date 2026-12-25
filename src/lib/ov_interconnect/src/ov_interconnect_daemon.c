@@ -33,12 +33,15 @@
 #include <ov_base/ov_config_keys.h>
 #include <ov_base/ov_string.h>
 #include <ov_base/ov_utils.h>
+#include <ov_encryption/ov_dtls.h>
+#include <ov_io/ov_domain.h>
 #include <ov_log/ov_log.h>
 
 #include <openssl/crypto.h>
 
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define OV_INTERCONNECT_DAEMON_MAGIC_BYTES 0x3105
 
@@ -125,9 +128,10 @@ static bool peer_password_allowed(const char *key, ov_value *val, void *data) {
 
 /*----------------------------------------------------------------------------*/
 
-/* Start with a configuration of the control. If this fails something may be
- * started, see stop. */
-static bool start(ov_interconnect_daemon *self, const ov_value *input) {
+/* The config of the interconnect out of the one of the control
+ * @returns false if it is not allowed or invalid, without a password in out */
+static bool config_get(const ov_interconnect_daemon *self,
+                       const ov_value *input, ov_interconnect_config *out) {
 
     ov_interconnect_config config = ov_interconnect_config_from_value(input);
 
@@ -169,19 +173,101 @@ static bool start(ov_interconnect_daemon *self, const ov_value *input) {
     memcpy(config.mixer_process.binary, self->config.mixer_process.binary,
            sizeof(config.mixer_process.binary));
 
-    ov_io_config io_config = ov_io_config_from_value(input);
-    io_config.loop = self->config.loop;
+    /* Passwords over TCP at hosts other than loopback ones only if the local
+     * config allows it: the control must not make the interconnect send the
+     * password of a peer, or the one of its mixers, in the clear to a host
+     * of its choice */
+    if (config.plaintext && !self->config.plaintext)
+        ov_log_warning("interconnect daemon: \"plaintext\" assigned by the "
+                       "control is ignored, it is taken from the local config "
+                       "only (control/service/plaintext)");
+    config.plaintext = self->config.plaintext;
+
+    config.loop = self->config.loop;
+    *out = config;
+    OPENSSL_cleanse(config.password, sizeof(config.password));
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static ov_io_config io_config_get(const ov_interconnect_daemon *self,
+                                  const ov_value *input,
+                                  const ov_interconnect_config *config) {
+
+    ov_io_config out = ov_io_config_from_value(input);
+    out.loop = self->config.loop;
 
     // the listener of the signaling uses the certificates of the domains
-    if (0 == io_config.domain.path[0])
-        memcpy(io_config.domain.path, config.tls.domains,
-               sizeof(io_config.domain.path));
+    if (0 == out.domain.path[0])
+        memcpy(out.domain.path, config->tls.domains, sizeof(out.domain.path));
+
+    return out;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Whether an interconnect may be started with it, as far as this is known
+ * without the sockets: before the one which runs is stopped for it */
+static bool config_usable(const ov_interconnect_daemon *self,
+                          const ov_value *input) {
+
+    ov_interconnect_config config = {0};
+    if (!config_get(self, input, &config)) return false;
+
+    OPENSSL_cleanse(config.password, sizeof(config.password));
+
+    if (0 != access(config.mixer_process.password, R_OK)) {
+        ov_log_error("interconnect daemon: cannot read the password file of "
+                     "the mixers %s",
+                     ov_string_sanitize(config.mixer_process.password));
+        return false;
+    }
+
+    const ov_io_config io_config = io_config_get(self, input, &config);
+
+    if (0 != io_config.domain.path[0]) {
+
+        size_t size = 0;
+        ov_domain *domains = NULL;
+        const bool ok = ov_domain_load(io_config.domain.path, &size, &domains);
+        ov_domain_array_free(size, domains);
+
+        if (!ok) {
+            ov_log_error("interconnect daemon: cannot load the domains at %s",
+                         ov_string_sanitize(io_config.domain.path));
+            return false;
+        }
+    }
+
+    config.dtls.loop = self->config.loop; // as the interconnect does
+    ov_dtls *dtls = ov_dtls_create(config.dtls);
+
+    if (!dtls) {
+        ov_log_error("interconnect daemon: cannot use the certificate or key "
+                     "of the media (dtls)");
+        return false;
+    }
+
+    ov_dtls_free(dtls);
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Start with a configuration of the control. If this fails something may be
+ * started, see stop. */
+static bool start(ov_interconnect_daemon *self, const ov_value *input) {
+
+    ov_interconnect_config config = {0};
+    if (!config_get(self, input, &config)) return false;
+
+    const ov_io_config io_config = io_config_get(self, input, &config);
 
     self->io = ov_io_create(io_config);
 
     if (self->io) {
 
-        config.loop = self->config.loop;
         config.io = self->io;
         memcpy(config.mixer_process.control, self->config.path,
                sizeof(config.mixer_process.control));
@@ -202,6 +288,15 @@ static bool start(ov_interconnect_daemon *self, const ov_value *input) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Start, and keep the configuration */
+static bool start_with(ov_interconnect_daemon *self, const ov_value *input) {
+
+    return ov_value_copy((void **)&self->configuration, input) &&
+           start(self, input);
+}
+
+/*----------------------------------------------------------------------------*/
+
 /* The configuration assigned by the control
  * @returns false if the interconnect is not started */
 static bool cb_configuration(void *userdata, const ov_value *input) {
@@ -218,25 +313,58 @@ static bool cb_configuration(void *userdata, const ov_value *input) {
     if (self->interconnect && ov_value_equals(input, self->configuration))
         return true;
 
-    if (self->interconnect)
+    ov_value *former = NULL;
+
+    if (self->interconnect) {
+
+        /* A mistake in it ended all sessions of the site until it was
+         * corrected */
+        if (!config_usable(self, input)) {
+            ov_log_error("invalid config of the interconnect assigned by the "
+                         "control: the one before is kept");
+            return false;
+        }
+
+        // for what is known with the sockets only
+        if (!ov_value_copy((void **)&former, self->configuration)) {
+            ov_log_error("no memory for a copy of the config of the "
+                         "interconnect: the one before is kept");
+            ov_value_free(former);
+            return false;
+        }
+
         ov_log_warning("another config of the interconnect assigned: "
                        "restarted");
+    }
+
+    bool result = false;
 
     // the sockets may be the ones used before
     if (!stop(self)) {
         ov_log_error("failed to stop the interconnect");
-        return false;
+        goto done;
     }
 
-    if (ov_value_copy((void **)&self->configuration, input) &&
-        start(self, input)) {
+    if (start_with(self, input)) {
         ov_log_info("interconnect started");
-        return true;
+        result = true;
+        goto done;
     }
 
     ov_log_error("failed to start the interconnect assigned by the control");
-    stop(self);
-    return false;
+    if (!stop(self) || !former) goto done;
+
+    if (start_with(self, former)) {
+        ov_log_warning("interconnect started with the config before");
+    } else {
+        ov_log_error("failed to start the interconnect with the config before");
+        stop(self);
+    }
+
+done:
+    cleanse_configuration_secrets(former);
+    ov_value_free(former);
+    return result;
 }
 
 /*
@@ -321,6 +449,9 @@ ov_interconnect_daemon_config_from_value(const ov_value *input) {
     } else if (binary) {
         ov_log_error("interconnect daemon: mixer_process/binary is too long");
     }
+
+    out.plaintext = ov_value_is_true(
+        ov_value_pointer_get(config, "/service/plaintext"));
 
     return out;
 }

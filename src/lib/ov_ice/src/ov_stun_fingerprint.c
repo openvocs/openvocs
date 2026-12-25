@@ -91,6 +91,10 @@ bool ov_stun_add_fingerprint(uint8_t *head, size_t length, uint8_t *start,
     if (length < len)
         goto error;
 
+    // the length of the header has 16 bit
+    if (len - 20 > UINT16_MAX)
+        goto error;
+
     // not starting at multiple of 32 bit
     if (((start - head) % 4) != 0)
         goto error;

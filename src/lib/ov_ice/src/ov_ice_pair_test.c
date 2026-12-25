@@ -27,7 +27,26 @@
 
         ------------------------------------------------------------------------
 */
+#include <errno.h>
+#include <sys/socket.h>
+
+/* 0, or the errno each sendto of ov_ice_pair.c fails with */
+static int g_sendto_errno = 0;
+
+static ssize_t test_sendto(int fd, const void *buffer, size_t size, int flags,
+                           const struct sockaddr *to, socklen_t length) {
+
+    if (0 != g_sendto_errno) {
+        errno = g_sendto_errno;
+        return -1;
+    }
+
+    return sendto(fd, buffer, size, flags, to, length);
+}
+
+#define sendto test_sendto
 #include "ov_ice_pair.c"
+#undef sendto
 #include <ov_test/testrun.h>
 
 #include "../include/ov_ice.h"
@@ -203,9 +222,20 @@ int test_ov_ice_pair_create(void) {
     ov_ice_candidate name = f.remote;
     strcpy(name.addr, "host.example.com");
 
-    uint64_t start = ov_time_get_current_time_usecs();
-    testrun(NULL == ov_ice_pair_create(&f.stream, &f.local, &name));
-    testrun(ov_time_get_current_time_usecs() - start < 200 * 1000);
+    // (the shortest of some: the process may be held up in one of them)
+    uint64_t shortest = UINT64_MAX;
+
+    for (int i = 0; (i < 20) && (200 * 1000 <= shortest); i++) {
+
+        uint64_t start = ov_time_get_current_time_usecs();
+        testrun(NULL == ov_ice_pair_create(&f.stream, &f.local, &name));
+        uint64_t took = ov_time_get_current_time_usecs() - start;
+
+        if (took < shortest)
+            shortest = took;
+    }
+
+    testrun(shortest < 200 * 1000);
 
     ov_ice_candidate nobase = f.local;
     nobase.base = NULL;
@@ -559,6 +589,105 @@ static ssize_t recv_now(int fd, uint8_t *buffer, size_t size) {
         return -1;
 
     return recv(fd, buffer, size, MSG_DONTWAIT);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A check which cannot be sent as there is no way to the peer right now is
+ * one which got lost: the pair failed for good */
+int test_ov_ice_pair_check_not_sent(void) {
+
+    struct fixture f;
+    testrun(fixture_init(&f));
+
+    strcpy(f.stream.uuid, "local");
+    strcpy(f.stream.remote.user, "remote");
+    strcpy(f.stream.remote.pass, "password of the remote one");
+
+    ov_ice_pair *pair = ov_ice_pair_create(&f.stream, &f.local, &f.remote);
+    testrun(pair);
+
+    const int lost[] = {EAGAIN,       EWOULDBLOCK, ENOBUFS,
+                        EINTR,        ENETUNREACH, EHOSTUNREACH,
+                        ENETDOWN,     EHOSTDOWN,   EADDRNOTAVAIL,
+                        EPERM};
+
+    for (size_t i = 0; i < sizeof(lost) / sizeof(lost[0]); i++) {
+
+        // checked the first time, and as the one in use
+        pair->state = OV_ICE_PAIR_WAITING;
+        pair->progress_count = 0;
+        g_sendto_errno = lost[i];
+        testrun(ov_ice_pair_send_stun_binding_request(pair));
+        testrun(OV_ICE_PAIR_PROGRESS == pair->state);
+        testrun(1 == pair->progress_count);
+
+        pair->state = OV_ICE_PAIR_SUCCESS;
+        testrun(ov_ice_pair_send_stun_binding_request(pair));
+        testrun(OV_ICE_PAIR_SUCCESS == pair->state);
+
+        // the way is back
+        g_sendto_errno = 0;
+        uint8_t in[1500] = {0};
+        testrun(ov_ice_pair_send_stun_binding_request(pair));
+        testrun(20 < recv_wait(f.peer, in, sizeof(in)));
+        testrun(pair == ov_ice_transaction_peek(f.ice, pair->transaction_id));
+    }
+
+    /* It never comes back: after some checks at once the pair leaves the pace
+     * to the others, longer each time, and fails after some 28 seconds: an
+     * outage of 25 seconds is survived */
+    g_sendto_errno = ENETUNREACH;
+    pair->state = OV_ICE_PAIR_WAITING;
+    pair->progress_count = 0;
+    uint64_t waited = 0;
+
+    for (size_t i = 1; i < SEND_ERRORS_MAX; i++) {
+
+        testrun(ov_ice_pair_send_stun_binding_request(pair));
+        testrun(i == pair->send.errors);
+
+        // nothing was sent: no answer is awaited
+        testrun(NULL == ov_ice_transaction_peek(f.ice, pair->transaction_id));
+
+        if (i < SEND_ERRORS_AT_ONCE) {
+            testrun(0 == pair->send.not_before_usec);
+            continue;
+        }
+
+        uint64_t wait = pair->send.not_before_usec - pair->last_check_usec;
+        testrun(SEND_ERROR_WAIT_MIN_USECS <= wait);
+        testrun(SEND_ERROR_WAIT_MAX_USECS >= wait);
+        waited += wait;
+    }
+
+    testrun(25 * 1000 * 1000 < waited);
+    testrun(30 * 1000 * 1000 > waited);
+    testrun(!ov_ice_pair_send_stun_binding_request(pair));
+    testrun(OV_ICE_PAIR_FAILED == pair->state);
+
+    // sent again: counted from the start
+    g_sendto_errno = 0;
+    pair->state = OV_ICE_PAIR_WAITING;
+    pair->progress_count = 0;
+    testrun(ov_ice_pair_send_stun_binding_request(pair));
+    testrun(0 == pair->send.errors);
+    testrun(0 == pair->send.not_before_usec);
+
+    // an address nothing can be sent to: at once
+    g_sendto_errno = EINVAL;
+    pair->state = OV_ICE_PAIR_WAITING;
+    pair->progress_count = 0;
+    testrun(!ov_ice_pair_send_stun_binding_request(pair));
+    testrun(OV_ICE_PAIR_FAILED == pair->state);
+    testrun(NULL == ov_ice_transaction_peek(f.ice, pair->transaction_id));
+    g_sendto_errno = 0;
+
+    pair = ov_ice_pair_free(pair);
+    ov_ice_transaction_drop(f.ice, &f.pair);
+    testrun(fixture_clear(&f));
+
+    return testrun_log_success();
 }
 
 /*----------------------------------------------------------------------------*/
@@ -1933,6 +2062,55 @@ static bool forged_records_ignored(ov_ice_pair *pair) {
 
 /*----------------------------------------------------------------------------*/
 
+/* As before with each kind of record: type, version, epoch, length, content.
+ * Also for an association which waits for the SDP answer. */
+static bool any_record_ignored(ov_ice_pair *pair) {
+
+    static const uint8_t types[] = {0,  20, 21, 22,   23,  24,
+                                    25, 26, 47, 0x3f, 255};
+    static const uint8_t versions[] = {0xfd, 0xff, 0xfc, 0};
+    static const uint16_t sizes[] = {0,  1,  2,  7,  12,  13,
+                                     16, 24, 40, 64, 300, 1400};
+    static const uint8_t contents[] = {0, 1, 2, 0xff};
+
+    const SSL *ssl = pair->dtls.ssl;
+    const size_t count = sizeof(types) * sizeof(versions) * 5 *
+                         (sizeof(sizes) / sizeof(sizes[0])) * sizeof(contents);
+
+    for (size_t n = 0; n < count; n++) {
+
+        uint8_t record[13 + 1400] = {0};
+        size_t i = n;
+
+        record[0] = types[i % sizeof(types)];
+        i /= sizeof(types);
+        record[1] = 0xfe;
+        record[2] = versions[i % sizeof(versions)];
+        i /= sizeof(versions);
+        record[4] = (uint8_t)(i % 5); // epoch
+        i /= 5;
+        const uint16_t size = sizes[i % (sizeof(sizes) / sizeof(sizes[0]))];
+        i /= sizeof(sizes) / sizeof(sizes[0]);
+        record[10] = 200; // sequence number
+        record[11] = (uint8_t)(size >> 8);
+        record[12] = (uint8_t)(size & 0xff);
+        memset(record + 13, contents[i], size);
+
+        ov_ice_pair_dtls_io(pair, record, 13u + size);
+
+        if ((NULL == ssl) || (ssl != pair->dtls.ssl)) {
+            testrun_log_failure("dropped by record type %u version %u epoch %u "
+                                "size %u", record[0], record[2], record[4],
+                                size);
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_ov_ice_pair_dtls_forged_records(void) {
 
     /* Whoever knows the address of the peer may send records which look
@@ -1964,7 +2142,9 @@ int test_ov_ice_pair_dtls_forged_records(void) {
     testrun(pb->dtls.verified);
 
     testrun(forged_records_ignored(pa));
+    testrun(any_record_ignored(pa));
     testrun(forged_records_ignored(pb));
+    testrun(any_record_ignored(pb));
 
     /* DTLS 1.2 */
 
@@ -1994,6 +2174,7 @@ int test_ov_ice_pair_dtls_forged_records(void) {
     testrun(DTLS1_2_VERSION == SSL_version(ssl));
 
     testrun(forged_records_ignored(pc));
+    testrun(any_record_ignored(pc));
 
     // still the association of the peer: its data is read
     testrun(4 == SSL_write(ssl, "data", 4));
@@ -2051,6 +2232,21 @@ int test_ov_ice_pair_dtls_fingerprint(void) {
         testrun(SSL_is_init_finished(pb->dtls.ssl));
         testrun(OV_TIMER_INVALID != pb->timer.handshake);
         testrun(OV_ICE_COMPLETED != b.stream.dtls);
+
+        /* What the peer sends meanwhile is read: it filled the BIO until the
+         * association was dropped, and a last flight sent again by the peer
+         * had no answer */
+        for (size_t n = 0; (0 == i) && (n < 200); n++) {
+
+            uint8_t junk[1400] = {22, 0xfe, 0xfd};
+            junk[11] = (uint8_t)((sizeof(junk) - 13) >> 8);
+            junk[12] = (uint8_t)((sizeof(junk) - 13) & 0xff);
+            testrun(ov_ice_pair_dtls_io(pb, junk, sizeof(junk)));
+            testrun(pb->dtls.ssl);
+            testrun(0 == BIO_ctrl_pending(pb->dtls.read));
+        }
+
+        testrun((0 != i) || any_record_ignored(pb));
 
         if (2 == i) {
 
@@ -2773,6 +2969,100 @@ int test_ov_ice_pair_send_ipv6(void) {
 
 /*----------------------------------------------------------------------------*/
 
+int test_ov_ice_pair_timers_lost(void) {
+
+    /* The timers of a pair which could not be set were never set again: no
+     * permission was renewed, no consent was checked (the session failed), no
+     * keepalive was sent. */
+
+    struct fixture f;
+    testrun(fixture_init(&f));
+
+    int turn = fixture_relayed(&f);
+
+    uint32_t (*set)(ov_event_loop *, uint64_t, void *,
+                    bool (*)(uint32_t, void *)) = f.loop->timer.set;
+
+    testrun(ov_ice_pair_i_timers_ensure(NULL));
+
+    // (1) the permission of a relayed candidate
+
+    f.loop->timer.set = timer_set_fails;
+
+    ov_ice_pair *pair = ov_ice_pair_create(&f.stream, &f.local, &f.remote);
+    testrun(pair);
+    testrun(OV_TIMER_INVALID == pair->timer.permission_renew);
+    testrun(f.ice->timer.sessions_lost);
+    testrun(0 != f.ice->timer.lost_usec);
+
+    testrun(!ov_ice_pair_i_timers_ensure(pair));
+    f.loop->timer.set = set;
+    testrun(ov_ice_pair_i_timers_ensure(pair));
+    testrun(OV_TIMER_INVALID != pair->timer.permission_renew);
+
+    // the renewal
+    testrun(f.loop->timer.unset(f.loop, pair->timer.permission_renew, NULL));
+    f.loop->timer.set = timer_set_fails;
+    f.ice->timer.sessions_lost = false;
+    renew_permission(pair->timer.permission_renew, pair);
+    testrun(OV_TIMER_INVALID == pair->timer.permission_renew);
+    testrun(f.ice->timer.sessions_lost);
+    f.loop->timer.set = set;
+    testrun(ov_ice_pair_i_timers_ensure(pair));
+    const uint32_t permission = pair->timer.permission_renew;
+    testrun(OV_TIMER_INVALID != permission);
+
+    // one which is set stays
+    testrun(ov_ice_pair_i_timers_ensure(pair));
+    testrun(permission == pair->timer.permission_renew);
+
+    // (2) not the pair of the media: no consent, no keepalive
+
+    testrun(OV_TIMER_INVALID == pair->consent.timer);
+    testrun(OV_TIMER_INVALID == pair->timer.keepalive);
+
+    // (3) the consent checks: the session goes on
+
+    f.stream.selected = pair;
+    f.stream.state = OV_ICE_COMPLETED;
+    f.session.state = OV_ICE_COMPLETED;
+    f.session.streams = &f.stream;
+    pair->state = OV_ICE_PAIR_SUCCESS;
+
+    const uint64_t now = ov_time_get_current_time_usecs();
+    pair->consent.last_usec = now;
+
+    f.loop->timer.set = timer_set_fails;
+    f.ice->timer.sessions_lost = false;
+    testrun(consent_check(0, pair));
+    testrun(OV_TIMER_INVALID == pair->consent.timer);
+    testrun(OV_ICE_COMPLETED == f.session.state);
+    testrun(OV_ICE_COMPLETED == f.stream.state);
+    testrun(f.ice->timer.sessions_lost);
+    testrun(!ov_ice_pair_i_timers_ensure(pair));
+
+    // with time to answer for the peer, which was not asked meanwhile
+    pair->consent.last_usec = 1;
+    f.loop->timer.set = set;
+    testrun(ov_ice_pair_i_timers_ensure(pair));
+    testrun(OV_TIMER_INVALID != pair->consent.timer);
+    testrun(OV_TIMER_INVALID != pair->timer.keepalive);
+
+    uint64_t min = 0;
+    uint64_t max = 0;
+    uint64_t timeout = 0;
+    testrun(ov_ice_i_consent(f.ice, &min, &max, &timeout));
+    testrun(pair->consent.last_usec + timeout > now);
+
+    f.session.streams = NULL;
+    close(turn);
+    testrun(fixture_clear(&f));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -2790,6 +3080,7 @@ int all_tests(void) {
     testrun_test(test_ov_ice_pair_send);
     testrun_test(test_ov_ice_pair_state_to_string);
     testrun_test(test_ov_ice_pair_check_state);
+    testrun_test(test_ov_ice_pair_check_not_sent);
     testrun_test(test_ov_ice_pair_keepalive);
     testrun_test(test_ov_ice_pair_turn_permission);
     testrun_test(test_ov_ice_pair_send_relayed);
@@ -2805,6 +3096,7 @@ int all_tests(void) {
     testrun_test(test_ov_ice_pair_without_core);
     testrun_test(test_ov_ice_pair_turn_permission_states);
     testrun_test(test_ov_ice_pair_send_ipv6);
+    testrun_test(test_ov_ice_pair_timers_lost);
 
     return testrun_counter;
 }

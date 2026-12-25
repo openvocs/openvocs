@@ -1,0 +1,82 @@
+# libabigail (abidiff) suppression specification for OpenVOCS libraries.
+#
+# Compiler and sanitizer instrumentation, and changes of a struct which break
+# nobody. Never suppress a removed function or another change of a layout:
+# scripts/check_abi.sh accepts the forms below only, each with the reason as
+# label.
+#
+# Reserved room of a config or a table of callbacks was used (0 or NULL has to
+# mean the behaviour of the releases before):
+#
+#   [suppress_type]
+#     label = X.Y.3: ov_x_config.limit, 0 is the limit of the releases before
+#     type_kind = struct
+#     name = ov_x_config
+#     has_data_member_inserted_between = {offset_of(reserved), end}
+#
+# The same within a struct without a name, as the table of callbacks of a config, which
+# has reserved room of its own (ov_merge_core_config.callbacks). abidiff knows no form
+# for it: scripts/check_abi.sh compares the struct itself, each other member has to stay
+# as it is. (Room of the config which is used as well has its own entry.)
+#
+#   [allow_nested]
+#     label = X.Y.3: ov_x_config.callbacks.stop, NULL is the releases before
+#     name = ov_x_config
+#     member = callbacks
+#
+# A struct which only the library allocates grew at its end. Refused unless the
+# comment of the struct in the header of the .0 release has "Allocated by the library
+# only" (library_only.txt of the baseline), and for
+# one which is passed by value or is part of another one:
+#
+#   [suppress_type]
+#     label = X.Y.3: allocated by ov_x_create() only, see ov_x.h
+#     type_kind = struct
+#     name = ov_x_state
+#     has_data_member_inserted_at = end
+#     has_size_change = yes
+#
+# An addition in a line with long term support, where each one fails: a module
+# which uses it does not start with an earlier patch release. So this is for
+# what no module may use, or what cannot be avoided. One function or variable
+# (suppress_variable, added-variable), its symbol and its prototype:
+#
+#   [suppress_function]
+#     label = X.Y.3: why it is needed, and why no module uses it
+#     name = ov_x_name
+#     change_kind = added-function
+#
+# Whatever else the public headers have (api.txt of the baseline): a macro, a value
+# of an enum or a type which is new, or something which is there with another text:
+# the value or the #if of a macro, the body of an inline function, the header of a
+# prototype, the includes of a header (name = ov_x/ov_x.h). It allows no symbol, and
+# not that a name is gone:
+#
+#   [allow_api]
+#     label = X.Y.3: why the value had to change
+#     name = OV_X_LIMIT
+#
+# The body of an inline function is compiled into the modules: one built before keeps
+# the former body. So the label tells why both may run with the same libraries, and
+# the changelog which modules are to be built again to have the fix:
+#
+#   [allow_api]
+#     label = X.Y.3: overflow in ov_x_size(), modules which call it: build them again
+#     name = ov_x_size
+#
+# Such an entry stays as long as the baseline does.
+
+# A fix which needs a function of another library of openvocs: the packages
+# openvocs-* are of one build, but the symbol is exported. It is named
+# ov_<library>_internal_<what>, with OV_EXPORT, and declared in a header which is
+# not installed (src/, not include/): the check refuses one a public header has.
+[suppress_function]
+  label = internal to the libraries of openvocs, in no public header
+  name_regexp = ^ov_[a-z0-9_]+_internal_
+  change_kind = added-function
+
+[suppress_function]
+  name_regexp = ^(__asan_|__ubsan_|__tsan_|__lsan_|__sanitizer_|__sancov_|__gcov_|__llvm_profile_)
+
+[suppress_variable]
+  name_regexp = ^(__[A-Z0-9_]+_LD_(VERSION|EDITION)|__asan_|__ubsan_|__tsan_|__gcov_)

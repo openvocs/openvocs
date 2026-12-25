@@ -42,12 +42,10 @@ void ov_vocs_api_i_timer_set(ov_vocs_api *self, uint64_t usec) {
 
     ov_event_loop *loop = self->config.loop;
 
-    if (OV_TIMER_INVALID != self->timer)
-        loop->timer.unset(loop, self->timer, NULL);
+    ov_timer_keep_unset(loop, self->timer, self, ov_vocs_api_i_cb_check);
 
-    self->timer = loop->timer.set(loop, usec, self, ov_vocs_api_i_cb_check);
-
-    if (OV_TIMER_INVALID == self->timer)
+    if (!ov_timer_keep_set(loop, usec, self, ov_vocs_api_i_cb_check,
+                           &self->timer))
         ov_log_error("failed to set the timer of the API");
 }
 
@@ -93,6 +91,32 @@ struct left {
     const Conn *conn;
 };
 
+struct talks {
+
+    const Conn *not;
+    const char *loop;
+    bool found;
+};
+
+/* Another connection of the same client, which talks in the loop */
+static bool search_talks(const void *key, void *value, void *data) {
+
+    if (!key) return true;
+
+    const Conn *conn = value;
+    struct talks *talks = data;
+
+    if ((conn == talks->not) || !conn->client || !talks->not->client ||
+        (0 != strcmp(conn->client, talks->not->client)))
+        return true;
+
+    const Loop *loop = ov_dict_get(conn->loops, talks->loop);
+    talks->found = loop && loop->talking;
+    return !talks->found;
+}
+
+/* The end of talking is told as well: the client may be a participant still,
+ * with the connection it has by now, and was shown as talking then */
 static bool tell_left(const void *key, void *value, void *data) {
 
     if (!key) return true;
@@ -100,9 +124,20 @@ static bool tell_left(const void *key, void *value, void *data) {
     const Loop *loop = value;
     const struct left *left = data;
 
-    if (OV_VOCS_NONE != loop->state)
-        ov_vocs_api_i_broadcast_loop_unlocked(left->self, left->conn,
-                                              loop->name, OV_VOCS_NONE);
+    if (OV_VOCS_NONE == loop->state) return true;
+
+    if (loop->talking) {
+
+        struct talks talks = {.not = left->conn, .loop = loop->name};
+        ov_dict_for_each(left->self->conns, &talks, search_talks);
+
+        if (!talks.found)
+            ov_vocs_api_i_tell_talking_unlocked(left->self, left->conn,
+                                                loop->name, false);
+    }
+
+    ov_vocs_api_i_broadcast_loop_unlocked(left->self, left->conn, loop->name,
+                                          OV_VOCS_NONE);
     return true;
 }
 

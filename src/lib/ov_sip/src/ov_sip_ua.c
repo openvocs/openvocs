@@ -42,6 +42,8 @@
 
 #include <ov_base/ov_utils.h>
 
+#include "ov_sip_timer_internal.h"
+
 #define OV_SIP_UA_MAGIC_BYTE 0x7a12
 
 #define IMPL_MAX_CALLS_DEFAULT 1024
@@ -84,9 +86,26 @@
  * are not to be used up by them. */
 #define IMPL_UNWANTED_MAX 8
 
+/* Dialogs of unwanted 2xx which were ended lately (64 * T1, as long as a 2xx is
+ * sent again): each cost a BYE transaction, for any number of tags the other
+ * side made up, and then there was none left for calls and registrations. At
+ * most IMPL_UNWANTED_MAX for one INVITE. */
+#define IMPL_ENDED_MAX 64
+#define IMPL_ENDED_USEC (32ULL * 1000 * 1000)
+
+/* ACKs for one of them: a 2xx is sent 11 times at most (13.3.1.4) */
+#define IMPL_ENDED_ACKS_MAX 16
+
 /* Code an INVITE is answered with (and the application is told) if the
  * application did not answer it in time */
 #define IMPL_CODE_NOT_ANSWERED 480
+
+/* Retransmissions of a 2xx over UDP while nothing of the dialog came back
+ * (no ACK, no request with the tag of this side): the INVITE may have had
+ * the address of somebody else as its source, who would get the 2xx for
+ * 32 s (13.3.1.4). T1 to T2 doubling, then T2: about 15 s with the
+ * defaults. */
+#define IMPL_OK_UNANSWERED_MAX 6
 
 /*----------------------------------------------------------------------------*/
 
@@ -159,6 +178,13 @@ typedef struct Registration {
 
     uint32_t timer;
 
+    /* When it is refreshed (or tried again), 0: not at all. There may be no
+     * timer for it, see timers_missing. */
+    uint64_t due_usec;
+
+    /* The end of the binding the application was told, 0: none */
+    uint64_t bound_until_usec;
+
 } Registration;
 
 /*----------------------------------------------------------------------------*/
@@ -173,6 +199,8 @@ typedef enum {
     CALL_TERMINATING // BYE sent
 
 } CallState;
+
+typedef struct AsyncDialogSend AsyncDialogSend;
 
 typedef struct Call {
 
@@ -212,9 +240,18 @@ typedef struct Call {
     uint64_t ok_txn;
     uint32_t ok_cseq;
     uint32_t ok_timer;
+    uint64_t ok_due; // see Registration.due_usec
     uint64_t ok_interval;
     uint64_t ok_deadline;
     size_t ok_failed; // times it could not be sent, one after the other
+    size_t ok_sent;   // times it was sent again
+
+    /* Something of the dialog came from the other side: an ACK or a request
+     * with the tag of this side, which is within the 2xx only. Without, the
+     * remote target (Contact, Record-Route) is the one of whoever sent the
+     * INVITE, which may have been sent with the address of somebody else:
+     * no BYE is sent there. */
+    bool heard;
 
     /* The last ACK of this side, for the retransmissions of its 2xx */
     ov_sip_message *ack;
@@ -235,6 +272,23 @@ typedef struct Call {
      * as if it was sent already */
     bool reinvite_lookup;
 
+    /* Lookups for the ACK of a 2xx which are under way. No BYE is sent before
+     * they are done: it goes to the target the ACK went to, or to the one
+     * before if there is nothing at the new one. */
+    size_t ack_lookups;
+    bool bye_waits;
+
+    /* Requests of the application which are ready while such an ACK waits, in
+     * their order: they would get there before the ACK of the 2xx which
+     * made the call (or changed it). */
+    AsyncDialogSend *deferred;
+
+    /* While the ACK waits for its lookup: the remote target before the 2xx
+     * (of the first INVITE: its Request-URI), and the 2xx of the re-INVITE,
+     * whose outcome is told once the ACK is sent */
+    char *former_target;
+    ov_sip_message *reinvite_ok;
+
 } Call;
 
 /*----------------------------------------------------------------------------*/
@@ -251,7 +305,27 @@ typedef struct Unwanted {
     ov_sip_dialog *dialog;
     ov_sip_message *invite;
 
+    bool ack_only; // its BYE was sent before
+    uint64_t ended; // see Ended.dialog
+
 } Unwanted;
+
+/*----------------------------------------------------------------------------*/
+
+/* See IMPL_ENDED_MAX, hashes of the Call-ID and of it with the tag of the other
+ * side */
+typedef struct {
+
+    uint64_t call;
+    uint64_t dialog;
+    uint64_t until_usec;
+
+    // else the next 2xx tries it again: the other side has a call with nobody
+    bool bye_sent;
+
+    size_t acks; // see IMPL_ENDED_ACKS_MAX
+
+} Ended;
 
 /*----------------------------------------------------------------------------*/
 
@@ -289,15 +363,23 @@ struct ov_sip_ua {
     Call *calls;
     size_t call_count;
     Unwanted *unwanted;
+    Ended ended[IMPL_ENDED_MAX];
 
     /* Source of the request given to callbacks.request, while it runs */
     const ov_sip_peer *request_source;
+
+    /* A timer was not to be had for a registration or a 2xx */
+    ov_sip_timer timer;
+    bool timer_missing;
 
     size_t depth;
     bool freed;
 };
 
 static void ua_release(ov_sip_ua *self);
+static bool reply(ov_sip_ua *self, uint64_t transaction,
+                  const ov_sip_message *request, uint16_t code,
+                  const char *to_tag, const char *name, const char *value);
 static bool name_is_safe(const char *name);
 
 /* Value of Allow: with the requests of extensions if they are answered */
@@ -308,7 +390,14 @@ static const char *allow(const ov_sip_ua *self) {
 
 static void ua_enter(ov_sip_ua *self) { self->depth++; }
 
+static void timers_missing(ov_sip_ua *self);
+
 static void ua_leave(ov_sip_ua *self) {
+
+    // (whatever is done now may call back, as anything within an event)
+    if ((1 == self->depth) && !self->freed)
+        timers_missing(self);
+
     if ((0 == --self->depth) && self->freed)
         ua_release(self);
 }
@@ -509,17 +598,68 @@ static Call *call_of_dialog(ov_sip_ua *self, const ov_sip_message *msg) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The call of a request received within its dialog: the other side has the
+ * tag of this side, it got a response of this side */
+static Call *call_of_dialog_request(ov_sip_ua *self,
+                                    const ov_sip_message *request) {
+
+    Call *call = call_of_dialog(self, request);
+
+    if (call)
+        call->heard = true;
+
+    return call;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static void ok_stop(Call *call) {
 
     if (OV_TIMER_INVALID != call->ok_timer)
         ov_event_loop_timer_unset(call->ua->config.loop, call->ok_timer, NULL);
 
     call->ok_timer = OV_TIMER_INVALID;
+    call->ok_due = 0;
     call->ok = ov_sip_message_free(call->ok);
     call->ok_txn = 0;
 }
 
 /*----------------------------------------------------------------------------*/
+
+/* The call is over for this side: an INVITE or re-INVITE of the other side
+ * which is not answered yet is (487), else it waits until its transaction gives
+ * up (15.1.2). To be called wherever a call ends. */
+static void open_invite_end(ov_sip_ua *self, Call *call) {
+
+    const uint64_t open[] = {
+        call->reinvite_in,
+        (CALL_INCOMING == call->state) ? call->invite_txn : 0};
+
+    // (nothing is sent any more, a BYE neither)
+    if (self->freed)
+        return;
+
+    // an error of the response is none of the call
+    call->reinvite_in = 0;
+
+    for (size_t i = 0; i < sizeof(open) / sizeof(open[0]); i++) {
+
+        // (one which is rejected has its answer)
+        if ((0 == open[i]) ||
+            !ov_sip_transactions_is_pending(self->transactions, open[i]))
+            continue;
+
+        const ov_sip_message *request =
+            ov_sip_transactions_get_request(self->transactions, open[i]);
+
+        if (request)
+            reply(self, open[i], request, 487, call->local_tag, NULL, NULL);
+    }
+}
+
+/*----------------------------------------------------------------------------*/
+
+static void deferred_free(Call *call);
 
 static void call_free(ov_sip_ua *self, Call *call) {
 
@@ -533,7 +673,11 @@ static void call_free(ov_sip_ua *self, Call *call) {
     }
 
     ok_stop(call);
+    open_invite_end(self, call);
 
+    deferred_free(call);
+    free(call->former_target);
+    call->reinvite_ok = ov_sip_message_free(call->reinvite_ok);
     call->dialog = ov_sip_dialog_free(call->dialog);
     call->invite = ov_sip_message_free(call->invite);
     call->ack = ov_sip_message_free(call->ack);
@@ -812,6 +956,9 @@ static bool copy_headers(ov_sip_message *msg, const ov_sip_message *from,
 
 /*----------------------------------------------------------------------------*/
 
+static bool challenger_ok(const ov_sip_ua *self, const ov_sip_message *request,
+                          const ov_sip_peer *peer);
+
 /* Compose a request for a peer, of any size: see request_for_tcp */
 static ov_sip_message *compose(ov_sip_ua *self, Spec *spec,
                                const ov_sip_peer *peer) {
@@ -851,7 +998,9 @@ static ov_sip_message *compose(ov_sip_ua *self, Spec *spec,
         !ov_sip_message_add_header(msg, OV_SIP_ALLOW, allow(self)))
         goto error;
 
-    if (spec->credentials &&
+    /* Not for any host the other side named in its Contact: it could try
+     * passwords for them for as long as it wants */
+    if (spec->credentials && challenger_ok(self, msg, peer) &&
         (!copy_headers(msg, spec->credentials, OV_SIP_AUTHORIZATION) ||
          !copy_headers(msg, spec->credentials, OV_SIP_PROXY_AUTHORIZATION)))
         goto error;
@@ -993,8 +1142,15 @@ static bool host_is_multicast(ov_memory_pointer host) {
     if (1 == inet_pton(AF_INET, name, &v4))
         return IN_MULTICAST(ntohl(v4.s_addr));
 
-    if (1 == inet_pton(AF_INET6, name, &v6))
-        return IN6_IS_ADDR_MULTICAST(&v6);
+    if (1 == inet_pton(AF_INET6, name, &v6)) {
+
+        // ::ffff:a.b.c.d is sent to as the IPv4 address
+        if (!IN6_IS_ADDR_V4MAPPED(&v6))
+            return IN6_IS_ADDR_MULTICAST(&v6);
+
+        memcpy(&v4, &v6.s6_addr[12], sizeof(v4));
+        return IN_MULTICAST(ntohl(v4.s_addr));
+    }
 
     return false;
 }
@@ -1308,30 +1464,66 @@ typedef enum {
     ASYNC_DIALOG_REQUEST
 } AsyncDialogKind;
 
-typedef struct {
+struct AsyncDialogSend {
     ov_sip_ua *ua;
     uint64_t call_id;
     uint32_t cseq;
     AsyncDialogKind kind;
+    /* Call.deferred: the next one, and the outcome of its lookup */
+    AsyncDialogSend *next;
+    bool ok;
+    ov_sip_peer peer;
+    /* ASYNC_DIALOG_ACK: the INVITE or re-INVITE the 2xx is for,
+     * whose credentials are sent again (22.1). A copy: the transaction of the
+     * request may be gone once the name is resolved. */
+    ov_sip_message *acked;
     char *content_type;
     ov_buffer *body;
     /* ASYNC_DIALOG_REQUEST: its method, headers and id */
     const char *method;
     HeadersCopy *headers;
     uint64_t request;
-} AsyncDialogSend;
+};
 
 static void async_dialog_send_free(AsyncDialogSend *ctx) {
     if (!ctx)
         return;
     free(ctx->headers);
     free(ctx->content_type);
+    ov_sip_message_free(ctx->acked);
     ov_buffer_free(ctx->body);
     free(ctx);
 }
 
 static void async_dialog_send_cancel(void *userdata) {
     async_dialog_send_free(userdata);
+}
+
+static void deferred_free(Call *call) {
+
+    while (call->deferred) {
+
+        AsyncDialogSend *ctx = call->deferred;
+        call->deferred = ctx->next;
+        async_dialog_send_free(ctx);
+    }
+}
+
+/* Keep a request until no ACK waits for its lookup any more */
+static void deferred_add(Call *call, AsyncDialogSend *ctx, bool ok,
+                         const ov_sip_peer *peer) {
+
+    AsyncDialogSend **slot = &call->deferred;
+
+    while (*slot)
+        slot = &(*slot)->next;
+
+    ctx->ok = ok && peer;
+    if (ctx->ok)
+        ctx->peer = *peer;
+
+    ctx->next = NULL;
+    *slot = ctx;
 }
 
 static void call_bye(ov_sip_ua *self, Call *call);
@@ -1373,25 +1565,109 @@ static bool ack_send(ov_sip_ua *self, Call *call, ov_sip_message *ack,
 
 /*----------------------------------------------------------------------------*/
 
-static void async_dialog_send_done(void *userdata, bool ok,
-                                   const ov_sip_peer *peer) {
+/* The ACK of a 2xx was looked up, and is sent */
+static void ack_done(ov_sip_ua *self, Call *call, uint32_t number) {
 
-    AsyncDialogSend *ctx = userdata;
-    if (!ctx)
-        return;
+    // (there may be another one, whose target is not known to work yet)
+    if (0 == call->ack_lookups) {
 
-    ov_sip_ua *self = ctx->ua;
-    if (!ov_sip_ua_cast(self) || self->freed) {
-        async_dialog_send_free(ctx);
-        return;
+        free(call->former_target);
+        call->former_target = NULL;
+
+        if (call->bye_waits) {
+            call_bye(self, call);
+            return;
+        }
     }
 
-    ua_enter(self);
+    ov_sip_message *response = call->reinvite_ok;
+    ov_sip_cseq cseq = {0};
+
+    if (!response || !ov_sip_message_get_cseq(response, &cseq) ||
+        (number != cseq.number))
+        return;
+
+    call->reinvite_ok = NULL;
+
+    if (!call->silent && self->config.callbacks.reinvite_result)
+        self->config.callbacks.reinvite_result(
+            self->config.callbacks.userdata, call->id,
+            (uint16_t)response->status.code, response);
+
+    // (call may be gone)
+    ov_sip_message_free(response);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The 2xx cannot be acknowledged: the other side sends it again until it gives
+ * up. The call was told as established, it is ended here.
+ *
+ * peer     the one the ACK could not be sent to, NULL if there is none: one
+ *          whose ACK failed for a passing reason (no buffer, a queue full) gets
+ *          the BYE. Else the BYE goes to the target talked to until now. */
+static void ack_lookup_failed(ov_sip_ua *self, Call *call,
+                              const ov_sip_peer *peer) {
+
+    uint64_t id = call->id;
+    bool silent = call->silent;
+    bool sent = false;
+
+    call->silent = true;
+
+    if (peer) {
+
+        ov_sip_peer to = *peer;
+        Spec spec = {.method = OV_SIP_METHOD_BYE};
+        ov_sip_message *bye =
+            dialog_request_for_peer(self, call->dialog, &spec, &to);
+
+        sent = bye &&
+               (0 != transact(self, &bye, &to, PENDING_BYE, id, 0, NULL));
+        ov_sip_message_free(bye);
+    }
+
+    if (sent) {
+
+        ok_stop(call);
+        open_invite_end(self, call);
+        call->state = CALL_TERMINATING;
+        call->bye_pending = false;
+        call->bye_waits = false;
+
+    } else if (call->former_target || call->bye_waits) {
+
+        if (call->former_target) {
+            free(call->dialog->remote_target);
+            call->dialog->remote_target = call->former_target;
+            call->former_target = NULL;
+        }
+
+        call_bye(self, call);
+
+    } else {
+
+        call_free(self, call);
+    }
+
+    if (!silent && self->config.callbacks.terminated)
+        self->config.callbacks.terminated(self->config.callbacks.userdata, id,
+                                          IMPL_CODE_UNREACHABLE);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The lookup of a request of a dialog is done. ctx is freed. */
+static void dialog_send(ov_sip_ua *self, AsyncDialogSend *ctx, bool ok,
+                        const ov_sip_peer *peer) {
 
     Call *call = call_find(self, ctx->call_id);
 
     if (call && (ASYNC_DIALOG_REINVITE == ctx->kind))
         call->reinvite_lookup = false;
+
+    if (call && (ASYNC_DIALOG_ACK == ctx->kind) && (0 < call->ack_lookups))
+        call->ack_lookups--;
 
     if (call && call->dialog) {
 
@@ -1410,32 +1686,14 @@ static void async_dialog_send_done(void *userdata, bool ok,
 
             Spec spec = {.method = OV_SIP_METHOD_ACK,
                          .cseq = ctx->cseq,
-                         .credentials = call->invite};
+                         .credentials = ctx->acked};
             ov_sip_message *ack =
                 dialog_request_for_peer(self, call->dialog, &spec, &p);
             if (ack)
                 sent = ack_send(self, call, ack, &p, ctx->cseq);
 
-            if (ack && !sent) {
-
-                /* As for an ACK sent at once (invite_response, send_ack
-                 * false): the 2xx is answered with a BYE, here to the same
-                 * peer, nobody waits for its answer, the call is ended
-                 * below with 503. Both go to the remote target of the
-                 * dialog (RFC 3261 12.2.1.1), there is no other peer: a
-                 * BYE to a peer which cannot be reached at all fails as
-                 * the ACK did (best effort), one whose ACK failed for a
-                 * passing reason (no buffer, a queue full) gets it, and
-                 * the peer ends its side instead of retransmitting the 2xx
-                 * until its timer gives up. */
-
-                Spec bye_spec = {.method = OV_SIP_METHOD_BYE};
-                ov_sip_message *bye =
-                    dialog_request_for_peer(self, call->dialog, &bye_spec, &p);
-                if (bye)
-                    transact(self, &bye, &p, PENDING_BYE, 0, 0, NULL);
-                ov_sip_message_free(bye);
-            }
+            if (sent)
+                ack_done(self, call, ctx->cseq);
 
         } else if (ASYNC_DIALOG_BYE == ctx->kind) {
 
@@ -1487,13 +1745,7 @@ static void async_dialog_send_done(void *userdata, bool ok,
 
             case ASYNC_DIALOG_ACK:
 
-                /* The 2xx cannot be acknowledged: the call was told as
-                 * established, but the other side never gets the ACK
-                 * and this side has nothing to end it with later (the
-                 * name of the next hop is the same for a BYE). It is
-                 * ended here. */
-
-                call_end(self, call, IMPL_CODE_UNREACHABLE);
+                ack_lookup_failed(self, call, (ok && peer) ? peer : NULL);
                 break;
 
             case ASYNC_DIALOG_BYE:
@@ -1535,6 +1787,53 @@ static void async_dialog_send_done(void *userdata, bool ok,
     }
 
     async_dialog_send_free(ctx);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static void async_dialog_send_done(void *userdata, bool ok,
+                                   const ov_sip_peer *peer) {
+
+    AsyncDialogSend *ctx = userdata;
+    if (!ctx)
+        return;
+
+    ov_sip_ua *self = ctx->ua;
+    if (!ov_sip_ua_cast(self) || self->freed) {
+        async_dialog_send_free(ctx);
+        return;
+    }
+
+    ua_enter(self);
+
+    const uint64_t id = ctx->call_id;
+    Call *call = call_find(self, id);
+
+    /* The ACK is sent first, whichever lookup is done first */
+
+    if (call && (0 != call->ack_lookups) &&
+        ((ASYNC_DIALOG_REINVITE == ctx->kind) ||
+         (ASYNC_DIALOG_REQUEST == ctx->kind))) {
+
+        deferred_add(call, ctx, ok, peer);
+        ua_leave(self);
+        return;
+    }
+
+    dialog_send(self, ctx, ok, peer);
+
+    /* (each one may end the call, or start another lookup) */
+
+    while (!self->freed && (call = call_find(self, id)) &&
+           (0 == call->ack_lookups) && call->deferred) {
+
+        ctx = call->deferred;
+        call->deferred = ctx->next;
+
+        ov_sip_peer to = ctx->peer;
+        dialog_send(self, ctx, ctx->ok, &to);
+    }
+
     ua_leave(self);
 }
 
@@ -1582,12 +1881,16 @@ static bool send_ack(ov_sip_ua *self, Call *call, ov_sip_dialog *dialog,
         ctx->call_id = call->id;
         ctx->cseq = cseq.number;
         ctx->kind = ASYNC_DIALOG_ACK;
-        bool queued = IMPL_RESOLVE_ASYNC_PEER(
-            self->transport, &parsed_hop, ctx, async_dialog_send_done,
-            async_dialog_send_cancel);
+        ctx->acked = ov_sip_message_copy(request);
+        bool queued = ctx->acked &&
+                      IMPL_RESOLVE_ASYNC_PEER(self->transport, &parsed_hop, ctx,
+                                              async_dialog_send_done,
+                                              async_dialog_send_cancel);
         free(hop);
         if (!queued)
             async_dialog_send_free(ctx);
+        else
+            call->ack_lookups++;
         return queued;
     }
 
@@ -1672,13 +1975,19 @@ static bool send_bye(ov_sip_ua *self, ov_sip_dialog *dialog, uint64_t owner) {
 /*----------------------------------------------------------------------------*/
 
 /* End an established call of this side with BYE: the call is gone with
- * the answer for the BYE, or now if no BYE can be sent */
+ * the answer for the BYE, or now if no BYE can be sent. While the ACK of a 2xx
+ * waits for its lookup the BYE waits as well. */
 static void call_bye(ov_sip_ua *self, Call *call) {
 
     ok_stop(call);
+    open_invite_end(self, call);
 
     call->state = CALL_TERMINATING;
     call->bye_pending = false;
+    call->bye_waits = (0 != call->ack_lookups);
+
+    if (call->bye_waits)
+        return;
 
     if (!call->dialog || !send_bye(self, call->dialog, call->id))
         call_free(self, call);
@@ -1761,6 +2070,16 @@ static void unwanted_cancel(void *userdata) { unwanted_free(userdata); }
 
 /*----------------------------------------------------------------------------*/
 
+/* The BYE of the dialog is on its way: no second one for a repeated 2xx */
+static void ended_bye_sent(ov_sip_ua *self, uint64_t dialog) {
+
+    for (size_t i = 0; i < IMPL_ENDED_MAX; i++)
+        if (dialog == self->ended[i].dialog)
+            self->ended[i].bye_sent = true;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static void unwanted_done(void *userdata, bool ok, const ov_sip_peer *peer) {
 
     Unwanted *unwanted = userdata;
@@ -1796,15 +2115,94 @@ static void unwanted_done(void *userdata, bool ok, const ov_sip_peer *peer) {
     Spec spec = {.method = OV_SIP_METHOD_BYE};
 
     ov_sip_message *bye =
-        dialog_request_for_peer(self, unwanted->dialog, &spec, &to);
+        unwanted->ack_only
+            ? NULL
+            : dialog_request_for_peer(self, unwanted->dialog, &spec, &to);
 
-    if (bye)
-        transact(self, &bye, &to, PENDING_BYE, 0, 0, NULL);
+    if (bye && (0 != transact(self, &bye, &to, PENDING_BYE, 0, 0, NULL)))
+        ended_bye_sent(self, unwanted->ended);
 
     ov_sip_message_free(bye);
 
     unwanted_free(unwanted);
     ua_leave(self);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static uint64_t hash_more(uint64_t hash, ov_memory_pointer text) {
+
+    // FNV-1a. Who finds a collision only spares himself a BYE
+    for (size_t i = 0; text.start && (i < text.length); i++) {
+        hash ^= text.start[i];
+        hash *= UINT64_C(1099511628211);
+    }
+
+    return hash;
+}
+
+/*----------------------------------------------------------------------------*/
+
+typedef enum { ENDED_NEW, ENDED_BEFORE, ENDED_TOO_MANY } EndedState;
+
+/* Whether the dialog of an unwanted 2xx was ended already, it is counted if
+ * not. One whose BYE could not be sent is new again, but counted once.
+ *
+ * id   set to Ended.dialog */
+static EndedState ended_state(ov_sip_ua *self, const ov_sip_message *response,
+                              uint64_t *id) {
+
+    ov_memory_pointer call_id = {0};
+    ov_sip_address to = {0};
+
+    if (!ov_sip_message_get_call_id(response, &call_id) ||
+        !ov_sip_message_get_to(response, &to))
+        return ENDED_TOO_MANY;
+
+    const uint64_t call = hash_more(UINT64_C(14695981039346656037), call_id);
+    uint64_t dialog = call;
+
+    const ov_sip_param *tag = ov_sip_params_get(&to.params, "tag");
+    if (tag)
+        dialog = hash_more(dialog, tag->value);
+
+    *id = dialog;
+
+    const uint64_t now = now_usec();
+    Ended *oldest = &self->ended[0];
+    size_t of_call = 0;
+
+    for (size_t i = 0; i < IMPL_ENDED_MAX; i++) {
+
+        Ended *e = &self->ended[i];
+
+        if (e->until_usec < oldest->until_usec)
+            oldest = e;
+
+        if (e->until_usec <= now)
+            continue;
+
+        if (dialog == e->dialog) {
+
+            if (e->acks >= IMPL_ENDED_ACKS_MAX)
+                return ENDED_TOO_MANY;
+
+            e->acks++;
+            return e->bye_sent ? ENDED_BEFORE : ENDED_NEW;
+        }
+
+        if (call == e->call)
+            of_call++;
+    }
+
+    if (of_call >= IMPL_UNWANTED_MAX)
+        return ENDED_TOO_MANY;
+
+    *oldest = (Ended){
+        .call = call, .dialog = dialog, .until_usec = now + IMPL_ENDED_USEC,
+        .acks = 1};
+
+    return ENDED_NEW;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -1825,6 +2223,18 @@ static void ack_and_bye(ov_sip_ua *self, const ov_sip_message *request,
 
         lookups++;
     }
+
+    /* Too many: the other side ends its dialog without an ACK itself
+     * (13.3.1.4) */
+
+    if (lookups >= IMPL_UNWANTED_MAX)
+        return;
+
+    uint64_t ended_id = 0;
+    const EndedState ended = ended_state(self, response, &ended_id);
+
+    if (ENDED_TOO_MANY == ended)
+        return;
 
     char *hop = NULL;
     Unwanted *unwanted = NULL;
@@ -1847,21 +2257,21 @@ static void ack_and_bye(ov_sip_ua *self, const ov_sip_message *request,
 
     if (ov_sip_transport_resolve_numeric(self->transport, &uri, &peer)) {
 
+        // sent again: the ACK was lost
         send_ack(self, NULL, dialog, request);
-        send_bye(self, dialog, 0);
+
+        if ((ENDED_NEW == ended) && send_bye(self, dialog, 0))
+            ended_bye_sent(self, ended_id);
+
         goto done;
     }
-
-    /* Too many: the other side ends its dialog without an ACK itself
-     * (13.3.1.4) */
-
-    if (lookups >= IMPL_UNWANTED_MAX)
-        goto done;
 
     unwanted = calloc(1, sizeof(Unwanted));
     if (!unwanted)
         goto done;
 
+    unwanted->ack_only = (ENDED_BEFORE == ended);
+    unwanted->ended = ended_id;
     unwanted->dialog = dialog;
     unwanted->invite = ov_sip_message_copy(request);
     dialog = NULL;
@@ -2122,10 +2532,24 @@ static bool request_again(ov_sip_ua *self, uint64_t pending,
         break;
 
     case PENDING_REINVITE:
-    case PENDING_BYE:
     case PENDING_REQUEST:
 
+        /* Of a call which is ended, its BYE is (or was) sent: nothing of it is
+         * sent any more, an INVITE after the BYE least of all (15) */
+        if (!call || call->silent || (CALL_TERMINATING == call->state))
+            goto done;
+
+        // fall through
+
+    case PENDING_BYE:
+
         if (call && call->dialog) {
+
+            /* less than 2**31 (8.1.1.5), as in ov_sip_dialog.c: the response
+             * is the final one then */
+            if (call->dialog->local_cseq >= 0x7fffffff)
+                goto done;
+
             call->dialog->local_cseq++;
             number = call->dialog->local_cseq;
         }
@@ -2340,6 +2764,21 @@ static bool registration_timer(uint32_t id, void *data);
 
 /*----------------------------------------------------------------------------*/
 
+/* Set the timer for reg->due_usec */
+static void registration_arm(ov_sip_ua *self, Registration *reg) {
+
+    const uint64_t now = now_usec();
+
+    reg->timer = ov_sip_timer_set(
+        &self->timer, (reg->due_usec > now) ? reg->due_usec - now : 1, reg,
+        registration_timer);
+
+    if (OV_TIMER_INVALID == reg->timer)
+        self->timer_missing = true;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static void registration_schedule(ov_sip_ua *self, Registration *reg,
                                   uint64_t seconds) {
 
@@ -2349,11 +2788,12 @@ static void registration_schedule(ov_sip_ua *self, Registration *reg,
     if (0 == seconds)
         seconds = 1;
 
-    reg->timer = ov_event_loop_timer_set(
-        self->config.loop, seconds * 1000 * 1000, reg, registration_timer);
+    reg->due_usec = now_usec() + seconds * 1000 * 1000;
+    registration_arm(self, reg);
 
     if (OV_TIMER_INVALID == reg->timer)
-        ov_log_error("SIP: no timer, registration at %s is not refreshed",
+        ov_log_error("SIP: no timer, registration at %s is refreshed with the "
+                     "next event of the user agent",
                      reg->registrar);
 }
 
@@ -2497,6 +2937,7 @@ static void registration_failed(ov_sip_ua *self, Registration *reg,
     uint64_t id = reg->id;
 
     reg->busy = false;
+    reg->bound_until_usec = 0;
 
     if (reg->removing) {
         registration_free(self, reg);
@@ -2533,6 +2974,38 @@ static bool registration_remove(ov_sip_ua *self, Registration *reg) {
 
 /*----------------------------------------------------------------------------*/
 
+/* It is time to refresh the binding, or to try it again */
+static void registration_refresh(ov_sip_ua *self, Registration *reg) {
+
+    const uint64_t id = reg->id;
+
+    reg->due_usec = 0;
+
+    if ((0 != reg->bound_until_usec) && (now_usec() >= reg->bound_until_usec)) {
+
+        /* Too late (there was no timer): the registrar dropped it */
+
+        reg->bound_until_usec = 0;
+
+        ov_log_error("SIP: registration at %s expired before it was refreshed",
+                     reg->registrar);
+
+        if (self->config.callbacks.registration)
+            self->config.callbacks.registration(self->config.callbacks.userdata,
+                                                id, IMPL_CODE_UNREACHABLE, 0);
+
+        // (the application may have removed it)
+        reg = registration_find(self, id);
+        if (self->freed || !reg || reg->removing)
+            return;
+    }
+
+    if (!send_register(self, reg, reg->expires))
+        registration_failed(self, reg, IMPL_CODE_UNREACHABLE);
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool registration_timer(uint32_t id, void *data) {
 
     UNUSED(id);
@@ -2546,10 +3019,7 @@ static bool registration_timer(uint32_t id, void *data) {
         return true;
 
     ua_enter(self);
-
-    if (!send_register(self, reg, reg->expires))
-        registration_failed(self, reg, IMPL_CODE_UNREACHABLE);
-
+    registration_refresh(self, reg);
     ua_leave(self);
     return true;
 }
@@ -2647,6 +3117,8 @@ static void register_response(ov_sip_ua *self, uint64_t owner,
             registration_failed(self, reg, code);
             return;
         }
+
+        reg->bound_until_usec = now_usec() + (uint64_t)expires * 1000 * 1000;
 
         /* Refresh some time before the binding expires */
 
@@ -2748,6 +3220,7 @@ bool ov_sip_ua_unregister(ov_sip_ua *self, uint64_t registration) {
         ov_event_loop_timer_unset(self->config.loop, reg->timer, NULL);
 
     reg->timer = OV_TIMER_INVALID;
+    reg->due_usec = 0;
 
     /* Not before the REGISTER under way has its final response (10.2):
      * see registration_remove */
@@ -2831,6 +3304,13 @@ static void invite_response(ov_sip_ua *self, uint64_t owner,
         return;
     }
 
+    /* There may be nothing at the Contact: the BYE goes to where the INVITE went
+     * then, as in dialog_without_contact */
+    if (0 != call->ack_lookups) {
+        free(call->former_target);
+        call->former_target = ov_sip_pointer_dup(call->invite->request.uri);
+    }
+
     if (!usable) {
 
         /* The application is told now. The call itself stays until its
@@ -2882,8 +3362,78 @@ static void reinvite_response(ov_sip_ua *self, uint64_t owner,
 
         /* A target refresh request (12.2.1.2) */
 
+        const size_t lookups = call->ack_lookups;
+
+        char *former = call->dialog->remote_target
+                           ? strdup(call->dialog->remote_target)
+                           : NULL;
+
         ov_sip_dialog_update_target(call->dialog, response);
-        send_ack(self, call, call->dialog, request);
+
+        if (!send_ack(self, call, call->dialog, request)) {
+
+            /* A 2xx which cannot be acknowledged, as in invite_response: the
+             * other side sends it again until it gives up and ends the
+             * dialog. It is ended here, the re-INVITE has no other result.
+             * (Of a call ended already the BYE is on its way.) */
+
+            if (!silent && (CALL_ESTABLISHED == call->state)) {
+
+                call->silent = true;
+
+                if (send_bye(self, call->dialog, call->id)) {
+
+                    ok_stop(call);
+                    call->state = CALL_TERMINATING;
+                    call->bye_pending = false;
+
+                } else {
+
+                    /* Nothing can be sent to the new target (a transport
+                     * which is not configured, ...): the BYE goes to the one
+                     * which was talked to until now */
+
+                    if (former) {
+                        free(call->dialog->remote_target);
+                        call->dialog->remote_target = former;
+                        former = NULL;
+                    }
+
+                    call_bye(self, call);
+                }
+
+                if (self->config.callbacks.terminated)
+                    self->config.callbacks.terminated(
+                        self->config.callbacks.userdata, id,
+                        IMPL_CODE_UNREACHABLE);
+            }
+
+            free(former);
+            return;
+        }
+
+        if (lookups != call->ack_lookups) {
+
+            /* Not sent yet: there is no result before, and the former target is
+             * the one for a BYE if there is nothing at the new one. (Without
+             * memory for the 2xx it is told now.) */
+            if (!call->former_target) {
+                call->former_target = former;
+                former = NULL;
+            }
+
+            free(former);
+
+            ov_sip_message_free(call->reinvite_ok);
+            call->reinvite_ok = ov_sip_message_copy(response);
+
+            if (call->reinvite_ok)
+                return;
+
+        } else {
+
+            free(former);
+        }
 
     } else if ((481 == code) || (408 == code)) {
 
@@ -2962,7 +3512,8 @@ static void request_response(ov_sip_ua *self, uint64_t owner,
 /* A 2xx for an INVITE which is no request waiting any more: a
  * retransmission (the ACK was lost), or the 2xx of another branch of a
  * forked INVITE (13.2.2.4) */
-static void stray_ok(ov_sip_ua *self, const ov_sip_message *response) {
+static void stray_ok(ov_sip_ua *self, uint64_t transaction,
+                     const ov_sip_message *response) {
 
     ov_sip_cseq cseq = {0};
     ov_memory_pointer call_id = {0};
@@ -3001,6 +3552,19 @@ static void stray_ok(ov_sip_ua *self, const ov_sip_message *response) {
             return;
         }
     }
+
+    /* The call is over: the other side sent its 2xx again and again, and
+     * was connected with nobody until it gave up. The transaction has the
+     * INVITE still. Not the one of a re-INVITE (To with a tag): its dialog
+     * was ended with the call. */
+
+    ov_sip_address to = {0};
+    const ov_sip_message *invite =
+        ov_sip_transactions_get_request(self->transactions, transaction);
+
+    if (invite && ov_sip_message_get_to(invite, &to) &&
+        !ov_sip_params_get(&to.params, "tag"))
+        ack_and_bye(self, invite, response);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -3017,7 +3581,7 @@ static void tu_response_inner(ov_sip_ua *self, uint64_t transaction,
 
         if ((code >= 200) && (code < 300) &&
             ov_sip_message_method_is(response, OV_SIP_METHOD_INVITE))
-            stray_ok(self, response);
+            stray_ok(self, transaction, response);
 
         return;
     }
@@ -3466,6 +4030,96 @@ static ov_sip_message *call_reply(ov_sip_ua *self, Call *call,
 
 /*----------------------------------------------------------------------------*/
 
+static bool ok_timer(uint32_t id, void *data);
+
+/* Set the timer for the time interval from now on. Without one it is done with
+ * the next event of the user agent, see timers_missing. */
+static void ok_arm(ov_sip_ua *self, Call *call, uint64_t interval) {
+
+    if (0 != interval)
+        call->ok_due = now_usec() + interval;
+
+    const uint64_t now = now_usec();
+
+    call->ok_timer = ov_sip_timer_set(
+        &self->timer, (call->ok_due > now) ? call->ok_due - now : 1, call,
+        ok_timer);
+
+    if (OV_TIMER_INVALID != call->ok_timer)
+        return;
+
+    if (0 != interval)
+        ov_log_error("SIP: no timer, a 2xx without ACK is sent again with the "
+                     "next event of the user agent");
+
+    self->timer_missing = true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The 2xx again, or the end of a call without ACK */
+static void ok_again(ov_sip_ua *self, Call *call) {
+
+    uint64_t now = now_usec();
+
+    call->ok_due = 0;
+
+    /* Nothing came back over UDP: whoever has the source address of the
+     * INVITE may not have sent it, and is not sent the 2xx for long */
+    bool unanswered = !call->heard &&
+                      (OV_SIP_TRANSPORT_UDP == call->peer.transport) &&
+                      (call->ok_sent >= IMPL_OK_UNANSWERED_MAX);
+
+    if ((now < call->ok_deadline) && !unanswered) {
+
+        if (ov_sip_transactions_respond(self->transactions, call->ok_txn,
+                                        call->ok))
+            call->ok_failed = 0;
+        else
+            call->ok_failed++;
+
+        call->ok_sent++;
+    }
+
+    if ((now >= call->ok_deadline) || unanswered ||
+        (call->ok_failed >= OV_SIP_SEND_FAILURES_MAX)) {
+
+        /* No ACK: the dialog is ended (13.3.1.4, 14.2). With BYE only if
+         * the other side is known to be at its remote target: else the
+         * BYE (with ;transport=tcp a connection) would go to any host the
+         * INVITE named as Contact or Record-Route. */
+
+        uint64_t call_id = call->id;
+        bool silent = call->silent;
+
+        call->silent = true;
+
+        if (call->heard)
+            call_bye(self, call);
+        else
+            call_free(self, call);
+
+        if (!silent && self->config.callbacks.terminated)
+            self->config.callbacks.terminated(self->config.callbacks.userdata,
+                                              call_id, 408);
+
+        return;
+    }
+
+    uint64_t t2 = self->config.timer.t2_usec ? self->config.timer.t2_usec
+                                             : OV_SIP_TIMER_T2_USEC;
+
+    call->ok_interval *= 2;
+
+    if (call->ok_interval > t2)
+        call->ok_interval = t2;
+
+    if (!self->freed)
+        ok_arm(self, call, call->ok_interval);
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool ok_timer(uint32_t id, void *data) {
 
     UNUSED(id);
@@ -3479,49 +4133,7 @@ static bool ok_timer(uint32_t id, void *data) {
         return true;
 
     ua_enter(self);
-
-    uint64_t now = now_usec();
-
-    if (now < call->ok_deadline) {
-
-        if (ov_sip_transactions_respond(self->transactions, call->ok_txn,
-                                        call->ok))
-            call->ok_failed = 0;
-        else
-            call->ok_failed++;
-    }
-
-    if ((now >= call->ok_deadline) ||
-        (call->ok_failed >= OV_SIP_SEND_FAILURES_MAX)) {
-
-        /* No ACK: the dialog is ended (13.3.1.4, 14.2) */
-
-        uint64_t call_id = call->id;
-        bool silent = call->silent;
-
-        call->silent = true;
-        call_bye(self, call);
-
-        if (!silent && self->config.callbacks.terminated)
-            self->config.callbacks.terminated(self->config.callbacks.userdata,
-                                              call_id, 408);
-
-        ua_leave(self);
-        return true;
-    }
-
-    uint64_t t2 = self->config.timer.t2_usec ? self->config.timer.t2_usec
-                                             : OV_SIP_TIMER_T2_USEC;
-
-    call->ok_interval *= 2;
-
-    if (call->ok_interval > t2)
-        call->ok_interval = t2;
-
-    if (!self->freed)
-        call->ok_timer = ov_event_loop_timer_set(
-            self->config.loop, call->ok_interval, call, ok_timer);
-
+    ok_again(self, call);
     ua_leave(self);
     return true;
 }
@@ -3547,9 +4159,79 @@ static void ok_start(ov_sip_ua *self, Call *call, ov_sip_message *ok,
     call->ok_interval = t1;
     call->ok_deadline = now_usec() + 64 * t1;
     call->ok_failed = 0;
+    call->ok_sent = 0;
 
-    call->ok_timer =
-        ov_event_loop_timer_set(self->config.loop, t1, call, ok_timer);
+    ok_arm(self, call, t1);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The timers which were not to be had: set now, and what is late already is
+ * done. With each event of the user agent (a message, a timer, its spare
+ * timer, a lookup which is done). */
+static void timers_missing(ov_sip_ua *self) {
+
+    ov_sip_timer_restore(&self->timer);
+
+    if (!self->timer_missing)
+        return;
+
+    bool again = true;
+
+    while (again && !self->freed) {
+
+        const uint64_t now = now_usec();
+
+        again = false;
+        self->timer_missing = false;
+
+        /* What is done here calls the application back, which may change the
+         * lists: from their start again after it. It is not late any more
+         * then, it has a new time. */
+
+        for (Registration *reg = self->registrations; reg; reg = reg->next) {
+
+            if ((0 == reg->due_usec) || (OV_TIMER_INVALID != reg->timer))
+                continue;
+
+            if (reg->due_usec > now) {
+                registration_arm(self, reg);
+                continue;
+            }
+
+            registration_refresh(self, reg);
+            again = true;
+            break;
+        }
+
+        for (Call *call = again ? NULL : self->calls; call; call = call->next) {
+
+            if ((0 == call->ok_due) || (OV_TIMER_INVALID != call->ok_timer))
+                continue;
+
+            if (call->ok_due > now) {
+                ok_arm(self, call, 0);
+                continue;
+            }
+
+            ok_again(self, call);
+            again = true;
+            break;
+        }
+    }
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Nothing else happens for a while, or for hours */
+static void timer_wake(void *owner) {
+
+    ov_sip_ua *self = ov_sip_ua_cast(owner);
+    if (!self)
+        return;
+
+    ua_enter(self);
+    ua_leave(self);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -3558,7 +4240,7 @@ static void ack_received(ov_sip_ua *self, const ov_sip_message *ack) {
 
     ov_sip_cseq cseq = {0};
 
-    Call *call = call_of_dialog(self, ack);
+    Call *call = call_of_dialog_request(self, ack);
 
     if (!call || !call->ok || !ov_sip_message_get_cseq(ack, &cseq) ||
         (cseq.number != call->ok_cseq))
@@ -3702,7 +4384,8 @@ static void reinvite_received(ov_sip_ua *self, Call *call,
 
     /* An INVITE of this side is not answered yet (14.2) */
 
-    if ((0 != call->reinvite_out) || call->reinvite_lookup) {
+    if ((0 != call->reinvite_out) || call->reinvite_lookup ||
+        call->reinvite_ok) {
         reply(self, transaction, request, 491, NULL, NULL, NULL);
         return;
     }
@@ -3721,7 +4404,9 @@ static void reinvite_received(ov_sip_ua *self, Call *call,
 
     uint16_t code = 0;
 
-    if (!ov_sip_dialog_check_request(call->dialog, request, &code)) {
+    /* CSeq and target are taken with the 2xx only, see
+     * ov_sip_ua_call_answer_headers */
+    if (!ov_sip_dialog_verify_request(call->dialog, request, &code)) {
         reply(self, transaction, request, code, NULL, NULL, NULL);
         return;
     }
@@ -3739,34 +4424,15 @@ static void bye_received(ov_sip_ua *self, Call *call, uint64_t transaction,
 
     uint16_t code = 0;
 
-    if (!ov_sip_dialog_check_request(call->dialog, request, &code)) {
+    if (!ov_sip_dialog_verify_request(call->dialog, request, &code)) {
         reply(self, transaction, request, code, NULL, NULL, NULL);
         return;
     }
 
+    ov_sip_dialog_accept_request(call->dialog, request);
     reply(self, transaction, request, 200, NULL, NULL, NULL);
 
-    /* Whatever is not answered yet is over with the call (15.1.2) */
-
-    const ov_sip_message *open = NULL;
-
-    if (0 != call->reinvite_in) {
-
-        open = ov_sip_transactions_get_request(self->transactions,
-                                               call->reinvite_in);
-        if (open)
-            reply(self, call->reinvite_in, open, 487, NULL, NULL, NULL);
-    }
-
-    if (CALL_INCOMING == call->state) {
-
-        open = ov_sip_transactions_get_request(self->transactions,
-                                               call->invite_txn);
-        if (open)
-            reply(self, call->invite_txn, open, 487, call->local_tag, NULL,
-                  NULL);
-    }
-
+    // (whatever is not answered yet is, see open_invite_end)
     call_end(self, call, 0);
 }
 
@@ -3912,11 +4578,11 @@ static void extension_received(ov_sip_ua *self, uint64_t transaction,
 
     if (in_dialog) {
 
-        Call *call = call_of_dialog(self, request);
+        Call *call = call_of_dialog_request(self, request);
         uint16_t code = 481;
 
         if (!call || call->silent ||
-            !ov_sip_dialog_check_request(call->dialog, request, &code)) {
+            !ov_sip_dialog_verify_request(call->dialog, request, &code)) {
             reply(self, transaction, request, code, NULL, NULL, NULL);
             return;
         }
@@ -3936,6 +4602,16 @@ static void extension_received(ov_sip_ua *self, uint64_t transaction,
 
     if ((code < 200) || (code > 699))
         code = 500;
+
+    /* Its CSeq counts once the application accepted it (the call may be
+     * gone meanwhile) */
+    if (in_dialog && (code < 300)) {
+
+        Call *call = call_of_dialog(self, request);
+
+        if (call && (call->id == id))
+            ov_sip_dialog_accept_request(call->dialog, request);
+    }
 
     reply(self, transaction, request, code, NULL, NULL, NULL);
 }
@@ -3976,6 +4652,12 @@ static void tu_request_inner(ov_sip_ua *self, uint64_t transaction,
         return;
     }
 
+    /* A malformed Require is not ignored (it was skipped: no 420) */
+    if (!ov_sip_message_values_valid(request, OV_SIP_REQUIRE)) {
+        reply(self, transaction, request, 400, NULL, NULL, NULL);
+        return;
+    }
+
     char *unsupported = required_options(request);
 
     if (unsupported) {
@@ -4000,13 +4682,14 @@ static void tu_request_inner(ov_sip_ua *self, uint64_t transaction,
 
         /* As an INVITE would be answered, without a body (11.2) */
 
-        Call *asked = in_dialog ? call_of_dialog(self, request) : NULL;
+        Call *asked = in_dialog ? call_of_dialog_request(self, request) : NULL;
         uint16_t code = 481;
 
-        // (its number counts as the one of any request of the dialog, 12.2.2)
+        /* Its number is checked as the one of any request of the dialog
+         * (12.2.2), but not taken: it is answered for anybody */
         if (in_dialog &&
             (!asked ||
-             !ov_sip_dialog_check_request(asked->dialog, request, &code))) {
+             !ov_sip_dialog_verify_request(asked->dialog, request, &code))) {
             reply(self, transaction, request, code, NULL, NULL, NULL);
             return;
         }
@@ -4062,7 +4745,7 @@ static void tu_request_inner(ov_sip_ua *self, uint64_t transaction,
         return;
     }
 
-    Call *call = call_of_dialog(self, request);
+    Call *call = call_of_dialog_request(self, request);
 
     if (!call) {
         reply(self, transaction, request, 481, NULL, NULL, NULL);
@@ -4453,11 +5136,23 @@ bool ov_sip_ua_call_answer_headers(ov_sip_ua *self, uint64_t id,
         return false;
     }
 
+    /* A re-INVITE which is accepted: its CSeq is taken, and its Contact is
+     * the remote target from now on (12.2.2), only once the 200 OK succeeds */
+    const ov_sip_message *reinvite =
+        (0 != call->reinvite_in)
+            ? ov_sip_transactions_get_request(self->transactions, transaction)
+            : NULL;
+
     ov_sip_message *ok =
         call_reply(self, call, transaction, 200, headers, content_type, body);
 
     if (!ok)
         return false;
+
+    if (reinvite) {
+        ov_sip_dialog_accept_request(call->dialog, reinvite);
+        ov_sip_dialog_update_target(call->dialog, reinvite);
+    }
 
     if (0 != call->reinvite_in) {
         call->reinvite_in = 0;
@@ -4479,6 +5174,37 @@ bool ov_sip_ua_call_reject(ov_sip_ua *self, uint64_t id, uint16_t code) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The final response of a rejected INVITE or re-INVITE. If it cannot be made
+ * with the headers of the application (too many next to the ones of the
+ * request), it is sent without: the other side is to get its answer.
+ *
+ * @return false if there is no response at all */
+static bool reject_reply(ov_sip_ua *self, Call *call, uint64_t transaction,
+                         uint16_t code, const ov_sip_ua_headers *headers) {
+
+    const ov_memory_pointer none = {0};
+
+    ov_sip_message *response =
+        call_reply(self, call, transaction, code, headers, NULL, none);
+
+    if (!response && headers && (0 != headers->count)) {
+
+        response = call_reply(self, call, transaction, code, NULL, NULL, none);
+
+        if (response)
+            ov_log_warning("%u sent without the headers of the application",
+                           (unsigned)code);
+    }
+
+    if (!response)
+        return false;
+
+    ov_sip_message_free(response);
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
 bool ov_sip_ua_call_reject_headers(ov_sip_ua *self, uint64_t id,
                                    uint16_t code,
                                    const ov_sip_ua_headers *headers) {
@@ -4494,25 +5220,17 @@ bool ov_sip_ua_call_reject_headers(ov_sip_ua *self, uint64_t id,
         uint64_t transaction = call->reinvite_in;
         call->reinvite_in = 0;
 
-        ov_sip_message *response =
-            call_reply(self, call, transaction, code, headers, NULL,
-                       (ov_memory_pointer){0});
-        ov_sip_message_free(response);
-
-        return (NULL != response);
+        return reject_reply(self, call, transaction, code, headers);
     }
 
     if (CALL_INCOMING != call->state)
         return false;
 
-    ov_sip_message *response =
-        call_reply(self, call, call->invite_txn, code, headers, NULL,
-                   (ov_memory_pointer){0});
-    ov_sip_message_free(response);
+    bool sent = reject_reply(self, call, call->invite_txn, code, headers);
 
     call_free(self, call);
 
-    return true;
+    return sent;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -4556,16 +5274,6 @@ bool ov_sip_ua_call_hangup(ov_sip_ua *self, uint64_t id) {
 
         call->silent = true;
 
-        if (0 != call->reinvite_in) {
-
-            ov_sip_message *response =
-                call_reply(self, call, call->reinvite_in, 487, NULL, NULL,
-                           (ov_memory_pointer){0});
-
-            ov_sip_message_free(response);
-            call->reinvite_in = 0;
-        }
-
         call_bye(self, call);
         return true;
 
@@ -4585,7 +5293,7 @@ bool ov_sip_ua_call_reinvite(ov_sip_ua *self, uint64_t id,
         return false;
 
     if ((0 != call->reinvite_out) || call->reinvite_lookup ||
-        (0 != call->reinvite_in) || call->ok)
+        call->reinvite_ok || (0 != call->reinvite_in) || call->ok)
         return false;
 
     if (0 == body.length)
@@ -4606,8 +5314,10 @@ bool ov_sip_ua_call_reinvite(ov_sip_ua *self, uint64_t id,
         return false;
     }
 
-    if (!ov_sip_transport_resolve_numeric(self->transport, &parsed_hop,
-                                          &peer)) {
+    const bool numeric = ov_sip_transport_resolve_numeric(
+        self->transport, &parsed_hop, &peer);
+
+    if (!numeric || (0 != call->ack_lookups)) {
         AsyncDialogSend *ctx = calloc(1, sizeof(AsyncDialogSend));
         if (!ctx) {
             free(hop);
@@ -4632,6 +5342,12 @@ bool ov_sip_ua_call_reinvite(ov_sip_ua *self, uint64_t id,
                 free(hop);
                 return false;
             }
+        }
+        if (numeric) {
+            free(hop);
+            deferred_add(call, ctx, true, &peer);
+            call->reinvite_lookup = true;
+            return true;
         }
         bool queued = IMPL_RESOLVE_ASYNC_PEER(
             self->transport, &parsed_hop, ctx, async_dialog_send_done,
@@ -4753,8 +5469,10 @@ uint64_t ov_sip_ua_call_request(ov_sip_ua *self, uint64_t id,
         return 0;
     }
 
-    if (ov_sip_transport_resolve_numeric(self->transport, &parsed_hop,
-                                         &peer)) {
+    const bool numeric = ov_sip_transport_resolve_numeric(
+        self->transport, &parsed_hop, &peer);
+
+    if (numeric && (0 == call->ack_lookups)) {
 
         free(hop);
         return request_send(self, call, known, headers, content_type, body,
@@ -4786,9 +5504,11 @@ uint64_t ov_sip_ua_call_request(ov_sip_ua *self, uint64_t id,
             goto error;
     }
 
-    if (!IMPL_RESOLVE_ASYNC_PEER(self->transport, &parsed_hop, ctx,
-                                 async_dialog_send_done,
-                                 async_dialog_send_cancel))
+    if (numeric)
+        deferred_add(call, ctx, true, &peer);
+    else if (!IMPL_RESOLVE_ASYNC_PEER(self->transport, &parsed_hop, ctx,
+                                      async_dialog_send_done,
+                                      async_dialog_send_cancel))
         goto error;
 
     free(hop);
@@ -5001,7 +5721,7 @@ static void transport_message(void *userdata, ov_sip_message *msg,
             while (ov_sip_message_value_next(msg, OV_SIP_VIA, &iter, &item))
                 count++;
 
-            drop = (1 != count);
+            drop = (1 != count) || ov_sip_value_iterator_malformed(&iter);
         }
 
         if (!drop)
@@ -5162,6 +5882,8 @@ ov_sip_ua *ov_sip_ua_create(ov_sip_ua_config config) {
 
     self->config = config;
 
+    ov_sip_timer_init(&self->timer, config.loop, self, timer_wake);
+
     self->transport = ov_sip_transport_create(config.transport);
     if (!self->transport)
         goto error;
@@ -5184,6 +5906,7 @@ ov_sip_ua *ov_sip_ua_create(ov_sip_ua_config config) {
     if (!self->transactions)
         goto error;
 
+    OPENSSL_cleanse(config.auth.password, sizeof(config.auth.password));
     return self;
 
 error:
@@ -5195,6 +5918,8 @@ error:
 /*----------------------------------------------------------------------------*/
 
 static void ua_release(ov_sip_ua *self) {
+
+    ov_sip_timer_clear(&self->timer);
 
     while (self->calls)
         call_free(self, self->calls);

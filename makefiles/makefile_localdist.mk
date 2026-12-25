@@ -30,7 +30,7 @@
 -include makefiles/makefile_const.mk
 
 LIB_FILES_0=$(addsuffix $(OV_EDITION).so, $(OV_LIBS_TO_PACKAGE))
-LIB_FILES_1=$(addsuffix $(OV_EDITION).so.$(OV_VERSION_MAJOR), $(OV_LIBS_TO_PACKAGE))
+LIB_FILES_1=$(addsuffix $(OV_EDITION).so.$(OV_VERSION_MAJOR).$(OV_VERSION_MINOR), $(OV_LIBS_TO_PACKAGE))
 LIB_FILES_2=$(addsuffix $(OV_EDITION).so.$(OV_VERSION_MAJOR).$(OV_VERSION_MINOR).$(OV_VERSION_PATCH), $(OV_LIBS_TO_PACKAGE))
 LIB_FILES_ABSPATH=$(addprefix $(OPENVOCS_ROOT)/build/lib/libov_, $(LIB_FILES_0) $(LIB_FILES_1) $(LIB_FILES_2))
 
@@ -92,5 +92,18 @@ localdist: build
 	# single components: nothing of them is needed to serve the clients
 	$(OV_QUIET)$(OV_RMDIR) $(OV_LOCAL_DIST_DIR)/srv/openvocs/HTML/admin
 	$(OV_QUIET)find $(OV_LOCAL_DIST_DIR)/srv/openvocs/HTML -path '*/components/*' -name index.html -type f -exec rm -f {} +
+	# what is for the development only: the style guide (inline scripts and
+	# styles, images of other sites), the former app page (it names scripts
+	# which are not there), the demo data of lib/test and notes
+	$(OV_QUIET)$(OV_RMDIR) $(OV_LOCAL_DIST_DIR)/srv/openvocs/HTML/documentation \
+		$(OV_LOCAL_DIST_DIR)/srv/openvocs/HTML/app/index.html \
+		$(OV_LOCAL_DIST_DIR)/srv/openvocs/HTML/lib/data \
+		$(OV_LOCAL_DIST_DIR)/srv/openvocs/HTML/readme.md
+	$(OV_QUIET)find $(OV_LOCAL_DIST_DIR)/srv/openvocs/HTML -name 'manual_tests*.md' -type f -exec rm -f {} +
 	$(OV_QUIET)$(OV_COPY) $(OPENVOCS_ROOT)/src/service/ov_cc/HTML/* $(OV_LOCAL_DIST_DIR)/srv/openvocs/ov_cc
 	$(OV_QUIET)$(OV_RMDIR) $(OV_LOCAL_DIST_DIR)/srv/openvocs/ov_cc/modules
+	$(OV_QUIET)find $(OV_LOCAL_DIST_DIR) -name .DS_Store -type f -exec rm -f {} +
+	# the modes of the packages, not the ones of the umask of who builds them
+	# (cp keeps those): readable by all, written by root only
+	$(OV_QUIET)chmod -R u+rwX,go+rX,go-w $(OV_LOCAL_DIST_DIR)
+	$(OV_QUIET)chmod 0755 $(OV_LOCAL_DIST_DIR)/etc/openvocs/ov_config.sh

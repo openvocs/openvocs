@@ -33,6 +33,10 @@
 #include <ov_log/ov_log.h>
 #include <stdbool.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -121,6 +125,17 @@ ov_log_output ov_log_output_from_value(ov_value const *jval);
  * around it: a function to the one of its module, a module to the global one,
  * and this to stdout. To log nothing, set "systemd" : false without a file.
  *
+ * "format" : "text" (the default) or "json" is the format of the messages
+ * written to a file, stdout or stderr. It stands next to "file", or within the
+ * object of "file", which counts then:
+ *
+ * "format" : "json",
+ * "file" : { "file" : "/tmp/log", "format" : "text" }
+ *
+ * is text. A scope without "file" and "systemd", which logs to the output
+ * around it, has the format around it unless it sets its own. A value which is
+ * neither is an error (logged), it counts as not set.
+ *
  * If logging should be conducted to stderr, set
  *
  * "file" : "stderr"
@@ -145,6 +160,11 @@ bool ov_config_log_from_value(ov_value const *jval);
 /*----------------------------------------------------------------------------*/
 #ifdef __cplusplus
 }
+#endif
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
 #endif
 
 #endif

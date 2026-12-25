@@ -40,9 +40,7 @@
 
 static bool count_sockets_cb(const void *key, void *val, void *data) {
 
-    if (!key)
-        return true;
-
+    UNUSED(key); // NULL: socket 0
     size_t *count = data;
     if (val)
         (*count)++;
@@ -98,7 +96,7 @@ int test_ov_socket_json_crud(void) {
     ov_value *s10 = ov_value_object();
     testrun(ov_value_object_set(s10, "user", ov_value_string("alice")));
     testrun(!ov_socket_json_set(NULL, 10, &s10));
-    testrun(!ov_socket_json_set(sj, 0, &s10));
+    testrun(!ov_socket_json_set(sj, -1, &s10));
     testrun(!ov_socket_json_set(sj, 10, NULL));
     testrun(ov_socket_json_set(sj, 10, &s10));
     testrun(NULL == s10);
@@ -141,6 +139,28 @@ int test_ov_socket_json_crud(void) {
     testrun(1 == count);
 
     v = ov_socket_json_get(sj, 10);
+    testrun(v && (0 == ov_value_object_count(v)));
+    v = ov_value_free(v);
+
+    /* Socket 0 is a socket as any other (stdin closed, a daemon) */
+    ov_value *s0 = ov_value_object();
+    testrun(ov_value_object_set(s0, "user", ov_value_string("carol")));
+    testrun(ov_socket_json_set(sj, 0, &s0));
+    testrun(NULL == s0);
+    v = ov_socket_json_get(sj, 0);
+    testrun(0 == strcmp("carol", ov_value_get_string(
+                                     ov_value_object_get(v, "user"))));
+    v = ov_value_free(v);
+    count = 0;
+    testrun(ov_socket_json_for_each(sj, &count, count_sockets_cb));
+    testrun(2 == count);
+    dump = ov_value_object();
+    testrun(ov_socket_json_for_each_set_data(sj, dump));
+    testrun(0 == strcmp("carol", ov_value_get_string(
+                                     ov_value_pointer_get(dump, "/0/user"))));
+    dump = ov_value_free(dump);
+    testrun(ov_socket_json_drop(sj, 0));
+    v = ov_socket_json_get(sj, 0);
     testrun(v && (0 == ov_value_object_count(v)));
     v = ov_value_free(v);
 

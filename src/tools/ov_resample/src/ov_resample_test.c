@@ -244,11 +244,13 @@ static int test_resample(void) {
 static int test_same_file(void) {
 
     FILE *f = tmpfile();
+    testrun(f);
     testrun(!same_file(f, "/"));
     testrun(!same_file(f, "/this/does/not/exist"));
     fclose(f);
 
     f = fopen("/dev/null", "r");
+    testrun(f);
     testrun(same_file(f, "/dev/null"));
     fclose(f);
 

@@ -770,7 +770,6 @@ int test_argv_and_environment(void) {
     testrun(environment_allowed("PATH=/bin"));
     testrun(environment_allowed("HOME="));
     testrun(environment_allowed("TMPDIR=/tmp"));
-    testrun(environment_allowed("NOTIFY_SOCKET=/run/x"));
     testrun(environment_allowed("LC_ALL=C"));
     testrun(environment_allowed("OPENVOCS_X=1"));
     testrun(environment_allowed("OV_X=1"));
@@ -783,6 +782,7 @@ int test_argv_and_environment(void) {
     testrun(!environment_allowed("=x"));
     testrun(!environment_allowed("PATHS=/bin"));
     testrun(!environment_allowed("PAT=/bin"));
+    testrun(!environment_allowed("NOTIFY_SOCKET=/run/x"));
     testrun(!environment_allowed("LD_PRELOAD=/tmp/evil.so"));
     testrun(!environment_allowed("LD_LIBRARY_PATH=/tmp/evil"));
     testrun(!environment_allowed("DYLD_INSERT_LIBRARIES=/tmp/evil.dylib"));
@@ -1988,11 +1988,451 @@ int tear_down(void) {
  *      ------------------------------------------------------------------------
  */
 
+/*----------------------------------------------------------------------------*/
+
+int test_ov_os_protect_process(void) {
+
+    // (in a child: this one stays dumpable for the leak check)
+    pid_t pid = fork();
+    testrun(pid >= 0);
+
+    if (0 == pid) {
+        bool ok = ov_os_protect_process();
+#if defined(__linux__) && !defined(OV_OS_SANITIZED)
+        ok = ok && (0 == prctl(PR_GET_DUMPABLE, 0, 0, 0, 0));
+#endif
+        _exit(ok ? 0 : 1);
+    }
+
+    int status = 0;
+    testrun(pid == waitpid(pid, &status, 0));
+    testrun(WIFEXITED(status) && (0 == WEXITSTATUS(status)));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int test_ov_os_systemd_notify_and_watchdog(void) {
+
+    /* Save/clear environment first */
+    unsetenv("NOTIFY_SOCKET");
+    unsetenv("WATCHDOG_USEC");
+    unsetenv("WATCHDOG_PID");
+
+    /* Invalid state arguments fail even without NOTIFY_SOCKET */
+    testrun(!ov_os_systemd_notify(NULL));
+    testrun(!ov_os_systemd_notify(""));
+
+    /* Unset NOTIFY_SOCKET is a clean no-op */
+    testrun(ov_os_systemd_notify("READY=1"));
+    testrun(0 == ov_os_systemd_watchdog_usec());
+    testrun(ov_os_systemd_ready(NULL));
+    testrun(ov_os_systemd_stopping(NULL));
+
+    /* WatchDOG_USEC / WATCHDOG_PID parsing */
+    testrun(0 == setenv("WATCHDOG_USEC", "notanumber", 1));
+    testrun(0 == ov_os_systemd_watchdog_usec());
+    testrun(0 == setenv("WATCHDOG_USEC", "-100", 1));
+    testrun(0 == ov_os_systemd_watchdog_usec());
+    testrun(0 == setenv("WATCHDOG_USEC", "0", 1));
+    testrun(0 == ov_os_systemd_watchdog_usec());
+    testrun(0 == setenv("WATCHDOG_USEC", "40000", 1));
+    testrun(40000ULL == ov_os_systemd_watchdog_usec());
+
+    /* Wrong WATCHDOG_PID disables watchdog */
+    char pid_buf[32] = {0};
+    snprintf(pid_buf, sizeof(pid_buf), "%ld", (long)getpid() + 999999L);
+    testrun(0 == setenv("WATCHDOG_PID", pid_buf, 1));
+    testrun(0 == ov_os_systemd_watchdog_usec());
+
+    /* Matching WATCHDOG_PID enables watchdog */
+    snprintf(pid_buf, sizeof(pid_buf), "%ld", (long)getpid());
+    testrun(0 == setenv("WATCHDOG_PID", pid_buf, 1));
+    testrun(40000ULL == ov_os_systemd_watchdog_usec());
+
+    /* Invalid relative socket path fails */
+    testrun(0 == setenv("NOTIFY_SOCKET", "relative/path.sock", 1));
+    testrun(!ov_os_systemd_notify("READY=1"));
+
+    /* Real AF_UNIX SOCK_DGRAM server to verify READY=1, WATCHDOG=1, STOPPING=1 */
+    char sock_path[96] = {0};
+    snprintf(sock_path, sizeof(sock_path), "/tmp/ov_sd_notify_%ld.sock",
+             (long)getpid());
+    unlink(sock_path);
+
+    int srv = socket(AF_UNIX, SOCK_DGRAM, 0);
+    testrun(srv >= 0);
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, sock_path, strlen(sock_path) + 1);
+    testrun(0 == bind(srv, (struct sockaddr *)&addr,
+                      (socklen_t)(offsetof(struct sockaddr_un, sun_path) +
+                                  strlen(sock_path) + 1)));
+
+    int fl = fcntl(srv, F_GETFL, 0);
+    testrun(fl >= 0);
+    testrun(0 == fcntl(srv, F_SETFL, fl | O_NONBLOCK));
+
+    testrun(0 == setenv("NOTIFY_SOCKET", sock_path, 1));
+
+    ov_event_loop *loop =
+        ov_event_loop_default((ov_event_loop_config){.max.sockets = 16,
+                                                     .max.timers = 16});
+    testrun(NULL != loop);
+
+    testrun(ov_os_systemd_ready(loop));
+
+    /* Run loop for 80ms: with WATCHDOG_USEC=40000 -> interval=20ms, expect >=2 pings */
+    testrun(loop->run(loop, 80000ULL));
+
+    testrun(ov_os_systemd_stopping(loop));
+
+    int ready_count = 0;
+    int watchdog_count = 0;
+    int stopping_count = 0;
+    char msg[64];
+    for (;;) {
+        ssize_t n = recv(srv, msg, sizeof(msg) - 1, 0);
+        if (n <= 0)
+            break;
+        msg[n] = '\0';
+        if (0 == strcmp(msg, "READY=1"))
+            ready_count++;
+        else if (0 == strcmp(msg, "WATCHDOG=1"))
+            watchdog_count++;
+        else if (0 == strcmp(msg, "STOPPING=1"))
+            stopping_count++;
+    }
+
+    testrun(1 == ready_count);
+    testrun(watchdog_count >= 2);
+    testrun(1 == stopping_count);
+
+    loop = ov_event_loop_free(loop);
+    close(srv);
+    unlink(sock_path);
+    unsetenv("NOTIFY_SOCKET");
+    unsetenv("WATCHDOG_USEC");
+    unsetenv("WATCHDOG_PID");
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int count_watchdogs(int srv) {
+
+    int count = 0;
+    char msg[64];
+    for (;;) {
+        ssize_t n = recv(srv, msg, sizeof(msg) - 1, 0);
+        if (n <= 0) break;
+        msg[n] = '\0';
+        if (0 == strcmp(msg, "WATCHDOG=1")) count++;
+    }
+    return count;
+}
+
+/* One timer which could not be set ended the heartbeat for good, and systemd
+ * killed a service which works */
+static uint32_t (*g_timer_set)(ov_event_loop *, uint64_t, void *,
+                               bool (*)(uint32_t, void *)) = NULL;
+static int g_timer_calls = 0;
+static uint64_t g_timer_usec = 0;
+static int g_timer_fail_from = 0;
+static int g_timer_fail_to = 0;
+
+static uint32_t timer_set_failing(ov_event_loop *loop, uint64_t usec,
+                                  void *data,
+                                  bool (*callback)(uint32_t, void *)) {
+
+    g_timer_calls++;
+    g_timer_usec = usec;
+
+    if ((g_timer_calls >= g_timer_fail_from) &&
+        (g_timer_calls <= g_timer_fail_to))
+        return OV_TIMER_INVALID;
+
+    return g_timer_set(loop, usec, data, callback);
+}
+
+static int test_ov_os_systemd_watchdog_timer_fails(void) {
+
+    char interval[32] = {0};
+    snprintf(interval, sizeof(interval), "%i", 400 * 1000);
+    testrun(0 == setenv("WATCHDOG_USEC", interval, 1));
+
+    ov_event_loop *loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 16, .max.timers = 16});
+    testrun(loop);
+
+    g_timer_set = loop->timer.set;
+    loop->timer.set = timer_set_failing;
+
+    // the first one of ready
+    g_timer_calls = 0;
+    g_timer_fail_from = 1;
+    g_timer_fail_to = 1;
+    testrun(ov_os_systemd_ready(loop));
+    testrun(2 == g_timer_calls);
+    testrun(loop == g_systemd_watchdog.loop);
+    testrun(OV_TIMER_INVALID != g_systemd_watchdog.timer_id);
+
+    // the one of a tick, twice
+    g_timer_calls = 0;
+    g_timer_fail_to = 2;
+    uint32_t timer = g_systemd_watchdog.timer_id;
+    testrun(loop->timer.unset(loop, timer, NULL));
+    testrun(systemd_watchdog_tick(
+        timer, (void *)(uintptr_t)g_systemd_watchdog.generation));
+    testrun(3 == g_timer_calls);
+    testrun(OV_TIMER_INVALID != g_systemd_watchdog.timer_id);
+
+    // a heartbeat which cannot be sent is tried again soon
+    g_timer_calls = 0;
+    g_timer_fail_to = 0;
+    testrun(0 == setenv("WATCHDOG_USEC", "60000000", 1));
+    testrun(ov_os_systemd_ready(loop));
+    testrun(OV_SYSTEMD_WATCHDOG_RETRY_USEC < g_timer_usec);
+    testrun(0 == setenv("NOTIFY_SOCKET", "/nonexistent/ov.sock", 1));
+    timer = g_systemd_watchdog.timer_id;
+    testrun(loop->timer.unset(loop, timer, NULL));
+    testrun(systemd_watchdog_tick(
+        timer, (void *)(uintptr_t)g_systemd_watchdog.generation));
+    testrun(OV_SYSTEMD_WATCHDOG_RETRY_USEC == g_timer_usec);
+    unsetenv("NOTIFY_SOCKET");
+    timer = g_systemd_watchdog.timer_id;
+    testrun(loop->timer.unset(loop, timer, NULL));
+    testrun(systemd_watchdog_tick(
+        timer, (void *)(uintptr_t)g_systemd_watchdog.generation));
+    testrun(OV_SYSTEMD_WATCHDOG_RETRY_USEC < g_timer_usec);
+    g_timer_fail_from = 1;
+
+    // none at all: it ends, with an error in the log
+    g_timer_calls = 0;
+    g_timer_fail_to = 1000;
+    timer = g_systemd_watchdog.timer_id;
+    testrun(loop->timer.unset(loop, timer, NULL));
+    testrun(systemd_watchdog_tick(
+        timer, (void *)(uintptr_t)g_systemd_watchdog.generation));
+    testrun(OV_SYSTEMD_WATCHDOG_ARM_TRIES == g_timer_calls);
+    testrun(OV_TIMER_INVALID == g_systemd_watchdog.timer_id);
+
+    testrun(ov_os_systemd_stopping(loop));
+    loop->timer.set = g_timer_set;
+    testrun(NULL == ov_event_loop_free(loop));
+    unsetenv("WATCHDOG_USEC");
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* ready with another loop: the timer of the earlier one is not touched (it
+ * may be freed), and a tick of it sends no heartbeat any more */
+static int test_ov_os_systemd_ready_other_loop(void) {
+
+    unsetenv("WATCHDOG_PID");
+    unsetenv("NOTIFY_SOCKET");
+    testrun(0 == setenv("WATCHDOG_USEC", "40000", 1));
+
+    ov_event_loop_config cfg = {.max.sockets = 16, .max.timers = 16};
+
+    // freed without ov_os_systemd_stopping (use after free up to 4.6.6)
+    ov_event_loop *a = ov_event_loop_default(cfg);
+    testrun(a);
+    testrun(ov_os_systemd_ready(a));
+    a = ov_event_loop_free(a);
+
+    ov_event_loop *b = ov_event_loop_default(cfg);
+    testrun(b);
+    testrun(ov_os_systemd_ready(b));
+    testrun(ov_os_systemd_stopping(b));
+    b = ov_event_loop_free(b);
+
+    // two loops which run: the earlier one is stale
+    char sock_path[96] = {0};
+    snprintf(sock_path, sizeof(sock_path), "/tmp/ov_sd_other_%ld.sock",
+             (long)getpid());
+    unlink(sock_path);
+
+    int srv = socket(AF_UNIX, SOCK_DGRAM, 0);
+    testrun(srv >= 0);
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, sock_path, strlen(sock_path) + 1);
+    testrun(0 == bind(srv, (struct sockaddr *)&addr,
+                      (socklen_t)(offsetof(struct sockaddr_un, sun_path) +
+                                  strlen(sock_path) + 1)));
+    int fl = fcntl(srv, F_GETFL, 0);
+    testrun(fl >= 0);
+    testrun(0 == fcntl(srv, F_SETFL, fl | O_NONBLOCK));
+    testrun(0 == setenv("NOTIFY_SOCKET", sock_path, 1));
+
+    a = ov_event_loop_default(cfg);
+    b = ov_event_loop_default(cfg);
+    testrun(a && b);
+
+    testrun(ov_os_systemd_ready(a));
+    testrun(ov_os_systemd_ready(b));
+    (void)count_watchdogs(srv);
+
+    testrun(a->run(a, 80000ULL));
+    testrun(0 == count_watchdogs(srv));
+
+    testrun(b->run(b, 80000ULL));
+    testrun(2 <= count_watchdogs(srv));
+
+    // ready on the same loop again replaces its timer: one heartbeat only
+    testrun(ov_os_systemd_ready(b));
+    testrun(b->run(b, 50000ULL));
+    int n = count_watchdogs(srv);
+    testrun((1 <= n) && (n <= 3));
+
+    testrun(ov_os_systemd_stopping(b));
+    testrun(b->run(b, 50000ULL));
+    testrun(0 == count_watchdogs(srv));
+
+    a = ov_event_loop_free(a);
+    b = ov_event_loop_free(b);
+    close(srv);
+    unlink(sock_path);
+    unsetenv("NOTIFY_SOCKET");
+    unsetenv("WATCHDOG_USEC");
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int aba_fired = 0;
+
+static int g_fake_sets = 0;
+static int g_fake_unsets = 0;
+static ov_event_loop g_fake_loop;
+
+static uint32_t fake_timer_set(ov_event_loop *self, uint64_t usec, void *data,
+                               bool (*callback)(uint32_t id, void *data)) {
+    (void)self;
+    (void)usec;
+    (void)data;
+    (void)callback;
+    return (uint32_t)++g_fake_sets;
+}
+
+static bool fake_timer_unset(ov_event_loop *self, uint32_t id,
+                             void **userdata) {
+    (void)self;
+    (void)id;
+    if (userdata)
+        *userdata = NULL;
+    g_fake_unsets++;
+    return true;
+}
+
+static void fake_loop_reset(void) {
+    memset(&g_fake_loop, 0, sizeof(g_fake_loop));
+    g_fake_loop.timer.set = fake_timer_set;
+    g_fake_loop.timer.unset = fake_timer_unset;
+    g_fake_sets = 0;
+    g_fake_unsets = 0;
+}
+
+static bool aba_timer_cb(uint32_t id, void *data) {
+    (void)id;
+    ov_event_loop *loop = data;
+    aba_fired++;
+    loop->stop(loop);
+    return true;
+}
+
+/* A loop freed without ov_os_systemd_stopping, a new one at the same address
+ * (as malloc mostly gives it): the timer id of the old registration is one
+ * of the application on the new loop. Up to 4.6.7 ov_os_systemd_ready (and
+ * ov_os_systemd_stopping) unset it. */
+static int test_ov_os_systemd_ready_aba(void) {
+
+    unsetenv("WATCHDOG_PID");
+    unsetenv("NOTIFY_SOCKET");
+    testrun(0 == setenv("WATCHDOG_USEC", "20000000", 1));
+
+    ov_event_loop_config cfg = {.max.sockets = 16, .max.timers = 16};
+
+    for (size_t stop = 0; stop < 2; stop++) {
+
+        ov_event_loop *a = ov_event_loop_default(cfg);
+        testrun(a);
+        testrun(ov_os_systemd_ready(a));
+        void *address = a;
+        a = ov_event_loop_free(a);
+
+        ov_event_loop *b = ov_event_loop_default(cfg);
+        testrun(b);
+        testrun_log("loop at the same address: %s",
+                    ((void *)b == address) ? "yes" : "no");
+
+        aba_fired = 0;
+        uint32_t mine = b->timer.set(b, 50000, b, aba_timer_cb);
+        testrun(OV_TIMER_INVALID != mine);
+
+        if (0 == stop) {
+            testrun(ov_os_systemd_ready(b));
+        } else {
+            testrun(ov_os_systemd_stopping(b));
+        }
+
+        testrun(b->run(b, 2000000ULL));
+        testrun(1 == aba_fired);
+
+        testrun(ov_os_systemd_stopping(b));
+        b = ov_event_loop_free(b);
+    }
+
+    /* The same with one loop of the test, at one address for sure (the
+     * sanitizers do not give a freed one again): its timers are recorded.
+     * Whatever loop is at the address of an earlier registration, its
+     * timers are never unset by ready or stopping. */
+    for (size_t stop = 0; stop < 2; stop++) {
+
+        fake_loop_reset();
+        ov_event_loop *c = &g_fake_loop;
+
+        testrun(ov_os_systemd_ready(c));
+        testrun(1 == g_fake_sets);
+
+        // "freed", "a new one" at the address: the id is the application's
+        if (0 == stop) {
+            testrun(ov_os_systemd_ready(c));
+            testrun(2 == g_fake_sets);
+        } else {
+            testrun(ov_os_systemd_stopping(c));
+        }
+
+        testrun(0 == g_fake_unsets);
+    }
+
+    unsetenv("WATCHDOG_USEC");
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int all_tests(void) {
 
     testrun_init();
     testrun_test(init);
     testrun_test(test_arguments);
+    testrun_test(test_ov_os_protect_process);
+    testrun_test(test_ov_os_systemd_notify_and_watchdog);
+    testrun_test(test_ov_os_systemd_watchdog_timer_fails);
+    testrun_test(test_ov_os_systemd_ready_other_loop);
+    testrun_test(test_ov_os_systemd_ready_aba);
     testrun_test(test_spawn_attached);
     testrun_test(test_spawn_detached);
     testrun_test(test_ends_with_parent);
@@ -2027,6 +2467,7 @@ int main(int argc, char *argv[]) {
 
     clock_t start = clock();
     testrun_log("\ntestrun\t%s", argv[0]);
+    testrun_installation_before();
 
     int result = all_tests();
 
@@ -2035,6 +2476,7 @@ int main(int argc, char *argv[]) {
 
     testrun_log_clock(start, clock());
     testrun_log("");
+    testrun_installation_after();
 
     return (result >= 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }

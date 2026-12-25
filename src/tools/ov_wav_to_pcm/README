@@ -1,4 +1,7 @@
 ov_wav_to_pcm
 
-Command line tool that extracts PCM16s_BE (as required by the openvocs) from
-unencoded PCM16s_LE Wave files
+Command line tool that extracts the PCM (16 bit signed, little endian) of
+unencoded Wave files. Any other input is taken as PCM (16 bit signed, little
+endian, mono, 48 kHz) and written as Wave file.
+
+    ov_wav_to_pcm INFILE OUTFILE

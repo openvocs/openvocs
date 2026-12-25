@@ -56,6 +56,10 @@ Copyright (c) 2026 Spacecomms GmbH
 #include <ov_base/ov_buffer.h>
 #include <ov_value/ov_value.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /******************************************************************************
  *
  *  TYPEDEFS
@@ -87,6 +91,7 @@ typedef struct {
      */
     uint64_t frame_length_usecs;
 
+    uint64_t reserved[8]; /**< For later versions, MUST be 0. */
 } ov_pcm_gen_config;
 
 /*----------------------------------------------------------------------------*/
@@ -107,6 +112,7 @@ typedef struct ov_pcm_gen {
     void *(*free)(void *self);
 
 } ov_pcm_gen;
+/* Allocated by the library only: members are appended in later versions. */
 
 /*----------------------------------------------------------------------------*/
 
@@ -123,7 +129,18 @@ typedef enum {
 /*----------------------------------------------------------------------------*/
 
 /**
+ * Largest |frequency_hertz| and |wobble.frequency_disp_hertz| of a sinusoid
+ * generator, in multiples of its sample rate: larger ones are refused by
+ * ov_pcm_gen_create (any frequency beyond half the rate is an alias of one
+ * below it, a huge one only made each sample slow).
+ */
+#define OV_PCM_GEN_FREQUENCY_MAX_RATES 1e6
+
+/**
  * Parameters for the sinusoid PCM generator (OV_SINUSOIDS).
+ *
+ * |frequency_hertz| and |wobble.frequency_disp_hertz| are at most
+ * OV_PCM_GEN_FREQUENCY_MAX_RATES times the sample rate each.
  */
 typedef struct {
 
@@ -139,6 +156,7 @@ typedef struct {
         double frequency_disp_hertz;
     } wobble; /**< Optional frequency modulation ("wobble") configuration. */
 
+    uint64_t reserved[8]; /**< For later versions, MUST be 0. */
 } ov_pcm_gen_sinusoids;
 
 /*----------------------------------------------------------------------------*/
@@ -154,7 +172,10 @@ typedef struct {
  * Otherwise, the codec of `codec_config` decodes the file, and the PCM is
  * resampled from the rate of the codec to the one of the generator:
  *
- * - raw, pcm16_signed and G.711: the file is decoded as a whole
+ * - raw, pcm16_signed and G.711: the file is decoded as a whole. raw and
+ *   pcm16_signed do not look at `sample_rate_hz` (a warning is logged), their
+ *   file has to be at 48000 Hz. For another rate use no codec_config and a
+ *   generator at the rate of the file.
  * - mp3: an MP3 file, decoded frame by frame. ID3v2 tags at its start and
  *   whatever is no frame (e.g. an ID3v1 tag) are skipped. The sample rate
  *   and channels of its first frame are used, frames of another sample rate
@@ -182,6 +203,7 @@ typedef struct {
     /** Optional codec configuration value; NULL selects raw big-endian PCM16. */
     ov_value *codec_config;
 
+    uint64_t reserved[8]; /**< For later versions, MUST be 0. */
 } ov_pcm_gen_from_file;
 
 /*----------------------------------------------------------------------------*/
@@ -197,6 +219,7 @@ typedef struct {
     /** Maximum peak sample amplitude (0..INT16_MAX). */
     uint16_t max_amplitude;
 
+    uint64_t reserved[8]; /**< For later versions, MUST be 0. */
 } ov_pcm_gen_white_noise;
 
 /******************************************************************************
@@ -251,4 +274,9 @@ bool ov_pcm_gen_config_print(FILE *out, ov_pcm_gen_config const *config,
                              size_t indentation_level);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif /* ov_pcm_gen.h */

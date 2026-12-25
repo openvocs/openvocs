@@ -30,6 +30,10 @@
 #ifndef ov_stun_attr_message_integrity_sha256_h
 #define ov_stun_attr_message_integrity_sha256_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define STUN_ATTR_MESSAGE_INTEGRITY_SHA256 0x001C /**< STUN MESSAGE-INTEGRITY-SHA256 attribute type (RFC 8489). */
 
 #include <ov_encryption/ov_hmac.h>
@@ -110,5 +114,10 @@ bool ov_stun_check_message_integrity_sha256(uint8_t *head, size_t length,
                                             uint8_t *attr[], size_t attr_size,
                                             uint8_t *key, size_t keylen,
                                             bool must_be_set);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_stun_attr_message_integrity_sha256_h */

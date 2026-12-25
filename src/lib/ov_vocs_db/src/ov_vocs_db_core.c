@@ -31,8 +31,10 @@
 */
 #include "ov_vocs_db_internal.h"
 #include <ov_base/ov_utils.h>
+#include <ov_ldap/ov_ldap_import.h>
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <netinet/in.h>
 
 
@@ -44,6 +46,7 @@ static void index_free(db_index *index) {
     index->roles = ov_dict_free(index->roles);
     index->loops = ov_dict_free(index->loops);
     index->parents = ov_dict_free(index->parents);
+    index->case_collisions = ov_dict_free(index->case_collisions);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -95,50 +98,65 @@ static bool index_create(db_index *index) {
 
 /*----------------------------------------------------------------------------*/
 
-/* Ids are path names of the persistance and keys of JSON objects */
-bool ov_vocs_db_valid_id(const char *id) {
+/* Ids are path names of the persistance and keys of JSON objects. The check
+ * is the one of ov_ldap: the tools which write a file of the DB do not link
+ * the DB. */
+_Static_assert(IMPL_ID_MAX == OV_LDAP_IMPORT_ID_MAX, "one length of ids");
 
-    if (!id)
-        return false;
+bool ov_vocs_db_valid_id(const char *id) { return ov_ldap_import_valid_id(id); }
 
-    size_t len = strnlen(id, IMPL_ID_MAX + 1);
+/*----------------------------------------------------------------------------*/
 
-    if ((0 == len) || (IMPL_ID_MAX < len))
-        return false;
+/* Tells the scope container (users, roles, loops or projects of it) belongs
+ * to, for the log: the file it is loaded from is named after the ids */
+static const char *scope_name(const db_index *index, const ov_value *container,
+                              char *out, size_t size) {
 
-    /* ".", ".." - and every name starting with '.', which the persistance
-     * does not load */
-    if ('.' == id[0])
-        return false;
+    const ov_value *scope = ov_vocs_db_index_get_parent(index, container);
+    const char *id = ov_value_get_string(ov_value_object_get(scope, OV_KEY_ID));
 
-    /* Reserve config.json so no domain/project collides with its config file */
-    if (0 == strcasecmp(id, "config.json"))
-        return false;
-
-    for (const unsigned char *p = (const unsigned char *)id; *p; ++p) {
-
-        if ((*p < 0x20) || (0x7f == *p) || ('/' == *p) || ('\\' == *p))
-            return false;
+    if (!id) {
+        snprintf(out, size, "the DB");
+        return out;
     }
 
-    return true;
+    // of a project: the projects of a domain
+    const ov_value *domain = ov_vocs_db_index_get_parent(
+        index, ov_vocs_db_index_get_parent(index, scope));
+    const char *domain_id =
+        ov_value_get_string(ov_value_object_get(domain, OV_KEY_ID));
+
+    // (both ids are valid ones: no control characters)
+    if (domain_id)
+        snprintf(out, size, "project %s of domain %s", id, domain_id);
+    else
+        snprintf(out, size, "domain %s", id);
+
+    return out;
 }
+
+#define SCOPE_NAME_MAX (2 * IMPL_ID_MAX + 32)
 
 /*----------------------------------------------------------------------------*/
 
 /* Adds an entity to dict (0 for none). Its "id" is set to its key: the
  * scope of an entity is told by the "id" of its domain or project - a
  * project with the id of another was authorized as that one. */
-static bool index_add(ov_dict *dict, const char *id, ov_value *val,
-                      const char *type) {
+static bool index_add(db_index *index, ov_dict *dict, const char *id,
+                      ov_value *val, const char *type) {
 
     if (!ov_vocs_db_valid_id(id)) {
-        ov_log_error("DB: invalid %s id %s", type, ov_string_sanitize(id));
+        ov_log_error("DB: invalid %s id %s in %s", type,
+                     ov_string_sanitize(id),
+                     scope_name(index, ov_vocs_db_index_get_parent(index, val),
+                                (char[SCOPE_NAME_MAX]){0}, SCOPE_NAME_MAX));
         return false;
     }
 
     if (!ov_value_is_object(val)) {
-        ov_log_error("DB: %s %s is no object", type, id);
+        ov_log_error("DB: %s %s in %s is no object", type, id,
+                     scope_name(index, ov_vocs_db_index_get_parent(index, val),
+                                (char[SCOPE_NAME_MAX]){0}, SCOPE_NAME_MAX));
         return false;
     }
 
@@ -157,7 +175,13 @@ static bool index_add(ov_dict *dict, const char *id, ov_value *val,
         return true;
 
     if (ov_dict_is_set(dict, id)) {
-        ov_log_error("DB: %s id %s used twice", type, id);
+        const ov_value *other = ov_dict_get(dict, id);
+        ov_log_error("DB: %s id %s used twice, in %s and in %s", type, id,
+                     scope_name(index, ov_vocs_db_index_get_parent(index, other),
+                                (char[SCOPE_NAME_MAX]){0}, SCOPE_NAME_MAX),
+                     scope_name(index, ov_vocs_db_index_get_parent(index, val),
+                                (char[SCOPE_NAME_MAX]){0}, SCOPE_NAME_MAX));
+        if (index) index->duplicates++;
         return false;
     }
 
@@ -178,6 +202,7 @@ static bool index_add(ov_dict *dict, const char *id, ov_value *val,
 
 struct index_section {
 
+    db_index *index;
     ov_dict *dict;
     ov_dict *parents;
     ov_value *container;
@@ -212,13 +237,15 @@ static bool index_entity(const char *key, ov_value *val, void *data) {
     if (!index_set_parent(section->parents, val, section->container))
         return false;
 
-    return index_add(dict, key, val, section->type);
+    return index_add(section->index, dict, key, val, section->type);
 }
 
 /*----------------------------------------------------------------------------*/
 
-static bool index_section(ov_value *scope, const char *key, ov_dict *dict,
-                          ov_dict *parents, const char *type) {
+static bool index_section(db_index *index, ov_value *scope, const char *key,
+                          ov_dict *dict, const char *type) {
+
+    ov_dict *parents = index->parents;
 
     ov_value *entities = ov_value_object_get(scope, key);
     if (!entities)
@@ -234,7 +261,8 @@ static bool index_section(ov_value *scope, const char *key, ov_dict *dict,
     if (!index_set_parent(parents, entities, scope))
         return false;
 
-    struct index_section section = {.dict = dict,
+    struct index_section section = {.index = index,
+                                    .dict = dict,
                                     .parents = parents,
                                     .container = entities,
                                     .type = type,
@@ -247,11 +275,11 @@ static bool index_section(ov_value *scope, const char *key, ov_dict *dict,
 
 static bool index_scope(db_index *index, ov_value *scope) {
 
-    return index_section(scope, OV_KEY_USERS, index->users, index->parents,
+    return index_section(index, scope, OV_KEY_USERS, index->users,
                          OV_KEY_USER) &&
-           index_section(scope, OV_KEY_ROLES, index->roles, index->parents,
+           index_section(index, scope, OV_KEY_ROLES, index->roles,
                          OV_KEY_ROLE) &&
-           index_section(scope, OV_KEY_LOOPS, index->loops, index->parents,
+           index_section(index, scope, OV_KEY_LOOPS, index->loops,
                          OV_KEY_LOOP);
 }
 
@@ -273,8 +301,167 @@ static bool index_project(const char *key, ov_value *val, void *data) {
     if (!index_set_parent(index->parents, val, ctx->projects))
         return false;
 
-    return index_add(index->projects, key, val, OV_KEY_PROJECT) &&
+    return index_add(index, index->projects, key, val, OV_KEY_PROJECT) &&
            index_scope(index, val);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool same_but_case(const char *a, const char *b) {
+
+    if (0 == strcmp(a, b))
+        return false;
+
+    for (; *a && *b; ++a, ++b) {
+
+        const char x = (('A' <= *a) && ('Z' >= *a)) ? (char)(*a - 'A' + 'a') : *a;
+        const char y = (('A' <= *b) && ('Z' >= *b)) ? (char)(*b - 'A' + 'a') : *b;
+
+        if (x != y)
+            return false;
+    }
+
+    return *a == *b;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Ids of entities (the keys of object) which differ from another one only
+ * in ASCII case, all of them, set to collisions. Only ASCII is folded:
+ * the persistance writes an entity whose name the file system takes for
+ * another one (by case or normalization of Unicode) to another directory,
+ * this is to refuse new ones of the common case. */
+struct case_fold {
+
+    ov_dict **collisions; // created with the first
+    ov_dict *folded;
+    const char *domain; // of the projects, NULL: the domains
+    const char *type;
+};
+
+/* Names of case_collisions: ids contain no '/' */
+static bool collision_add(const struct case_fold *fold, const char *id) {
+
+    if (!*fold->collisions)
+        *fold->collisions = ov_dict_create(ov_dict_string_key_config(255));
+
+    if (!*fold->collisions)
+        return false;
+
+    const size_t size =
+        (fold->domain ? strlen(fold->domain) + 1 : 0) + strlen(id) + 1;
+
+    char *name = calloc(1, size);
+    if (!name)
+        return false;
+
+    snprintf(name, size, "%s%s%s", fold->domain ? fold->domain : "",
+             fold->domain ? "/" : "", id);
+
+    if (ov_dict_is_set(*fold->collisions, name)) {
+        free(name);
+        return true;
+    }
+
+    // (no value: the name is what counts)
+    if (!ov_dict_set(*fold->collisions, name, (void *)(intptr_t)1, NULL)) {
+        free(name);
+        return false;
+    }
+
+    return true;
+}
+
+static bool fold_key(const char *key, ov_value *val, void *data) {
+
+    UNUSED(val);
+
+    if (!key)
+        return true;
+
+    struct case_fold *fold = data;
+
+    char *lower = strdup(key);
+    if (!lower)
+        return false;
+
+    for (char *c = lower; *c; ++c) {
+        if (('A' <= *c) && ('Z' >= *c))
+            *c = (char)(*c - 'A' + 'a');
+    }
+
+    const char *other = ov_dict_get(fold->folded, lower);
+
+    if (other) {
+
+        // with each index built: told once at the inject
+        ov_log_debug("DB: %s %s differs from %s only in case", fold->type,
+                     key, other);
+        free(lower);
+        return collision_add(fold, other) && collision_add(fold, key);
+    }
+
+    // the key of the object, which outlives the dict
+    if (!ov_dict_set(fold->folded, lower, (void *)key, NULL)) {
+        free(lower);
+        return false;
+    }
+
+    return true;
+}
+
+static bool find_case_collisions(ov_dict **collisions, const ov_value *object,
+                                 const char *domain, const char *type) {
+
+    if (!ov_value_is_object(object) || (2 > ov_value_object_count(object)))
+        return true;
+
+    struct case_fold fold = {
+        .collisions = collisions,
+        .folded = ov_dict_create(ov_dict_string_key_config(255)),
+        .domain = domain,
+        .type = type,
+    };
+
+    bool ok = fold.folded &&
+              ov_value_object_for_each(object, &fold, fold_key);
+
+    fold.folded = ov_dict_free(fold.folded);
+    return ok;
+}
+
+/*----------------------------------------------------------------------------*/
+
+struct new_collision {
+
+    ov_dict *former;
+    const char *found; // name of case_collisions
+};
+
+static bool collision_is_new(const void *key, void *val, void *data) {
+
+    UNUSED(val);
+    struct new_collision *self = data;
+
+    if (!key || (self->former && ov_dict_is_set(self->former, key)))
+        return true;
+
+    self->found = key;
+    return false;
+}
+
+/* An id of now which collides and did not in former, NULL if there is none.
+ * The ids, not their number: a change which removed one collision and added
+ * another was taken. (Two which collided before did so with each other, if
+ * their ids collide now.) */
+static const char *new_case_collision(ov_dict *former, ov_dict *now) {
+
+    struct new_collision self = {.former = former};
+
+    if (now)
+        ov_dict_for_each(now, &self, collision_is_new);
+
+    return self.found;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -295,7 +482,7 @@ static bool index_domain(const char *key, ov_value *val, void *data) {
     if (!index_set_parent(index->parents, val, ctx->domains))
         return false;
 
-    if (!index_add(index->domains, key, val, OV_KEY_DOMAIN) ||
+    if (!index_add(index, index->domains, key, val, OV_KEY_DOMAIN) ||
         !index_scope(index, val))
         return false;
 
@@ -312,7 +499,9 @@ static bool index_domain(const char *key, ov_value *val, void *data) {
         return false;
 
     struct index_projects_ctx pctx = {.index = index, .projects = projects};
-    return ov_value_object_for_each(projects, &pctx, index_project);
+    return ov_value_object_for_each(projects, &pctx, index_project) &&
+           find_case_collisions(&index->case_collisions, projects, key,
+                                OV_KEY_PROJECT);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -329,7 +518,9 @@ static bool index_build(db_index *index, ov_value *domains) {
     struct index_domains_ctx dctx = {.index = index, .domains = domains};
 
     if (ov_value_is_object(domains) &&
-        ov_value_object_for_each(domains, &dctx, index_domain))
+        ov_value_object_for_each(domains, &dctx, index_domain) &&
+        find_case_collisions(&index->case_collisions, domains, NULL,
+                             OV_KEY_DOMAIN))
         return true;
 
     index_free(index);
@@ -386,8 +577,9 @@ bool ov_vocs_db_for_each_scope(ov_value *domains,
 
 struct prune {
 
-    ov_dict *dict;      // ids which exist
-    ov_value *out; // ids to drop
+    ov_dict *dict;    // ids which exist
+    const char *keep; // a key which is no id, NULL: none
+    ov_value *out;    // ids to drop
 };
 
 static bool collect_missing(const char *key, ov_value *val, void *data) {
@@ -398,7 +590,8 @@ static bool collect_missing(const char *key, ov_value *val, void *data) {
     UNUSED(val);
     struct prune *prune = data;
 
-    if (ov_dict_is_set(prune->dict, key))
+    if (ov_dict_is_set(prune->dict, key) ||
+        (prune->keep && (0 == strcmp(key, prune->keep))))
         return true;
 
     ov_value *str = ov_value_string(key);
@@ -412,13 +605,16 @@ static bool collect_missing(const char *key, ov_value *val, void *data) {
 
 /*----------------------------------------------------------------------------*/
 
-/* Drops the members of members, whose ids are not in dict */
-static bool prune_members(ov_value *members, ov_dict *dict) {
+/* Drops the members of members, whose ids are not in dict
+ * @param keep  a key which is no id, and stays */
+static bool prune_members_but(ov_value *members, ov_dict *dict,
+                              const char *keep) {
 
     if (!ov_value_is_object(members))
         return true;
 
-    struct prune prune = {.dict = dict, .out = ov_value_array()};
+    struct prune prune = {
+        .dict = dict, .keep = keep, .out = ov_value_array()};
     if (!prune.out)
         return false;
 
@@ -433,6 +629,60 @@ static bool prune_members(ov_value *members, ov_dict *dict) {
 
     prune.out = ov_value_free(prune.out);
     return result;
+}
+
+static bool prune_members(ov_value *members, ov_dict *dict) {
+
+    return prune_members_but(members, dict, NULL);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* State of a user: /<role>/<loop>, and /data (ov_vocs_db_set_user_data) */
+static bool prune_state_role(const char *key, ov_value *val, void *data) {
+
+    const db_index *index = data;
+
+    return (0 == strcmp(key, OV_KEY_DATA)) || prune_members(val, index->loops);
+}
+
+static bool prune_state_user(const char *key, ov_value *val, void *data) {
+
+    UNUSED(key);
+    const db_index *index = data;
+
+    return !ov_value_is_object(val) ||
+           (prune_members_but(val, index->roles, OV_KEY_DATA) &&
+            ov_value_object_for_each(val, data, prune_state_role));
+}
+
+/* The state of users, roles and loops which do not exist: one of their id,
+ * created later (by somebody else, in another domain), got it */
+static void prune_state(ov_vocs_db *self) {
+
+    if (!self->data.state)
+        return;
+
+    if (!prune_members(self->data.state, self->index.users) ||
+        !ov_value_object_for_each(self->data.state, &self->index,
+                                  prune_state_user))
+        ov_log_error("DB: the state of what was deleted is not removed");
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool id_is_set(const void *key, void *val, void *data) {
+
+    UNUSED(val);
+    return !key || ov_dict_is_set(data, key);
+}
+
+/* Whether a role or loop is gone: the whole state is searched then only (it
+ * has users x roles x loops entries) */
+static bool role_or_loop_gone(const db_index *former, const db_index *now) {
+
+    return !ov_dict_for_each(former->roles, now->roles, id_is_set) ||
+           !ov_dict_for_each(former->loops, now->loops, id_is_set);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -740,6 +990,7 @@ bool ov_vocs_db_txn_end(ov_vocs_db *self, txn *t, bool ok) {
     db_index index = {0};
     bool in_use = false;
     bool too_deep = false;
+    bool case_collision = false;
 
     if (ok && !depth_valid(t->domains, self->data.domains)) {
 
@@ -752,14 +1003,42 @@ bool ov_vocs_db_txn_end(ov_vocs_db *self, txn *t, bool ok) {
              prune_references(self->data.domains, &index) &&
              groups_valid(t->index.loops, index.loops, &in_use);
 
+    /* A new domain or project whose id differs from one of its siblings
+     * only in case (ones there before, loaded, are kept) */
+    const char *collision =
+        ok ? new_case_collision(t->index.case_collisions,
+                                index.case_collisions)
+           : NULL;
+
+    if (collision) {
+
+        ov_log_error("DB: change refused, id %s differs from another one "
+                     "only in case",
+                     collision);
+        case_collision = true;
+
+        // (a domain may be the one of somebody else)
+        if (!strchr(collision, '/'))
+            self->id_collisions++;
+
+        ok = false;
+    }
+
+    // (an id of another scope taken by the change)
+    self->id_collisions += index.duplicates;
     index_free(&self->index);
 
     if (ok) {
 
+        const bool gone = role_or_loop_gone(&t->index, &index);
+
         self->index = index;
         t->domains = ov_value_free(t->domains);
         index_free(&t->index);
-        if (self->data.state)
+
+        if (gone)
+            prune_state(self);
+        else if (self->data.state)
             prune_members(self->data.state, self->index.users);
 
     } else {
@@ -772,7 +1051,10 @@ bool ov_vocs_db_txn_end(ov_vocs_db *self, txn *t, bool ok) {
 
     *t = (txn){.refused = in_use     ? "multicast group already in use."
                           : too_deep ? "value nested too deep."
-                                     : NULL};
+                          : case_collision
+                              ? OV_VOCS_DB_REFUSED_CASE
+                              : NULL};
+    self->refused = t->refused;
     return ok;
 }
 
@@ -822,6 +1104,23 @@ ov_vocs_db *ov_vocs_db_create(ov_vocs_db_config config) {
                        OV_PASSWORD_WORKFACTOR_LEGACY);
 
         config.password.params.workfactor = OV_PASSWORD_WORKFACTOR_LEGACY;
+    }
+
+    /* No password could be set with them, and none replaced by a stronger
+     * hash */
+    if (!ov_password_params_usable(config.password.params,
+                                   config.password.length)) {
+
+        ov_log_error("DB config: no password can be hashed with workfactor "
+                     "%" PRIu32 ", blocksize %u, parallel %u and length %zu, "
+                     "the defaults are used",
+                     config.password.params.workfactor,
+                     (unsigned)config.password.params.blocksize,
+                     (unsigned)config.password.params.parallel,
+                     config.password.length);
+
+        config.password.params = (ov_password_hash_parameter){0};
+        config.password.length = IMPL_DEFAULT_PASSWORD_LENGTH;
     }
 
     self = calloc(1, sizeof(ov_vocs_db));
@@ -898,6 +1197,7 @@ ov_vocs_db *ov_vocs_db_free(ov_vocs_db *self) {
     self->throttle = ov_auth_throttle_free(self->throttle);
     self->data.domains = ov_value_free(self->data.domains);
     self->data.state = ov_value_free(self->data.state);
+    self->ldap_reserved = ov_value_free(self->ldap_reserved);
     pthread_mutex_destroy(&self->lock);
 
     self = ov_data_pointer_free(self);
@@ -1081,6 +1381,98 @@ ov_dict *ov_vocs_db_get_index_dict(ov_vocs_db *self, ov_vocs_db_entity entity) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Users of LDAP with a name of ov_vocs_db_set_ldap_reserved_users, as that
+ * one drops them: a DB loaded, or injected by somebody, with one imported
+ * before the name was reserved (or by another service, whose names are
+ * others) kept it, and its owner in the directory logged in with LDAP. */
+struct reserved_user {
+    struct reserved_user *next;
+    ov_value *users; // of a domain or project
+    char *id;
+    ov_value *user; // taken out of users
+};
+
+struct reserved_drop {
+    const ov_vocs_db *self;
+    ov_value *users;
+    struct reserved_user *first;
+};
+
+static bool collect_reserved_user(const char *key, ov_value *val, void *data) {
+
+    struct reserved_drop *drop = data;
+
+    if (!key || !ov_value_is_true(ov_value_object_get(val, OV_KEY_LDAP)) ||
+        !ov_vocs_db_i_is_ldap_reserved(drop->self, key))
+        return true;
+
+    struct reserved_user *entry = calloc(1, sizeof(struct reserved_user));
+    char *id = strdup(key);
+
+    if (!entry || !id) {
+        free(entry);
+        free(id);
+        return false;
+    }
+
+    *entry = (struct reserved_user){
+        .next = drop->first, .users = drop->users, .id = id};
+    drop->first = entry;
+    return true;
+}
+
+static bool collect_reserved_of_scope(ov_value *scope, void *data) {
+
+    struct reserved_drop *drop = data;
+
+    drop->users = ov_value_object_get(scope, OV_KEY_USERS);
+
+    return !ov_value_is_object(drop->users) ||
+           ov_value_object_for_each(drop->users, drop, collect_reserved_user);
+}
+
+/* Takes the users out of data, to be ended with reserved_done */
+static bool drop_reserved_ldap_users(struct reserved_drop *drop,
+                                     ov_value *data) {
+
+    if (0 == ov_value_array_count(drop->self->ldap_reserved))
+        return true;
+
+    if (!ov_vocs_db_for_each_scope(data, collect_reserved_of_scope, drop))
+        return false;
+
+    for (struct reserved_user *u = drop->first; u; u = u->next)
+        u->user = ov_value_object_remove(u->users, u->id);
+
+    return true;
+}
+
+/* taken: the data is the one of the DB now. Else it is the one of the caller
+ * still, who gets it back with its users. */
+static bool reserved_done(struct reserved_drop *drop, bool taken) {
+
+    while (drop->first) {
+
+        struct reserved_user *u = drop->first;
+        drop->first = u->next;
+
+        if (taken)
+            ov_log_error("LDAP: user %s of the auth data is reserved (a user "
+                         "of the config of the service), dropped",
+                         ov_string_sanitize(u->id));
+        else if (u->user && ov_value_object_set(u->users, u->id, u->user))
+            u->user = NULL;
+
+        ov_value_free(u->user);
+        free(u->id);
+        free(u);
+    }
+
+    return taken;
+}
+
+/*----------------------------------------------------------------------------*/
+
 /* The data was stored before its index was built: if that failed, the DB
  * kept the data and a half built index - and the caller freed the data it
  * still owned. Now the data is taken only if its index is built. */
@@ -1089,19 +1481,61 @@ static bool inject_auth(ov_vocs_db *self, ov_value *data, bool check) {
     db_index index = {0};
     bool in_use = false;
 
-    if (check && !depth_valid(self->data.domains, data))
+    self->refused = NULL;
+
+    if (check && !depth_valid(self->data.domains, data)) {
+        self->refused = "value nested too deep.";
         return false;
+    }
+
+    struct reserved_drop drop = {.self = self};
+
+    if (ov_value_is_object(data) && !drop_reserved_ldap_users(&drop, data))
+        return reserved_done(&drop, false);
 
     if (!index_build(&index, data)) {
         ov_log_error("DB inject of auth data refused");
-        return false;
+        return reserved_done(&drop, false);
     }
 
-    if (!prune_references(data, &index) ||
-        (check && !groups_valid(self->index.loops, index.loops, &in_use))) {
+    if (check && !groups_valid(self->index.loops, index.loops, &in_use)) {
         index_free(&index);
-        return false;
+        if (in_use)
+            self->refused = "multicast group already in use.";
+        return reserved_done(&drop, false);
     }
+
+    /* Loaded (check false): kept as they are, new ones are refused. A
+     * change by somebody adds none, as ov_vocs_db_txn_end. */
+    if (!check && index.case_collisions)
+        ov_log_warning("DB: %" PRIi64 " domains or projects with an id which "
+                       "differs from another one only in case - kept, new "
+                       "ones are refused",
+                       ov_dict_count(index.case_collisions));
+
+    const char *collision =
+        check ? new_case_collision(self->index.case_collisions,
+                                   index.case_collisions)
+              : NULL;
+
+    if (collision) {
+        ov_log_error("DB inject of auth data refused: id %s differs from "
+                     "another one only in case",
+                     collision);
+        if (!strchr(collision, '/'))
+            self->id_collisions++;
+        self->refused = OV_VOCS_DB_REFUSED_CASE;
+        index_free(&index);
+        return reserved_done(&drop, false);
+    }
+
+    // last: it changes the data, which is the one of the caller if refused
+    if (!prune_references(data, &index)) {
+        index_free(&index);
+        return reserved_done(&drop, false);
+    }
+
+    reserved_done(&drop, true);
 
     ov_log_info("DB inject new auth dataset");
 
@@ -1111,8 +1545,7 @@ static bool inject_auth(ov_vocs_db *self, ov_value *data, bool check) {
     self->index = index;
     self->data.domains = data;
 
-    if (self->data.state)
-        prune_members(self->data.state, self->index.users);
+    prune_state(self);
 
     return true;
 }
@@ -1128,13 +1561,13 @@ static bool inject_state(ov_vocs_db *self, ov_value *data) {
     self->data.state = ov_value_free(self->data.state);
     self->data.state = data;
 
-    /* The state of users the auth data does not hold is dropped, as with
-     * each change of auth: a user is deleted in auth at once, in the state
+    /* The state of users, roles and loops the auth data does not hold is
+     * dropped, as with each change of auth: a user is deleted in auth at once, in the state
      * on disk with its next snapshot. After a crash in between, a new user
      * of the same id got the state of the deleted one, its credentials of
      * WebAuthn too. (Without auth data nobody can be told to be missing.) */
     if (self->data.domains && self->index.users)
-        prune_members(self->data.state, self->index.users);
+        prune_state(self);
 
     return true;
 }
@@ -1184,65 +1617,125 @@ ov_value *ov_vocs_db_eject(ov_vocs_db *self, ov_vocs_db_type type) {
     if (!self)
         return NULL;
 
+    const ov_value *data = NULL;
+
     switch (type) {
 
     case OV_VOCS_DB_TYPE_AUTH:
-        ov_value_copy((void **)&out, self->data.domains);
+        data = self->data.domains;
         break;
 
     case OV_VOCS_DB_TYPE_STATE:
-        ov_value_copy((void **)&out, self->data.state);
+        data = self->data.state;
         break;
     }
 
+    // (told apart: nothing within is no failure)
+    if (data && !ov_value_copy((void **)&out, data)) out = NULL;
+    errno = (data && !out) ? ENOMEM : 0;
+
     return out;
 }
+
+struct search_case {
+
+    const char *id;
+    bool found;
+};
+
+static bool search_same_but_case(const void *key, void *val, void *data) {
+
+    UNUSED(val);
+    struct search_case *self = data;
+
+    if (key && same_but_case(key, self->id))
+        self->found = true;
+
+    return !self->found;
+}
+
+/* An id of dict (domains or projects) differs from id only in case */
+static bool differs_in_case(ov_dict *dict, const char *id) {
+
+    struct search_case search = {.id = id};
+    ov_dict_for_each(dict, &search, search_same_but_case);
+    return search.found;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_vocs_db_i_domain_differs_in_case(ov_vocs_db *self, const char *id) {
+
+    DB_LOCK(self);
+
+    return self && id && differs_in_case(self->index.domains, id);
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_vocs_db_i_projects_differ_in_case(ov_vocs_db *self, const char *domain,
+                                          const ov_value *projects, char *id,
+                                          size_t size) {
+
+    DB_LOCK(self);
+
+    if (!self || !domain || !id || (0 == size))
+        return false;
+
+    id[0] = 0;
+
+    ov_dict *collisions = NULL;
+
+    // (without memory: up to the change itself)
+    find_case_collisions(&collisions, projects, domain, OV_KEY_PROJECT);
+
+    const char *found =
+        new_case_collision(self->index.case_collisions, collisions);
+
+    if (found)
+        snprintf(id, size, "%s", found + strlen(domain) + 1);
+
+    ov_dict_free(collisions);
+    return NULL != found;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_vocs_db_i_id_in_use(ov_vocs_db *self, const char *id) {
+
+    DB_LOCK(self);
+
+    // default to true on error
+    if (!self || !id)
+        return true;
+
+    return ov_dict_get(self->index.domains, id) ||
+           ov_dict_get(self->index.projects, id) ||
+           ov_dict_get(self->index.users, id) ||
+           ov_dict_get(self->index.roles, id) ||
+           ov_dict_get(self->index.loops, id);
+}
+
+/*----------------------------------------------------------------------------*/
 
 bool ov_vocs_db_check_id_exists(ov_vocs_db *self, const char *id) {
 
     DB_LOCK(self);
 
-    if (!self || !id)
-        goto error;
+    /* One which differs only in case is refused as id of a domain, or of a
+     * project of the same domain: it was told to be free */
+    return ov_vocs_db_i_id_in_use(self, id) ||
+           differs_in_case(self->index.domains, id) ||
+           differs_in_case(self->index.projects, id);
+}
 
-    bool exists = false;
+/*----------------------------------------------------------------------------*/
 
-    if (ov_dict_get(self->index.domains, id)) {
+const char *ov_vocs_db_refused(ov_vocs_db *self) {
 
-        exists = true;
-        goto done;
-    }
+    DB_LOCK(self);
 
-    if (ov_dict_get(self->index.projects, id)) {
-
-        exists = true;
-        goto done;
-    }
-
-    if (ov_dict_get(self->index.users, id)) {
-
-        exists = true;
-        goto done;
-    }
-
-    if (ov_dict_get(self->index.roles, id)) {
-
-        exists = true;
-        goto done;
-    }
-
-    if (ov_dict_get(self->index.loops, id)) {
-
-        exists = true;
-        goto done;
-    }
-
-done:
-
-    return exists;
-error:
-    // default to true on error
-    return true;
+    return ov_vocs_db_cast(self) ? self->refused : NULL;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -1287,6 +1780,11 @@ bool ov_vocs_db_check_entity_id_exists(ov_vocs_db *self,
     if (ov_dict_get(dict, id)) {
         exists = true;
     }
+
+    // as ov_vocs_db_check_id_exists
+    if (!exists &&
+        ((OV_VOCS_DB_DOMAIN == entity) || (OV_VOCS_DB_PROJECT == entity)))
+        exists = differs_in_case(dict, id);
 
     return exists;
 error:

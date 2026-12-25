@@ -1,0 +1,1 @@
+{"merge":{"socket":{"host":"127.0.0.1","port":11614,"type":"TCP"},"login":{"path":"/a/b"},"plaintext":true,"cc":{"socket":{"host":"127.0.0.1","port":1}}}}

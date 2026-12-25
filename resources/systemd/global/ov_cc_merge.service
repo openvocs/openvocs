@@ -1,0 +1,63 @@
+[Unit]
+Description=ov_cc_merge
+PartOf=openvocs.target
+Wants=network-online.target
+After=network-online.target ov_cc.service
+
+# skipped, not failed, where the program is not installed
+ConditionPathExists=/usr/bin/ov_cc_merge
+
+[Service]
+User=openvocs
+Group=openvocs
+LimitNOFILE=10000
+Type=notify
+WatchdogSec=30
+TimeoutStartSec=30
+TimeoutStopSec=30
+ExecStart=/usr/bin/ov_cc_merge -c /etc/openvocs/config.yaml
+Restart=on-failure
+# longer than 10 s / 5 starts: systemd gave up within a second if the address was
+# not there yet at boot
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+# none of them changes owners, IDs, limits, priorities or CPU affinity (only
+# prctl, of @process); a call filtered fails with EPERM, as it would without
+# the capability, instead of killing the process
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+# no SysV or POSIX IPC (shm, semaphores, message queues) between them
+PrivateIPC=yes
+RemoveIPC=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+UMask=0027
+CapabilityBoundingSet=
+# It logs to the journal: nothing below /var/log/openvocs is written by it
+# (ProtectSystem=strict), neither what fail2ban bans for nor the messages of
+# ov_cc. A file to log to is to be given here, with ReadWritePaths.
+ReadOnlyPaths=-/var/log/openvocs
+# Of the other services: the configuration and state of ov_cc and ov_cc_vocs,
+# the key of ov_cc and the password of ov_cc_vocs (all run as openvocs)
+InaccessiblePaths=-/etc/openvocs/ov_cc -/etc/openvocs/ov_cc_vocs -/etc/openvocs/ov_cc_interconnect -/etc/openvocs/services/control.key -/etc/openvocs/services/password_vocs -/var/lib/openvocs -/var/lib/openvocs-config -/var/log/openvocs/messages
+# (no web server, no DTLS: not the key of the certificate of this host)
+InaccessiblePaths=-/etc/openvocs/certificate
+
+[Install]
+WantedBy=multi-user.target

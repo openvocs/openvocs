@@ -41,7 +41,7 @@ wss://<host>/api
 Each websocket frame is one JSON object. Until a connection is logged in, it gets
 the events of the [session](#session) only (`login`, `extend_login_session`,
 `login_update`, `is_ldap_enabled`, `logout` and the events of the second factor).
-Any other event is refused with 5000, and the connection is closed.
+Any other event of this API is refused with 5000, the connection stays open.
 
 ## Messages
 
@@ -101,15 +101,39 @@ They have an event, a uuid of the server, a `type` and a `parameter`, see
 }
 ```
 
+### Versions
+
+The API is extended within a major version of openvocs, nothing of it is removed or
+gets another meaning. For both sides:
+
+- Fields which are not known are ignored, in messages and in answers. A client must
+  not refuse a message because of one.
+- A new field is optional: without it the server does what it did before.
+- An event which is not known is not answered by the server: a client which asks for
+  one of a later version needs a timeout. A client ignores the ones it does not know.
+- New values may be added where the documentation lists some (e.g. `state`, `type`).
+
+The same holds for the messages between the services, see
+[Installation.md](Installation.md#101-hosts-with-different-versions). These tell the
+version of the protocol with `register`:
+
+```json
+{ "event" : "register", "parameter" : { "protocol_version" : "1.0", "...": "..." } }
+```
+
+The field is optional, services before 4.8.0 do not send it. A service logs a version
+which differs from its own, and refuses none.
+
 ## Error codes
 
 | code | meaning |
 |---|---|
 | 1000 | the event could not be processed, e.g. no ICE proxy or no mixer available |
-| 1002 | too many log messages, try again later |
-| 1003 | not enabled: no TURN server configured (`get_ice_servers`), no log forwarding (`log`) |
+| 1002 | too many log messages or broadcasts, try again later |
+| 1003 | not enabled: no TURN server configured (`get_ice_servers`), no log forwarding (`log`), no merge service (`merge_loops`) |
 | 1008 | a parameter is missing or wrong |
-| 1009 | there is a media session already |
+| 1009 | there is a media session already, or a loop is part of a merge already (`merge_loops`) |
+| 1011 | not found: there is no such merge (`unmerge_loops`) |
 | 2002 | the media session is unknown, or not ready yet (no `media_ready`) |
 | 5000 | not logged in, not authorized, or not allowed |
 | 5004 | no permission for this loop, or the user has too many media sessions |
@@ -118,6 +142,7 @@ They have an event, a uuid of the server, a `type` and a `parameter`, see
 | 5007 | the password could not be checked, e.g. the LDAP server is not available |
 | 5008 | asked too often, try again later |
 | 9999 | not implemented, e.g. a second `authorize` |
+| 20001 | timeout: the password check, the ICE proxy or the mixer did not answer in time |
 
 5006 and 5007 do not count as failed logins.
 
@@ -163,6 +188,13 @@ login with the same `client` only: a client which logs in again with its session
 has to keep its id. Sessions outlast a restart of `ov_cc_vocs`, and are dropped
 when the password of the user is changed, or the user is deleted.
 
+A login with a session is answered with a new session id, the former one is not
+valid any more: the client has to store the new one. Without `client` in the login
+there is no session in the response. With a [second factor](#second-factor-webauthn)
+a session is no login of its own: it is accepted only from a connection which is
+logged in as the same user already, a new connection needs the password and the
+second factor.
+
 A connection has one login pending at most. After 3 failed logins in a row further
 ones are refused for a while, which gets longer with each (1 to 30 seconds). They
 are counted for the name, and for the address of the client.
@@ -173,13 +205,20 @@ server; the user still has to be one of the DB (imported by `ov_cc`).
 ### Second factor (WebAuthn)
 
 If `ov_cc_vocs` requires a second factor (`"mfa" : true`), the response of a
-correct password has no session yet, but the challenge of a WebAuthn login:
+correct password has no session yet, but `mfa_required`, and the challenge of a
+WebAuthn login if the user has an authenticator:
 
 ```json
-{ "mfa" : { "challenge" : "...", "rpId" : "...", "allowCredentials" : [ ... ], ... } }
+{
+    "mfa_required" : true,
+    "mfa" : { "challenge" : "...", "rpId" : "...", "allowCredentials" : [ ... ], ... }
+}
 ```
 
-The client passes it to `navigator.credentials.get()` and completes the login:
+The client passes `mfa` to `navigator.credentials.get()` and completes the login with
+`login_perform_mfa_login`. Without `mfa` the user has no authenticator yet: the client
+registers one (`login_request_mfa_challenge`, `login_register_mfa_credential`), and
+asks for the challenge with `login_request_mfa_login` then.
 
 | event | parameter | response |
 |---|---|---|
@@ -205,7 +244,9 @@ Keeps the session valid. `login_update` is the same event.
 ```
 
 Response: `{ "user" : "<user>", "session" : "<session id>" }`. A session which is
-unknown, or not the one of this user and client, is refused with 1000.
+unknown, or not the one of this user and client, is refused with 1000. Without
+`client`, `user` or `session` the error is 1008. It is 5000 after too many failed
+logins, or if the connection is not logged in as this user (with a second factor only).
 
 ### is_ldap_enabled
 
@@ -217,6 +258,27 @@ the ones of LDAP.
 ```
 
 Response: `{ "users" : true | false, "roles" : true | false }`.
+
+### is_module_enabled
+
+Whether this vocs has loaded a module (plugin). May be asked once logged in, also
+before `authorize`.
+
+```json
+{ "event" : "is_module_enabled", "parameter" : { "name" : "ov_recorder_plugin" } }
+```
+
+Response: `{ "name" : "ov_recorder_plugin", "enabled" : true | false }`.
+
+- `name` is the one of `plugins/load` in the configuration of the vocs, e.g.
+  `ov_recorder_plugin` or `ov_sip_plugin`. Without a name the answer is 1008.
+- `enabled` is `false` for a module which is not configured, not known, or was left
+  out at the start (no license, wrong version, failed).
+- It tells nothing about a service the module needs, e.g. whether a recorder is
+  connected, nor about the modules of `ov_cc`.
+- A vocs before 4.8.0 does not know the event, and does not answer.
+- The modules are loaded at the start of the vocs: the answer stays the same for a
+  connection.
 
 ### authorize
 
@@ -357,12 +419,17 @@ Response:
             "permission"      : "none | recv | send",
             "state"           : "none | recv | send",
             "volume"          : 50,
-            "layout_position" : 3,
+            "layout_position" : [ { "page" : 1, "row" : 1, "column" : 1 } ],
             ...
         }
     }
 }
 ```
+
+`layout_position` is what the `layout` of the role has for the loop, one entry for
+each place it is shown at: `"layout" : { "<loop id>" : [ { "page" : 1, "row" : 1,
+"column" : 1 } ] }` within the role of the DB. It is missing for a loop the layout does
+not have. The voice client shows such a loop on page 1 in the next free cell.
 
 Further keys are the ones of the loop within the DB. 5000 without a role.
 
@@ -433,6 +500,73 @@ Response: `{ "loop" : "<loop id>", "state" : true, "user" : "<user>", "role" : "
 `true` needs the state `send` in the loop (else 5004). `false` is accepted as well
 after the loop was left meanwhile.
 
+### merge_loops
+
+Merges two loops: what is said in one of them is heard in the other one as well,
+until the merge ends. The role needs the permission to talk (`send`) in both, else
+the answer is 5004. A loop can be part of one merge at a time (1009). The loops have
+to be two different ones, with different multicast groups (1008). Without a merge
+service, or if it is not connected, the error is 1003, with 100 merges already 1000.
+
+```json
+{ "event" : "merge_loops", "parameter" : { "loops" : [ "loop1", "loop2" ] } }
+```
+
+Response: `{ "id" : "<id of the merge>" }`. All clients which asked for
+[loop_merges](#loop_merges) are sent it.
+
+A merge changes neither the permissions nor the participants of a loop: who listens
+to one of them hears both, also without a permission for the other one. It ends
+with `unmerge_loops`, if one of its loops is removed, and with the vocs: it is not
+stored. It goes on if the role which made it loses a permission, or its user logs out.
+
+### unmerge_loops
+
+Ends a merge. Any user may do that, whatever loops the role has.
+
+```json
+{ "event" : "unmerge_loops", "parameter" : { "id" : "<id of the merge>" } }
+```
+
+Response: `{ "id" : "<id of the merge>" }`. All clients which asked for
+[loop_merges](#loop_merges) are sent it.
+
+### loop_merges
+
+The merges of all loops, also of those the role does not have. From then on the
+client is sent them again after each change, as long as it is connected.
+
+```json
+{ "event" : "loop_merges", "parameter" : { } }
+```
+
+Response, and `parameter` of the message `loop_merges` after each change:
+
+```json
+{
+    "enabled" : true,
+    "available" : true,
+    "revision" : 7,
+    "merges" : [ {
+        "id" : "<id of the merge>",
+        "loops" : [ { "id" : "loop1", "name" : "Loop 1" },
+                    { "id" : "loop2", "name" : "Loop 2" } ],
+        "user" : "alice",
+        "role" : "operator",
+        "created" : 1798000000,
+        "active" : true
+    } ]
+}
+```
+
+- `enabled`: this vocs is configured to merge loops
+- `available`: the merge service is connected. Without it no merge can be created,
+  those which exist go on once it is back
+- `revision`: higher with each change. A message with a lower one than the last is
+  out of date
+- `user`, `role`, `created` (seconds since 1970): who merged the loops, and when
+- `active`: the audio is exchanged right now
+
 ## Data of the DB
 
 The client reads what its user may see. Users, roles, loops, layouts and passwords
@@ -449,11 +583,11 @@ are changed at `ov_cc` only, the events which change them are not offered by
 | `db_get_user_data` | – | `{ "data" : { ... } }` |
 | `db_set_user_data` | any object, the settings of the client | `{ "data" : { ... } }` |
 | `db_get_admin_domains` | `{ "user" : "<user>" }` (optional, default: itself) | `{ "domains" : [ ... ] }` |
-| `db_get_admin_projects` | `{ "user" : "<user>" }` (optional) | `{ "projects" : [ ... ] }` |
+| `db_get_admin_projects` | `{ "user" : "<user>" }` (optional) | `{ "projects" : { "<project id>" : { "id", "domain", "name" } } }` |
 | `db_get_all_loops` | – | `{ "loops" : { ... } }`, the loops of the domains the user is admin of |
 | `db_get_highest_port` | – | `{ "port" : <number> }`, admins only |
 | `db_check_id_exists` | `{ "id" : "<id>", "scope" : "<type>" }` (scope optional) | `true` or `false`, admins only, 5008 if asked too often |
-| `db_verify` | `{ "type" : ..., "id" : ..., "data" : { ... } }` | whether the data would be valid, admins of the entity only |
+| `db_verify` | `{ "type" : ..., "id" : ..., "data" : { ... } }` | empty if the data is valid, else the error 1000, with `{ "errors" : { "<id or key>" : "<reason>" } }` if the reason is known. Admins of the entity only, 5008 if asked too often |
 
 Whatever the user may not see is refused with 5000, a missing parameter with 1008.
 
@@ -478,8 +612,17 @@ one that was, together with its `user` and `role`.
 | `vad` | `loop_broadcast` | as above | `{ "loop" : "<loop id>", "on" : true \| false }`, a voice is detected in the loop, or not any more |
 | `client_switch_loop_state` | `user_broadcast` | all connections of the same user | the user changed the state: as the response, with `user`, `client`, `role` |
 | `client_switch_loop_volume` | `user_broadcast` | as above | `{ "loop", "volume", "user", "client", "role" }` |
-| `db_set_user_data` | `user_broadcast` | as above | `{ "data" : { ... }, "user", "client" }` |
+| `db_set_user_data` | `user_broadcast` | as above | `{ "data" : { ... }, "user", "client", "role" }`, `role` once the connection has one |
+| `loop_merges` | `system_broadcast` | connections which asked for [loop_merges](#loop_merges) | the merges changed: as the response of [loop_merges](#loop_merges) |
 | `broadcast` | `system_broadcast` | connections which sent `register` | the message of an admin, as it was sent |
+
+Who joins a loop is sent `client_talking` for each client which talks there already,
+and `vad`: whether a voice is detected, `false` as well. If a client loses the right to talk while it talks,
+the server sends `client_talking` with `false` for it.
+
+Another client of the same user and role follows such a change. The voice client joins
+only loops of the page it shows: one with another page is not joined to a loop it does
+not show.
 
 A state may be changed without a request of the client, e.g. when the permission
 for a loop is taken away: the `user_broadcast` is sent to the connection itself
@@ -520,16 +663,19 @@ of the services.
 
 All keys are required, see `src/lib/ov_value/include/ov_log_value.h`. `host` and
 `pid` have to be the same for the whole connection. `ov_cc_vocs` adds the origin,
-`<user>@<address>`. Either all messages of an event are taken or none:
+`<user>@<address>`. All messages of an event are taken or none, unless the error is 1000:
 
 | limit | |
 |---|---|
 | 100 | messages per event (1008) |
 | 8192 bytes | of `message`, 255 bytes of the other strings (1008) |
 | 1000 messages and 1 MB | per connection within 10 seconds (1002) |
+| 4000 messages and 4 MB | per user within 10 seconds, over all of its connections (1002) |
 
-After an error the same messages may be sent again; the ones taken before arrive
-twice then, with the same uuid. Without log forwarding the error is 1003.
+The error is 1000 if the queue of the vocs has no space left for clients: some of the
+messages may have been taken. After an error the same messages may be sent again; the
+ones taken before arrive twice then, with the same uuid. Without log forwarding the
+error is 1003.
 
 ## Events of admins
 
@@ -544,7 +690,11 @@ reaches, the connections whose user or role is of a domain it is admin of only
 ```
 
 The `parameter` is sent as it is, as event `broadcast` of type
-`system_broadcast`, to the registered connections of the admin's domains.
+`system_broadcast`, to the registered connections of the admin's domains. It has to be
+an object of 4096 bytes (as JSON) at most (1008). An admin may send 10 broadcasts
+within 10 seconds, over all of its connections (1002).
+
+Response: `{ "reached" : <number of connections it was sent to> }`.
 
 ### monitor_state_mixer
 
@@ -587,7 +737,8 @@ A session of another domain is unknown (2002).
 { "event" : "db_get_clients", "parameter" : { } }
 ```
 
-Response: `{ "result" : { "<socket>" : { ...as frontend above..., "remote" : { "host", "port" } } } }`.
+Response: `{ "result" : { "<socket>" : { ...as frontend above..., "remote" : { "host", "port" } } }, "truncated" : true | false }`.
+It has 500 connections at most, `truncated` tells that there are more.
 
 The admins of `ov_cc` get the same from there, see `ov_vocs_api_control_admin` and
 `src/lib/ov_app/include/ov_core_admin.h`.
@@ -601,7 +752,10 @@ if
 - the password of the user was changed, or the user was deleted (at `ov_cc`),
 - the user lost the role of the connection,
 - a permission was taken away, but the mixer or proxy could not take it,
-- the client sent `logout`, or an event before it was logged in.
+- the client sent `logout`,
+- the client logged in as another user with the same connection: it is closed at its
+  next event which is not one of the [session](#session),
+- it is not logged in, and was idle for 5 minutes (by default).
 
 When the permission for a loop is taken away while the connection is in it, the
 loop is left, or listened to only, without a request of the client: it is told by
@@ -615,6 +769,7 @@ a `user_broadcast`.
 | requests of a connection waiting for an answer | 100 | – |
 | length of `client` | 255 bytes | – |
 | `db_set_user_data` | 256 kB, depth 32 | – |
+| broadcasts of an admin, over all of its connections | 10 within 10 s, 4096 bytes each | – |
 | failed logins before a pause | 3 | – |
 | TURN credentials valid | 86400 s | `turn.ttl` |
 

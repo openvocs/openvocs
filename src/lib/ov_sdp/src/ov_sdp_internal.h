@@ -41,6 +41,8 @@
 #include <ov_base/ov_cache.h>
 #include <ov_base/ov_convert.h>
 #include <ov_base/ov_utils.h>
+#include <stdlib.h>
+#include <string.h>
 
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC visibility push(hidden)
@@ -96,6 +98,25 @@ typedef struct DefaultSession {
 static inline void ov_sdp_cleanse_buffer(ov_buffer *buf) {
     if (buf && buf->start && (0 != buf->capacity))
         ov_arch_explicit_bzero(buf->start, buf->capacity);
+}
+
+/* The tests define it before they include a source, to check what is
+ * freed is 0 (string, size): the default frees it */
+#ifndef OV_SDP_STRING_FREE
+#define OV_SDP_STRING_FREE(string, size) free(string)
+#endif
+
+/* Frees an intermediate SDP string (a stringified session holds ICE
+ * credentials and DTLS fingerprints) after it was set to 0: `size` bytes,
+ * or the string and its NUL with a size of 0. Returns NULL. */
+static inline void *ov_sdp_string_free_wiped(char *string, size_t size) {
+    if (!string)
+        return NULL;
+    if (0 == size)
+        size = strlen(string) + 1;
+    ov_arch_explicit_bzero(string, size);
+    OV_SDP_STRING_FREE(string, size);
+    return NULL;
 }
 
 bool ov_sdp_parse_number(const char *start, size_t size, uint64_t *number);

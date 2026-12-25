@@ -29,7 +29,6 @@ const LIVE_STATUS = {
 /* What a voice client does with a broadcast, by the "type" of its message */
 const LIVE_MESSAGES = {
     page_update: "Reload the voice client",
-    server_switch: "Switch to another server",
     json: "Other message (JSON)"
 };
 
@@ -45,7 +44,9 @@ const live = {
 
     open: async function () {
 
+        const is_shown = page.visit();
         await live.load();
+        if (!is_shown()) return;
         page.show("view_live");
         page.current("live");
     },
@@ -128,12 +129,6 @@ const live = {
 
         if ("page_update" === kind) return { type: kind };
 
-        if ("server_switch" === kind) {
-            const server = page.element("live_server").value.trim();
-            if (!server) throw new Error("Enter the server to switch to.");
-            return { type: kind, server };
-        }
-
         let message = null;
 
         try {
@@ -190,7 +185,6 @@ const live = {
     show_fields: function () {
 
         const kind = page.element("live_kind").value;
-        page.element("live_server_field").hidden = "server_switch" !== kind;
         page.element("live_json_field").hidden = "json" !== kind;
         page.element("live_target_field").hidden = !page.element("live_target").value;
     },

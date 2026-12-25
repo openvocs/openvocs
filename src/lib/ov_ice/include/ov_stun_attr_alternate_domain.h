@@ -30,6 +30,10 @@
 #ifndef ov_stun_attr_alternate_domain_h
 #define ov_stun_attr_alternate_domain_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define STUN_ATTR_ALTERNATE_DOMAIN 0x8003 /**< STUN ALTERNATE-DOMAIN attribute type (RFC 8489). */
 
 #include "ov_stun_attribute.h"
@@ -49,5 +53,10 @@
 */
 bool ov_stun_attribute_frame_is_alternate_domain(const uint8_t *buffer,
                                                  size_t length);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_stun_attr_alternate_domain_h */

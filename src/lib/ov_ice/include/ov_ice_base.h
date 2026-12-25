@@ -30,6 +30,10 @@
 #ifndef ov_ice_base_h
 #define ov_ice_base_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** ICE base transport address (local socket) associated with a stream. */
 typedef struct ov_ice_base ov_ice_base;
 
@@ -40,7 +44,12 @@ typedef struct ov_ice_base ov_ice_base;
 #include <ov_base/ov_node.h>
 #include <ov_net/ov_socket.h>
 
-/** ICE base transport socket and associated gathered candidates. */
+/**
+ * ICE base transport socket and associated gathered candidates.
+ *
+ * Allocated by the library only: members are appended in later versions,
+ * sizeof is no contract.
+ */
 struct ov_ice_base {
 
     ov_node node; /**< Intrusive list node for linking bases in a stream. */
@@ -103,5 +112,10 @@ bool ov_ice_base_send_turn_allocate_request(ov_ice_base *base,
 bool ov_ice_base_turn_challenge(ov_ice_candidate *candidate,
                                 const uint8_t *buffer, size_t length,
                                 uint8_t *attr[], size_t attr_size);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_ice_base_h */

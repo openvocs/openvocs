@@ -78,7 +78,15 @@
 
 #include "ov_sip_header.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
+
+/** Default max bytes of a message received over a stream (TCP, TLS), if
+ * ov_sip_transport_config.message.buffer.max_size is 0 */
+#define OV_SIP_TRANSPORT_STREAM_MAX_MESSAGE (64 * 1024)
 
 /** SIP transport protocol type. */
 typedef enum {
@@ -107,6 +115,9 @@ typedef struct {
     int socket;          /**< Connection socket FD for TCP/TLS (0 if none) */
     uint64_t connection; /**< Unique ov_io connection ID (0 if none) */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
+
 } ov_sip_peer;
 
 /*----------------------------------------------------------------------------*/
@@ -128,13 +139,21 @@ typedef struct {
     ov_socket_configuration tcp; /**< Optional local TCP listener config */
     ov_socket_configuration tls; /**< Optional local TLS listener config */
 
-    /** TLS certificate, key, and CA verification configuration. */
+    /** TLS certificate, key, and CA verification configuration. A listener
+     * needs a CA, or no_client_cert; TLS to another host always needs one. */
     ov_io_ssl_config ssl;
 
     /** Optional public host or IP advertised in Via sent-by. */
     char public_host[OV_HOST_NAME_MAX];
 
-    /** Parser limits for received messages (0 for defaults). */
+    /** Parser limits for received messages (0 for defaults).
+     *
+     *  message.buffer.max_size 0: a message of a stream (TCP, TLS) is at
+     *  most OV_SIP_TRANSPORT_STREAM_MAX_MESSAGE (64 KiB) - it is buffered
+     *  for each connection until complete; one of a datagram is limited by
+     *  the datagram. A larger max_size set here applies to streams too:
+     *  keep it small (RFC 3261 messages are some KiB), each connection may
+     *  hold that much. */
     ov_sip_message_config message;
 
     /** Time a connection has to be opened (0 for the default, 10 s). */
@@ -158,7 +177,13 @@ typedef struct {
         /** Stream connection closed or failed to connect (optional). */
         void (*closed)(void *userdata, const ov_sip_peer *peer);
 
+        /** For later versions, MUST be 0. */
+        void (*reserved[4])(void);
+
     } callbacks; /**< Transport event callbacks */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_sip_transport_config;
 
@@ -178,17 +203,16 @@ ov_sip_transport *ov_sip_transport_create(ov_sip_transport_config config);
         MUST be called in the thread of the event loop. Each lookup which
         is not answered gets its on_cancel within this call.
 
-        BLOCKS while a worker of a resolver is within a lookup of a name
-        (see ov_sip_transport_resolve_async): it cannot be interrupted and
-        is waited for, as long as the resolver of the system takes (seconds,
-        with a name server which does not answer its whole timeout). The
-        workers are waited for at the same time, each has one lookup at
-        most: the loop stalls for one such lookup at most.
+        Does not wait for the end of a lookup of a name (see
+        ov_sip_transport_resolve_async): each of the two resolvers waits up
+        to 50 ms for its workers. A worker which is still within the resolver
+        of the system then is detached, it drops its result and frees what
+        is left on its own (see ov_socket_async_free).
 
-        If a worker cannot be stopped at all, its resolver may still hand
-        back a lookup later: the resolver and the transport are then
-        deliberately leaked (an error is logged) rather than used after
-        they were freed. NULL is returned either way.
+        Within a callback of the transport it is closed at once, its memory
+        is released when the callback returned.
+
+        @returns NULL, self if it is no transport
 */
 ov_sip_transport *ov_sip_transport_free(ov_sip_transport *self);
 /** Safely cast an opaque pointer to ov_sip_transport. */
@@ -235,11 +259,12 @@ bool ov_sip_transport_sent_by(const ov_sip_transport *self,
         transport       TLS for a sips URI or transport=tls, the
                         transport parameter of the URI otherwise, UDP
                         without one (TCP if there is no UDP socket)
-        host            maddr parameter if it is a numeric multicast
-                        address (any other one is ignored), the host of the
-                        URI otherwise: a numeric address (written as the
-                        one of a sender is), a name
-                        is resolved (blocking) to its first address
+        host            the host of the URI: a numeric address (written as
+                        the one of a sender is), a name is resolved
+                        (blocking) to its first address. maddr is never
+                        used: a multicast or unspecified one refuses the
+                        URI, any other one is ignored. A multicast or
+                        unspecified host refuses it as well.
         port            port of the URI, or the default of the transport
 
         The lookup of a name is done in the calling thread and blocks it
@@ -253,7 +278,8 @@ bool ov_sip_transport_sent_by(const ov_sip_transport *self,
         the name, and how long its lookup takes.
 
         @return false if the URI is no SIP URI, the transport is not
-        configured or the host cannot be resolved
+        configured, the host or maddr is a multicast or unspecified
+        address, or the host cannot be resolved
 */
 bool ov_sip_transport_resolve(const ov_sip_transport *self,
                               const ov_sip_uri *uri, ov_sip_peer *out);
@@ -270,8 +296,8 @@ typedef void (*ov_sip_transport_resolve_cb)(void *userdata, bool ok,
                                             const ov_sip_peer *peer);
 
 /**
-        Resolve a SIP URI strictly without DNS (numeric IPv4/IPv6 literals or
-        numeric multicast maddr only). Never blocks.
+        Resolve a SIP URI strictly without DNS (numeric IPv4/IPv6 literals
+        only, see ov_sip_transport_resolve for maddr). Never blocks.
 
         @return false if the URI is invalid, transport is unavailable, or the
                 host is a non-numeric hostname requiring DNS resolution
@@ -388,5 +414,10 @@ bool ov_sip_transport_send(ov_sip_transport *self, const ov_sip_message *msg,
 bool ov_sip_transport_send_response(ov_sip_transport *self,
                                     const ov_sip_message *msg,
                                     const ov_sip_peer *source);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_sip_transport_h */

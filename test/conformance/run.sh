@@ -33,7 +33,11 @@
 #                         (libraries, found by pkg-config)
 #
 #       The suites are cloned once, at the versions below, to
-#       build/conformance. Needs a build (headers and libraries in build/).
+#       build/conformance, and only used at the commits named with them (to
+#       update: git ls-remote URL, the line VERSION^{} if there is one). Needs a
+#       build (headers and libraries in build/).
+#       OV_TOML_TEST_URL and OV_YAML_TEST_SUITE_URL name other repositories, e.g.
+#       mirrors: with the same tags, the commits have to be the same.
 #       Fails for a case which fails and is not listed in
 #       known_failures_<format>.txt (the codecs: known_failures_codec.txt),
 #       and for a listed case which passes.
@@ -51,16 +55,19 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 HERE="$ROOT/test/conformance"
 OUT="$ROOT/build/conformance"
 
-TOML_TEST_URL="https://github.com/toml-lang/toml-test.git"
+TOML_TEST_URL="${OV_TOML_TEST_URL:-https://github.com/toml-lang/toml-test.git}"
 TOML_TEST_VERSION="v1.6.0"
-YAML_TEST_SUITE_URL="https://github.com/yaml/yaml-test-suite.git"
+TOML_TEST_COMMIT="369cc3ae275fd76b6e21780ebf87609e5b2a951a"
+YAML_TEST_SUITE_URL="${OV_YAML_TEST_SUITE_URL:-https://github.com/yaml/yaml-test-suite.git}"
 YAML_TEST_SUITE_VERSION="data-2022-01-17"
+YAML_TEST_SUITE_COMMIT="6e6c296ae9c9d2d5c4134b4b64d01b29ac19ff6f"
 
 #------------------------------------------------------------------------------
 
 function fetch() {
 
-    local dir="$1" url="$2" version="$3"
+    local dir="$1" url="$2" version="$3" commit="$4"
+    local head
 
     if [ ! -d "$OUT/$dir/.git" ]; then
         echo "[CONFORM] cloning $dir $version"
@@ -70,6 +77,22 @@ function fetch() {
             echo "[CONFORM] could not clone $url"
             return 1
         }
+    fi
+
+    # whoever owns the repository may move its tag: only the commit it had
+    # when this was written is used. (its own .git: not the repository above)
+    head="$(git --git-dir="$OUT/$dir/.git" rev-parse --verify -q \
+        "HEAD^{commit}")" || head="unknown"
+    if [ "$head" != "$commit" ]; then
+        echo "[CONFORM] $dir $version is commit $head, expected $commit:"
+        echo "[CONFORM] not used. Was the tag moved? Remove $OUT/$dir to clone again"
+        return 1
+    fi
+    # nor a clone which was changed since
+    if ! git --git-dir="$OUT/$dir/.git" --work-tree="$OUT/$dir" \
+        diff --quiet HEAD --; then
+        echo "[CONFORM] $OUT/$dir differs from its commit: remove it to clone again"
+        return 1
     fi
 }
 
@@ -84,7 +107,7 @@ function build_driver() {
     local name
 
     if [ "${CONFORM_SANITIZE:-1}" != "0" ]; then
-        san_flags=(-g -fsanitize=address,undefined -fno-sanitize-recover=undefined)
+        san_flags=(-g "-fsanitize=address,undefined" -fno-sanitize-recover=undefined)
         for name in ov_xml ov_value; do
             local f
             for f in "$ROOT/src/lib/$name/src"/*.c; do
@@ -142,7 +165,7 @@ function build_codec_driver() {
     local name f a
 
     if [ "${CONFORM_SANITIZE:-1}" != "0" ]; then
-        san_flags=(-g -fsanitize=address,undefined -fno-sanitize-recover=undefined)
+        san_flags=(-g "-fsanitize=address,undefined" -fno-sanitize-recover=undefined)
         for name in ov_mp3 ov_amr_wb; do
             for f in "$ROOT/src/lib/$name/src"/*.c; do
                 case "$f" in
@@ -182,9 +205,51 @@ function build_codec_driver() {
 
 #------------------------------------------------------------------------------
 
+#------------------------------------------------------------------------------
+
+# Older ASan runtimes (e.g. gcc 12 of Debian 12) hang at the start of a
+# program, now and then, on a kernel with more randomness of the mmap bases
+# (vm.mmap_rnd_bits 32): each check would end in a timeout. A small program
+# is started some times; does one of them not end, the drivers are built
+# without sanitizers.
+function sanitizers_work() {
+
+    local probe="$OUT/asan_probe"
+    printf 'int main(void) { return 0; }\n' > "$probe.c"
+    if ! "${CC:-cc}" -fsanitize=address,undefined "$probe.c" -o "$probe" \
+        2> /dev/null; then
+        rm -f "$probe" "$probe.c"
+        return 2
+    fi
+
+    local _ rc=0
+    for _ in $(seq 1 30); do
+        timeout 5 "$probe" > /dev/null 2>&1 || { rc=$?; break; }
+    done
+    rm -f "$probe" "$probe.c"
+    return "$rc"
+}
+
 FORMATS="${*:-toml yaml json cbor xml mp3 amr_wb}"
 
 mkdir -p "$OUT"
+
+if [ "${CONFORM_SANITIZE:-1}" != "0" ] && command -v timeout > /dev/null; then
+    probe_rc=0
+    sanitizers_work || probe_rc=$?
+    if [ "$probe_rc" -eq 124 ]; then
+        echo "[CONFORM] the sanitizers of ${CC:-cc} hang at startup here:" \
+            "drivers built without (CONFORM_SANITIZE=0)"
+        CONFORM_SANITIZE=0
+    elif [ "$probe_rc" -ne 0 ] && [ -z "${CI:-}" ]; then
+        echo "[CONFORM] the sanitizers of ${CC:-cc} are unavailable here:" \
+            "drivers built without (CONFORM_SANITIZE=0)"
+        CONFORM_SANITIZE=0
+    elif [ "$probe_rc" -ne 0 ]; then
+        echo "[CONFORM] ERROR: sanitizer probe failed in CI (rc=$probe_rc)" >&2
+        exit 1
+    fi
+fi
 
 case " $FORMATS " in
     *" toml "* | *" yaml "* | *" json "* | *" cbor "* | *" xml "*)
@@ -209,14 +274,15 @@ for fmt in $FORMATS; do
 
     case "$fmt" in
         toml)
-            fetch toml-test "$TOML_TEST_URL" "$TOML_TEST_VERSION" || exit 1
+            fetch toml-test "$TOML_TEST_URL" "$TOML_TEST_VERSION" \
+                "$TOML_TEST_COMMIT" || exit 1
             suite="$OUT/toml-test"
             python3 "$HERE/compare.py" "$fmt" "$OUT/ov_value_conformance" \
                 "$suite" "$HERE/known_failures_$fmt.txt" || failed=1
             ;;
         yaml)
             fetch yaml-test-suite "$YAML_TEST_SUITE_URL" \
-                "$YAML_TEST_SUITE_VERSION" || exit 1
+                "$YAML_TEST_SUITE_VERSION" "$YAML_TEST_SUITE_COMMIT" || exit 1
             suite="$OUT/yaml-test-suite"
             python3 "$HERE/compare.py" "$fmt" "$OUT/ov_value_conformance" \
                 "$suite" "$HERE/known_failures_$fmt.txt" || failed=1
@@ -226,6 +292,7 @@ for fmt in $FORMATS; do
                 "$OUT/ov_value_conformance" || failed=1
             ;;
         mp3|amr_wb)
+            python3 "$HERE/codec_interop.py" --self-test || failed=1
             python3 "$HERE/codec_interop.py" "$fmt" "$OUT/ov_codec_interop" \
                 "$ROOT/test/audio_samples" "$OUT/codec_interop" \
                 "$HERE/known_failures_codec.txt" "$OUT/codec_$fmt.txt" ||

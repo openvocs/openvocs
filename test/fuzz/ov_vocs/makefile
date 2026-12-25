@@ -13,7 +13,7 @@ FUZZ_SECONDS ?= 60
 FUZZ_JOBS    ?= 1
 FUZZ_MAX_LEN ?= 4096
 
-TARGETS      := api backend frontend
+TARGETS      := api backend frontend merge
 
 OUT          := $(ROOT)/build/fuzz/ov_vocs/$(FUZZ_ENGINE)
 OBJ          := $(OUT)/obj
@@ -37,9 +37,10 @@ EXTRA_SRC    :=
 INCLUDED_api := ov_vocs/src/ov_vocs_api.c ov_vocs/src/ov_vocs_api_admin.c ov_vocs/src/ov_vocs_api_conn.c ov_vocs/src/ov_vocs_api_data.c ov_vocs/src/ov_vocs_api_events.c ov_vocs/src/ov_vocs_api_log.c ov_vocs/src/ov_vocs_api_loops.c ov_vocs/src/ov_vocs_api_media.c ov_vocs/src/ov_vocs_api_send.c
 INCLUDED_backend := ov_vocs/src/ov_vocs_backend.c
 INCLUDED_frontend := ov_vocs/src/ov_vocs_frontend.c
+INCLUDED_merge := ov_vocs/src/ov_vocs_merge.c
 
 LIB_SOURCES  := $(foreach lib,$(LIBS),\
-                $(filter-out %_test.c %_test_fixture.c %_test_interface.c %/ov_mc_test_common.c %/ov_test_event_loop.c %/ov_test_net.c %/ov_vocs_test_db.c,$(shell find $(ROOT)/src/lib/$(lib) -name '*.c'))) \
+                $(filter-out %_test.c %_test_fixture.c %_test_interface.c %/ov_mc_test_common.c %/ov_test_event_loop.c %/ov_test_net.c %/ov_vocs_test_db.c,$(shell find $(ROOT)/src/lib/$(lib) -name '*.c' ! -path '*/test_plugin/*'))) \
                 $(addprefix $(ROOT)/src/lib/,$(EXTRA_SRC))
 LIB_OBJECTS  := $(patsubst $(ROOT)/src/lib/%.c,$(OBJ)/lib/%.o,$(LIB_SOURCES))
 

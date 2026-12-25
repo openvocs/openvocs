@@ -132,7 +132,40 @@ typedef struct {
 
 /*----------------------------------------------------------------------------*/
 
+/* The candidate of the peer in the next setup: IPv6 loopback, spelled so,
+ * NULL for 127.0.0.1 */
+static const char *g_ipv6 = NULL;
+
+static int udp6_socket(ov_socket_data *data) {
+
+    int s = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (-1 == s)
+        return -1;
+
+    struct sockaddr_in6 a = {.sin6_family = AF_INET6};
+    a.sin6_addr = in6addr_loopback;
+    socklen_t l = sizeof(a);
+
+    if ((0 != bind(s, (struct sockaddr *)&a, sizeof(a))) ||
+        (0 != getsockname(s, (struct sockaddr *)&a, &l)) ||
+        (-1 == fcntl(s, F_SETFL, O_NONBLOCK))) {
+        close(s);
+        return -1;
+    }
+
+    memset(data, 0, sizeof(ov_socket_data));
+    strcpy(data->host, "::1");
+    data->port = ntohs(a.sin6_port);
+    memcpy(&data->sa, &a, sizeof(a));
+    return s;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static int udp_socket(ov_socket_data *data) {
+
+    if (g_ipv6)
+        return udp6_socket(data);
 
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     if (-1 == s)
@@ -216,6 +249,8 @@ static bool setup_config(Setup *t, bool end, uint64_t transaction_lifetime) {
     c.loop = t->loop;
     c.external =
         (ov_socket_configuration){.host = "127.0.0.1", .type = UDP, .port = 0};
+    if (g_ipv6)
+        strcpy(c.external.host, "::1");
     strcpy(c.config.dtls.cert, OV_TEST_CERT);
     strcpy(c.config.dtls.key, OV_TEST_CERT_KEY);
     c.config.limits.transaction_lifetime_usecs = transaction_lifetime;
@@ -248,9 +283,9 @@ static bool setup_config(Setup *t, bool end, uint64_t transaction_lifetime) {
              "a=ice-ufrag:" TEST_UFRAG "\r\na=ice-pwd:" TEST_PASS "\r\n"
              "a=setup:active\r\na=fingerprint:" TEST_FINGERPRINT "\r\n"
              "a=ssrc:12345 cname:x\r\n"
-             "a=candidate:1 1 UDP 2130706431 127.0.0.1 %u typ host\r\n"
+             "a=candidate:1 1 UDP 2130706431 %s %u typ host\r\n"
              "%s",
-             t->remote.port, end ? "a=end-of-candidates\r\n" : "");
+             g_ipv6 ? g_ipv6 : "127.0.0.1", t->remote.port, end ? "a=end-of-candidates\r\n" : "");
 
     if (before_answer && !before_answer(t))
         return false;
@@ -431,6 +466,25 @@ static Request valid_request(const Setup *t) {
 static uint8_t sent[1024] = {0};
 static size_t sent_size = 0;
 
+/* The second the pairs made for requests are counted in ends if the test wants
+ * it to (prflx.since is changed), not because the process was held up */
+static void hold_second(Setup *t) {
+
+    static uint64_t since = 0;
+
+    if (!t->stream || (0 == t->stream->prflx.since)) {
+        since = 0;
+        return;
+    }
+
+    if (since == t->stream->prflx.since)
+        t->stream->prflx.since = ov_time_get_current_time_usecs();
+
+    since = t->stream->prflx.since;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool request_in(Setup *t, Request r, const ov_socket_data *from) {
 
     uint8_t buffer[1024] = {0};
@@ -438,7 +492,10 @@ static bool request_in(Setup *t, Request r, const ov_socket_data *from) {
     sent_size = build_request(sent, sizeof(sent), r);
     memcpy(buffer, sent, sent_size);
 
-    return io_external_stun(t->proxy, buffer, sent_size, from);
+    hold_second(t);
+    bool result = io_external_stun(t->proxy, buffer, sent_size, from);
+    hold_second(t);
+    return result;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -825,6 +882,52 @@ int test_transactions_drop_pair(void) {
     testrun(ov_ice_proxy_generic_drop_session(t.generic, t.id));
     testrun(1 == events.drops);
     testrun(0 == ov_dict_count(proxy->transactions));
+
+    setup_clear(&t);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static uint32_t timer_set_fails(ov_event_loop *loop, uint64_t usec, void *data,
+                                bool (*callback)(uint32_t, void *)) {
+
+    (void)loop;
+    (void)usec;
+    (void)data;
+    (void)callback;
+    return OV_TIMER_INVALID;
+}
+
+/* The timer could not be set once: no transaction expired any more */
+int test_invalidate_transactions_timer_fails(void) {
+
+    Setup t = {0};
+    testrun(setup(&t, false));
+
+    ov_ice_proxy *proxy = t.proxy;
+    uint32_t timer = proxy->timer.transactions_invalidate;
+    testrun(ov_event_loop_timer_unset(t.loop, timer, NULL));
+
+    uint32_t (*set)(ov_event_loop *, uint64_t, void *,
+                    bool (*)(uint32_t, void *)) = t.loop->timer.set;
+
+    t.loop->timer.set = timer_set_fails;
+    testrun(invalidate_transactions(timer, proxy));
+    t.loop->timer.set = set;
+
+    testrun(OV_TIMER_INVALID == proxy->timer.transactions_invalidate);
+    testrun(0 != proxy->timer.transactions_lost_usec);
+
+    // not with each check, but with one of the next ones
+    proxy->timer.transactions_lost_usec = ov_time_get_current_time_usecs();
+    send_stun_binding_request(proxy, t.pair);
+    testrun(OV_TIMER_INVALID == proxy->timer.transactions_invalidate);
+
+    proxy->timer.transactions_lost_usec = 1;
+    send_stun_binding_request(proxy, t.pair);
+    testrun(OV_TIMER_INVALID != proxy->timer.transactions_invalidate);
+    testrun(0 == proxy->timer.transactions_lost_usec);
 
     setup_clear(&t);
     return testrun_log_success();
@@ -2229,6 +2332,9 @@ int test_binding_request_use_candidate(void) {
     receive(t.socket, 0);
 
     // another nomination of the pair selected: answered, checked again
+    // (the last check is older than Ta)
+    pair->progress.last -=
+        proxy->public.config.config.timeouts.stun.connectivity_pace_usecs;
     testrun(request_in(&t, request, &t.remote));
     r = receive(t.socket, 2);
     testrun(1 == r.success);
@@ -2236,6 +2342,19 @@ int test_binding_request_use_candidate(void) {
     testrun(pair == stream->selected);
     testrun(OV_ICE_PAIR_SUCCESS == pair->state);
     testrun(1 == ov_node_count(stream->pairs));
+
+    /* Nominations within Ta of the last check: each one answered, no
+     * immediate check of the pair for any of them (whoever knows the
+     * credentials made the proxy send a check for each request) */
+    for (int i = 0; i < 10; ++i) {
+        pair->progress.last = ov_time_get_current_time_usecs();
+        testrun(request_in(&t, request, &t.remote));
+    }
+    r = receive(t.socket, 10);
+    testrun(10 == r.success);
+    testrun(0 == r.requests);
+    testrun(pair == stream->selected);
+    testrun(OV_ICE_PAIR_SUCCESS == pair->state);
 
     setup_clear(&t);
 
@@ -2263,6 +2382,72 @@ int test_binding_request_use_candidate(void) {
     testrun(!t.pair->nominated);
     testrun(NULL == t.stream->selected);
     testrun(OV_ICE_PROXY_GENERIC_RUNNING == t.stream->state_protocol.stun);
+
+    setup_clear(&t);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* No refill for the source any more, however long the test takes: the time of
+ * the last one is ahead */
+static void source_hold(ov_ice_proxy *proxy, const ov_socket_data *remote) {
+
+    size_t slot = stun_unauth_source_slot(proxy, remote);
+    proxy->stun_unauth_source.slot[slot].last_refill_usec = UINT64_MAX;
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_binding_request_role_conflict_source_checked(void) {
+
+    /* A request with the credentials which ends in 487 Role Conflict: no
+     * answer to a source deny_private_candidates refuses, and answers to
+     * an allowed one within the limit of its address only (a captured
+     * request may be sent again with the address of a victim as source).
+     * The empty bucket of all does not keep the 487 from the peer. */
+
+    Setup t = {0};
+    testrun(setup(&t, false));
+
+    ov_ice_proxy *proxy = t.proxy;
+    Session *session = t.session;
+
+    testrun(session->controlling);
+    session->tiebreaker = 1000;
+
+    Request conflict = valid_request(&t);
+    conflict.role = 1;
+    conflict.tiebreaker = 10;
+
+    proxy->stun_unauth.tokens = 0;
+    proxy->stun_unauth.last_refill_usec = UINT64_MAX;
+
+    // a denied source (loopback): nothing
+    proxy->public.config.config.limits.deny_private_candidates = true;
+
+    for (int i = 0; i < 20; i++)
+        testrun(request_in(&t, conflict, &t.remote));
+
+    testrun(0 == receive(t.socket, 0).packets);
+    testrun(session->controlling);
+    testrun(1000 == session->tiebreaker);
+
+    // allowed: the burst of the source (which is not refilled here)
+    proxy->public.config.config.limits.deny_private_candidates = false;
+
+    for (int i = 0; i < 50; i++) {
+        testrun(request_in(&t, conflict, &t.remote));
+        source_hold(proxy, &t.remote);
+    }
+
+    Received r = receive(t.socket, 1);
+    testrun(r.errors >= 1);
+    testrun(r.errors <= (int)STUN_UNAUTH_SOURCE_BURST);
+    testrun(r.errors == r.packets);
+    testrun(ICE_ROLE_CONFLICT == r.code);
+    testrun(0 == proxy->stun_unauth.tokens);
+    testrun(session->controlling);
 
     setup_clear(&t);
     return testrun_log_success();
@@ -2825,8 +3010,14 @@ int test_unauthenticated_rate_limit_per_source(void) {
     Request plain = valid_request(&t);
     plain.priority = false;
 
-    for (size_t i = 0; i < 2 * STUN_UNAUTH_SOURCE_BURST; i++)
+    for (size_t i = 0; i < 2 * STUN_UNAUTH_SOURCE_BURST; i++) {
+
         testrun(request_in(&t, plain, &t.remote));
+
+        // filled with the first one, and not again
+        source_hold(proxy, &t.remote);
+        proxy->stun_unauth.last_refill_usec = UINT64_MAX;
+    }
 
     Received r = receive(t.socket, STUN_UNAUTH_SOURCE_BURST);
     testrun(STUN_UNAUTH_SOURCE_BURST == r.success);
@@ -2858,10 +3049,16 @@ int test_unauthenticated_rate_limit_per_source(void) {
     // refilled with the time
     proxy->stun_unauth.tokens = 5;
     slot = stun_unauth_source_slot(proxy, &t.remote);
+    uint64_t start = ov_time_get_current_time_usecs();
     proxy->stun_unauth_source.slot[slot].last_refill_usec =
-        ov_time_get_current_time_usecs() - 2 * STUN_UNAUTH_SOURCE_REFILL_USEC;
+        start - 2 * STUN_UNAUTH_SOURCE_REFILL_USEC;
     testrun(stun_unauth_allow_from(proxy, &t.remote));
-    testrun(1 == proxy->stun_unauth_source.slot[slot].tokens);
+
+    // two of them, one is used: and more only if it took that long
+    testrun(1 <= proxy->stun_unauth_source.slot[slot].tokens);
+    testrun((ov_time_get_current_time_usecs() - start) /
+                STUN_UNAUTH_SOURCE_REFILL_USEC + 1 >=
+            proxy->stun_unauth_source.slot[slot].tokens);
     testrun(4 == proxy->stun_unauth.tokens);
 
     setup_clear(&t);
@@ -3345,6 +3542,27 @@ int test_session_checklists_run(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The checks sent before are taken as sent right now: a check is due for its
+ * retransmission if the test says so (progress.last 1), not because the process
+ * was held up */
+static void checks_hold(Stream *stream) {
+
+    for (Stream *s = stream->session->streams; s; s = ov_node_next(s))
+        for (Pair *p = s->pairs; p; p = ov_node_next(p))
+            if (1 < p->progress.last)
+                p->progress.last = ov_time_get_current_time_usecs();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool check_now(Stream *stream) {
+
+    checks_hold(stream);
+    return perform_connectivity_check(stream);
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_perform_connectivity_check(void) {
 
     Setup t = {0};
@@ -3376,7 +3594,7 @@ int test_perform_connectivity_check(void) {
     /* The pair waiting is checked, the next check is paced by the timer */
 
     pair->state = OV_ICE_PAIR_WAITING;
-    testrun(perform_connectivity_check(stream));
+    testrun(check_now(stream));
 
     Received r = receive(t.socket, 1);
     testrun(1 == r.requests);
@@ -3387,7 +3605,7 @@ int test_perform_connectivity_check(void) {
     /* A pair in progress is not checked again right away */
 
     stop_connectivity(&t);
-    testrun(perform_connectivity_check(stream));
+    testrun(check_now(stream));
     testrun(0 == receive(t.socket, 0).packets);
     testrun(OV_ICE_PAIR_PROGRESS == pair->state);
     testrun(1 == ov_dict_count(proxy->transactions));
@@ -3402,7 +3620,7 @@ int test_perform_connectivity_check(void) {
     uint64_t started = pair->progress.started;
     pair->progress.last = 1;
 
-    testrun(perform_connectivity_check(stream));
+    testrun(check_now(stream));
     r = receive(t.socket, 1);
     testrun(1 == r.requests);
     testrun(pair == transaction_get(proxy, r.request + 8));
@@ -3417,7 +3635,7 @@ int test_perform_connectivity_check(void) {
     pair->progress.started = 1;
     pair->progress.last = 1;
 
-    testrun(perform_connectivity_check(stream));
+    testrun(check_now(stream));
     testrun(OV_ICE_PAIR_FAILED == pair->state);
     testrun(0 == receive(t.socket, 0).packets);
     testrun(OV_TIMER_INVALID != session->timer.connectivity);
@@ -3425,13 +3643,13 @@ int test_perform_connectivity_check(void) {
     /* A failed pair is checked again once triggered */
 
     stop_connectivity(&t);
-    testrun(perform_connectivity_check(stream));
+    testrun(check_now(stream));
     testrun(OV_ICE_PAIR_FAILED == pair->state);
     testrun(0 == receive(t.socket, 0).packets);
 
     stop_connectivity(&t);
     testrun(ov_list_queue_push(stream->trigger, pair));
-    testrun(perform_connectivity_check(stream));
+    testrun(check_now(stream));
     testrun(1 == receive(t.socket, 1).requests);
     testrun(OV_ICE_PAIR_PROGRESS == pair->state);
     testrun(0 == ov_list_count(stream->trigger));
@@ -3449,12 +3667,12 @@ int test_perform_connectivity_check(void) {
 
     stop_connectivity(&t);
     testrun(ov_list_queue_push(stream->trigger, broken));
-    testrun(perform_connectivity_check(stream));
+    testrun(check_now(stream));
     testrun(OV_ICE_PAIR_PROGRESS == broken->state);
     testrun(OV_ICE_PAIR_WAITING == pair->state);
 
     stop_connectivity(&t);
-    testrun(perform_connectivity_check(stream));
+    testrun(check_now(stream));
     testrun(OV_ICE_PAIR_PROGRESS == pair->state);
     broken->state = OV_ICE_PAIR_FAILED;
     testrun(1 == receive(t.socket, 1).requests);
@@ -3466,7 +3684,7 @@ int test_perform_connectivity_check(void) {
     pair->state = OV_ICE_PAIR_SUCCESS;
     second->state_protocol.stun = OV_ICE_PROXY_GENERIC_RUNNING;
 
-    testrun(perform_connectivity_check(stream));
+    testrun(check_now(stream));
     testrun(0 == receive(t.socket, 0).packets);
 
     r = receive(socket, 1);
@@ -3496,7 +3714,7 @@ int test_perform_connectivity_check(void) {
     stream->state_protocol.stun = OV_ICE_PROXY_GENERIC_COMPLETED;
     second->state_protocol.stun = OV_ICE_PROXY_GENERIC_FAILED;
 
-    testrun(perform_connectivity_check(stream));
+    testrun(check_now(stream));
     testrun(0 == receive(t.socket, 0).packets);
     testrun(0 == receive(socket, 0).packets);
     testrun(OV_ICE_PAIR_WAITING == pair->state);
@@ -3509,6 +3727,7 @@ int test_perform_connectivity_check(void) {
     stream->state_protocol.stun = OV_ICE_PROXY_GENERIC_RUNNING;
     second->state_protocol.stun = OV_ICE_PROXY_GENERIC_RUNNING;
 
+    checks_hold(stream);
     testrun(fire_connectivity(&t, stream));
     testrun(1 == receive(t.socket, 1).requests);
     testrun(0 == receive(socket, 0).packets);
@@ -3516,6 +3735,7 @@ int test_perform_connectivity_check(void) {
     testrun(OV_ICE_PAIR_WAITING == pair2->state);
     testrun(OV_TIMER_INVALID != session->timer.connectivity);
 
+    checks_hold(stream);
     testrun(fire_connectivity(&t, stream));
     testrun(0 == receive(t.socket, 0).packets);
     testrun(1 == receive(socket, 1).requests);
@@ -3527,6 +3747,7 @@ int test_perform_connectivity_check(void) {
     broken->state = OV_ICE_PAIR_FAILED;
     pair->progress.started = 1;
 
+    checks_hold(stream);
     testrun(fire_connectivity(&t, stream));
     testrun(OV_ICE_PAIR_FAILED == pair->state);
     testrun(OV_ICE_PROXY_GENERIC_FAILED == stream->state_protocol.stun);
@@ -4390,7 +4611,7 @@ int test_checklist_details(void) {
     pair2->progress.started = now;
     pair2->progress.last = 1;
 
-    testrun(perform_connectivity_check(stream));
+    testrun(check_now(stream));
     testrun(1 == receive(t.socket, 1).requests);
     testrun(0 == receive(socket, 0).packets);
     testrun(1 < pair->progress.last);
@@ -4402,13 +4623,13 @@ int test_checklist_details(void) {
     uint32_t timer = session->timer.connectivity;
     testrun(OV_TIMER_INVALID != timer);
 
-    testrun(perform_connectivity_check(stream));
+    testrun(check_now(stream));
     testrun(1 == receive(socket, 1).requests);
     testrun(0 == receive(t.socket, 0).packets);
     testrun(1 < pair2->progress.last);
     testrun(timer == session->timer.connectivity);
 
-    testrun(perform_connectivity_check(stream));
+    testrun(check_now(stream));
     testrun(0 == receive(socket, 0).packets);
     testrun(0 == receive(t.socket, 0).packets);
     testrun(timer == session->timer.connectivity);
@@ -4421,7 +4642,7 @@ int test_checklist_details(void) {
     testrun(NULL == second->pairs);
 
     stop_connectivity(&t);
-    testrun(perform_connectivity_check(second));
+    testrun(check_now(second));
     testrun(0 == receive(socket, 0).packets);
     testrun(0 == receive(t.socket, 0).packets);
     testrun(OV_TIMER_INVALID != session->timer.connectivity);
@@ -4802,6 +5023,59 @@ static uint32_t failing_timer(ov_event_loop *self, uint64_t relative_usec,
 
 /*----------------------------------------------------------------------------*/
 
+/* An IPv6 candidate is the address its packets come from, however the peer
+ * spells it: each response was ignored but with the spelling of inet_ntop */
+int test_ipv6_candidate_spelled(void) {
+
+    const char *spelled[] = {"::1", "0:0:0:0:0:0:0:1", "::0001",
+                             "0000:0000:0000:0000:0000:0000:0000:0001"};
+
+    ov_socket_data any = {0};
+    int probe = udp6_socket(&any);
+    if (-1 == probe) {
+        testrun_log("no IPv6 loopback: not tested");
+        return testrun_log_success();
+    }
+    close(probe);
+
+    for (size_t i = 0; i < sizeof(spelled) / sizeof(spelled[0]); i++) {
+
+        g_ipv6 = spelled[i];
+
+        Setup t = {0};
+        testrun(setup(&t, false));
+        testrun(0 == strcmp("::1", t.pair->remote.socket.host));
+
+        // another spelling is no other pair
+        for (size_t k = 0; k < sizeof(spelled) / sizeof(spelled[0]); k++) {
+
+            ov_ice_candidate c = {.type = OV_ICE_HOST,
+                                  .transport = UDP,
+                                  .component_id = 1,
+                                  .port = t.remote.port};
+            strcpy(c.addr, spelled[k]);
+            testrun(t.pair == get_pair_by_candidate(t.stream, &c));
+        }
+
+        testrun(send_stun_binding_request(t.proxy, t.pair));
+        Received r = receive(t.socket, 1);
+        testrun(1 == r.requests);
+        testrun(response_in(&t, r.request, valid_response, &t.remote));
+        testrun(1 == t.pair->success_count);
+
+        // a check of the peer is one of this pair
+        testrun(request_in(&t, valid_request(&t), &t.remote));
+        testrun(NULL == ov_node_next(t.stream->pairs));
+
+        setup_clear(&t);
+    }
+
+    g_ipv6 = NULL;
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_checks_without_timer(void) {
 
     Setup t = {0};
@@ -4892,6 +5166,120 @@ int test_checks_without_timer(void) {
     setup_clear(&t);
     return testrun_log_success();
 }
+
+int test_check_without_memory(void) {
+
+    /* No memory for the transaction of a check: the check is lost, as one
+     * which was not sent. The pair failed at once, and with it the session. */
+
+    Setup t = {0};
+    testrun(setup(&t, false));
+
+    ov_ice_proxy *proxy = t.proxy;
+    Pair *pair = t.session->streams->pairs;
+
+    ov_dict *transactions = proxy->transactions;
+    proxy->transactions = NULL;
+    const bool sent = send_stun_binding_request(proxy, pair);
+    proxy->transactions = transactions;
+
+    testrun(sent);
+    testrun(OV_ICE_PAIR_PROGRESS == pair->state);
+    testrun(0 != pair->progress.started);
+    testrun(0 != pair->progress.last);
+    testrun(0 == ov_dict_count(proxy->transactions));
+
+    // the next one is sent, and answered
+    testrun(send_stun_binding_request(proxy, pair));
+    testrun(1 == ov_dict_count(proxy->transactions));
+
+    setup_clear(&t);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_timers_of_sessions_lost(void) {
+
+    /* The timer of the consent checks, or of the report of the state, could
+     * not be set: the session failed, or was never reported (and kept). */
+
+    Setup t = {0};
+    testrun(setup(&t, false));
+
+    ov_ice_proxy *proxy = t.proxy;
+    Session *session = t.session;
+    Stream *stream = session->streams;
+    Pair *pair = stream->pairs;
+
+    stream->selected = pair;
+    stream->state_protocol.stun = OV_ICE_PROXY_GENERIC_COMPLETED;
+    pair->state = OV_ICE_PAIR_SUCCESS;
+
+    const uint64_t now = ov_time_get_current_time_usecs();
+    pair->consent_last = now;
+
+    timer_set = t.loop->timer.set;
+    t.loop->timer.set = failing_timer;
+
+    // (1) the timer of the consent checks: the session goes on
+
+    testrun(0 == proxy->timer.sessions_lost_usec);
+
+    timer_failures = 1000;
+    testrun(consent_check(0, stream));
+    testrun(OV_TIMER_INVALID == stream->consent.timer);
+    testrun(OV_ICE_PROXY_GENERIC_COMPLETED == stream->state_protocol.stun);
+    testrun(OV_ICE_PROXY_GENERIC_RUNNING == session->state);
+    testrun(0 != proxy->timer.sessions_lost_usec);
+
+    // not again and again, but after a while
+    timer_failures = 0;
+    sessions_timers_retry(proxy);
+    testrun(OV_TIMER_INVALID == stream->consent.timer);
+
+    // still none
+    timer_failures = 1000;
+    proxy->timer.sessions_lost_usec = 1;
+    sessions_timers_retry(proxy);
+    testrun(OV_TIMER_INVALID == stream->consent.timer);
+    testrun(1 < proxy->timer.sessions_lost_usec);
+
+    /* Set, with some time for the peer to answer: it was not asked in the
+     * meantime */
+    timer_failures = 0;
+    proxy->timer.sessions_lost_usec = 1;
+    pair->consent_last = 1;
+    sessions_timers_retry(proxy);
+    testrun(OV_TIMER_INVALID != stream->consent.timer);
+    testrun(0 == proxy->timer.sessions_lost_usec);
+    testrun(pair->consent_last + proxy->consent.timeout_usecs > now);
+    testrun(OV_ICE_PROXY_GENERIC_RUNNING == session->state);
+
+    // (2) the report of a session which failed
+
+    timer_failures = 1000;
+    stream->state_protocol.stun = OV_ICE_PROXY_GENERIC_FAILED;
+    stream_state_change(stream);
+    testrun(OV_ICE_PROXY_GENERIC_FAILED == session->state);
+    testrun(OV_TIMER_INVALID == session->timer.report);
+    testrun(0 != proxy->timer.sessions_lost_usec);
+
+    timer_failures = 0;
+    proxy->timer.sessions_lost_usec = 1;
+    sessions_timers_retry(proxy);
+    testrun(OV_TIMER_INVALID != session->timer.report);
+    testrun(0 == proxy->timer.sessions_lost_usec);
+
+    t.loop->timer.set = timer_set;
+    sessions_timers_retry(NULL);
+    session_timer_lost(NULL);
+
+    setup_clear(&t);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
 
 /*
  *      ------------------------------------------------------------------------
@@ -5106,14 +5494,16 @@ int test_consent(void) {
 
     testrun(t.stream->selected);
 
-    uint64_t start = ov_time_get_current_time_usecs();
+    const uint64_t start = ov_time_get_current_time_usecs();
+    const uint64_t last = t.stream->selected->consent_last;
 
+    // (nothing but a defect reaches the deadline)
     while ((0 == events.failed) &&
-           (ov_time_get_current_time_usecs() - start < 2 * 1000 * 1000))
+           (ov_time_get_current_time_usecs() - start < 60 * 1000 * 1000))
         ov_event_loop_run(t.loop, 10 * 1000);
 
     testrun(1 == events.failed);
-    testrun(ov_time_get_current_time_usecs() - start >= 150 * 1000);
+    testrun(ov_time_get_current_time_usecs() - last >= 200 * 1000);
     testrun(OV_ICE_PROXY_GENERIC_FAILED == t.stream->state_protocol.stun);
 
     setup_clear(&t);
@@ -5132,6 +5522,7 @@ int all_tests(void) {
     testrun_test(test_transactions);
     testrun_test(test_transactions_drop_pair);
     testrun_test(test_invalidate_transactions);
+    testrun_test(test_invalidate_transactions_timer_fails);
     testrun_test(test_send_stun_binding_request);
     testrun_test(test_proxy_auth_lookup);
     testrun_test(test_binding_request_valid);
@@ -5139,6 +5530,7 @@ int all_tests(void) {
     testrun_test(test_binding_request_without_priority);
     testrun_test(test_binding_request_peer_reflexive);
     testrun_test(test_binding_request_private_source_denied);
+    testrun_test(test_binding_request_role_conflict_source_checked);
     testrun_test(test_binding_request_unanswered_pairs_expire);
     testrun_test(test_binding_request_replayed_from_fresh_addresses);
     testrun_test(test_binding_request_spoofer_exhausts_window);
@@ -5165,8 +5557,11 @@ int all_tests(void) {
     testrun_test(test_response_handlers_invalid);
     testrun_test(test_transaction_iterators);
     testrun_test(test_stun_ipv6);
+    testrun_test(test_ipv6_candidate_spelled);
     testrun_test(test_checks_without_timer);
     testrun_test(test_check_before_answer);
+    testrun_test(test_check_without_memory);
+    testrun_test(test_timers_of_sessions_lost);
 
     return testrun_counter;
 }

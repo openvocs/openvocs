@@ -63,6 +63,19 @@
         a challenge is chosen by whoever sends it: config.auth.realm is
         no protection on its own.
 
+        Incoming calls: an INVITE MUST be authenticated (or its source
+        known, e.g. a trunk at a fixed address over TLS) by the application
+        before it is answered. The source address of a request over UDP
+        is whatever the sender wrote, and its Contact and Record-Route
+        name any host: a 2xx is sent again to that source until its ACK,
+        and requests of the dialog (BYE, re-INVITE) go to that remote
+        target. The user agent limits what an INVITE of anybody gets: a
+        2xx over UDP is sent again a few times only while nothing of the
+        dialog came back (an ACK, a request with the tag of this side,
+        which is within the 2xx only), and a call ended without ACK is
+        ended with BYE only if something came back; else it is ended
+        locally (callbacks.terminated with 408).
+
         Bodies are opaque: the offer / answer of a session (SDP) is up
         to the application, it gets and sets the bodies of INVITE, 2xx
         and re-INVITE.
@@ -76,9 +89,30 @@
               acknowledged and ended with BYE (13.2.2.4)
             - the roles of proxy, registrar and redirect server
             - authentication of requests received (the tools for it are
-              within ov_sip_auth.h)
+              within ov_sip_auth.h, see ov_sip_auth_verify_request)
             - extensions: no option tag is supported, a request which
               requires one is answered with 420
+            - session timers (RFC 4028): a Session-Expires is ignored,
+              nobody refreshes a call or ends it when it expires
+            - keepalives of the way through a NAT (RFC 5626): nothing is
+              sent over UDP between two requests
+            - the end of a call whose other side is gone without a BYE (it
+              crashed, its network is down): without a request within the
+              dialog nobody notices, the call stays for ever
+
+        So the application (e.g. a PBX) has to
+
+            - ask each long call now and then, e.g. each few minutes, with
+              ov_sip_ua_call_request (INFO without body) or
+              ov_sip_ua_call_reinvite: any response shows that the other
+              side is there. Without one (408), or with a 481, the call
+              ends with callbacks.terminated
+            - end a call by itself (ov_sip_ua_call_hangup) when its media
+              stays away longer than it accepts
+            - behind a NAT, over UDP: register with an expiry shorter than
+              the binding of the NAT is kept (often 30 to 60 seconds, the
+              refresh is sent some time before the expiry), or send
+              ov_sip_ua_options that often. Or use TCP or TLS.
 
         Headers of the application (e.g. Priority, Subject, or those of
         an extension like WG67-Version of ED-137) are added to an INVITE,
@@ -98,6 +132,10 @@
 #include "ov_sip_dialog.h"
 #include "ov_sip_transaction.h"
 #include "ov_sip_transport.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 /** Maximum length of user, display, auth, and user-agent strings. */
 #define OV_SIP_UA_NAME_MAX 128
@@ -129,7 +167,7 @@
 
 /*----------------------------------------------------------------------------*/
 
-/** A header of the application. */
+/** A header of the application. The layout is frozen. */
 typedef struct {
 
     const char *name;  /**< a token, not one the user agent sets */
@@ -137,7 +175,8 @@ typedef struct {
 
 } ov_sip_ua_header;
 
-/** Headers of the application, NULL or count 0 for none. */
+/** Headers of the application, NULL or count 0 for none. The layout is
+ * frozen. */
 typedef struct {
 
     size_t count;                  /**< up to OV_SIP_UA_HEADERS_MAX */
@@ -226,7 +265,9 @@ typedef struct {
             It is to be answered or rejected within 360*T1 (180 s), see
             ov_sip_ua_call_ring. After this time it is answered with 480
             and terminated is called with 480. The peer it came from:
-            ov_sip_ua_request_source. */
+            ov_sip_ua_request_source. To be authenticated before it is
+            answered (e.g. reject with 401 / 407 and a challenge,
+            ov_sip_auth_verify_request with the next INVITE). */
         void (*incoming)(void *userdata, uint64_t call,
                          const ov_sip_message *invite);
 
@@ -246,7 +287,9 @@ typedef struct {
             reach the other one: a request (INVITE, the ACK of a 2xx)
             could not be sent at all, e.g. as the name of the next hop
             could not be resolved (a call told as established before is
-            ended so if its ACK cannot be sent). */
+            ended so if its ACK cannot be sent). The other side gets a BYE
+            then, at the target talked to before if there was one; the
+            call is counted until the BYE is answered. */
         void (*terminated)(void *userdata, uint64_t call, uint16_t code);
 
         /** Incoming in-dialog re-INVITE (answer or reject; 488 if NULL).
@@ -264,7 +307,9 @@ typedef struct {
         /** Final result of an outgoing ov_sip_ua_call_reinvite. A
             re-INVITE which fails without a response (408, or 503 if it
             could not be sent at all) ends the call instead: terminated
-            is called with that code. */
+            is called with that code. So does one whose 2xx cannot be
+            acknowledged (503): a 2xx is told once its ACK is sent, i.e.
+            after the lookup of the name of its Contact. */
         void (*reinvite_result)(void *userdata, uint64_t call, uint16_t code,
                                 const ov_sip_message *response);
 
@@ -322,7 +367,13 @@ typedef struct {
         void (*reinvite_ack)(void *userdata, uint64_t call,
                              const ov_sip_message *ack);
 
+        /** For later versions, MUST be 0. */
+        void (*reserved[4])(void);
+
     } callbacks; /**< Application callbacks */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_sip_ua_config;
 
@@ -449,6 +500,9 @@ typedef struct {
      * backslash, angle brackets or control characters. */
     const char *display;
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
+
 } ov_sip_ua_from;
 
 /**
@@ -484,8 +538,13 @@ bool ov_sip_ua_call_ring(ov_sip_ua *self, uint64_t call, uint16_t code);
         Accept an offered call, or a re-INVITE of the other side, with
         200.
 
-        The response is sent again until its ACK. Without ACK the call
-        is ended (callbacks.terminated with 408). The ACK is told with
+        The response is sent again until its ACK (over UDP while nothing
+        of the dialog came back, a few times only). Without ACK the call
+        is ended (callbacks.terminated with 408), with BYE only if the
+        other side sent something of the dialog, else without any request.
+
+        Answer only an INVITE which was authenticated, or whose source is
+        known otherwise: see "Incoming calls" above. The ACK is told with
         callbacks.established for a call, with callbacks.reinvite_ack
         for a re-INVITE.
 */
@@ -505,11 +564,14 @@ bool ov_sip_ua_call_answer_headers(ov_sip_ua *self, uint64_t call,
         @param self     user agent instance
         @param call     call id to reject
         @param code     300 .. 699, e.g. 486, 603, 488
+
+        @return false if nothing was rejected, or if no response could be
+        sent (an offered call is gone nevertheless)
 */
 bool ov_sip_ua_call_reject(ov_sip_ua *self, uint64_t call, uint16_t code);
 
 /** ov_sip_ua_call_reject with headers of the application within the
- * response. */
+ * response. If the response cannot be made with them it is sent without. */
 bool ov_sip_ua_call_reject_headers(ov_sip_ua *self, uint64_t call,
                                    uint16_t code,
                                    const ov_sip_ua_headers *headers);
@@ -592,5 +654,10 @@ const ov_sip_peer *ov_sip_ua_request_source(const ov_sip_ua *self);
         callbacks.options.
 */
 uint64_t ov_sip_ua_options(ov_sip_ua *self, const char *uri);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_sip_ua_h */

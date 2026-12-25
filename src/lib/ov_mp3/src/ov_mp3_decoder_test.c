@@ -374,6 +374,72 @@ static int test_mixed_block_8khz(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The trees of the books fit and are prefix free; add_tree refuses a tree
+ * beyond MAX_NODES or with a prefix, read_code a code missing in a tree */
+static int test_trees(void) {
+
+    ov_mp3_decoder *decoder = ov_mp3_decoder_create();
+    testrun(decoder);
+    testrun(g_trees_ok);
+    testrun(0 < g_nodes_used);
+    testrun(MAX_NODES >= g_nodes_used);
+
+    // (the nodes behind the ones used, cleared again)
+    int16_t saved[MAX_NODES][2];
+    memcpy(saved, g_nodes, sizeof(saved));
+
+    // a tree which is not complete: '0' only
+    ov_mp3_code const half[] = {{.bits = 1, .code = 0}};
+    int16_t used = g_nodes_used;
+    int16_t tree = add_tree(half, 1, &used);
+    testrun(tree == g_nodes_used);
+    testrun(used == g_nodes_used + 1);
+
+    size_t keep = g_trees[0];
+    g_trees[0] = tree;
+
+    uint8_t zeros[1] = {0x00};
+    uint8_t ones[1] = {0xff};
+    size_t code = 99;
+
+    bit_reader reader = {.data = zeros, .end = 8};
+    testrun(read_code(&reader, 0, &code));
+    testrun(0 == code);
+
+    reader = (bit_reader){.data = ones, .end = 8};
+    testrun(!read_code(&reader, 0, &code));
+
+    g_trees[0] = (int16_t)keep;
+    memcpy(g_nodes, saved, sizeof(saved));
+
+    // a prefix of another code, and the same code twice
+    ov_mp3_code const prefix[] = {{.bits = 1, .code = 0},
+                                  {.bits = 2, .code = 1}};
+    used = g_nodes_used;
+    testrun(-1 == add_tree(prefix, 2, &used));
+    memcpy(g_nodes, saved, sizeof(saved));
+
+    ov_mp3_code const twice[] = {{.bits = 2, .code = 1},
+                                 {.bits = 2, .code = 1}};
+    used = g_nodes_used;
+    testrun(-1 == add_tree(twice, 2, &used));
+    memcpy(g_nodes, saved, sizeof(saved));
+
+    // beyond MAX_NODES: a code of 3 bits needs 3 nodes
+    ov_mp3_code const deep[] = {{.bits = 3, .code = 5}};
+    used = MAX_NODES - 2;
+    testrun(-1 == add_tree(deep, 1, &used));
+    testrun(MAX_NODES >= used);
+    used = MAX_NODES;
+    testrun(-1 == add_tree(deep, 1, &used));
+    memcpy(g_nodes, saved, sizeof(saved));
+
+    ov_mp3_decoder_free(decoder);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int all_tests(void) {
 
     testrun_init();
@@ -384,6 +450,7 @@ int all_tests(void) {
     testrun_test(test_intensity);
     testrun_test(test_damaged);
     testrun_test(test_mixed_block_8khz);
+    testrun_test(test_trees);
 
     return testrun_counter;
 }

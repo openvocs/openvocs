@@ -36,7 +36,14 @@
 #       listed case passes. A crash, or a report of a sanitizer, fails
 #       whatever is listed. The SNR of the MP3 encoder is compared with the
 #       one of lame, which depends on the version of lame: a result next to
-#       that limit is `margin`, which neither fails nor passes.
+#       that limit is `margin`, which neither fails nor passes. A listed
+#       case whose reason starts with `lame-dependent` passes with one
+#       version of lame and fails with another: it is `varies` and neither
+#       fails nor counts as fixed, unless it crashes. So is each listed case
+#       of the encoder which passes while the SNR of ov_mp3 is still the one
+#       of the list: only lame got worse. With a better one it is fixed.
+#
+#       codec_interop.py --self-test    how results are judged
 #
 #       If the other implementation is not there the cases are skipped, which
 #       is said: exit 0, or 1 if CONFORM_REQUIRE_CODECS is 1 (as it is in the
@@ -568,6 +575,77 @@ def read_known(path):
 
 PASSED, FAILED, CRASHED, MARGINAL = "passed", "failed", "crashed", "margin"
 
+# reason of a listed case which passes or fails depending on the version of
+# lame (whose SNR is the limit of the encoder)
+LAME_DEPENDENT = "lame-dependent"
+
+# The SNR of ov_mp3 for a case does not depend on lame, and is the same on each
+# platform but for some 0.01 dB: this much more than in the list is another encoder
+MP3_ENCODER_BETTER = 0.5
+
+
+def better_than_listed(text, why):
+    """Has the encoder of ov_mp3 a better SNR than in the reason WHY of the
+    list? None if there is none to compare with"""
+    measured = re.search(r"\bsnr (-?[0-9.]+)", text)
+    listed = re.search(r"\bSNR (-?[0-9.]+) dB", why)
+    if not measured or not listed:
+        return None
+    return float(measured[1]) > float(listed[1]) + MP3_ENCODER_BETTER
+
+
+def judge(name, result, text, known):
+    """(state, is it new, is it fixed) of a case"""
+    if result == CRASHED:
+        return "FAIL", True, False
+    if name not in known:
+        return {PASSED: "ok", MARGINAL: "margin"}.get(result, "FAIL"), \
+            result not in (PASSED, MARGINAL), False
+    why = known[name]
+    better = better_than_listed(text, why) if ".enc." in name else None
+    if result == PASSED and better is not False and (
+            better or not why.startswith(LAME_DEPENDENT)):
+        return "FIXED?", False, True
+    if result == MARGINAL:
+        return "margin", False, False
+    if result == PASSED or why.startswith(LAME_DEPENDENT):
+        return "varies", False, False
+    return "known", False, False
+
+
+def self_test():
+    known = {"mp3.enc.a": "SNR 39.87 dB, lame 45.28 dB",
+             "mp3.enc.b": "lame-dependent: SNR 48.67 dB, lame 4.1 49.72 dB",
+             "mp3.enc.c": "lame-dependent: no number",
+             "mp3.dec.d": "free format is not supported"}
+    failed = 0
+    for name, result, snr, expected in (
+            ("mp3.enc.new", PASSED, 40, "ok"),
+            ("mp3.enc.new", MARGINAL, 40, "margin"),
+            ("mp3.enc.new", FAILED, 40, "FAIL"),
+            ("mp3.enc.a", FAILED, 39.87, "known"),
+            ("mp3.enc.a", MARGINAL, 39.87, "margin"),
+            # lame 3.100 is worse for it, ov_mp3 is the same
+            ("mp3.enc.a", PASSED, 39.87, "varies"),
+            ("mp3.enc.a", PASSED, 39.9, "varies"),
+            ("mp3.enc.a", PASSED, 42.5, "FIXED?"),
+            ("mp3.enc.a", CRASHED, 39.87, "FAIL"),
+            ("mp3.enc.b", PASSED, 48.67, "varies"),
+            ("mp3.enc.b", FAILED, 48.67, "varies"),
+            ("mp3.enc.b", PASSED, 51, "FIXED?"),
+            ("mp3.enc.b", CRASHED, 48.67, "FAIL"),
+            ("mp3.enc.c", PASSED, 48.67, "varies"),
+            ("mp3.dec.d", FAILED, 1, "known"),
+            ("mp3.dec.d", PASSED, 50, "FIXED?")):
+        text = f"frames 9 lag 1 snr {snr:.2f} segsnr 60.00 (lame 70.00)"
+        state, new, fixed = judge(name, result, text, known)
+        if (state, new, fixed) != (expected, expected == "FAIL",
+                                   expected == "FIXED?"):
+            print(f"[CONFORM] FAIL: self test: {name} {result} {snr}: "
+                  f"{state}, not {expected}")
+            failed = 1
+    return failed
+
 
 def one(case):
     name, function = case
@@ -584,6 +662,9 @@ def one(case):
 
 
 def main():
+
+    if sys.argv[1:] == ["--self-test"]:
+        return self_test()
 
     if len(sys.argv) not in (6, 7) or sys.argv[1] not in ("mp3", "amr_wb"):
         print(__doc__ or "usage: codec_interop.py mp3|amr_wb <driver> "
@@ -629,19 +710,11 @@ def main():
 
     new, fixed, lines = [], [], []
     for name, result, text in results:
-        if result == CRASHED:
-            state = "FAIL"
+        state, is_new, is_fixed = judge(name, result, text, known)
+        if is_new:
             new.append(name)
-        elif result == MARGINAL:
-            state = "margin"
-        elif result == PASSED:
-            state = "FIXED?" if name in known else "ok"
-            if name in known:
-                fixed.append(name)
-        else:
-            state = "known" if name in known else "FAIL"
-            if name not in known:
-                new.append(name)
+        if is_fixed:
+            fixed.append(name)
         lines.append(f"{state:6} {name}: {text}")
 
     for line in lines:
@@ -660,10 +733,13 @@ def main():
     print(f"[CONFORM] {codec}: {states.count('ok')}/{len(results)} passed, "
           f"{states.count('known')} known failures, "
           f"{states.count('margin')} marginal, "
+          + (f"{states.count('varies')} depending on lame, "
+             if codec == "mp3" else "") +
           f"{len(new)} new failures, {len(fixed)} listed which pass")
     for name in fixed:
         print(f"[CONFORM] {codec}: {name} passes: remove it from "
-              f"{os.path.basename(known_path)}")
+              f"{os.path.basename(known_path)} (lame-dependent: enter the new "
+              "SNR there)")
 
     return 1 if (new or fixed) else 0
 

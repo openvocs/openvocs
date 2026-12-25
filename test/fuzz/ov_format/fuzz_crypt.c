@@ -24,8 +24,15 @@
 
 #include <unistd.h>
 
-/* Fixed secret so ov_format_crypt's PBKDF2 master-key cache hits after the
- * very first call instead of paying 600k iterations per fuzz iteration. */
+/* Version 3 files name the salt of PBKDF2 in their header: each input is a key
+ * of its own, which no cache spares. The makefile builds ov_format_crypt.c with
+ * a single iteration for this fuzzer (the 600000 of a real build are some 70 ms
+ * an input). So the seeds seeds/crypt/v3_* are files of this fuzzer, no real
+ * build reads them; see README.md. */
+#ifndef OV_FORMAT_CRYPT_KDF_ITERATIONS
+#error "build it by the makefile: the key derivation has to be a cheap one"
+#endif
+
 #define FUZZ_SECRET "openvocs-fuzz-secret-key"
 #define FUZZ_WRONG_SECRET "openvocs-fuzz-wrong-key"
 
@@ -100,6 +107,12 @@ static void exercise_reader(const char *path, const char *key,
     if (require_encrypted) {
         FUZZ_CHECK(enc);
     }
+    /* Whatever begins as an encrypted file is never read as plaintext */
+    if ((path == g_raw_path) && (ctrl_len >= 8) &&
+        (0 == memcmp(ctrl, "OVRECEN", 7))) {
+        FUZZ_CHECK(enc);
+        FUZZ_CHECK(('C' == ctrl[7]) || (('2' <= ctrl[7]) && ('4' >= ctrl[7])));
+    }
     if (!enc) {
         FUZZ_CHECK(comp);
     }
@@ -128,8 +141,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (size > 4096)
         return 0;
 
-    /* 1. Raw arbitrary bytes (including crafted OVRECENC / OVRECEN2 headers,
-     *    truncated headers, short chunks, bad GCM tags, and plaintext) */
+    /* 1. Raw arbitrary bytes (including crafted OVRECENC / OVRECEN2 to
+     *    OVRECEN4 headers, truncated headers, short chunks, bad GCM tags, and plaintext) */
     FUZZ_CHECK(write_all(g_raw_fd, data, size));
 
     ov_format_crypt_reader *r =
@@ -201,11 +214,16 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             wrong_r = ov_format_crypt_reader_free(wrong_r);
         }
 
-        /* Tamper 1 byte of ciphertext/salt/tag: authentication MUST fail */
+        /* Tamper 1 byte of ciphertext/salts/tag: authentication MUST fail */
         int tfd = open(g_enc_path, O_RDWR);
         if (tfd >= 0) {
+            /* This fuzzer knows the version written: magic, salt of PBKDF2,
+             * salt of the file */
+            char magic[8] = {0};
+            FUZZ_CHECK(8 == pread(tfd, magic, 8, 0));
+            FUZZ_CHECK(0 == memcmp(magic, "OVRECEN3", 8));
             off_t file_len = lseek(tfd, 0, SEEK_END);
-            if (file_len > 32) {
+            if (file_len > 48) {
                 off_t flip_pos = 8 + ((off_t)data[0] % (file_len - 8));
                 uint8_t b = 0;
                 if (1 == pread(tfd, &b, 1, flip_pos)) {

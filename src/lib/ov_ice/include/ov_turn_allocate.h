@@ -30,6 +30,10 @@
 #ifndef ov_turn_allocate_h
 #define ov_turn_allocate_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define TURN_ALLOCATE 0x003 /**< TURN Allocate method identifier (RFC 8656). */
 
 #include "ov_stun_frame.h"
@@ -74,5 +78,10 @@ bool ov_turn_allocate_generate_request_long_term(
     const uint8_t *realm, size_t realm_length, const uint8_t *nonce,
     size_t nonce_length, const uint8_t *key, size_t key_length,
     bool fingerprint);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_turn_allocate_h */

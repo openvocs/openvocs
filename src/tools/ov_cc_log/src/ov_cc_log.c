@@ -28,12 +28,14 @@
 
         ------------------------------------------------------------------------
 */
+#include <ov_arch/ov_arch_compile.h>
 #include <ov_arch/ov_arch_memory.h>
 #include <ov_log/ov_log.h>
 #include <ov_value/ov_value.h>
 #include <ov_worm/ov_worm.h>
 
 #include <dirent.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,6 +45,20 @@
 
 #define KEY_SIZE 1024
 #define MAX_DIR_DEPTH 32
+
+/* What was found. The worst one counts, in this order. */
+typedef enum {
+
+    RESULT_OK = 0,
+    RESULT_OTHER_KEY, // nothing wrong, but files of another key
+    RESULT_FAILED
+
+} Result;
+
+/* Exit code for RESULT_OTHER_KEY, the others are EXIT_SUCCESS and _FAILURE */
+#define EXIT_OTHER_KEY 2
+
+static Result worst(Result a, Result b) { return (a > b) ? a : b; }
 
 /*----------------------------------------------------------------------------*/
 
@@ -54,7 +70,9 @@ static void usage(FILE *out, const char *name) {
             "JSON in a line of its own.\n\n"
             "  -k  file with the key (control/messages/key of ov_cc)\n"
             "  PATH  a file, or a directory: of a process (<host>/<pid>),\n"
-            "        of a host, or of all of them\n",
+            "        of a host, or of all of them\n\n"
+            "Exit code: 0 all of it is valid, 2 nothing is wrong but there are\n"
+            "files of another key (run it with that key as well), 1 else.\n",
             name);
 }
 
@@ -123,14 +141,29 @@ done:
 
 /*----------------------------------------------------------------------------*/
 
-static bool print_file(const char *path, const char *key) {
+static Result print_file(const char *path, const char *key) {
 
     uint8_t *text = NULL;
     size_t size = 0;
 
     if (!ov_worm_read_file(path, &text, &size, key)) {
-        fprintf(stderr, "%s: wrong key, changed, or not readable\n", path);
-        return false;
+
+        const int error = errno;
+
+        if (OV_WORM_ERRNO_KEY == error) {
+            fprintf(stderr, "%s: of another key, or first and last record changed\n", path);
+            return RESULT_OTHER_KEY;
+        }
+
+        if (EBADMSG == error)
+            fprintf(stderr, "%s: changed, damaged, or with records of several keys\n", path);
+        else if (ENOTSUP == error)
+            fprintf(stderr, "%s: records of a later version of openvocs, or changed: read it with that version\n", path);
+        else
+            fprintf(stderr, "%s: not readable: %s\n", path,
+                    ov_arch_strerror(error, (char[128]){0}, 128));
+
+        return RESULT_FAILED;
     }
 
     bool ok = true;
@@ -144,7 +177,7 @@ static bool print_file(const char *path, const char *key) {
 
     ov_arch_explicit_bzero(text, size);
     free(text);
-    return ok;
+    return ok ? RESULT_OK : RESULT_FAILED;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -157,11 +190,12 @@ static int visible(const struct dirent *entry) {
 /*----------------------------------------------------------------------------*/
 
 /* The names of the files are in the order of their time */
-static bool print_path_depth(const char *path, const char *key, size_t depth) {
+static Result print_path_depth(const char *path, const char *key,
+                               size_t depth) {
 
     if (depth > MAX_DIR_DEPTH) {
         fprintf(stderr, "%s: directory nesting too deep\n", path);
-        return false;
+        return RESULT_FAILED;
     }
 
     struct stat st = {0};
@@ -170,39 +204,39 @@ static bool print_path_depth(const char *path, const char *key, size_t depth) {
     // (links within are not followed)
     if (0 != lstat(path, &st)) {
         fprintf(stderr, "%s: not found\n", path);
-        return false;
+        return RESULT_FAILED;
     }
 
     if (!S_ISDIR(st.st_mode)) return print_file(path, key);
 
     int count = scandir(path, &list, visible, alphasort);
-    bool ok = (0 <= count);
+    Result result = (0 <= count) ? RESULT_OK : RESULT_FAILED;
     bool store = false;
 
-    if (!ok) fprintf(stderr, "%s: not readable\n", path);
+    if (0 > count) fprintf(stderr, "%s: not readable\n", path);
 
     for (int i = 0; i < count; i++) {
 
         size_t need = strlen(path) + 1 + strlen(list[i]->d_name) + 1;
         if (need > PATH_MAX) {
             fprintf(stderr, "%s/%s: path too long\n", path, list[i]->d_name);
-            ok = false;
+            result = RESULT_FAILED;
             free(list[i]);
             continue;
         }
 
         char *sub = malloc(need);
         if (!sub) {
-            ok = false;
+            result = RESULT_FAILED;
             free(list[i]);
             continue;
         }
 
         int size = snprintf(sub, need, "%s/%s", path, list[i]->d_name);
         if ((0 < size) && ((size_t)size < need)) {
-            ok = print_path_depth(sub, key, depth + 1) && ok;
+            result = worst(result, print_path_depth(sub, key, depth + 1));
         } else {
-            ok = false;
+            result = RESULT_FAILED;
         }
         free(sub);
 
@@ -213,15 +247,30 @@ static bool print_path_depth(const char *path, const char *key, size_t depth) {
 
     // each file may be fine, and one of them missing
     if (store && !ov_worm_verify(path, key, NULL)) {
-        fprintf(stderr, "%s: files are missing or changed\n", path);
-        ok = false;
+
+        const int error = errno;
+
+        if (OV_WORM_ERRNO_KEY == error) {
+            fprintf(stderr, "%s: has files of another key\n", path);
+            result = worst(result, RESULT_OTHER_KEY);
+        } else if (EBADMSG == error) {
+            fprintf(stderr, "%s: files are missing or changed\n", path);
+            result = RESULT_FAILED;
+        } else if (ENOTSUP == error) {
+            fprintf(stderr, "%s: has files of a later version of openvocs, or changed: verify it with that version\n", path);
+            result = RESULT_FAILED;
+        } else {
+            fprintf(stderr, "%s: not verified: %s\n", path,
+                    ov_arch_strerror(error, (char[128]){0}, 128));
+            result = RESULT_FAILED;
+        }
     }
 
     free(list);
-    return ok;
+    return result;
 }
 
-static bool print_path(const char *path, const char *key) {
+static Result print_path(const char *path, const char *key) {
 
     return print_path_depth(path, key, 0);
 }
@@ -264,9 +313,11 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
 
-    bool ok = true;
-    for (int i = optind; i < argc; i++) ok = print_path(argv[i], key) && ok;
+    Result result = RESULT_OK;
+    for (int i = optind; i < argc; i++)
+        result = worst(result, print_path(argv[i], key));
 
     ov_arch_explicit_bzero(key, sizeof(key));
-    return ok ? EXIT_SUCCESS : EXIT_FAILURE;
+    if (RESULT_OTHER_KEY == result) return EXIT_OTHER_KEY;
+    return (RESULT_OK == result) ? EXIT_SUCCESS : EXIT_FAILURE;
 }

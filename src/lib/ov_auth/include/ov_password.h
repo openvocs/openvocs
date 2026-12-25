@@ -31,13 +31,23 @@
 #define ov_password_h
 
 #include <inttypes.h>
+#include <stdint.h>
 #include <ov_value/ov_value.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 #define OV_AUTH_KEY_WORKFACTOR "workfactor" /**< JSON key for PBKDF2 iterations or scrypt cost N. */
 #define OV_AUTH_KEY_BLOCKSIZE "blocksize"   /**< JSON key for scrypt block size r. */
 #define OV_AUTH_KEY_PARALLEL "parallel"     /**< JSON key for scrypt parallelization factor p. */
 #define OV_AUTH_KEY_HASH "hash"             /**< JSON key for the base64-encoded password hash. */
 #define OV_AUTH_KEY_SALT "salt"             /**< JSON key for the base64-encoded password salt. */
+
+/** JSON key reserved for the name of the function of a record of a later
+ * version, e.g. "argon2id". Records of this version do not contain it: the
+ * function is told by the parameters, see ov_password_is_valid. */
+#define OV_AUTH_KEY_ALGORITHM "algorithm"
 
 /** Parameter of an event with the password its user has right now, next to
  * the new one (OV_KEY_PASSWORD). As secret as that one, see
@@ -59,6 +69,9 @@ typedef struct ov_password_hash_parameter {
     uint32_t workfactor;
     uint16_t blocksize; /**< Scrypt block size parameter r (0 selects PBKDF2 if parallel is also 0). */
     uint16_t parallel;  /**< Scrypt parallelization parameter p (0 selects PBKDF2 if blocksize is also 0). */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_password_hash_parameter;
 
@@ -128,10 +141,73 @@ ov_value *ov_password_hash(const char *password,
     parallel > 2^24 or more than 256 MiB of memory) or some hash longer than
     1024 bytes is not valid.
 
+    Nor is one with the key "algorithm", whatever its value is, see
+    ov_password_algorithm_known.
+
     @returns true if the password genereated the hash of the representation,
     using the parameters of the representation
 */
 bool ov_password_is_valid(const char *password, const ov_value *input);
+
+/*----------------------------------------------------------------------------*/
+
+/**
+    Whether the function of a record is one this version knows. If not, no
+    password is valid for it: that is not a wrong password, but a record of a
+    later version, which can be used with that version, or replaced by a new
+    password.
+
+    @param input    salted json representation
+    @returns false if it contains the key "algorithm"
+*/
+bool ov_password_algorithm_known(const ov_value *input);
+
+/*----------------------------------------------------------------------------*/
+
+/**
+    ov_password_is_valid for a login: a password which is not valid takes the
+    time of a record ov_password_hash creates with params and length, whatever
+    the record is. ov_password_is_valid takes the time of the record: one of
+    the 1024 iterations of former versions was refused at once, one of today
+    after a second, one which cannot be used (no base64, parameters out of
+    range) without any derivation - which told the accounts with a weak hash
+    from outside, and with an own derivation only for users which do not exist
+    those too.
+
+    Whatever the check of the record costs less than one of today is derived
+    in addition (to 1/64 of it), and thrown away. Params and length which
+    cannot be used (see ov_password_params_usable) are replaced by the defaults,
+    so something is derived in any case. It cannot take less: a
+    record stronger than params and length takes longer, one of the other
+    function (PBKDF2 with params of scrypt, or the other way round) the time
+    of both, one with a zero byte in its salt up to twice the time of the record
+    (until it is replaced, see ov_password_needs_rehash). A password which is
+    valid takes the time of the record only.
+
+    @param password password to validate
+    @param input    salted json representation, NULL for a user which does not
+                    exist: false, after the time of one of today
+    @param params   parameter new hashes are created with, see ov_password_hash
+    @param length   length new hashes are created with, 64 if 0
+
+    @returns ov_password_is_valid(password, input)
+*/
+bool ov_password_is_valid_padded(const char *password, const ov_value *input,
+                                 ov_password_hash_parameter params,
+                                 size_t length);
+
+/*----------------------------------------------------------------------------*/
+
+/**
+    Whether ov_password_hash can create hashes with params and length: not with
+    e.g. a workfactor of scrypt which is no power of 2, a blocksize above 1024,
+    or parameters which need too much memory.
+
+    @param params   parameter new hashes are created with, see ov_password_hash
+    @param length   length new hashes are created with, 64 if 0
+*/
+bool ov_password_params_usable(ov_password_hash_parameter params,
+                               size_t length);
 
 /*----------------------------------------------------------------------------*/
 
@@ -144,6 +220,10 @@ bool ov_password_is_valid(const char *password, const ov_value *input);
     for, or the other way round), with a lower workfactor, blocksize or
     parallel, or with a shorter hash. A record without workfactor is one of
     the 1024 iterations of former versions.
+
+    A record whose salt contains a zero byte is one as well: former versions
+    used the salt up to it only, so a wrong password is derived twice, with
+    either salt. ov_password_hash creates salts without zero bytes.
 
     ov_password_is_valid does not refuse such records, however low their
     workfactor is: a record tells nothing about who wrote it, so the users of
@@ -160,5 +240,10 @@ bool ov_password_is_valid(const char *password, const ov_value *input);
 bool ov_password_needs_rehash(const ov_value *input,
                               ov_password_hash_parameter params,
                               size_t length);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_password_h */

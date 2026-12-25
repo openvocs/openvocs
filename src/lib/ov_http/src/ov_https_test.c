@@ -446,7 +446,10 @@ int test_ov_https_get_cut(void) {
     for (int cut = 0; cut < 2; cut++) {
 
         test_server srv;
-        testrun(server_start(&srv, "HTTP/1.1 200 OK\r\n\r\npackage-data"));
+        testrun(server_start(&srv, "HTTP/1.1 103 Early Hints\r\n"
+                                   "Link: </style.css>; rel=preload\r\n\r\n"
+                                   "HTTP/1.1 100 Continue\r\n\r\n"
+                                   "HTTP/1.1 200 OK\r\n\r\npackage-data"));
         srv.cut = (0 != cut); // (read once somebody connected)
 
         char url[256] = {0};

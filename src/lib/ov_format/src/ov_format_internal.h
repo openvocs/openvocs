@@ -64,6 +64,10 @@ typedef struct {
 
     bool (*ready_format)(ov_format *f, void *data);
 
+    /* Called once by the close, before free_data: false if something written
+     * may be lost. (ready_format is also called while the format is used.) */
+    bool (*close_data)(void *data);
+
     bool (*has_more_data)(ov_format const *);
 
     /* The has_more_data of the handler, if it has one: called with the lower

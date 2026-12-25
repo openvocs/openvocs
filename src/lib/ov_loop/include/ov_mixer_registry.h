@@ -34,7 +34,19 @@
 #include <ov_net/ov_socket.h>
 #include <stdbool.h>
 
-/** Opaque mixer registry handle tracking available and assigned audio mixers. */
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
+/** Opaque mixer registry handle tracking available and assigned audio mixers.
+ *
+ * Thread-safe. Each function waits for the lock of the registry (a warning is
+ * logged per limits.threadlock_timeout_usec it waits). If the lock cannot be
+ * taken at all (an error of the lock, e.g. a call while the same thread holds
+ * it), a warning is logged and the function returns as without mixer: an
+ * empty user (acquire_user, get_user), socket 0 (get_socket), false
+ * (register, unregister, release_user) or zero counts. A caller cannot tell
+ * that from a registry without (free) mixer. */
 typedef struct ov_mixer_registry ov_mixer_registry;
 
 /*----------------------------------------------------------------------------*/
@@ -48,6 +60,9 @@ typedef struct ov_mixer_registry_config {
 
     } limits; /**< Concurrency limits for the registry. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
+
 } ov_mixer_registry_config;
 
 /*----------------------------------------------------------------------------*/
@@ -59,6 +74,9 @@ typedef struct ov_mixer_data {
     ov_socket_data remote;       /**< Remote socket address of the mixer. */
     char user[OV_HOST_NAME_MAX]; /**< UUID or name of the user currently assigned to this mixer. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
+
 } ov_mixer_data;
 
 /*----------------------------------------------------------------------------*/
@@ -68,6 +86,9 @@ typedef struct ov_mixer_registry_count {
 
     size_t mixers; /**< Total number of registered mixers. */
     size_t used;   /**< Number of mixers currently assigned to users. */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_mixer_registry_count;
 
@@ -81,7 +102,17 @@ typedef struct ov_mixer_registry_count {
 
 /** Create a new mixer registry with the given configuration. */
 ov_mixer_registry *ov_mixer_registry_create(ov_mixer_registry_config config);
-/** Free a mixer registry and return NULL. */
+/**
+ * Free a mixer registry.
+ *
+ * The caller stops all users of the registry (threads which may call any
+ * other function of it) before: the lock taken here protects against a call
+ * running at the same time, not against one after the free.
+ *
+ * @returns NULL if freed (or self was NULL); self, still allocated and in
+ * use, if it is no mixer registry or its lock could not be taken (the
+ * registry is not freed then, a warning is logged).
+ */
 ov_mixer_registry *ov_mixer_registry_free(ov_mixer_registry *self);
 
 /*----------------------------------------------------------------------------*/
@@ -124,5 +155,10 @@ bool ov_mixer_registry_release_user(ov_mixer_registry *self, const char *uuid);
 
 /** Return counts of total and currently assigned mixers in the registry. */
 ov_mixer_registry_count ov_mixer_registry_count_mixers(ov_mixer_registry *self);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_mixer_registry_h */

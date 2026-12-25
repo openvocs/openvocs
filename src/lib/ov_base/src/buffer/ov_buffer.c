@@ -42,10 +42,11 @@
 #include "../../include/ov_buffer.h"
 #include "../../include/ov_dump.h"
 #include "../../include/ov_registered_cache.h"
+#include <stdatomic.h>
 
 /*----------------------------------------------------------------------------*/
 
-static ov_registered_cache *g_cache = 0;
+static _Atomic(ov_registered_cache *) g_cache = NULL;
 
 /* A buffer with more capacity is not cached: each free clears the whole
  * capacity (content may be behind length, callers write to start directly),
@@ -197,7 +198,9 @@ uint8_t *ov_buffer_data_mutable(ov_buffer *self) {
 
 ov_buffer *ov_buffer_create(size_t size) {
 
-    ov_buffer *buffer = buffer_create(g_cache, size);
+    ov_buffer *buffer =
+        buffer_create(atomic_load_explicit(&g_cache, memory_order_acquire),
+                      size);
 
     /* OV_ASSERT only logs in release builds: an allocation failure (or a
      * size which cannot be allocated) must not be dereferenced below. */
@@ -521,7 +524,8 @@ static ov_buffer *buffer_free(ov_buffer *buffer) {
         ov_arch_explicit_bzero(buffer->start, buffer->capacity);
 
         if (MAX_CACHED_CAPACITY >= buffer->capacity)
-            buffer = ov_registered_cache_put(g_cache, buffer);
+            buffer = ov_registered_cache_put(
+                atomic_load_explicit(&g_cache, memory_order_acquire), buffer);
 
         if (0 == buffer)
             return 0;
@@ -674,7 +678,7 @@ ov_data_function ov_buffer_data_functions(void) {
 
 /*----------------------------------------------------------------------------*/
 
-bool ov_buffer_push(ov_buffer *buffer, void *data, size_t size) {
+bool ov_buffer_push(ov_buffer *buffer, const void *data, size_t size) {
 
     if ((0 == as_buffer(buffer)) || (0 == data) || (1 > size)) {
         goto error;
@@ -769,7 +773,7 @@ void ov_buffer_enable_caching(size_t capacity) {
     // (NULL: the one which is there stays)
     ov_registered_cache *cache = ov_registered_cache_extend("buffer", cfg);
     if (cache)
-        g_cache = cache;
+        atomic_store_explicit(&g_cache, cache, memory_order_release);
 }
 
 /*----------------------------------------------------------------------------*/

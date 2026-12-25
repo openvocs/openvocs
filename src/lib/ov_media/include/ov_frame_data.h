@@ -37,6 +37,10 @@
 #include <ov_value/ov_vad_config.h>
 #include <ov_codec/ov_codec.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Decoded audio frame with associated RTP metadata and VAD metrics. */
@@ -60,7 +64,12 @@ typedef struct {
 
     bool marked; /**< RTP marker bit state. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
+
 } ov_frame_data;
+/* The layout is frozen within version 4; reserved[] is for later versions
+ * (callers may have one of their own, as ov_mixer does). */
 
 /*----------------------------------------------------------------------------*/
 
@@ -110,5 +119,10 @@ ov_rtp_frame *ov_frame_data_encode_with_limiter(ov_frame_data const *frame_data,
                                                 ov_frame_data_limiter limiter);
 
 /*----------------------------------------------------------------------------*/
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif

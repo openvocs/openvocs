@@ -186,6 +186,18 @@ int test_ov_ice_session_create_offer(void) {
     testrun(ov_ice_session_candidate(session, 1, &c));
 
     ov_ice_stream *second = ov_node_next(session->streams);
+
+    /* One of another generation of the peer is ignored (RFC 8838 11), one
+     * without ufrag is not */
+
+    strcpy(second->remote.user, "abcd");
+    ov_ice_candidate *old = ov_ice_candidate_from_string(
+        "1 1 udp 1000 127.0.0.1 5001 typ host ufrag wxyz", 47);
+    testrun(old);
+    testrun(ov_ice_session_candidate(session, 1, old));
+    testrun(1 == ov_node_count(second->candidates.remote));
+    testrun(NULL == ov_ice_candidate_free(old));
+    second->remote.user[0] = 0;
     testrun(NULL == session->streams->candidates.remote);
     testrun(1 == ov_node_count(second->candidates.remote));
 
@@ -1973,6 +1985,94 @@ int test_ov_ice_session_start_checks(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Each timer but the first one, which is the timeout of a session */
+static uint32_t (*timer_set_real)(ov_event_loop *, uint64_t, void *,
+                                  bool (*)(uint32_t, void *)) = NULL;
+
+static uint32_t timer_set_once(ov_event_loop *self, uint64_t relative_usec,
+                               void *data,
+                               bool (*callback)(uint32_t id, void *data)) {
+
+    self->timer.set = timer_set_fails;
+    return timer_set_real(self, relative_usec, data, callback);
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_ov_ice_session_timers_lost(void) {
+
+    /* The timers which start trickling and nomination could not be set: no
+     * candidate was trickled and no pair nominated, until the session timed
+     * out. */
+
+    ov_event_loop *loop = ov_event_loop_default(ov_event_loop_config_default());
+    testrun(loop);
+
+    ov_ice_config config = {.loop = loop};
+    strcpy(config.dtls.cert, OV_TEST_CERT);
+    strcpy(config.dtls.key, OV_TEST_CERT_KEY);
+
+    ov_ice *ice = ov_ice_create(&config);
+    testrun(ice);
+
+    timer_set_real = loop->timer.set;
+    loop->timer.set = timer_set_once;
+    ov_ice_session *session = create_session(ice);
+    testrun(session);
+    testrun(OV_TIMER_INVALID == session->timer.trickling);
+    testrun(OV_TIMER_INVALID == session->timer.nominate_timeout);
+    testrun(ice->timer.sessions_lost);
+    testrun(0 != ice->timer.lost_usec);
+    testrun(!ov_ice_session_i_timers_ensure(session));
+    loop->timer.set = timer_set_real;
+
+    testrun(ov_ice_session_i_timers_ensure(NULL));
+    testrun(ov_ice_session_i_timers_ensure(session));
+
+    const uint32_t trickling = session->timer.trickling;
+    const uint32_t nominate = session->timer.nominate_timeout;
+    testrun(OV_TIMER_INVALID != trickling);
+    testrun(OV_TIMER_INVALID != nominate);
+
+    // set once
+    testrun(ov_ice_session_i_timers_ensure(session));
+    testrun(trickling == session->timer.trickling);
+    testrun(nominate == session->timer.nominate_timeout);
+
+    // not again once they were started
+    loop->timer.unset(loop, trickling, NULL);
+    loop->timer.unset(loop, nominate, NULL);
+    session->timer.trickling = OV_TIMER_INVALID;
+    session->timer.nominate_timeout = OV_TIMER_INVALID;
+    session->trickling_started = true;
+    session->nominate_started = true;
+    testrun(ov_ice_session_i_timers_ensure(session));
+    testrun(OV_TIMER_INVALID == session->timer.trickling);
+    testrun(OV_TIMER_INVALID == session->timer.nominate_timeout);
+
+    // not for one which is done, failed or about to be dropped
+    session->trickling_started = false;
+    session->nominate_started = false;
+    session->state = OV_ICE_COMPLETED;
+    testrun(ov_ice_session_i_timers_ensure(session));
+    session->state = OV_ICE_FAILED;
+    testrun(ov_ice_session_i_timers_ensure(session));
+    session->state = OV_ICE_RUNNING;
+    session->drop_pending = true;
+    testrun(ov_ice_session_i_timers_ensure(session));
+    session->drop_pending = false;
+    testrun(OV_TIMER_INVALID == session->timer.trickling);
+    testrun(OV_TIMER_INVALID == session->timer.nominate_timeout);
+
+    ov_ice_session_free(session);
+    testrun(NULL == ov_ice_free(ice));
+    testrun(NULL == ov_event_loop_free(loop));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -2001,6 +2101,7 @@ int all_tests(void) {
     testrun_test(test_ov_ice_session_timeout);
     testrun_test(test_ov_ice_session_sdp_edges);
     testrun_test(test_ov_ice_session_start_checks);
+    testrun_test(test_ov_ice_session_timers_lost);
 
     return testrun_counter;
 }

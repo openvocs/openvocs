@@ -31,11 +31,20 @@
 
 #include <ov_net/ov_event_loop.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /**
  * @return the event loop of this system: ov_event_loop_linux (epoll) on
  * Linux, ov_event_loop_kqueue (kqueue) on macOS, ov_event_loop_default (poll)
  * anywhere else.
  */
 ov_event_loop *ov_os_event_loop(ov_event_loop_config config);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_os_event_loop_h */

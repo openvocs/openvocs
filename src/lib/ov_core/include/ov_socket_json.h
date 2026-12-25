@@ -32,6 +32,12 @@
 
 #include <ov_net/ov_event_loop.h>
 
+#include <stdint.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Opaque thread-safe per-socket JSON storage handle. */
@@ -49,6 +55,9 @@ typedef struct ov_socket_json_config {
         uint64_t threadlock_timeout_usec; /**< Thread lock acquisition timeout in microseconds. */
 
     } limits; /**< Concurrency limits for the storage instance. */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_socket_json_config;
 
@@ -101,5 +110,10 @@ bool ov_socket_json_for_each_set_data(ov_socket_json *self, ov_value *out);
 bool ov_socket_json_for_each(ov_socket_json *self, void *data,
                              bool (*function)(const void *key, void *val,
                                               void *data));
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_socket_json_h */

@@ -33,6 +33,11 @@
 #include <sched.h>
 #include "ov_app_io.c"
 #include "ov_app_test_helper.h"
+#include <ov_base/ov_time.h>
+
+/* What only has to happen gets 10 s, counted by the clock: the turns of a loop
+ * are no time, there are many of them while a thread waits for a processor */
+#define WAIT_USEC (10ULL * 1000 * 1000)
 
 
 static ov_app *nested_app = NULL;
@@ -55,13 +60,14 @@ static void cb_nested_register(void *userdata, const char *name, int socket,
 
 int test_ov_app_subscribe(void) {
 
-    fixture f;
-    testrun(fixture_setup(&f, NULL, 500000));
-
+    // (there until the app is gone)
     capture first = {0};
     capture second = {0};
     capture_init(&first);
     capture_init(&second);
+
+    FIXTURE(f);
+    testrun(fixture_setup(&f, NULL, 500000));
 
     testrun(!ov_app_subscribe(NULL, "hello", &first, cb_capture_event));
     testrun(!ov_app_subscribe(f.app, NULL, &first, cb_capture_event));
@@ -88,8 +94,9 @@ int test_ov_app_subscribe(void) {
 
     // the event itself gets all of it
     testrun(wait_calls(&f, 2));
-    for (int i = 0; (i < 1000) && ((0 == capture_calls(&first)) ||
-                                   (0 == capture_calls(&second))); i++)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         ((0 == capture_calls(&first)) || (0 == capture_calls(&second))) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         ov_event_loop_run(f.loop, 5000);
 
     testrun(2 == capture_calls(&f.cap));
@@ -127,7 +134,7 @@ int test_ov_app_subscribe(void) {
 
 int test_ov_app_register(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     capture *cap = &f.cap;
@@ -213,7 +220,7 @@ static void cb_parallel(void *userdata, const char *event, int socket,
 
 int test_parallel(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
     pthread_mutex_lock(&parallel_mu);
     parallel_in = 0;
@@ -271,7 +278,7 @@ static void cb_serial(void *userdata, const char *event, int socket,
 
 int test_serial_per_connection(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
     atomic_store(&serial_busy, false);
     atomic_store(&serial_ok, true);
@@ -291,7 +298,7 @@ int test_serial_per_connection(void) {
 
 int test_input_limit(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
     f.app->config.limits.connection_inputs = 3;
 
@@ -335,7 +342,7 @@ static void cb_echo(void *userdata, const char *event, int socket,
 
 int test_stress(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
     testrun(ov_app_register(f.app, "echo", f.app, cb_echo));
 
@@ -375,7 +382,9 @@ int test_stress(void) {
     char last[30];
     bool done = false;
 
-    for (size_t i = 0; !done && (i < 1000); ++i) {
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         !done &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);) {
 
         ov_event_loop_run(f.loop, 10000);
         done = true;
@@ -410,7 +419,7 @@ int test_stress(void) {
 
 int test_ov_app_push(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 20000));
 
     ov_value *msg = event_msg("hello", "p-1");
@@ -492,7 +501,7 @@ static void make_ready(ov_app *app, Connection *conn) {
 
 int test_handle_in_app_thread(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     // the workers are done
@@ -560,9 +569,123 @@ int test_handle_in_app_thread(void) {
 
 /*----------------------------------------------------------------------------*/
 
+static size_t workers_of(ov_app *app) {
+
+    lock(&app->connections.lock);
+    size_t workers = app->ready.workers;
+    unlock(&app->connections.lock);
+    return workers;
+}
+
+/* A callback which takes the lock its pusher holds, as the ones of
+ * ov_vocs_frontend do */
+static pthread_mutex_t g_pusher = PTHREAD_MUTEX_INITIALIZER;
+static atomic_int g_nested;
+static atomic_int g_processed;
+static pthread_t g_pusher_thread;
+
+static void cb_takes_lock(void *userdata, const char *name, int socket,
+                          const ov_value *input) {
+
+    (void)userdata;
+    (void)name;
+    (void)socket;
+    (void)input;
+
+    atomic_fetch_add(&g_processed, 1);
+
+    // it would wait for itself
+    if (pthread_equal(g_pusher_thread, pthread_self())) {
+        atomic_fetch_add(&g_nested, 1);
+        return;
+    }
+
+    pthread_mutex_lock(&g_pusher);
+    pthread_mutex_unlock(&g_pusher);
+}
+
+/* No worker can be woken, and none runs: what is ready is processed neither
+ * by the caller nor by the event loop, but by the worker woken later */
+int check_no_worker_woken(void) {
+
+    FIXTURE(f);
+    testrun(fixture_setup(&f, NULL, 500000));
+
+    const uint64_t deadline = ov_time_get_current_time_usecs() + 10000000;
+    while ((0 != workers_of(f.app)) &&
+           (ov_time_get_current_time_usecs() < deadline))
+        sched_yield();
+    testrun(0 == workers_of(f.app));
+
+    g_pusher_thread = pthread_self();
+    atomic_store(&g_nested, 0);
+    atomic_store(&g_processed, 0);
+    testrun(ov_app_register(f.app, "locking", &f, cb_takes_lock));
+
+    Connection *conn = ov_app_i_connection_create(f.app, 5, 0, NULL);
+    testrun(conn);
+
+    // more than one: processed one after the other
+    for (int i = 0; i < 3; i++) {
+        Input *input = calloc(1, sizeof(Input));
+        input->event = event_msg("locking", "t-w");
+        testrun(ov_list_queue_push(conn->inputs, input));
+    }
+    conn->scheduled = true;
+
+    ov_thread_loop *tloop = f.app->tloop;
+
+    f.app->tloop = NULL; // refuses each message
+    pthread_mutex_lock(&g_pusher);
+    connection_schedule(conn);
+    pthread_mutex_unlock(&g_pusher);
+    f.app->tloop = tloop;
+
+    testrun(0 == atomic_load(&g_processed));
+    testrun(0 == workers_of(f.app));
+    testrun(conn == f.app->ready.first);
+
+    // the event loop wakes a worker
+    while ((3 > atomic_load(&g_processed)) &&
+           (ov_time_get_current_time_usecs() < deadline))
+        ov_event_loop_run(f.loop, 10000);
+
+    testrun(3 == atomic_load(&g_processed));
+    testrun(0 == atomic_load(&g_nested));
+
+    while ((0 != workers_of(f.app)) &&
+           (ov_time_get_current_time_usecs() < deadline))
+        sched_yield();
+    testrun(0 == workers_of(f.app));
+    testrun(!conn->scheduled);
+    testrun(NULL == f.app->ready.first);
+
+    // nothing ready, or stopped: none is woken
+    ov_app_i_ready_sweep(NULL);
+    ov_app_i_ready_sweep(f.app);
+    testrun(0 == workers_of(f.app));
+
+    // each wake message was given back
+    for (size_t i = 0; i < OV_APP_MAX_THREADS; ++i)
+        testrun(!atomic_load(&f.app->ready.wake[i].used));
+
+    // there are as many as workers
+    for (size_t i = 0; i < OV_APP_MAX_THREADS; ++i)
+        testrun(wake_message_get(f.app));
+    testrun(!wake_message_get(f.app));
+    for (size_t i = 0; i < OV_APP_MAX_THREADS; ++i)
+        testrun(!ov_thread_message_free(&f.app->ready.wake[i].public));
+
+    ov_app_i_connection_removed(conn);
+    fixture_teardown(&f);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_handle_in_app_loop(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     testrun(!ov_app_i_handle_in_app_loop(NULL, NULL));
@@ -616,7 +739,7 @@ int test_handle_in_app_loop(void) {
 
 int test_io_callbacks(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     /* invalid input, message is freed (checked with valgrind) */
@@ -666,7 +789,7 @@ int test_io_callbacks(void) {
 
 int test_ov_app_enable_websocket_events(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     testrun(!ov_app_enable_websocket_events(NULL, "localhost", "/"));
@@ -690,7 +813,7 @@ int test_ov_app_enable_websocket_events(void) {
 
 int test_socket_io_roundtrip(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     /* fixture already received the first message on conn */
@@ -750,7 +873,7 @@ int test_socket_io_roundtrip(void) {
 
 int test_ov_app_close(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     testrun(!ov_app_close(NULL, f.conn));
@@ -779,7 +902,7 @@ int test_ov_app_close(void) {
 
 int test_ov_app_open_listener(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     testrun(-1 == ov_app_open_listener(NULL, f.listener_config));
@@ -813,7 +936,7 @@ int test_ov_app_open_listener(void) {
 
 int test_ov_app_open_connection(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     ov_io_socket_config config = {.socket = f.listener_config.socket};
@@ -946,7 +1069,7 @@ static void cb_order(void *userdata, const char *event, int socket,
 
 int test_order_and_slow_callback(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 20000));
     atomic_store(&order_next, 0);
     atomic_store(&order_ok, true);
@@ -967,7 +1090,9 @@ int test_order_and_slow_callback(void) {
     pthread_cond_broadcast(&order_cv);
     pthread_mutex_unlock(&order_mu);
 
-    for (size_t i = 0; (i < 500) && (100 > atomic_load(&order_next)); ++i) {
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (100 > atomic_load(&order_next)) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);) {
         ov_event_loop_run(f.loop, 10000);
     }
     testrun(100 == atomic_load(&order_next));
@@ -1001,7 +1126,7 @@ static void cb_slow(void *userdata, const char *event, int socket,
 
 int test_small_queue(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     f.app = ov_app_free(f.app);
@@ -1026,7 +1151,9 @@ int test_small_queue(void) {
     for (size_t i = 0; i < 20; ++i)
         testrun(send_str(clients[i], "{\"event\":\"slow\"}"));
 
-    for (size_t i = 0; (i < 500) && (20 > atomic_load(&slow_calls)); ++i)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (20 > atomic_load(&slow_calls)) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         ov_event_loop_run(f.loop, 10000);
 
     testrun(20 == atomic_load(&slow_calls));
@@ -1042,7 +1169,7 @@ int test_small_queue(void) {
 /* Many events sent at once do not keep the others waiting */
 int test_one_event_per_turn(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
     testrun(ov_app_register(f.app, "slow", f.app, cb_slow));
     atomic_store(&slow_calls, 0);
@@ -1055,7 +1182,9 @@ int test_one_event_per_turn(void) {
             testrun(send_str(clients[i], "{\"event\":\"slow\"}"));
     }
 
-    for (size_t i = 0; (i < 100) && (4 > atomic_load(&slow_calls)); ++i)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (4 > atomic_load(&slow_calls)) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         ov_event_loop_run(f.loop, 10000);
 
     testrun(client_send(&f, "{\"event\":\"hello\",\"uuid\":\"e-1\"}"));
@@ -1063,7 +1192,9 @@ int test_one_event_per_turn(void) {
     testrun(40 > atomic_load(&slow_calls));
 
     // all are processed
-    for (size_t i = 0; (i < 1000) && (160 > atomic_load(&slow_calls)); ++i)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (160 > atomic_load(&slow_calls)) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         ov_event_loop_run(f.loop, 10000);
 
     testrun(160 == atomic_load(&slow_calls));
@@ -1297,7 +1428,7 @@ static Input *bytes_input(const char *str) {
 
 int test_io_refused(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     uint64_t id = ov_app_i_connection_id(f.app, f.conn);
@@ -1484,7 +1615,9 @@ int test_io_refused(void) {
     pthread_mutex_unlock(&f.cap.lock);
 
     size_t pending = 1;
-    for (size_t i = 0; (0 != pending) && (i < 100000); ++i) {
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (0 != pending) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);) {
         lock(&f.app->connections.lock);
         pending = conn->pending_bytes + (conn->scheduled ? 1 : 0);
         unlock(&f.app->connections.lock);
@@ -1649,7 +1782,7 @@ int test_fixture_helpers(void) {
     testrun(NULL == cap.last);
     capture_clear(&cap);
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     /* the client gets what is sent, one message at a time, whatever is
@@ -1732,7 +1865,8 @@ int all_tests(void) {
         testrun_test(test_stress);
         testrun_test(test_ov_app_push);
         testrun_test(test_handle_in_app_thread);
-        testrun_test(test_handle_in_app_loop);
+        testrun_test(check_no_worker_woken);
+    testrun_test(test_handle_in_app_loop);
         testrun_test(test_io_callbacks);
         testrun_test(test_ov_app_enable_websocket_events);
         testrun_test(test_socket_io_roundtrip);

@@ -27,7 +27,21 @@
 
         ------------------------------------------------------------------------
 */
+#include <string.h>
+
+/* The comparisons of ov_sdp_validate, counted */
+static size_t g_memcmp_calls = 0;
+
+static int test_memcmp(const void *a, const void *b, size_t length) {
+
+    g_memcmp_calls++;
+    return memcmp(a, b, length);
+}
+
+#include "ov_sdp_internal.h"
+#define memcmp test_memcmp
 #include "ov_sdp_validate.c"
+#undef memcmp
 static bool validate_attributes(const char *line, size_t length, char **next) {
     return validate_attributes_bounded(line, length, next, NULL);
 }
@@ -595,6 +609,72 @@ int test_ov_sdp_trailing_content(void) {
 
     return testrun_log_success();
 }
+
+/* The types of the b= lines are compared with some, not with all others: an
+ * SDP of 1 MB took about a second */
+int check_many_bandwidth_types(void) {
+
+    const size_t lines = OV_SDP_MAX_LIST_ITEMS;
+    const size_t size = 64 * lines;
+    char *sdp = calloc(1, size);
+    testrun(sdp);
+
+    /* repeated: the type of which line is the one of the first again,
+     * 0 for none */
+    const size_t repeated[] = {0, 1, lines / 2, lines - 1};
+
+    for (size_t i = 0; i < sizeof(repeated) / sizeof(repeated[0]); i++) {
+
+        size_t used = (size_t)snprintf(
+            sdp, size,
+            "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n"
+            "m=audio 9 RTP/AVP 0\r\n");
+
+        for (size_t k = 0; k < lines; k++) {
+
+            // all of one length, in no order
+            size_t type = (0 != repeated[i]) && (k == repeated[i]) ? 0 : k;
+            used += (size_t)snprintf(sdp + used, size - used, "b=%04zx:1\r\n",
+                                     0x1000 + ((type * 389) % lines));
+        }
+
+        testrun(used < size);
+
+        g_memcmp_calls = 0;
+        bool valid = ov_sdp_validate(sdp, used);
+        testrun(valid == (0 == repeated[i]));
+
+        // n log2(n), with something to spare; n * n / 2 is 512 * n
+        testrun(g_memcmp_calls < 40 * lines);
+
+        ov_sdp_session *session = ov_sdp_parse(sdp, used);
+        testrun(valid == (NULL != session));
+        session = ov_sdp_session_free(session);
+    }
+
+    // one line more than a list may have
+    size_t used = (size_t)snprintf(
+        sdp, size, "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n"
+                   "m=audio 9 RTP/AVP 0\r\n");
+    for (size_t k = 0; k <= lines; k++)
+        used += (size_t)snprintf(sdp + used, size - used, "b=%zx:1\r\n", k);
+    testrun(!ov_sdp_validate(sdp, used));
+    testrun(NULL == ov_sdp_parse(sdp, used));
+
+    // types which are the start of another, or differ in case
+    const char *some = "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\n"
+                       "b=A:1\r\nb=AB:1\r\nb=a:1\r\nb=ab:1\r\nb=ABC:1\r\n"
+                       "t=0 0\r\n";
+    testrun(ov_sdp_validate(some, strlen(some)));
+    ov_sdp_session *session = ov_sdp_parse(some, strlen(some));
+    testrun(session);
+    session = ov_sdp_session_free(session);
+
+    free(sdp);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
 
 int test_ov_sdp_repeated_bandwidth(void) {
 
@@ -1845,6 +1925,7 @@ int all_tests(void) {
     testrun_test(test_ov_sdp_trailing_content);
     testrun_test(test_ov_sdp_section_bounds);
     testrun_test(test_ov_sdp_repeated_bandwidth);
+    testrun_test(check_many_bandwidth_types);
     testrun_test(check_email_brackets);
     testrun_test(check_validate_exact_buffers);
     testrun_test(check_long_numbers);

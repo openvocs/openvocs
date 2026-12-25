@@ -30,6 +30,10 @@
 #ifndef ov_vocs_db_persistance_h
 #define ov_vocs_db_persistance_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Filename of the JSON configuration file inside each persisted domain/project directory. */
 #define OV_VOCS_DB_PERSISTANCE_CONFIG_FILE "config.json"
 
@@ -43,6 +47,8 @@
 typedef struct ov_vocs_db_persistance ov_vocs_db_persistance;
 
 #include "ov_vocs_db.h"
+
+#include <stdint.h>
 
 /*----------------------------------------------------------------------------*/
 
@@ -66,6 +72,9 @@ typedef struct ov_vocs_db_persistance_config {
         uint64_t auth_snapshot_seconds;  /**< Interval in seconds between automatic auth tree snapshots */
 
     } timeout; /**< Timeout and periodic snapshot interval settings */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_vocs_db_persistance_config;
 
@@ -231,5 +240,10 @@ bool ov_vocs_db_persistance_ldap_import(
     ov_vocs_db_persistance *self, ov_ldap_config config, const char *uuid,
     void *userdata,
     void (*callback)(void *userdata, const char *uuid, ov_result result));
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_vocs_db_persistance_h */

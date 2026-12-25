@@ -30,7 +30,13 @@ This file is part of the openvocs project. https://openvocs.org
 #ifndef ov_os_h
 #define ov_os_h
 
+#include <ov_net/ov_event_loop.h>
 #include <stdbool.h>
+#include <stdint.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 /*
  *      ------------------------------------------------------------------------
@@ -111,5 +117,92 @@ int ov_os_spawn(char const *working_dir, char const *procname,
  * detached, or if kill failed.
  */
 bool ov_os_terminate(int pid, int sig);
+
+/*----------------------------------------------------------------------------*/
+
+/**
+ * Keep other processes of the same user out of this one: on Linux it is not
+ * dumpable any more (PR_SET_DUMPABLE 0). Its memory, its descriptors and
+ * whatever it can see through /proc/PID/root are not open to them: the
+ * services of openvocs share one user, which their sandboxes alone do not
+ * separate (InaccessiblePaths). No core dumps either.
+ *
+ * Nothing with a sanitizer, whose check of leaks at the exit needs it.
+ *
+ * @return true if done, or nothing is to be done here
+ */
+bool ov_os_protect_process(void);
+
+/*----------------------------------------------------------------------------*/
+
+/**
+ * Send a systemd service notification datagram (e.g. "READY=1", "WATCHDOG=1",
+ * "STOPPING=1", "STATUS=...") to the socket named by NOTIFY_SOCKET.
+ *
+ * Uses a non-blocking AF_UNIX SOCK_DGRAM send with no external libsystemd
+ * dependency. If NOTIFY_SOCKET is unset or empty, this is a no-op returning
+ * true.
+ *
+ * @param state  NUL-terminated notification payload (must be non-NULL and
+ *               non-empty)
+ * @return true if sent or if NOTIFY_SOCKET is unset; false on invalid argument
+ *         or send failure
+ */
+bool ov_os_systemd_notify(const char *state);
+
+/*----------------------------------------------------------------------------*/
+
+/**
+ * Return the systemd watchdog interval in microseconds from WATCHDOG_USEC,
+ * verifying WATCHDOG_PID matches getpid() when WATCHDOG_PID is set (per
+ * sd_watchdog_enabled(3)).
+ *
+ * @return watchdog interval in microseconds, or 0 if watchdog is disabled or
+ *         not targeted at this process
+ */
+uint64_t ov_os_systemd_watchdog_usec(void);
+
+/*----------------------------------------------------------------------------*/
+
+/**
+ * Signal service readiness ("READY=1") to systemd and, if WATCHDOG_USEC is
+ * active and @p loop is non-NULL, arm a repeating heartbeat timer on @p loop
+ * that sends "WATCHDOG=1" at half the watchdog interval.
+ *
+ * There is one heartbeat per process: a call replaces the one of an earlier
+ * call. The timer of that call is never unset, whichever loop it is on (a
+ * loop at the same address may be a new one, the timer id one of the
+ * application): it is forgotten, fires once more at most (within one
+ * interval) without sending a heartbeat or being armed again, or goes with
+ * its loop when that is freed. A loop given here needs one timer more for
+ * an interval after each call.
+ *
+ * Safe to call outside systemd (no-op returning true).
+ *
+ * @param loop  main event loop used to drive watchdog heartbeats (may be NULL)
+ * @return true if READY=1 notification succeeded (or NOTIFY_SOCKET is unset)
+ */
+bool ov_os_systemd_ready(ov_event_loop *loop);
+
+/*----------------------------------------------------------------------------*/
+
+/**
+ * End the heartbeat of ov_os_systemd_ready() (with @p loop, or any for
+ * NULL) and signal shutdown ("STOPPING=1") to systemd. Its timer is not
+ * unset (see ov_os_systemd_ready()): it fires once more at most, without a
+ * heartbeat, or goes with its loop.
+ *
+ * Safe to call outside systemd (no-op returning true).
+ *
+ * @param loop  main event loop previously passed to ov_os_systemd_ready()
+ *              (may be NULL)
+ * @return true if STOPPING=1 notification succeeded (or NOTIFY_SOCKET is unset)
+ */
+bool ov_os_systemd_stopping(ov_event_loop *loop);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_os_h */

@@ -95,12 +95,73 @@ int test_check_password(void) {
 
 /*----------------------------------------------------------------------------*/
 
+int test_ov_peer_login_local_from_value(void) {
+
+    // without: the file of the services within dir, never in the clear
+    ov_peer_login_local local = ov_peer_login_local_from_value(NULL, "/a/");
+    testrun(!local.plaintext);
+    testrun(0 == strcmp("/a/" OV_PEER_LOGIN_LOCAL_DEFAULT_FILE, local.path));
+
+    local = ov_peer_login_local_from_value(NULL, "/a");
+    testrun(0 == strcmp("/a/" OV_PEER_LOGIN_LOCAL_DEFAULT_FILE, local.path));
+
+    ov_value *val = ov_value_json_decode(
+        "{\"service\":{\"login\":{\"path\":\"./pw\"},\"plaintext\":true}}");
+    testrun(val);
+    local = ov_peer_login_local_from_value(val, "/a/");
+    testrun(local.plaintext);
+    testrun(0 == strcmp("./pw", local.path));
+    val = ov_value_free(val);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_ov_peer_login_local_apply(void) {
+
+    ov_peer_login_local local = {.plaintext = false, .path = "/local/pw"};
+
+    char path[PATH_MAX] = "/etc/openvocs/services/other";
+    bool plaintext = true;
+
+    testrun(!ov_peer_login_local_apply(NULL, path, sizeof(path), &plaintext,
+                                       NULL));
+    testrun(!ov_peer_login_local_apply(&local, NULL, sizeof(path), &plaintext,
+                                       NULL));
+    testrun(!ov_peer_login_local_apply(&local, path, sizeof(path), NULL, NULL));
+
+    // the control names neither the file nor plaintext
+    testrun(ov_peer_login_local_apply(&local, path, sizeof(path), &plaintext,
+                                      "test"));
+    testrun(0 == strcmp("/local/pw", path));
+    testrun(!plaintext);
+
+    path[0] = 0;
+    local.plaintext = true;
+    testrun(ov_peer_login_local_apply(&local, path, sizeof(path), &plaintext,
+                                      "test"));
+    testrun(0 == strcmp("/local/pw", path));
+    testrun(plaintext);
+
+    char small[4] = "abc";
+    testrun(!ov_peer_login_local_apply(&local, small, sizeof(small),
+                                       &plaintext, "test"));
+    testrun(0 == small[0]);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int all_tests(void) {
 
     testrun_init();
 
     testrun_test(test_equal_in_constant_time);
     testrun_test(test_check_password);
+    testrun_test(test_ov_peer_login_local_from_value);
+    testrun_test(test_ov_peer_login_local_apply);
 
     return testrun_counter;
 }

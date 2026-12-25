@@ -138,6 +138,10 @@
 
 #include "ov_hash_functions.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 struct ov_hashtable_struct;
 /** Opaque handle for a hash table. */
 typedef struct ov_hashtable_struct ov_hashtable;
@@ -150,6 +154,7 @@ typedef struct {
     int (*key_cmp)(const void *key, const void *value); /**< Compare two keys (0 on match). */
     uint64_t (*hash)(const void *);                 /**< Compute hash value for a key. */
 
+    void (*reserved[4])(void); /**< For later versions, MUST be 0. */
 } ov_hashtable_funcs;
 
 /**
@@ -161,6 +166,14 @@ typedef struct {
         type of keys you want to use - otherwise, the keys will be just their
         mem addresses, which MIGHT NOT BE what you want since e.g.
         "a" and strdup("a") are treated as different keys!
+
+        NOTE The number of buckets is fixed: the table never grows. Each
+        bucket is a list, a table with many more entries than buckets
+        degrades to list walks (n / num_buckets compares per lookup). Size
+        it for the number of entries expected, or use ov_dict (which grows)
+        for a number not known in advance. With keys of untrusted input the
+        hash MUST be a keyed one (ov_hash_c_string_64), see
+        ov_hash_simple_c_string.
 
         @param num_buckets number of hash buckets to allocate
         @param funcs functions that enable the hash table to
@@ -252,7 +265,7 @@ ov_hashtable *ov_hashtable_free(ov_hashtable *table);
 
 /*----------------------------------------------------------------------------*/
 
-/** Enable internal caching of hashtable instances up to capacity. */
+/** Reserved no-op retained for ABI compatibility (caching is not used). */
 void ov_hashtable_enable_caching(size_t capacity);
 
 /******************************************************************************
@@ -263,8 +276,12 @@ void ov_hashtable_enable_caching(size_t capacity);
         Create a hash table configured for NUL-terminated C-string keys.
 
         The hash is ov_hash_c_string_64 (SipHash-2-4 with a random key per
-        process), the same as of ov_hashtable_create_c_string_sized. Keys
+        process), the same as of ov_hashtable_create_c_string_sized, the
+        bucket of a key is that hash modulo num_buckets (all 64 bit). Keys
         from untrusted input (network, users) are fine.
+
+        NOTE At most 255 buckets, fixed (see ov_hashtable_create): for more
+        entries use ov_hashtable_create_c_string_sized or ov_dict.
 
         @param num_buckets number of hash buckets (> 0)
         @return new hash table, or NULL on error
@@ -282,5 +299,10 @@ ov_hashtable *ov_hashtable_create_c_string(uint8_t num_buckets);
 ov_hashtable *ov_hashtable_create_c_string_sized(size_t num_buckets);
 
 /*---------------------------------------------------------------------------*/
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_hashtable_h */

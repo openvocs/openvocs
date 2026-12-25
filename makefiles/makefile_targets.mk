@@ -35,10 +35,16 @@ OV_OBJ_EXEC         = $(addprefix $(OV_OBJDIR)/$(OV_DIRNAME)/,$(patsubst %,%.o,$
 OV_OBJ_TEST         = $(addprefix $(OV_OBJDIR)/$(OV_DIRNAME)/,$(patsubst %.c,%.o,$(notdir $(OV_TEST_SOURCES))))
 OV_OBJ_IF_TEST      = $(addprefix $(OV_OBJDIR)/$(OV_DIRNAME)/,$(patsubst %.c,%.o,$(notdir $(OV_TEST_IF_SRC))))
 
+# Linked to each test program, never to a library or an executable
+OV_OBJ_TEST_CERT    = $(OV_OBJDIR)/$(OV_DIRNAME)/ov_test_certificate.o
+
 OV_STATIC           = $(OV_LIBDIR)/$(OV_LIBNAME)$(OV_EDITION).a
 
 OV_SHARED_LINKER_NAME = $(OV_LIBNAME)$(OV_EDITION).so
-OV_SHARED_SONAME      = $(OV_SHARED_LINKER_NAME).$(OV_VERSION_MAJOR)
+# With the minor release: only its patch releases have the same ABI. What was
+# built with another one is refused by the loader, it would use other structs
+# (scripts/test_module_line.sh). The same name in makefile_lib.mk, _localdist.mk
+OV_SHARED_SONAME      = $(OV_SHARED_LINKER_NAME).$(OV_VERSION_MAJOR).$(OV_VERSION_MINOR)
 OV_SHARED_REAL        = $(OV_SHARED_LINKER_NAME).$(OV_VERSION)
 OV_SHARED             = $(OV_LIBDIR)/$(OV_SHARED_REAL) $(OV_LIBDIR)/$(OV_SHARED_LINKER_NAME) $(OV_LIBDIR)/$(OV_SHARED_SONAME)
 
@@ -97,6 +103,14 @@ $(OV_OBJDIR)/$(OV_DIRNAME)/%_test_interface.o : %_test_interface.c
 	$(OV_QUIET)$(CC) $(BUILD_DEFINITIONS) $(TEST_DEFINITIONS) \
 	 $(CFLAGS) $(OV_FLAGS) -MMD -MP -c $< -o $@
 
+# (its directory is made here, by who builds: who runs a test may be root)
+$(OV_OBJ_TEST_CERT) : $(OPENVOCS_ROOT)/test/certificate/ov_test_certificate.c
+	@mkdir -p $(@D) $(OV_TEST_CERT_DIR)
+	$(OV_QUIET)$(CC) \
+		-D OV_TEST_CERT_SOURCE_DIR='"$(OV_TEST_CERT_SOURCE_DIR)"' \
+		-D OV_TEST_CERT_DIR='"$(OV_TEST_CERT_DIR)"' \
+		$(CFLAGS) $(OV_FLAGS) -MMD -MP -c $< -o $@
+
 $(OV_OBJDIR)/$(OV_DIRNAME)/%.o : %.c
 	@echo "[CC     ] $<"
 	@mkdir -p $(@D)
@@ -111,11 +125,12 @@ ifeq ($(OV_UNAME), Linux)
 OV_TEST_RPATH = -Wl,--disable-new-dtags,-rpath,$(OV_LIBDIR)
 endif
 
-$(OV_TESTDIR)/$(OV_DIRNAME)/%_test.run : $(OV_OBJDIR)/$(OV_DIRNAME)/%_test.o $(OV_OBJ_IF_TEST) $(OV_OBJ)
+$(OV_TESTDIR)/$(OV_DIRNAME)/%_test.run : $(OV_OBJDIR)/$(OV_DIRNAME)/%_test.o $(OV_OBJ_IF_TEST) $(OV_OBJ) $(OV_OBJ_TEST_CERT)
+	@mkdir -p $(@D)
 	$(eval NO_SELF_DEPENDENCY := $(filter-out $(<:%_test.o=%.o) , $(OV_OBJ)))
 	$(eval NO_SELF_DEPENDENCY := $(filter-out $(OV_OBJ_EXEC) , $(NO_SELF_DEPENDENCY)))
 	$(eval EXTRA_TEST_IF_OBJ := $(filter-out $(NO_SELF_DEPENDENCY) $(<:%_test.o=%.o) , $(OV_OBJ_IF_TEST)))
-	$(OV_QUIET)$(CC) -o $@  $< $(NO_SELF_DEPENDENCY) $(EXTRA_TEST_IF_OBJ) $(LFLAGS) $(OV_LIBS) $(OV_TEST_LIBS) \
+	$(OV_QUIET)$(CC) -o $@  $< $(NO_SELF_DEPENDENCY) $(EXTRA_TEST_IF_OBJ) $(OV_OBJ_TEST_CERT) $(LFLAGS) $(OV_LIBS) $(OV_TEST_LIBS) \
 		$(OV_TEST_RPATH)
 	@echo "[TEST EXEC] $(notdir $@ ) created"
 
@@ -135,6 +150,14 @@ $(OV_STATIC):  $(OV_OBJ)
 
 #-----------------------------------------------------------------------------
 
+# macOS: a library or program linked to this one refuses one with a lower
+# compatibility version. In a line with long term support a module built with
+# one patch release runs with each other one: X.Y.0 there (abi/lts_lines). It
+# looks for the name given here, which has no patch as the soname of Linux.
+ifeq ($(OV_UNAME), Darwin)
+OV_VERSION_COMPATIBLE := $(if $(shell bash $(OPENVOCS_ROOT)/scripts/lts_line.sh $(OV_VERSION) 2>/dev/null && echo lts),$(OV_VERSION_MAJOR).$(OV_VERSION_MINOR).0,$(OV_VERSION))
+endif
+
 $(OV_LIBDIR)/$(OV_SHARED_REAL): $(OV_OBJ)
 ifeq ($(OV_UNAME), Linux)
 	$(OV_QUIET)$(CC) -shared -o $@ $(OV_OBJ) $(LFLAGS) \
@@ -144,7 +167,8 @@ ifeq ($(OV_UNAME), Linux)
 		$(OV_LIBS)
 else ifeq ($(OV_UNAME), Darwin)
 	$(OV_QUIET)$(CC) -shared -o $@ $(OV_OBJ) $(LFLAGS) \
-		-compatibility_version $(OV_VERSION) \
+		-install_name $(OV_LIBDIR)/$(OV_SHARED_SONAME) \
+		-compatibility_version $(OV_VERSION_COMPATIBLE) \
 		-current_version $(OV_VERSION) \
 		$(OV_LIBS)
 else
@@ -224,5 +248,9 @@ target_prepare:
 	$(OV_QUIET)$(OV_MKDIR) $(OV_PLUGINDIR)            $(OV_NUL_STDERR)
 
 #-----------------------------------------------------------------------------
-$(OV_JAVASCRIPT_VERSION_FILE): $(OPENVOCS_ROOT)/makefiles/makefile_version.mk
-	$(OV_QUIET)echo "// Auto-Generated - DO NOT MODIFY" > $@ && echo "VERSION_NUMBER = \"$(OV_VERSION)\";" >> $@
+# by its content: the times of the files of a checkout tell nothing
+.PHONY: target_version_file
+target_version_file:
+
+$(OV_JAVASCRIPT_VERSION_FILE): target_version_file
+	$(OV_QUIET)grep -sqxF 'VERSION_NUMBER = "$(OV_VERSION)";' $@ || { echo "// Auto-Generated - DO NOT MODIFY" > $@ && echo 'VERSION_NUMBER = "$(OV_VERSION)";' >> $@; }

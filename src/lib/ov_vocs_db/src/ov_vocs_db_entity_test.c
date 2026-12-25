@@ -2682,16 +2682,14 @@ static int check_passwords_hidden(void) {
     testrun(NULL ==
             ov_vocs_db_get_entity_key(db, OV_VOCS_DB_DOMAIN, "A", NULL));
 
-    /* unknown users were refused at once - a hash is checked instead */
-    testrun(!db->dummy_password);
+    /* unknown users were refused at once (the time of it: see
+     * check_refused_alike of ov_vocs_db_auth_test.c) */
     testrun(!ov_vocs_db_authenticate(db, "nobody", "secret"));
-    testrun(db->dummy_password);
 
     // an empty password was set, and logged in
     testrun(!ov_vocs_db_set_password(db, "bob", ""));
     testrun(!ov_vocs_db_authenticate(db, "bob", ""));
     testrun(ov_vocs_db_authenticate(db, "bob", "secret"));
-    testrun(db->dummy_password);
     testrun(!ov_vocs_db_authenticate(db, "alice", "secret"));
 
     testrun(NULL == ov_vocs_db_free(db));
@@ -2810,6 +2808,8 @@ static int check_callbacks_without_key(void) {
     testrun(!key_changeable(OV_VOCS_DB_USER, OV_KEY_PASSWORD));
     testrun(!key_changeable(OV_VOCS_DB_USER, OV_KEY_LDAP));
     testrun(!key_changeable(OV_VOCS_DB_ENTITY_ERROR, "name"));
+    testrun(key_changeable(OV_VOCS_DB_ROLE, OV_KEY_USERS));
+    testrun(!key_changeable(OV_VOCS_DB_ROLE, OV_LDAP_IMPORT_KEY_LDAP_USERS));
 
     return testrun_log_success();
 }
@@ -3158,7 +3158,7 @@ static int check_verify_details(void) {
     // an id which is none is refused like one in use
     testrun(!verify_json(db, OV_VOCS_DB_PROJECT, "project1",
                          "{\"users\":{\"a/b\":{}}}", &errors));
-    testrun(error_is(&errors, "a/b", "user id already in use."));
+    testrun(error_is(&errors, "a/b", "id not valid."));
 
     testrun(verify_json(db, OV_VOCS_DB_PROJECT, "project1",
                         "{\"users\":{\"user11\":{},\"usernew\":{}}}",
@@ -3907,6 +3907,87 @@ static int check_delete_scopes(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The members LDAP gave a role are set by the import only */
+static int check_role_ldap_users_preserved(void) {
+
+    ov_vocs_db *db = ov_vocs_db_create((ov_vocs_db_config){0});
+    testrun(db);
+    testrun(ov_vocs_db_create_entity(db, OV_VOCS_DB_DOMAIN, "d",
+                                     OV_VOCS_DB_SCOPE_DOMAIN, NULL));
+    testrun(ov_vocs_db_create_entity(db, OV_VOCS_DB_PROJECT, "p",
+                                     OV_VOCS_DB_SCOPE_DOMAIN, "d"));
+    testrun(ov_vocs_db_create_entity(db, OV_VOCS_DB_ROLE, "r",
+                                     OV_VOCS_DB_SCOPE_PROJECT, "p"));
+
+    // as the import sets it
+    ov_value *role = ov_dict_get(db->index.roles, "r");
+    testrun(role);
+    ov_value *imported = ov_value_json_decode("{\"u1\":null}");
+    testrun(ov_value_object_set(role, OV_LDAP_IMPORT_KEY_LDAP_USERS, imported));
+
+    ov_value *other = ov_value_json_decode("{\"local\":null}");
+    testrun(other);
+
+    // by key: refused
+    testrun(!ov_vocs_db_update_entity_key(db, OV_VOCS_DB_ROLE, "r",
+                                          OV_LDAP_IMPORT_KEY_LDAP_USERS,
+                                          other));
+    testrun(!ov_vocs_db_delete_entity_key(db, OV_VOCS_DB_ROLE, "r",
+                                          OV_LDAP_IMPORT_KEY_LDAP_USERS));
+
+    // within an item: kept as it is
+    ov_value *item = ov_value_json_decode(
+        "{\"id\":\"r\",\"name\":\"n\",\"ldap_users\":{\"local\":null}}");
+    testrun(item);
+    testrun(ov_vocs_db_update_entity_item(db, OV_VOCS_DB_ROLE, "r", item,
+                                          NULL));
+    item = ov_value_free(item);
+    role = ov_dict_get(db->index.roles, "r");
+    testrun(ov_value_object_get(ov_value_object_get(
+                                    role, OV_LDAP_IMPORT_KEY_LDAP_USERS),
+                                "u1"));
+    testrun(!ov_value_object_get(ov_value_object_get(
+                                     role, OV_LDAP_IMPORT_KEY_LDAP_USERS),
+                                 "local"));
+
+    // within the roles of a project: kept, and none set for a new role
+    ov_value *roles = ov_value_json_decode(
+        "{\"r\":{\"id\":\"r\",\"ldap_users\":{\"local\":null}},"
+        "\"r2\":{\"id\":\"r2\",\"ldap_users\":{\"x\":null}}}");
+    testrun(roles);
+    testrun(ov_vocs_db_update_entity_key(db, OV_VOCS_DB_PROJECT, "p",
+                                         OV_KEY_ROLES, roles));
+    roles = ov_value_free(roles);
+    role = ov_dict_get(db->index.roles, "r");
+    testrun(ov_value_object_get(ov_value_object_get(
+                                    role, OV_LDAP_IMPORT_KEY_LDAP_USERS),
+                                "u1"));
+    testrun(!ov_value_object_get(ov_dict_get(db->index.roles, "r2"),
+                                 OV_LDAP_IMPORT_KEY_LDAP_USERS));
+
+    // within the projects of a domain: the same
+    ov_value *projects = ov_value_json_decode(
+        "{\"p\":{\"id\":\"p\",\"roles\":{\"r\":{\"id\":\"r\","
+        "\"ldap_users\":{\"local\":null}}}}}");
+    testrun(projects);
+    testrun(ov_vocs_db_update_entity_key(db, OV_VOCS_DB_DOMAIN, "d",
+                                         OV_KEY_PROJECTS, projects));
+    projects = ov_value_free(projects);
+    role = ov_dict_get(db->index.roles, "r");
+    testrun(ov_value_object_get(ov_value_object_get(
+                                    role, OV_LDAP_IMPORT_KEY_LDAP_USERS),
+                                "u1"));
+    testrun(!ov_value_object_get(ov_value_object_get(
+                                     role, OV_LDAP_IMPORT_KEY_LDAP_USERS),
+                                 "local"));
+
+    other = ov_value_free(other);
+    testrun(!ov_vocs_db_free(db));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 static int check_projects_ldap_preserved(void) {
 
     ov_vocs_db *db = ov_vocs_db_create((ov_vocs_db_config){0});
@@ -3992,6 +4073,7 @@ int all_tests(void) {
     testrun_test(check_users_and_passwords_kept);
     testrun_test(check_delete_scopes);
     testrun_test(check_projects_ldap_preserved);
+    testrun_test(check_role_ldap_users_preserved);
 
     return testrun_counter;
 }

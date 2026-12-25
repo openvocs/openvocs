@@ -96,6 +96,34 @@ target_documentation:
 sbom:
 	$(OV_QUIET)python3 $(OPENVOCS_ROOT)/scripts/sbom.py $(OV_VERSION)
 
+# ABI visibility and libabigail (abidiff) checks for LTS stability
+.PHONY: abi-visibility abi-baseline abi-check
+abi-visibility:
+	$(OV_QUIET)bash $(OPENVOCS_ROOT)/scripts/check_abi.sh visibility \
+		--lib-dir $(OV_LIBDIR)
+
+abi-baseline:
+	$(OV_QUIET)bash $(OPENVOCS_ROOT)/scripts/check_abi.sh baseline \
+		--lib-dir $(OV_LIBDIR) --headers-dir $(OV_BUILDDIR)/include \
+		--baseline-dir $(OPENVOCS_ROOT)/abi
+
+abi-check:
+	$(OV_QUIET)bash $(OPENVOCS_ROOT)/scripts/check_abi.sh check \
+		--lib-dir $(OV_LIBDIR) --headers-dir $(OV_BUILDDIR)/include \
+		--baseline-dir $(OPENVOCS_ROOT)/abi \
+		--suppression $(OPENVOCS_ROOT)/abi/abignore \
+		$(if $(filter 1 true yes,$(OV_ABI_STRICT)),--strict,)
+
+# Signed SemVer release tag checks (see RELEASE_POLICY.md)
+.PHONY: release-tag-check release-tag-verify
+release-tag-check:
+	$(OV_QUIET)bash $(OPENVOCS_ROOT)/scripts/release_tag.sh check \
+		$(if $(TAG),--tag $(TAG),)
+
+release-tag-verify:
+	$(OV_QUIET)bash $(OPENVOCS_ROOT)/scripts/release_tag.sh verify \
+		$(or $(TAG),v$(OV_VERSION))
+
 target_depend:
 	@echo "[DEPEND ] scanning dependencies"
 	@for dir in $(OV_DIRECTORIES); do \
@@ -197,6 +225,11 @@ endif
 		exit 1; \
 	fi
 	$(OV_QUIET)echo "$(OV_BUILD_KIND)" > $(OV_BUILD_KIND_FILE)
+# ov_io refuses a private key others may read (a checkout leaves 0644)
+	$(OV_QUIET)for key in $(OPENVOCS_ROOT)/resources/certificate/*.key \
+		$(OPENVOCS_ROOT)/src/lib/*/resources/test/*.key; do \
+		[ ! -f "$$key" ] || [ -L "$$key" ] || chmod go-rwx "$$key"; \
+	done
 
 #-----------------------------------------------------------------------------
 

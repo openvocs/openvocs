@@ -1,0 +1,4 @@
+2{"event":"register","uuid":"$","response":{}}
+3{"event":"acquire","uuid":"$","parameter":{"socket":{"host":"127.0.0.1","port":12345,"type":"UDP"},"ssrc":4294967295,"payload_type":127,"name":"x"}}
+1{"event":"join","uuid":"$","parameter":{"name":"l","host":"224.0.0.2","port":1}}
+9{"event":"shutdown","uuid":"1"}

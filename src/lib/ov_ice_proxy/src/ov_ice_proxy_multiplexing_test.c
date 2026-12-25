@@ -1011,6 +1011,76 @@ static int media_roundtrip(const char *profile) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The sequence of the internal sender jumps back (a mixer restarts) and far
+ * ahead: libsrtp refused each packet behind its window
+ * (srtp_err_status_replay_old), the proxy sends a continuous sequence. */
+int test_media_sequence_jump(void) {
+
+    Setup t = {0};
+    testrun(setup_session_with_srtp(&t, NULL, NULL, false, NULL));
+
+    peer_connect(&t, "SRTP_AEAD_AES_256_GCM", 300);
+    testrun(t.peer.dtls.done);
+    testrun(t.peer.srtp.ready);
+
+    run(t.loop, 10000);
+    testrun(1 == events.completed);
+
+    uint8_t packet[12 + 40] = {0};
+    packet[0] = 0x80;
+    packet[1] = 100;
+
+    const uint16_t seqs[] = {20000, 20001, 20002, 20003, 20004,
+                             // restart of the sender
+                             100, 101, 102, 103, 104,
+                             // one packet far ahead, then back
+                             30104, 105, 106, 107,
+                             // a second sender
+                             7, 108, 8, 109};
+
+    size_t count = sizeof(seqs) / sizeof(seqs[0]);
+    uint16_t prev = 0;
+
+    for (size_t i = 0; i < count; i++) {
+
+        uint16_t seq = htons(seqs[i]);
+        memcpy(packet + 2, &seq, 2);
+        uint32_t ts = htonl((uint32_t)seqs[i] * 960);
+        memcpy(packet + 4, &ts, 4);
+
+        testrun(0 < ov_ice_proxy_generic_stream_send(t.proxy, t.session, 0,
+                                                     packet, sizeof(packet)));
+
+        for (int k = 0; k < 5; k++) {
+            run(t.loop, 1000);
+            peer_io(&t.peer, TEST_PASS);
+        }
+
+        // each packet arrived and authenticated
+        testrun((int)(i + 1) == t.peer.rtp_count);
+
+        uint16_t out = 0;
+        memcpy(&out, t.peer.rtp + 2, 2);
+
+        /* continuous up to the second sender, from then on (jumps
+         * forward of the other one are taken as packets lost) rising */
+        if (i < 14) {
+            testrun(ntohs(out) == 20000 + i);
+        } else {
+            testrun(ntohs(out) > prev);
+        }
+
+        prev = ntohs(out);
+    }
+
+    testrun((int)count == t.peer.rtp_count);
+
+    setup_clear(&t);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_media_gcm_256(void) { return media_roundtrip("SRTP_AEAD_AES_256_GCM"); }
 
 /*----------------------------------------------------------------------------*/
@@ -1463,6 +1533,39 @@ int test_candidates_of_others(void) {
 
     // nothing registered before a check
     testrun(0 == ov_dict_count(as_ice_proxy(t.proxy)->remote));
+
+    setup_clear(&t);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_candidate_of_other_ufrag(void) {
+
+    /* The candidate of another ICE session of the peer (before a restart) was
+     * checked with the credentials of this one */
+
+    Setup t = {0};
+    testrun(setup_session(&t, NULL, NULL, false));
+
+    Stream *stream = get_session(&t)->streams;
+    testrun(0 != stream->remote.user[0]);
+    size_t pairs = ov_node_count(stream->pairs);
+
+    const char *line = "1 1 udp 1000 127.0.0.1 20001 typ host";
+    ov_ice_candidate *c = ov_ice_candidate_from_string(line, strlen(line));
+    testrun(c);
+    testrun(ov_ice_candidate_set_ufrag(c, "other"));
+    testrun(ov_ice_proxy_generic_stream_candidate_in(t.proxy, t.session, 0, c));
+    testrun(pairs == ov_node_count(stream->pairs));
+    c = ov_ice_candidate_free(c);
+
+    c = ov_ice_candidate_from_string(line, strlen(line));
+    testrun(c);
+    testrun(ov_ice_candidate_set_ufrag(c, stream->remote.user));
+    testrun(ov_ice_proxy_generic_stream_candidate_in(t.proxy, t.session, 0, c));
+    testrun(pairs + 1 == ov_node_count(stream->pairs));
+    c = ov_ice_candidate_free(c);
 
     setup_clear(&t);
     return testrun_log_success();
@@ -2678,8 +2781,11 @@ int test_io_external_rtp_ignored(void) {
     testrun(io_external(proxy->socket, OV_EVENT_IO_CLOSE, proxy));
     testrun(io_external(proxy->socket, OV_EVENT_IO_ERR, proxy));
 
-    // nothing to read
-    testrun(!io_external(proxy->socket, OV_EVENT_IO_IN, proxy));
+    // nothing to read (EAGAIN): not an error, the socket stays in use
+    uint8_t probe[10] = {0};
+    testrun(io_external(proxy->socket, OV_EVENT_IO_IN, proxy));
+    testrun(-1 == recv(proxy->socket, probe, sizeof(probe), MSG_DONTWAIT));
+    testrun((EAGAIN == errno) || (EWOULDBLOCK == errno));
 
     // neither STUN, DTLS, nor RTP: ignored
     uint8_t other[20] = {70};
@@ -2688,6 +2794,24 @@ int test_io_external_rtp_ignored(void) {
     other[0] = 200;
     peer_send(&t.peer, other, sizeof(other));
     run(t.loop, 10000);
+    testrun(0 == events.io_count);
+    testrun(-1 == recv(t.peer.socket, probe, sizeof(probe), MSG_DONTWAIT));
+
+    // larger than the buffer (a STUN message): read and dropped
+    uint8_t big[OV_UDP_PAYLOAD_OCTETS + SRTP_MAX_TRAILER_LEN + 100] = {0};
+    peer_send(&t.peer, big, sizeof(big));
+    run(t.loop, 10000);
+
+    // consumed by the loop, nothing left: again EAGAIN, handled
+    testrun(io_external(proxy->socket, OV_EVENT_IO_IN, proxy));
+    testrun(-1 == recv(proxy->socket, probe, sizeof(probe), MSG_DONTWAIT));
+    testrun((EAGAIN == errno) || (EWOULDBLOCK == errno));
+
+    // not processed as STUN: no response to the peer, nothing forwarded
+    testrun(0 == events.io_count);
+    testrun(-1 == recv(t.peer.socket, probe, sizeof(probe), MSG_DONTWAIT));
+    testrun((EAGAIN == errno) || (EWOULDBLOCK == errno));
+    testrun(0 == events.drops);
 
     setup_clear(&t);
     return testrun_log_success();
@@ -3351,7 +3475,8 @@ int test_stun_states(void) {
 
 int test_session_limit(void) {
 
-    /* The sessions of a proxy are limited to 4096 */
+    /* The sessions of a proxy are limited to 4096
+     * (OV_ICE_PROXY_MULTIPLEXING_SESSIONS_MAX) */
 
     memset(&events, 0, sizeof(events));
 
@@ -3403,6 +3528,8 @@ int test_session_limit(void) {
     testrun(proxy);
 
     testrun(!session_create(NULL));
+
+    testrun(4096 == OV_ICE_PROXY_MULTIPLEXING_SESSIONS_MAX);
 
     Session *session = NULL;
     char first[100] = {0};
@@ -3968,6 +4095,46 @@ int test_config_values_kept(void) {
     testrun(3456789 == c->config.timeouts.stun.session_timeout_usecs);
     testrun(7 == c->config.dtls.dtls.keys.quantity);
 
+    // without keepalive the consent checks keep their defaults
+    testrun(OV_ICE_PROXY_CONSENT_INTERVAL_MIN_USECS ==
+            proxy->consent.interval_min_usecs);
+    testrun(OV_ICE_PROXY_CONSENT_INTERVAL_MAX_USECS ==
+            proxy->consent.interval_max_usecs);
+
+    // keepalive is the mean time between consent checks, +-20 %
+    consent_intervals_from_keepalive(proxy, 2000000);
+    testrun(1600000 == proxy->consent.interval_min_usecs);
+    testrun(2400000 == proxy->consent.interval_max_usecs);
+
+    // bounded to a third of the consent timeout
+    consent_intervals_from_keepalive(proxy, 15000000);
+    testrun(8000000 == proxy->consent.interval_min_usecs);
+    testrun(12000000 == proxy->consent.interval_max_usecs);
+
+    // and below
+    consent_intervals_from_keepalive(proxy, 1);
+    testrun(400000 == proxy->consent.interval_min_usecs);
+    testrun(600000 == proxy->consent.interval_max_usecs);
+
+    // 0 changes nothing
+    consent_intervals_from_keepalive(proxy, 0);
+    testrun(400000 == proxy->consent.interval_min_usecs);
+    consent_intervals_from_keepalive(NULL, 1000000);
+
+    ov_ice_proxy_generic_config keep = test_config(loop);
+    keep.config.timeouts.stun.keepalive_usecs = 3000000;
+    ov_ice_proxy_generic *with_keepalive =
+        ov_ice_proxy_multiplexing_create(keep);
+    testrun(with_keepalive);
+    testrun(2400000 ==
+            as_ice_proxy(with_keepalive)->consent.interval_min_usecs);
+    testrun(3600000 ==
+            as_ice_proxy(with_keepalive)->consent.interval_max_usecs);
+    with_keepalive = ov_ice_proxy_generic_free(with_keepalive);
+
+    proxy->consent.interval_min_usecs = OV_ICE_PROXY_CONSENT_INTERVAL_MIN_USECS;
+    proxy->consent.interval_max_usecs = OV_ICE_PROXY_CONSENT_INTERVAL_MAX_USECS;
+
     ov_sdp_session *sdp = ov_sdp_parse(TEST_SDP, strlen(TEST_SDP));
     testrun(sdp);
 
@@ -3998,6 +4165,112 @@ int test_config_values_kept(void) {
  *      ------------------------------------------------------------------------
  */
 
+/* The peer may be faster than its answer: its handshake is done before the
+ * fingerprint is there to check it with */
+static int answer_after_handshake(const char *fingerprint, bool media) {
+
+    Setup t = {0};
+    memset(&events, 0, sizeof(events));
+    t.loop = test_loop();
+    t.proxy = ov_ice_proxy_multiplexing_create(test_config(t.loop));
+    t.offer = ov_sdp_parse(TEST_SDP, strlen(TEST_SDP));
+    const char *id = ov_ice_proxy_generic_create_session(t.proxy, t.offer);
+    testrun(id);
+    ov_id_set(t.session, id);
+    testrun(peer_init(&t.peer, t.offer));
+
+    ov_sdp_session *answer = answer_sdp(&t.peer, fingerprint, "active", true);
+    testrun(answer);
+
+    peer_check(&t.peer);
+    run(t.loop, 20000);
+    peer_io(&t.peer, TEST_PASS);
+    peer_dtls_start(&t.peer, "SRTP_AES128_CM_SHA1_80");
+    peer_dtls_io(&t.peer, NULL, 0);
+
+    for (int i = 0; (i < 1000) && !t.peer.dtls.done; i++) {
+        run(t.loop, 5000);
+        peer_io(&t.peer, TEST_PASS);
+        DTLSv1_handle_timeout(t.peer.dtls.ssl);
+    }
+
+    testrun(t.peer.dtls.done);
+
+    Pair *pair = get_session(&t)->streams->pairs;
+    for (int i = 0; (i < 200) && pair && !pair->dtls.handshaked; i++) {
+        run(t.loop, 5000);
+        peer_io(&t.peer, TEST_PASS);
+    }
+
+    // kept without keys, with an end
+    testrun(pair && pair->dtls.ssl && pair->dtls.handshaked);
+    testrun(!pair->srtp.ready);
+    testrun(pair->dtls.waits_for_answer);
+    testrun(pair->dtls.handshake_deadline_usec >
+            ov_time_get_current_time_usecs() + OV_ICE_PROXY_DTLS_HANDSHAKE_USECS);
+    testrun(OV_TIMER_INVALID != pair->dtls.timer);
+
+    /* A forged record: SSL_is_init_finished of OpenSSL 3.0 is false from then
+     * on, the association is done nevertheless */
+    const uint8_t forged[] = {0x17, 0xfe, 0xfd, 0, 1, 0,    0,
+                              0,    0,    1,    2, 0, 1, 0x00};
+    testrun(0 < BIO_write(pair->dtls.read, forged, sizeof(forged)));
+    uint8_t none[64] = {0};
+    SSL_read(pair->dtls.ssl, none, sizeof(none));
+    ERR_clear_error();
+    testrun(OV_ICE_PROXY_GENERIC_COMPLETED !=
+            get_session(&t)->streams->state_protocol.dtls);
+
+    if (!answer->description) return -1;
+
+    testrun(ov_ice_proxy_generic_update_session(t.proxy, t.session, answer));
+
+    for (int i = 0; (i < 400) && (0 == events.completed); i++) {
+        if (0 == i % 20) peer_check(&t.peer);
+        run(t.loop, 5000);
+        peer_io(&t.peer, TEST_PASS);
+        if (!media && (100 < i)) break;
+    }
+
+    if (media) {
+
+        testrun(1 == events.completed);
+        const uint8_t payload[100] = {1};
+        for (int i = 0; i < 5; i++)
+            peer_send_rtp(&t.peer, payload, sizeof(payload));
+        run(t.loop, 50000);
+        testrun(5 == events.io_count);
+
+    } else {
+
+        // another certificate than the one of the answer: nothing is used
+        testrun(0 == events.completed);
+        testrun(OV_ICE_PROXY_GENERIC_COMPLETED !=
+                get_session(&t)->streams->state_protocol.dtls);
+        for (Pair *p = get_session(&t)->streams->pairs; p; p = ov_node_next(p))
+            testrun(!p->srtp.ready && !p->dtls.ssl);
+    }
+
+    ov_sdp_session_free(answer);
+    setup_clear(&t);
+    return testrun_log_success();
+}
+
+int test_answer_after_handshake(void) {
+
+    testrun(0 <= answer_after_handshake(test_fingerprint(), true));
+
+    char other[OV_ICE_DTLS_FINGERPRINT_MAX] = {0};
+    snprintf(other, sizeof(other), "%s", test_fingerprint());
+    char *last = other + strlen(other) - 1;
+    *last = ('0' == *last) ? '1' : '0';
+    testrun(0 <= answer_after_handshake(other, false));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int all_tests(void) {
 
     testrun_init();
@@ -4021,6 +4294,7 @@ int all_tests(void) {
     testrun_test(test_drop_in_state_callback);
     testrun_test(test_plain_stun);
     testrun_test(test_candidates_of_others);
+    testrun_test(test_candidate_of_other_ufrag);
     testrun_test(test_candidate_limit);
     testrun_test(test_create_session_formats);
     testrun_test(test_session_update);
@@ -4033,6 +4307,7 @@ int all_tests(void) {
     testrun_test(test_session_update_candidates);
     testrun_test(test_stream_candidate_in);
     testrun_test(test_stream_send_invalid);
+    testrun_test(test_media_sequence_jump);
     testrun_test(test_pair_functions);
     testrun_test(test_cookie_protection_bounded);
     testrun_test(test_stream_order_prune);
@@ -4052,6 +4327,7 @@ int all_tests(void) {
     testrun_test(test_pair_send_ipv6);
     testrun_test(test_prune_keeps_selected);
     testrun_test(test_config_values_kept);
+    testrun_test(test_answer_after_handshake);
 
     return testrun_counter;
 }

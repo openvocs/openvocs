@@ -53,17 +53,46 @@ export default class ov_Loading extends HTMLElement {
         }
     }*/
 
+    // { message } while shown, undefined otherwise
+    #loading;
+    #notice;
+
     show(message) {
-        this.#dom.loading_screen.classList.add("loading");
-        if (message) {
-            this.#dom.message.innerText = message;
-            this.#dom.message.classList.remove("hidden");
-        }
+        this.#loading = { message: message };
+        this.#update();
     }
 
     hide() {
-        this.#dom.loading_screen.classList.remove("loading");
-        this.#dom.message.classList.add("hidden");
+        this.#loading = undefined;
+        this.#update();
+    }
+
+    // A state which lasts (e.g. no connection): shown instead of the messages
+    // of show(), and until hide_notice(), whatever is hidden meanwhile
+    show_notice(message) {
+        this.#notice = { message: message };
+        this.#update();
+    }
+
+    hide_notice() {
+        this.#notice = undefined;
+        this.#update();
+    }
+
+    #update() {
+        if (!this.#dom.loading_screen || !this.#dom.message)
+            return; // (not rendered yet, see connectedCallback)
+        const shown = this.#notice || this.#loading;
+        if (shown) {
+            this.#dom.loading_screen.classList.add("loading");
+            if (shown.message) {
+                this.#dom.message.innerText = shown.message;
+                this.#dom.message.classList.remove("hidden");
+            }
+        } else {
+            this.#dom.loading_screen.classList.remove("loading");
+            this.#dom.message.classList.add("hidden");
+        }
     }
 
     delayed_hide() {
@@ -80,6 +109,8 @@ export default class ov_Loading extends HTMLElement {
         this.#dom.message = this.shadowRoot.querySelector("#message");
         this.#dom.button = this.shadowRoot.querySelector("#button");
 
+        this.#update();
+
         this.shadowRoot.getElementById("button").addEventListener("click", () => {
             this.dispatchEvent(new CustomEvent("loading_button_clicked", { bubbles: true }));
         });
@@ -94,11 +125,7 @@ export default class ov_Loading extends HTMLElement {
     }
 
     static style_sheet = CSS.fetch_style_sheet("/components/loading/loading_screen.css");
-    static template = async function () {
-        const response = await fetch('/components/loading/loading_screen.html');
-        let dom = new DOMParser().parseFromString(await response.text(), 'text/html');
-        return dom.querySelector('template');
-    }();
+    static template = CSS.fetch_template('/components/loading/loading_screen.html');
 }
 
 customElements.define('ov-loading', ov_Loading);

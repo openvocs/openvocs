@@ -34,6 +34,10 @@
 #include <ov_net/ov_event_loop.h>
 #include "ov_rtp_frame.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 struct ov_rtp_app;
@@ -67,6 +71,8 @@ typedef struct {
      */
     void (*socket_dropped)(int fd, int error, void *userdata);
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 } ov_rtp_app_config;
 
 /*----------------------------------------------------------------------------*/
@@ -126,4 +132,9 @@ bool ov_rtp_app_send_socket(int sd_to_send_from, ov_rtp_frame const *frame,
                             ov_ip_version ip_version);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif

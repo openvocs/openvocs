@@ -377,8 +377,11 @@ static ov_value *attributes_create(const ov_sdp_list *list) {
             if (ov_value_object_get(flags, node->key))
                 continue;
 
-            if (!ov_value_object_set(flags, node->key, ov_value_null()))
+            val = ov_value_null();
+            if (!ov_value_object_set(flags, node->key, val))
                 goto error;
+
+            val = NULL;
         }
 
         exists = ov_value_object_get(out, node->key);
@@ -1529,12 +1532,12 @@ ov_sdp_session *ov_sdp_from_value(const ov_value *obj) {
     size_t valid_length = strlen(valid);
     session = ov_sdp_session_free(session);
     session = ov_sdp_parse(valid, valid_length);
-    valid = ov_data_pointer_free(valid);
+    valid = ov_sdp_string_free_wiped(valid, 0);
 
     if (session)
         return session;
 error:
-    valid = ov_data_pointer_free(valid);
+    valid = ov_sdp_string_free_wiped(valid, 0);
     session = ov_sdp_session_free(session);
     return NULL;
 }
@@ -1582,11 +1585,11 @@ ov_sdp_session *ov_sdp_session_from_value(const ov_value *value) {
     if (!session)
         goto error;
 
-    sdp_string = ov_data_pointer_free(sdp_string);
+    sdp_string = ov_sdp_string_free_wiped(sdp_string, sdp_string_len);
     return session;
 
 error:
-    sdp_string = ov_data_pointer_free(sdp_string);
+    sdp_string = ov_sdp_string_free_wiped(sdp_string, sdp_string_len);
     session = ov_sdp_session_free(session);
     return NULL;
 }
@@ -1606,7 +1609,7 @@ ov_value *ov_sdp_session_to_value(const ov_sdp_session *session) {
         goto error;
 
     out = ov_value_string(string);
-    string = ov_data_pointer_free(string);
+    string = ov_sdp_string_free_wiped(string, 0);
     return out;
 error:
     ov_value_free(out);

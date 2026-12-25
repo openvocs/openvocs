@@ -34,6 +34,10 @@
 #include <ov_base/ov_time.h>
 #include <ctype.h>
 
+/* What only has to happen gets 10 s, counted by the clock: the turns of a loop
+ * are no time, there are many of them while a thread waits for a processor */
+#define WAIT_USEC (10ULL * 1000 * 1000)
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -860,7 +864,9 @@ int check_connection_messages(void){
         remote = -1;
 
         size_t accepted = 0;
-        for (size_t i = 0; (i < 100) && (0 == accepted); i++){
+        for (uint64_t start_ = ov_time_get_current_time_usecs();
+             (0 == accepted) &&
+             (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);){
                 loop->run(loop, 10 * 1000);
                 accepted = accept_all(server, &remote);
         }
@@ -882,7 +888,9 @@ int check_connection_messages(void){
         close(server);
         close(remote);
 
-        for (size_t i = 0; (i < 100) && (-1 != cc->socket); i++)
+        for (uint64_t start_ = ov_time_get_current_time_usecs();
+             (-1 != cc->socket) &&
+             (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
                 loop->run(loop, 10 * 1000);
 
         testrun(-1 == cc->socket);

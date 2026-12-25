@@ -34,6 +34,10 @@
 #include "ov_event_loop.h"
 #include <ov_base/ov_id.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Opaque wall-clock UTC callback scheduler. */
 typedef struct ov_timed ov_timed;
 
@@ -44,6 +48,8 @@ typedef struct ov_timed_config{
 
     ov_event_loop *loop; /**< Event loop used to drive scheduled callbacks. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 } ov_timed_config;
 
 /*
@@ -90,5 +96,10 @@ bool ov_timed_add(
 bool ov_timed_del(
     ov_timed *self,
     const ov_id id);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_timed_h */

@@ -68,7 +68,7 @@ endif
 NOT_BUILT    := %/ov_format_codec.c
 LIBS         := ov_arch ov_log ov_base ov_value ov_net ov_rtp ov_format
 LIB_SOURCES  := $(foreach lib,$(LIBS),\
-                $(filter-out %_test.c %_test_fixture.c $(NOT_BUILT),$(shell find $(ROOT)/src/lib/$(lib) -name '*.c')))
+                $(filter-out %_test.c %_test_fixture.c $(NOT_BUILT),$(shell find $(ROOT)/src/lib/$(lib) -name '*.c' ! -path '*/test_plugin/*')))
 LIB_OBJECTS  := $(patsubst $(ROOT)/src/lib/%.c,$(OBJ)/lib/%.o,$(LIB_SOURCES))
 
 DEFINITIONS  := -D _DEFAULT_SOURCE -D _POSIX_C_SOURCE=200809 -D _XOPEN_SOURCE=500 \
@@ -79,6 +79,11 @@ DEFINITIONS  := -D _DEFAULT_SOURCE -D _POSIX_C_SOURCE=200809 -D _XOPEN_SOURCE=50
                 -D OV_VERSION_COMPILER='"$(FUZZ_CC)"' \
                 -D OV_PLUGINS_INSTALLDIR='"/usr/lib/openvocs/plugins"' \
                 -D OV_TEST_RESOURCE_DIR='"$(ROOT)/build/test/ov_format/resources/"'
+
+# ov_format_crypt: a key derivation for each input, a cheap one here. Such a
+# build is refused without the mark, which clang sets for libFuzzer itself.
+DEFINITIONS  += -D FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION \
+                -D OV_FORMAT_CRYPT_KDF_ITERATIONS=1
 
 PKG_CFLAGS   := $(shell pkg-config --cflags openssl 2>/dev/null)
 PKG_LIBS     := $(shell pkg-config --libs openssl 2>/dev/null)

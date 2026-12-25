@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload || true
+    fi
+
+    # the default configuration, only if there is none (it does not fail)
+    /usr/lib/openvocs/ov_config_service.sh merge || true
+fi

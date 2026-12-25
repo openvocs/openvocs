@@ -45,6 +45,10 @@
 #ifndef ov_stun_xor_mapped_address_h
 #define ov_stun_xor_mapped_address_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define STUN_XOR_MAPPED_ADDRESS 0x0020 /**< STUN XOR-MAPPED-ADDRESS attribute type (RFC 5389). */
 
 #include <inttypes.h>
@@ -135,5 +139,10 @@ bool ov_stun_xor_address_encode(uint8_t *buffer, size_t length,
 bool ov_stun_xor_address_decode(const uint8_t *buffer, size_t length,
                                 const uint8_t *head,
                                 struct sockaddr_storage **address);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_stun_xor_mapped_address_h */

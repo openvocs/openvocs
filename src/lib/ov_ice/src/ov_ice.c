@@ -28,6 +28,7 @@
         ------------------------------------------------------------------------
 */
 #include "ov_ice_internal.h"
+#include "ov_ice_session_internal.h"
 #include <math.h>
 #include <ov_arch/ov_arch_memory.h>
 #include <ov_base/ov_utils.h>
@@ -97,29 +98,136 @@ static void *interface_free(void *self) {
  *      ------------------------------------------------------------------------
  */
 
+/* One table for all sessions. If it is full the oldest one goes: a check whose
+ * answer is not awaited any more, instead of the new one, which failed the
+ * pair for good. */
+#ifndef OV_ICE_TRANSACTIONS_MAX
 #define OV_ICE_TRANSACTIONS_MAX 65536
+#endif
 
-typedef struct Transaction {
+/* Of one pair (or candidate): more than a pair without any answer is checked,
+ * see ov_ice_pair_send_stun_binding_request. The oldest one goes. */
+#define OV_ICE_TRANSACTIONS_OF_USER_MAX 128
 
-    ov_node node;
+/* The timers of the ICE which could not be set are not tried again more often */
+#define OV_ICE_TIMERS_RETRY_USECS (100 * 1000)
+
+typedef struct Transaction Transaction;
+
+/* The transactions of one userdata, in order of creation */
+typedef struct TransactionUser {
+
+    void *data;
+    size_t count;
+    Transaction *first;
+    Transaction *last;
+
+} TransactionUser;
+
+struct Transaction {
+
+    ov_node node; // of all transactions, in order of creation
 
     char id[13];
     uint64_t created;
     void *data;
 
+    TransactionUser *user;
+    Transaction *user_next;
+    Transaction *user_prev;
+
     // the role a Binding request was sent with, see ov_ice_internal.h
     bool controlling;
-
-} Transaction;
+};
 
 /*----------------------------------------------------------------------------*/
 
+static void transaction_unlink_user(ov_ice *self, Transaction *t) {
+
+    TransactionUser *user = t->user;
+    if (!user)
+        return;
+
+    if (t->user_prev)
+        t->user_prev->user_next = t->user_next;
+    else
+        user->first = t->user_next;
+
+    if (t->user_next)
+        t->user_next->user_prev = t->user_prev;
+    else
+        user->last = t->user_prev;
+
+    t->user = NULL;
+    user->count--;
+
+    if (0 != user->count)
+        return;
+
+    ov_dict_remove(self->transaction_users, user->data);
+    free(user);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* @returns false if there is no memory */
+static bool transaction_link_user(ov_ice *self, Transaction *t) {
+
+    if (!t->data)
+        return true;
+
+    TransactionUser *user = ov_dict_get(self->transaction_users, t->data);
+
+    if (!user) {
+
+        user = calloc(1, sizeof(TransactionUser));
+        if (!user)
+            return false;
+
+        user->data = t->data;
+
+        if (!ov_dict_set(self->transaction_users, t->data, user, NULL)) {
+            free(user);
+            return false;
+        }
+    }
+
+    t->user = user;
+    t->user_prev = user->last;
+
+    if (user->last)
+        user->last->user_next = t;
+    else
+        user->first = t;
+
+    user->last = t;
+    user->count++;
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* (without a walk of the list, as ov_node_push and ov_node_remove do: it may
+ * have OV_ICE_TRANSACTIONS_MAX of them) */
 static void transaction_drop(ov_ice *self, Transaction *t) {
 
     if (!self || !t)
         return;
 
-    ov_node_remove_if_included((void **)&self->transaction_list, t);
+    Transaction *next = ov_node_next(t);
+    Transaction *prev = ov_node_prev(t);
+
+    if (prev)
+        prev->node.next = t->node.next;
+    else
+        self->transaction_list = next;
+
+    if (next)
+        next->node.prev = t->node.prev;
+    else
+        self->transaction_last = prev;
+
+    transaction_unlink_user(self, t);
 
     // the dict holds the pointer only
     ov_dict_remove(self->transactions, t->id);
@@ -129,14 +237,50 @@ static void transaction_drop(ov_ice *self, Transaction *t) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The list is in order of creation */
+static void transactions_expire(ov_ice *self) {
+
+    const uint64_t now = ov_time_get_current_time_usecs();
+    const uint64_t lifetime = self->config.limits.transaction_lifetime_usecs;
+
+    while (self->transaction_list) {
+
+        Transaction *t = self->transaction_list;
+
+        // (no sum: a lifetime which is practically no limit wrapped)
+        if ((now < t->created) || (now - t->created < lifetime))
+            break;
+
+        transaction_drop(self, t);
+    }
+}
+
+/*----------------------------------------------------------------------------*/
+
+static void timers_ensure(ov_ice *self);
+static void timers_retry(ov_ice *self);
+
+/*----------------------------------------------------------------------------*/
+
+static bool transaction_id_to_key(const uint8_t *transaction_id,
+                                  char key[13]) {
+
+    if (!transaction_id || memchr(transaction_id, 0, 12))
+        return false;
+
+    memcpy(key, transaction_id, 12);
+    key[12] = 0;
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
 bool ov_ice_transaction_unset(ov_ice *self, const uint8_t *transaction_id) {
 
     char key[13] = {0};
 
-    if (!self || !transaction_id)
+    if (!self || !transaction_id_to_key(transaction_id, key))
         goto error;
-
-    strncpy(key, (char *)transaction_id, 12);
 
     Transaction *t = ov_dict_get(self->transactions, key);
     if (!t)
@@ -159,8 +303,17 @@ bool ov_ice_transaction_create(ov_ice *self, uint8_t *buffer, size_t size,
     if (!self || !buffer || size < 12)
         goto error;
 
+    /* With each check, whatever became of the timers */
+    timers_retry(self);
+    transactions_expire(self);
+
+    TransactionUser *user = ov_dict_get(self->transaction_users, userdata);
+
+    if (user && (user->count >= OV_ICE_TRANSACTIONS_OF_USER_MAX))
+        transaction_drop(self, user->first);
+
     if (ov_dict_count(self->transactions) >= OV_ICE_TRANSACTIONS_MAX)
-        goto error;
+        transaction_drop(self, self->transaction_list);
 
     transaction = calloc(1, sizeof(Transaction));
     if (!transaction)
@@ -185,10 +338,19 @@ bool ov_ice_transaction_create(ov_ice *self, uint8_t *buffer, size_t size,
 
     key = NULL;
 
-    if (!ov_node_push((void **)&self->transaction_list, transaction)) {
+    if (!transaction_link_user(self, transaction)) {
         ov_dict_remove(self->transactions, transaction->id);
         goto error;
     }
+
+    if (self->transaction_last) {
+        self->transaction_last->node.next = &transaction->node;
+        transaction->node.prev = &self->transaction_last->node;
+    } else {
+        self->transaction_list = transaction;
+    }
+
+    self->transaction_last = transaction;
 
     memcpy(buffer, transaction->id, 12);
     return true;
@@ -204,10 +366,8 @@ void *ov_ice_transaction_peek(ov_ice *self, const uint8_t *transaction_id) {
 
     char key[13] = {0};
 
-    if (!self || !transaction_id)
+    if (!self || !transaction_id_to_key(transaction_id, key))
         return NULL;
-
-    strncpy(key, (char *)transaction_id, 12);
 
     Transaction *t = ov_dict_get(self->transactions, key);
     return t ? t->data : NULL;
@@ -221,10 +381,8 @@ bool ov_ice_transaction_set_controlling(ov_ice *self,
 
     char key[13] = {0};
 
-    if (!self || !transaction_id)
+    if (!self || !transaction_id_to_key(transaction_id, key))
         return false;
-
-    strncpy(key, (char *)transaction_id, 12);
 
     Transaction *t = ov_dict_get(self->transactions, key);
     if (!t)
@@ -241,10 +399,8 @@ int ov_ice_transaction_controlling(ov_ice *self,
 
     char key[13] = {0};
 
-    if (!self || !transaction_id)
+    if (!self || !transaction_id_to_key(transaction_id, key))
         return -1;
-
-    strncpy(key, (char *)transaction_id, 12);
 
     Transaction *t = ov_dict_get(self->transactions, key);
     if (!t)
@@ -274,10 +430,8 @@ void *ov_ice_transaction_get(ov_ice *self, const uint8_t *transaction_id) {
 
     char key[13] = {0};
 
-    if (!self || !transaction_id)
+    if (!self || !transaction_id_to_key(transaction_id, key))
         goto error;
-
-    strncpy(key, (char *)transaction_id, 12);
 
     Transaction *t = ov_dict_get(self->transactions, key);
     if (!t)
@@ -297,19 +451,30 @@ bool ov_ice_transaction_drop(ov_ice *self, const void *userdata) {
     if (!self || !userdata)
         return false;
 
-    Transaction *next = self->transaction_list;
-    Transaction *t = NULL;
+    // (freed with the last one of its transactions)
+    TransactionUser *user = ov_dict_get(self->transaction_users, userdata);
+    size_t count = user ? user->count : 0;
 
-    while (next) {
-
-        t = next;
-        next = ov_node_next(next);
-
-        if (t->data == userdata)
-            transaction_drop(self, t);
-    }
+    while (0 < count--)
+        transaction_drop(self, user->first);
 
     return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool expire_transactions(uint32_t timer_id, void *data);
+
+static bool transactions_timer_set(ov_ice *self) {
+
+    uint64_t interval = self->config.limits.transaction_lifetime_usecs;
+    if (interval > 1000 * 1000)
+        interval = 1000 * 1000;
+
+    self->timer.transactions = self->config.loop->timer.set(
+        self->config.loop, interval, self, expire_transactions);
+
+    return (OV_TIMER_INVALID != self->timer.transactions);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -324,28 +489,8 @@ static bool expire_transactions(uint32_t timer_id, void *data) {
 
     self->timer.transactions = OV_TIMER_INVALID;
 
-    uint64_t now = ov_time_get_current_time_usecs();
-    uint64_t lifetime = self->config.limits.transaction_lifetime_usecs;
-
-    /* The list is in order of creation */
-
-    while (self->transaction_list) {
-
-        Transaction *t = self->transaction_list;
-
-        if (now < t->created + lifetime)
-            break;
-
-        transaction_drop(self, t);
-    }
-
-    uint64_t interval = lifetime;
-    if (interval > 1000 * 1000)
-        interval = 1000 * 1000;
-
-    self->timer.transactions = self->config.loop->timer.set(
-        self->config.loop, interval, self, expire_transactions);
-
+    transactions_expire(self);
+    timers_ensure(self);
     return true;
 }
 
@@ -390,6 +535,19 @@ static bool init_config(ov_ice_config *config) {
         config->limits.stun.connectivity_pace_usecs =
             OV_ICE_DEFAULT_CONNECTIVITY_PACE_USECS;
 
+    /* Checks without a pause were a busy loop, and a flood for the peer */
+    if (OV_ICE_CONNECTIVITY_PACE_MIN_USECS >
+        config->limits.stun.connectivity_pace_usecs) {
+
+        ov_log_warning("ICE connectivity pace %" PRIu64
+                       " usecs taken as %i usecs",
+                       config->limits.stun.connectivity_pace_usecs,
+                       OV_ICE_CONNECTIVITY_PACE_MIN_USECS);
+
+        config->limits.stun.connectivity_pace_usecs =
+            OV_ICE_CONNECTIVITY_PACE_MIN_USECS;
+    }
+
     if (0 == config->limits.stun.session_timeout_usecs)
         config->limits.stun.session_timeout_usecs =
             OV_ICE_DEFAULT_SESSION_TIMEOUT_USECS;
@@ -423,6 +581,105 @@ static bool load_certificates(SSL_CTX *ctx, const ov_ice_config *config,
 
 /*----------------------------------------------------------------------------*/
 
+static bool renew_dtls_keys(uint32_t timer_id, void *data);
+
+static bool dtls_keys_timer_set(ov_ice *self) {
+
+    self->timer.dtls_key_renew = self->config.loop->timer.set(
+        self->config.loop, self->config.dtls.dtls.keys.lifetime_usec, self,
+        renew_dtls_keys);
+
+    return (OV_TIMER_INVALID != self->timer.dtls_key_renew);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool session_timers_ensure(const void *key, void *value, void *data) {
+
+    UNUSED(key);
+
+    if (value && !ov_ice_session_i_timers_ensure(value))
+        *(bool *)data = false;
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Set the timers which are not set. One which could not be set (all of the
+ * loop are taken) was lost for good: no transaction expired any more, or the
+ * keys of the cookies were never rotated again. */
+static void timers_ensure(ov_ice *self) {
+
+    bool ok = true;
+
+    if (self->timer.sessions_lost) {
+
+        bool sessions_ok = true;
+        ov_dict_for_each(self->sessions, &sessions_ok, session_timers_ensure);
+
+        self->timer.sessions_lost = !sessions_ok;
+        ok = sessions_ok;
+    }
+
+    if ((OV_TIMER_INVALID == self->timer.transactions) &&
+        !transactions_timer_set(self))
+        ok = false;
+
+    if ((OV_TIMER_INVALID == self->timer.dtls_key_renew) &&
+        !dtls_keys_timer_set(self))
+        ok = false;
+
+    if (ok) {
+        self->timer.lost_usec = 0;
+        return;
+    }
+
+    // told once, not with each try
+    if (0 == self->timer.lost_usec)
+        ov_log_error("ICE could not set the timer for transactions, DTLS "
+                     "cookie keys or a session, tried again later");
+
+    self->timer.lost_usec = ov_time_get_current_time_usecs();
+}
+
+/*----------------------------------------------------------------------------*/
+
+void ov_ice_i_timer_lost(ov_ice *self) {
+
+    if (!self)
+        return;
+
+    self->timer.sessions_lost = true;
+
+    // (the time of the next try is not put off by one more)
+    if (0 != self->timer.lost_usec)
+        return;
+
+    ov_log_error("ICE could not set a timer of a session, tried again later");
+    self->timer.lost_usec = ov_time_get_current_time_usecs();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The next opportunity after timers_ensure failed: called with each
+ * transaction and each new session */
+static void timers_retry(ov_ice *self) {
+
+    if (0 == self->timer.lost_usec)
+        return;
+
+    const uint64_t now = ov_time_get_current_time_usecs();
+
+    if ((now >= self->timer.lost_usec) &&
+        (now - self->timer.lost_usec < OV_ICE_TIMERS_RETRY_USECS))
+        return;
+
+    timers_ensure(self);
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool renew_dtls_keys(uint32_t timer_id, void *data) {
 
     UNUSED(timer_id);
@@ -443,13 +700,10 @@ static bool renew_dtls_keys(uint32_t timer_id, void *data) {
         ov_log_error("Failed to rotate DTLS cookie keys - will retry");
     }
 
-    self->timer.dtls_key_renew = self->config.loop->timer.set(
-        self->config.loop, self->config.dtls.dtls.keys.lifetime_usec, self,
-        renew_dtls_keys);
+    ov_dtls_ctx_log_expiry_daily(self->dtls.ctx, self->config.dtls.cert,
+                                 &self->dtls.expiry_logged_usec);
 
-    if (OV_TIMER_INVALID == self->timer.dtls_key_renew)
-        goto error;
-
+    timers_ensure(self);
     return true;
 error:
     return false;
@@ -616,6 +870,10 @@ static bool init_dtls(ov_ice *self) {
     if (!init_dtls_ctx(self, self->dtls.ctx, "DTLS"))
         goto error;
 
+    self->dtls.expiry_logged_usec = 0;
+    ov_dtls_ctx_log_expiry_daily(self->dtls.ctx, self->config.dtls.cert,
+                                 &self->dtls.expiry_logged_usec);
+
     if (!init_dtls_ctx(self, self->dtls.client_ctx, "DTLS client"))
         goto error;
 
@@ -631,11 +889,7 @@ static bool init_dtls(ov_ice *self) {
     SSL_CTX_set_stateless_cookie_verify_cb(self->dtls.ctx,
                                            ice_dtls_stateless_cookie_verify);
 
-    self->timer.dtls_key_renew = self->config.loop->timer.set(
-        self->config.loop, self->config.dtls.dtls.keys.lifetime_usec, self,
-        renew_dtls_keys);
-
-    if (OV_TIMER_INVALID == self->timer.dtls_key_renew)
+    if (!dtls_keys_timer_set(self))
         goto error;
 
     if (!ov_dtls_cert_file_fingerprint(self->config.dtls.cert, OV_HASH_SHA256,
@@ -688,8 +942,13 @@ ov_ice *ov_ice_create(ov_ice_config *config) {
     self->consent.interval_max_usecs = OV_ICE_CONSENT_INTERVAL_MAX_USECS;
     self->consent.timeout_usecs = OV_ICE_CONSENT_TIMEOUT_USECS;
 
-    // counted: ov_ice_free gives it back
-    ov_ice_dtls_filter_init();
+    // counted: ov_ice_free gives it back, if it was taken
+    if (!ov_ice_dtls_filter_init()) {
+        ov_log_error("Failed to init the DTLS filter");
+        goto error;
+    }
+
+    self->dtls_filter = true;
 
     if (!init_dtls(self)) {
         ov_log_error("Failed to init DTLS");
@@ -707,7 +966,8 @@ ov_ice *ov_ice_create(ov_ice_config *config) {
     d_config.value.data_function.free = NULL;
 
     self->transactions = ov_dict_create(d_config);
-    if (!self->transactions)
+    self->transaction_users = ov_dict_create(ov_dict_intptr_key_config(255));
+    if (!self->transactions || !self->transaction_users)
         goto error;
 
     d_config.value.data_function.free = ov_ice_session_free;
@@ -716,8 +976,10 @@ ov_ice *ov_ice_create(ov_ice_config *config) {
     if (!self->sessions)
         goto error;
 
-    if (!expire_transactions(0, self))
+    if (!transactions_timer_set(self)) {
+        ov_log_error("Failed to set the timer for ICE transactions");
         goto error;
+    }
 
     return self;
 error:
@@ -745,6 +1007,15 @@ ov_ice *ov_ice_free(ov_ice *self) {
     if (!ov_ice_cast(self))
         goto error;
 
+    if (0 < self->callbacks_running) {
+
+        /* Out of a callback of this ICE (or the IO of one of its sockets):
+         * whatever called uses it after the callback returned. */
+        ov_log_error("ov_ice_free called from within a callback of the ICE - "
+                     "refused, free it after the callback returned");
+        goto error;
+    }
+
     if (self->resolver)
         self->resolver = ov_socket_async_free(self->resolver);
 
@@ -753,6 +1024,7 @@ ov_ice *ov_ice_free(ov_ice *self) {
 
     transactions_clear(self);
     self->transactions = ov_dict_free(self->transactions);
+    self->transaction_users = ov_dict_free(self->transaction_users);
 
     if (OV_TIMER_INVALID != self->timer.transactions)
         ov_event_loop_timer_unset(self->config.loop, self->timer.transactions,
@@ -772,7 +1044,10 @@ ov_ice *ov_ice_free(ov_ice *self) {
         SSL_CTX_free(self->dtls.client_ctx);
     }
 
-    ov_ice_dtls_filter_deinit();
+    if (self->dtls_filter)
+        ov_ice_dtls_filter_deinit();
+
+    self->dtls_filter = false;
 
     ov_ice_server *server = NULL;
 
@@ -791,11 +1066,14 @@ error:
 /*----------------------------------------------------------------------------*/
 
 static uint64_t ice_value_to_u64(const ov_value *val) {
-    if (!ov_value_is_number(val))
+    if (!val || ov_value_is_null(val))
         return 0;
-    double d = ov_value_get_number(val);
-    if (!isfinite(d) || (d < 0.0) || (d >= 18446744073709551616.0))
+    double d = ov_value_is_number(val) ? ov_value_get_number(val) : -1.0;
+    if (!isfinite(d) || (d < 0.0) || (d >= 18446744073709551616.0)) {
+        ov_log_warning("ICE config: a limit is no valid number - the default "
+                       "is used");
         return 0;
+    }
     return (uint64_t)d;
 }
 
@@ -886,8 +1164,11 @@ bool ov_ice_add_server(ov_ice *self, ov_ice_server server) {
         goto error;
     }
 
+    ov_arch_explicit_bzero(&server.auth, sizeof(server.auth));
     return true;
 error:
+    // the copy of this function, the caller has its own
+    ov_arch_explicit_bzero(&server.auth, sizeof(server.auth));
     return false;
 }
 
@@ -897,7 +1178,7 @@ bool ov_ice_update_server_auth(ov_ice *self, ov_ice_server server) {
 
     if (!self || (OV_ICE_TURN_SERVER != server.type) ||
         (0 == server.auth.user[0]) || (0 == server.auth.pass[0]))
-        return false;
+        goto error;
 
     for (ov_ice_server *srv = self->server; srv; srv = ov_node_next(srv)) {
 
@@ -915,6 +1196,8 @@ bool ov_ice_update_server_auth(ov_ice *self, ov_ice_server server) {
         return true;
     }
 
+error:
+    ov_arch_explicit_bzero(&server.auth, sizeof(server.auth));
     return false;
 }
 
@@ -1026,6 +1309,8 @@ const char *ov_ice_create_session_offer(ov_ice *self, ov_sdp_session *sdp) {
     if (!self || !sdp)
         goto error;
 
+    timers_retry(self);
+
     if (ov_dict_count(self->sessions) >= OV_ICE_SESSIONS_MAX) {
         ov_log_warning("ICE session limit (%u) reached", OV_ICE_SESSIONS_MAX);
         goto error;
@@ -1055,6 +1340,8 @@ const char *ov_ice_create_session_answer(ov_ice *self, ov_sdp_session *sdp) {
 
     if (!self || !sdp)
         goto error;
+
+    timers_retry(self);
 
     if (ov_dict_count(self->sessions) >= OV_ICE_SESSIONS_MAX) {
         ov_log_warning("ICE session limit (%u) reached", OV_ICE_SESSIONS_MAX);
@@ -1190,6 +1477,7 @@ bool ov_ice_set_port_range(ov_ice *self, uint32_t min, uint32_t max) {
 
     self->ports.min = min;
     self->ports.max = max;
+    self->ports.next = min;
 
     return true;
 error:
@@ -1335,4 +1623,15 @@ ov_ice_config ov_ice_get_config(const ov_ice *self) {
     if (!self)
         return (ov_ice_config){0};
     return self->config;
+}
+
+/*----------------------------------------------------------------------------*/
+
+const ov_ice_config *ov_ice_config_of(const ov_ice *self) {
+
+    static const ov_ice_config none = {0};
+
+    if (!self)
+        return &none;
+    return &self->config;
 }

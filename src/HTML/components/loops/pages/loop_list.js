@@ -72,10 +72,17 @@ export default class Loop_List {
 	}
 
 	sort() {
-		this.#loops = new Map([...this.#loops].sort(
-			(a, b) => (a[1].layout_pos.page > b[1].layout_pos.page) ? 1 : ((b[1].layout_pos.page > a[1].layout_pos.page) ? -1 :
-				(a[1].layout_pos.column > b[1].layout_pos.column) ? 1 : ((b[1].layout_pos.column > a[1].layout_pos.column) ? -1 :
-					(a[1].layout_pos.row > b[1].layout_pos.row) ? 1 : ((b[1].layout_pos.row > a[1].layout_pos.row) ? -1 : 0)))));
+		// those without a position are the last ones, by their name
+		const compare = (a, b) => a > b ? 1 : (b > a ? -1 : 0);
+		const number = (value) => value >= 1 ? Number(value) : Infinity;
+		this.#loops = new Map([...this.#loops].sort(([, a], [, b]) => {
+			for (const key of ["page", "column", "row"]) {
+				const result = compare(number(a.layout_pos[key]), number(b.layout_pos[key]));
+				if (result !== 0)
+					return result;
+			}
+			return a.layout_pos.row >= 1 ? 0 : compare(String(a.name), String(b.name));
+		}));
 	}
 
 	reset() {
@@ -90,10 +97,6 @@ export default class Loop_List {
 
 	get length() {
 		return this.#loops.size;
-	}
-
-	get sip() {
-		return Loop_List.#Loop_Element === "ov-sip-loop";
 	}
 
 	get rows() {
@@ -125,20 +128,24 @@ export default class Loop_List {
 	// returns array of loop pages
 	static parse(json) {
 		let pages = [new Loop_List()];
+		if (!json || typeof json !== "object")
+			return pages;
 		for (let id of Object.keys(json)) {
-			if (!json[id].layout_position)
+			if (!json[id] || typeof json[id] !== "object")
+				continue;
+			// (a loop the layout of the role does not know: the next free cell)
+			if (!Array.isArray(json[id].layout_position) || !json[id].layout_position.some(Boolean))
 				json[id].layout_position = [{}];
 			for (let pos of json[id].layout_position) {
 				if (pos) {
-					let loop = document.createElement(Loop_List.#Loop_Element);
+					let loop = document.createElement("ov-loop");
 					loop.parse(id, json[id], pos);
-					let page = parseInt(pos.page) - 1;
-					if (page || page === 0) {
-						for (let index = 0; index <= page; index++)
-							if (!(pages[index] instanceof Loop_List))
-								pages[index] = new Loop_List();
-						pages[page].add(loop);
-					}
+					let parsed = parseInt(pos.page, 10);
+					let page = (Number.isInteger(parsed) && parsed >= 1) ? parsed - 1 : 0;
+					for (let index = 0; index <= page; index++)
+						if (!(pages[index] instanceof Loop_List))
+							pages[index] = new Loop_List();
+					pages[page].add(loop);
 				}
 			}
 		}
@@ -146,17 +153,8 @@ export default class Loop_List {
 	}
 
 	static create_loop(id, data, pos) {
-		let loop = document.createElement(Loop_List.#Loop_Element);
+		let loop = document.createElement("ov-loop");
 		loop.parse(id, data, pos);
 		return loop;
 	}
-
-	static #Loop_Element = function () {
-		if (SIP === true) {
-			import("/extensions/sip/components/loop/loop.js");
-			return "ov-sip-loop";
-		} else {
-			return "ov-loop";
-		}
-	}();
 }

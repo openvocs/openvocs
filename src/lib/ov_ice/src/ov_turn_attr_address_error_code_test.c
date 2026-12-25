@@ -81,7 +81,21 @@ int test_ov_turn_attr_is_address_error_code(void) {
 int test_ov_turn_attr_address_error_code_encoding_length(void) {
 
     testrun(12 == ov_turn_attr_address_error_code_encoding_length(4));
-    testrun(8 + 10 == ov_turn_attr_address_error_code_encoding_length(10));
+    // padded
+    testrun(8 == ov_turn_attr_address_error_code_encoding_length(0));
+    testrun(12 == ov_turn_attr_address_error_code_encoding_length(1));
+    testrun(12 == ov_turn_attr_address_error_code_encoding_length(3));
+    testrun(8 + 12 == ov_turn_attr_address_error_code_encoding_length(10));
+
+    // what is written is as long, and does not fit a buffer without padding
+    uint8_t buffer[20] = {0};
+    uint8_t *next = NULL;
+    const uint8_t *phrase = (const uint8_t *)"0123456789";
+    testrun(ov_turn_attr_address_error_code_encode(buffer, 20, &next, 1, 440,
+                                                   phrase, 10));
+    testrun(next == buffer + 20);
+    testrun(!ov_turn_attr_address_error_code_encode(buffer, 18, &next, 1, 440,
+                                                    phrase, 10));
     return testrun_log_success();
 }
 

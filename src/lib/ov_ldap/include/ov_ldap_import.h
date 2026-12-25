@@ -41,6 +41,10 @@
 
 #include "ov_ldap.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -48,8 +52,29 @@ extern "C" {
 /*----------------------------------------------------------------------------*/
 
 /**
-        Optional ID validation predicate (e.g. ov_vocs_db_valid_id). When NULL,
-        any non-empty NUL-free string is accepted.
+        Key of a local role (one without "ldap": true) listing the members an
+        import of LDAP added to its "users" (an object of user ids, values
+        null). See ov_ldap_import_merge_roles.
+*/
+#define OV_LDAP_IMPORT_KEY_LDAP_USERS "ldap_users"
+
+/*----------------------------------------------------------------------------*/
+
+/** Longest id of the DB (a file name), see ov_ldap_import_valid_id */
+#define OV_LDAP_IMPORT_ID_MAX 255
+
+/**
+        May id be the id of a user, a role or a domain in the DB? It is the
+        check ov_vocs_db_valid_id does, for those who do not link the DB: not
+        empty, up to OV_LDAP_IMPORT_ID_MAX bytes, not starting with '.', not
+        "config.json" (any case), without '/', '\\' and control characters.
+*/
+bool ov_ldap_import_valid_id(const char *id);
+
+/**
+        Optional ID validation predicate (ov_ldap_import_valid_id,
+        ov_vocs_db_valid_id). When NULL, any non-empty NUL-free string is
+        accepted.
 */
 typedef bool (*ov_ldap_import_id_filter)(const char *id);
 
@@ -144,9 +169,10 @@ bool ov_ldap_import_map_members(ov_value *roles, const ov_value *users);
 /**
         Fetch users and (if config->roles && roles_out) roles over a single
         bound TLS/LDAP connection. On failure neither output is populated.
-        Each search is read whole and held in memory at once, up to 100000
-        entries (more are refused, not cut off): see the fetch functions in
-        ov_ldap_import.c for what that costs.
+        The entries of each search are counted as they are read, up to
+        100000 (one more abandons the search: refused, not cut off); what
+        was read is held in memory until the search is complete: see the
+        fetch functions in ov_ldap_import.c for what that costs.
         The roles only have users which are in *users_out: a member which
         was not read as a user (no entry with that uid, or one refused by
         valid_id) is left out.
@@ -170,11 +196,36 @@ bool ov_ldap_import_merge_users(ov_value *domain, const ov_value *ldap_users,
                                 bool drop_unflagged);
 
 /**
+        ov_ldap_import_merge_users with names LDAP never takes (besides
+        "admin"): the users a service gives rights of their own by name, e.g.
+        control/admins, daemon_users and vocs_users of ov_cc. In any ASCII
+        case: one LDAP lists is not added, one LDAP imported before
+        ("ldap": true) is dropped whether LDAP lists it or not, a local one
+        is kept (also with drop_unflagged).
+
+        @param domain         domain to merge into, see
+                              ov_ldap_import_merge_users
+        @param ldap_users     users of LDAP, see ov_ldap_import_merge_users
+        @param drop_unflagged see ov_ldap_import_merge_users
+        @param reserved       array of strings, NULL: none
+        @returns false for an invalid reserved (nothing changed)
+*/
+bool ov_ldap_import_merge_users_reserved(ov_value *domain,
+                                         const ov_value *ldap_users,
+                                         bool drop_unflagged,
+                                         const ov_value *reserved);
+
+/**
         Merge LDAP roles into domain["roles"].
           - Reserved roles ("admin", "data") are never created, modified, or
             removed.
           - Existing LDAP-owned roles have their "users" replaced.
-          - Existing local roles keep their members and receive LDAP members.
+          - Existing local roles keep their local members and receive LDAP
+            members. The members LDAP added are listed in the role's
+            "ldap_users" (OV_LDAP_IMPORT_KEY_LDAP_USERS); one of them LDAP
+            no longer has in the role (or at all, or the role itself is no
+            longer in LDAP) is removed from "users". A member the role had
+            before LDAP gave it is not listed and stays.
           - New roles are added with "ldap": true.
           - Outdated roles absent from ldap_roles are removed (respecting
             drop_unflagged).
@@ -191,10 +242,43 @@ bool ov_ldap_import_merge_roles(ov_value *domain, const ov_value *ldap_roles,
         The file can be read by its owner only. This is the owner of the file
         replaced, or of the directory if root creates a new one. false if it
         belongs to somebody else and the caller is not root.
+
+        The DB loads all of its files or, with one id it refuses, none (ov_cc
+        does not start). So these are left out, with an error in the log:
+          - ids of users and roles which are none (ov_ldap_import_valid_id),
+          - if path is the file of a domain in a DB
+            (DIR/auth/DOMAIN/config.json): ids of users and roles used
+            in another domain or in a project, and members of roles which are
+            users there only.
+        One of these which LDAP imported to the file before is removed.
+        Nothing is written, and false returned, if no id is left (or
+        ldap_users or ldap_roles is empty: all of the file would be removed),
+        if another file of that DB cannot be read or has the same domain, or if an id
+        used elsewhere is one of a user or role of the file which is not of
+        LDAP.
+
+        For any other path the ids of other domains are NOT known: whoever
+        copies the file to a DB has to see to it that they differ.
 */
 bool ov_ldap_import_write_domain_file(const char *path, const char *domain_id,
                                       const ov_value *ldap_users,
                                       const ov_value *ldap_roles);
+
+/**
+        ov_ldap_import_write_domain_file with the users reserved, see
+        ov_ldap_import_merge_users_reserved.
+
+        @param path       domain file, see ov_ldap_import_write_domain_file
+        @param domain_id  id of the domain
+        @param ldap_users users of LDAP (may be NULL)
+        @param ldap_roles roles of LDAP (may be NULL)
+        @param reserved   array of strings, NULL: none
+*/
+bool ov_ldap_import_write_domain_file_reserved(const char *path,
+                                               const char *domain_id,
+                                               const ov_value *ldap_users,
+                                               const ov_value *ldap_roles,
+                                               const ov_value *reserved);
 
 /*----------------------------------------------------------------------------*/
 
@@ -212,6 +296,11 @@ void ov_ldap_import_free_secret(char *secret);
 
 #ifdef __cplusplus
 }
+#endif
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
 #endif
 
 #endif /* ov_ldap_import_h */

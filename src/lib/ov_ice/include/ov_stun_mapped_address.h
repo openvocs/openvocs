@@ -45,6 +45,10 @@
 #ifndef ov_stun_mapped_address_h
 #define ov_stun_mapped_address_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define STUN_MAPPED_ADDRESS 0x0001 /**< STUN MAPPED-ADDRESS attribute type (RFC 5389). */
 
 #include <inttypes.h>
@@ -110,5 +114,10 @@ bool ov_stun_mapped_address_encode(uint8_t *buffer, size_t length,
 */
 bool ov_stun_mapped_address_decode(const uint8_t *buffer, size_t length,
                                    struct sockaddr_storage **address);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_stun_mapped_address_h */

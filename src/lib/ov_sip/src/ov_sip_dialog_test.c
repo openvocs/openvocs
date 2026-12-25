@@ -734,6 +734,27 @@ static int test_ov_sip_dialog_create_edges(void) {
     testrun(NULL == ov_sip_dialog_create_uas(inv, "b1"));
     inv = ov_sip_message_free(inv);
 
+    /* a malformed Record-Route is no route set without it (it was skipped,
+     * the dialog had the route set of the others) */
+
+    snprintf(lines, sizeof(lines),
+             "%sRecord-Route: <sip:p1.example.com;lr>>\r\n"
+             "Record-Route: <sip:p2.example.com;lr>\r\n",
+             contact);
+    inv = invite_with("sip:bob@example.com", "", ";tag=a1", lines);
+    testrun(inv);
+    testrun(NULL == ov_sip_dialog_create_uas(inv, "b1"));
+    inv = ov_sip_message_free(inv);
+
+    snprintf(lines, sizeof(lines),
+             "%sRecord-Route: <sip:p1.example.com;lr>\r\n"
+             "Record-Route: \"x <sip:p2.example.com;lr>\r\n",
+             contact);
+    inv = invite_with("sip:bob@example.com", "", ";tag=a1", lines);
+    testrun(inv);
+    testrun(NULL == ov_sip_dialog_create_uas(inv, "b1"));
+    inv = ov_sip_message_free(inv);
+
     /* ... of each Record-Route, in the order of the request */
 
     snprintf(lines, sizeof(lines),
@@ -776,6 +797,65 @@ static int test_ov_sip_dialog_create_edges(void) {
     inv = ov_sip_message_free(inv);
 
     res = ov_sip_message_free(res);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int test_ov_sip_dialog_verify_and_accept(void) {
+
+    ov_sip_message *inv = invite_with("sip:bob@example.com", "", ";tag=a1",
+                                      "Contact: <sip:alice@10.0.0.1:5060>\r\n");
+    testrun(inv);
+
+    ov_sip_dialog *dlg = ov_sip_dialog_create_uas(inv, "b1");
+    testrun(dlg);
+    inv = ov_sip_message_free(inv);
+    testrun(5 == dlg->remote_cseq);
+
+    uint16_t code = 17;
+
+    testrun(!ov_sip_dialog_verify_request(NULL, NULL, &code));
+    testrun(400 == code);
+    testrun(!ov_sip_dialog_accept_request(NULL, NULL));
+    testrun(!ov_sip_dialog_accept_request(dlg, NULL));
+
+    /* A request of anybody who knows the Call-ID and the tags, with the
+     * highest number there is: checked, but nothing is taken. The other
+     * side goes on with its own numbers. */
+
+    ov_sip_message *last = in_dialog("INVITE", 2147483647, ";tag=a1",
+                                     "Contact: <sip:evil@192.0.2.66>\r\n");
+    testrun(last);
+    testrun(ov_sip_dialog_verify_request(dlg, last, &code));
+    testrun(0 == code);
+    testrun(5 == dlg->remote_cseq);
+    testrun(0 == strcmp(dlg->remote_target, "sip:alice@10.0.0.1:5060"));
+
+    ov_sip_message *bye = in_dialog("BYE", 6, ";tag=a1", "");
+    testrun(bye);
+    testrun(ov_sip_dialog_verify_request(dlg, bye, &code));
+    testrun(ov_sip_dialog_accept_request(dlg, bye));
+    testrun(6 == dlg->remote_cseq);
+
+    ov_sip_message *same = in_dialog("INFO", 6, ";tag=a1", "");
+    testrun(same);
+    testrun(!ov_sip_dialog_verify_request(dlg, same, &code));
+    testrun(500 == code);
+
+    /* accepted in another order than received: never lower */
+
+    ov_sip_message *older = in_dialog("INFO", 3, ";tag=a1", "");
+    testrun(older);
+    testrun(ov_sip_dialog_accept_request(dlg, older));
+    testrun(6 == dlg->remote_cseq);
+
+    ov_sip_message_free(last);
+    ov_sip_message_free(bye);
+    ov_sip_message_free(same);
+    ov_sip_message_free(older);
+    ov_sip_dialog_free(dlg);
 
     return testrun_log_success();
 }
@@ -1099,6 +1179,7 @@ int all_tests(void) {
     testrun_test(test_ov_sip_dialog_create_uac);
     testrun_test(test_ov_sip_dialog_create_uas);
     testrun_test(test_ov_sip_dialog_matches_and_check_request);
+    testrun_test(test_ov_sip_dialog_verify_and_accept);
     testrun_test(test_ov_sip_dialog_routing_and_headers);
     testrun_test(test_ov_sip_compose_helpers);
     testrun_test(test_ov_sip_dialog_create_edges);

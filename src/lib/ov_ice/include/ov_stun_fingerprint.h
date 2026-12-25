@@ -44,6 +44,10 @@
 #ifndef ov_stun_fingerprint_h
 #define ov_stun_fingerprint_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define STUN_FINGERPRINT 0x8028 /**< STUN FINGERPRINT attribute type (RFC 5389). */
 
 #include "ov_stun_attribute.h"
@@ -111,5 +115,10 @@ bool ov_stun_add_fingerprint(uint8_t *head, size_t length, uint8_t *start,
 */
 bool ov_stun_check_fingerprint(uint8_t *head, size_t length, uint8_t *attr[],
                                size_t attr_size, bool must_be_set);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_stun_fingerprint_h */

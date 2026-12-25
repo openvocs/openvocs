@@ -27,7 +27,7 @@
 
     ---------------------------------------------------------------------------
 */
-import * as CSS from "/css/css.js";
+import * as CSS from "../../css/css.js";
 
 export default class ov_Dialog extends HTMLElement {
     #dom = {};
@@ -39,7 +39,7 @@ export default class ov_Dialog extends HTMLElement {
 
     // attributes -------------------------------------------------------------
     static get observedAttributes() {
-        return ["open", "position", "value"];
+        return ["open", "position", "value", "close-button"];
     }
 
     attributeChangedCallback(name, oldValue, newValue) {
@@ -49,7 +49,7 @@ export default class ov_Dialog extends HTMLElement {
             this.#open(this.hasAttribute("open"));
         } else if (name === "value" && this.#dom.title) {
             this.#change_title(newValue);
-        } else if (name === "close-button") {
+        } else if (name === "close-button" && this.#dom.dialog) {
             this.#change_close_button(this.hasAttribute("close-button"));
         }
     }
@@ -109,7 +109,8 @@ export default class ov_Dialog extends HTMLElement {
     }
 
     #change_close_button(value) {
-        this.#dom.dialog.classList.toggle("hide_close", !value);
+        if (this.#dom.dialog)
+            this.#dom.dialog.classList.toggle("hide_close", !value);
     }
 
     // -----------------------------------------------------------------
@@ -142,11 +143,7 @@ export default class ov_Dialog extends HTMLElement {
     }
 
     static style_sheet = CSS.fetch_style_sheet("/components/dialog/dialog.css");
-    static template = async function () {
-        const response = await fetch('/components/dialog/dialog.html');
-        let dom = new DOMParser().parseFromString(await response.text(), 'text/html');
-        return dom.querySelector('template');
-    }();
+    static template = CSS.fetch_template('/components/dialog/dialog.html');
 }
 
 customElements.define('ov-dialog', ov_Dialog);

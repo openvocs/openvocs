@@ -33,6 +33,10 @@ Copyright   2018        German Aerospace Center DLR e.V.,
 
 #include <ov_value/ov_value.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /******************************************************************************
  *                             Message structure
  ******************************************************************************/
@@ -60,6 +64,9 @@ typedef enum {
 /**
  * Basic message format - basically just an int determining the actual message
  * format.
+ *
+ * Callers put it at the head of their own messages. The layout is frozen: no
+ * member is added within version 4.
  */
 typedef struct ov_thread_message_struct ov_thread_message;
 
@@ -119,5 +126,10 @@ ov_thread_message *ov_thread_message_cast(void *vptr);
 ov_thread_message *ov_thread_message_free(ov_thread_message *msg);
 
 /*----------------------------------------------------------------------------*/
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_thread_message_h */

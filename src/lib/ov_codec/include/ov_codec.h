@@ -91,6 +91,10 @@ Copyright (c) 2026 Spacecomms GmbH
 
 #include <ov_value/ov_value.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /******************************************************************************
  *  TYPES
  ******************************************************************************/
@@ -367,8 +371,15 @@ struct ov_codec_struct {
      * Return the codec's channel count (optional; defaults to 1 when NULL).
      */
     uint8_t (*get_channels)(const ov_codec *codec);
+
+    void (*reserved[4])(void); /**< For later versions, MUST be 0. */
 };
 
 /*----------------------------------------------------------------------------*/
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_codec_h */

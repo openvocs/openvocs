@@ -30,6 +30,8 @@
 */
 #include "ov_vocs_api_internal.h"
 
+#include <ov_base/ov_linked_list.h>
+#include <ov_base/ov_string.h>
 #include <ov_base/ov_time.h>
 #include <ov_net/ov_socket.h>
 #include <ov_value/ov_log_value.h>
@@ -46,6 +48,8 @@
 #define MAX_PER_WINDOW 1000  // messages of a connection within WINDOW_USEC
 #define MAX_BYTES_PER_WINDOW (1024 * 1024)
 #define WINDOW_USEC (10ULL * 1000 * 1000)
+#define LOG_USER_FACTOR 4 // connections of a user which may use all of theirs
+#define LOG_USERS_MAX 1024 // beyond, the ones whose window is over are forgotten
 
 /*----------------------------------------------------------------------------*/
 
@@ -130,23 +134,101 @@ static ov_value *check_messages(Conn *conn, const ov_value *messages,
 
 /*----------------------------------------------------------------------------*/
 
-static bool is_allowed(Conn *conn, size_t count, size_t bytes) {
-
-    uint64_t now = ov_time_get_current_time_usecs();
+static bool log_window_over(uint64_t start, uint64_t now) {
 
     // (the clock may be set back)
-    if ((now < conn->log.start) || (now - conn->log.start >= WINDOW_USEC)) {
+    return (now < start) || (now - start >= WINDOW_USEC);
+}
+
+/*----------------------------------------------------------------------------*/
+
+struct forget_log_windows {
+    uint64_t now;
+    ov_list *over;
+};
+
+static bool add_log_window_over(const void *key, void *value, void *data) {
+
+    struct forget_log_windows *f = data;
+    if (!key || !log_window_over(((LogWindow *)value)->start, f->now)) return true;
+    return ov_list_push(f->over, (void *)key);
+}
+
+static void forget_log_users(ov_vocs_api *self, uint64_t now) {
+
+    struct forget_log_windows f = {
+        .now = now, .over = ov_linked_list_create((ov_list_config){0})};
+    if (!f.over) return;
+
+    ov_dict_for_each(self->logs, &f, add_log_window_over);
+
+    // (the keys are of the dict: deleted by a copy)
+    void *key = NULL;
+    while (NULL != (key = ov_list_pop(f.over))) {
+        char *copy = ov_string_dup(key);
+        if (copy) ov_dict_del(self->logs, copy);
+        free(copy);
+    }
+
+    ov_list_free(f.over);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The window of the user of a connection, NULL without memory, or if there are
+ * LOG_USERS_MAX of others which are not over */
+static LogWindow *log_window_of_user(ov_vocs_api *self, const Conn *conn,
+                                 uint64_t now) {
+
+    LogWindow *window = ov_dict_get(self->logs, conn->user);
+
+    if (!window) {
+
+        if (ov_dict_count(self->logs) >= LOG_USERS_MAX) forget_log_users(self, now);
+        if (ov_dict_count(self->logs) >= LOG_USERS_MAX) return NULL;
+
+        window = calloc(1, sizeof(LogWindow));
+        if (!window) return NULL;
+
+        window->start = now;
+        if (!ov_vocs_api_i_set_by_string(self->logs, conn->user, window)) {
+            free(window);
+            return NULL;
+        }
+    }
+
+    if (log_window_over(window->start, now)) *window = (LogWindow){.start = now};
+    return window;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A connection has its limit, and all of a user together theirs: with many of
+ * them, or a new one each time, a user could fill the share of the clients */
+static bool is_allowed(ov_vocs_api *self, Conn *conn, size_t count,
+                       size_t bytes) {
+
+    const uint64_t now = ov_time_get_current_time_usecs();
+
+    if (log_window_over(conn->log.start, now)) {
         conn->log.start = now;
         conn->log.count = 0;
         conn->log.bytes = 0;
     }
 
+    LogWindow *user = log_window_of_user(self, conn, now);
+    if (!user) return false;
+
     if ((MAX_PER_WINDOW < conn->log.count + count) ||
-        (MAX_BYTES_PER_WINDOW < conn->log.bytes + bytes))
+        (MAX_BYTES_PER_WINDOW < conn->log.bytes + bytes) ||
+        (LOG_USER_FACTOR * MAX_PER_WINDOW < user->count + count) ||
+        (LOG_USER_FACTOR * MAX_BYTES_PER_WINDOW < user->bytes + bytes))
         return false;
 
     conn->log.count += count;
     conn->log.bytes += bytes;
+    user->count += count;
+    user->bytes += bytes;
     return true;
 }
 
@@ -155,7 +237,6 @@ static bool is_allowed(Conn *conn, size_t count, size_t bytes) {
 uint64_t ov_vocs_api_i_event_log(ov_vocs_api *self, Conn *conn,
                                  const ov_value *input, ov_value **out) {
 
-    UNUSED(self);
     UNUSED(out);
 
     const ov_value *list =
@@ -172,7 +253,7 @@ uint64_t ov_vocs_api_i_event_log(ov_vocs_api *self, Conn *conn,
     ov_value *messages = check_messages(conn, list, &bytes);
     if (!messages) return OV_ERROR_CODE_PARAMETER_ERROR;
 
-    if (!is_allowed(conn, count, bytes)) {
+    if (!is_allowed(self, conn, count, bytes)) {
         ov_value_free(messages);
         return OV_ERROR_CODE_MAX_ERROR;
     }

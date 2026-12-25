@@ -46,7 +46,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 /*----------------------------------------------------------------------------*/
@@ -141,6 +143,13 @@ typedef struct fd_writer {
 
 static fd_writer *g_writers = 0;
 
+/* A rotation runs without g_lock (see struct rotation): the threads which
+ * log to the descriptor rotated wait for its end (g_rotated), the others
+ * go on. */
+static bool g_rotating = false;
+static int g_rotation_fd = -1;
+static pthread_cond_t g_rotated = PTHREAD_COND_INITIALIZER;
+
 /*----------------------------------------------------------------------------*/
 
 static void atfork_prepare(void) { pthread_mutex_lock(&g_lock); }
@@ -154,6 +163,12 @@ static void atfork_child(void) {
      * are left (not freed, a lock held must not be destroyed), the child
      * starts without any. */
     g_writers = 0;
+
+    // a rotation of the parent has no thread to end it in the child
+    g_rotating = false;
+    g_rotation_fd = -1;
+    pthread_cond_init(&g_rotated, 0);
+
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -168,15 +183,43 @@ static void lock_init(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* A thread cancelled (pthread_cancel) while it held a lock left it locked for
+ * all others: there are points of it on the way (write, poll, open, close, the
+ * wait for a rotation). So it is not cancelled while it logs or holds g_lock,
+ * but at its next point behind. */
+static int cancel_disable(void) {
+
+    int state = PTHREAD_CANCEL_ENABLE;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &state);
+    return state;
+}
+
+static void cancel_restore(int state) { pthread_setcancelstate(state, &state); }
+
+/*----------------------------------------------------------------------------*/
+
+/* Of this thread, before it took g_lock. (Not one for all: the wait for a
+ * rotation gives g_lock to others meanwhile.) */
+static _Thread_local int g_lock_cancel = PTHREAD_CANCEL_ENABLE;
+
 static void lock(void) {
+
+    const int cancel = cancel_disable();
 
     pthread_once(&g_lock_once, lock_init);
     pthread_mutex_lock(&g_lock);
+    g_lock_cancel = cancel;
 }
 
 /*----------------------------------------------------------------------------*/
 
-static void unlock(void) { pthread_mutex_unlock(&g_lock); }
+static void unlock(void) {
+
+    const int cancel = g_lock_cancel;
+
+    pthread_mutex_unlock(&g_lock);
+    cancel_restore(cancel);
+}
 
 /*****************************************************************************
                                     DEFAULTS
@@ -822,16 +865,99 @@ static int set_output_nolock(char const *module_name,
 
 /*----------------------------------------------------------------------------*/
 
+/* The octets of a log file which are read to count its messages, the number of
+ * a larger one is estimated by them. A variable for the tests only */
+static size_t g_count_max_bytes = 64 * 1024 * 1024;
+
+/* The messages which are in the file of output already, if it is one to be
+ * rotated: the counter began with 0 at each start, and a service which was
+ * started again before it had written messages_per_file of them never rotated
+ * its file. No more than that number is counted.
+ *
+ * Not to be called with g_lock: the file is read. */
+static size_t messages_in_file(ov_log_output const *output) {
+
+    char const *path = output->log_rotation.path;
+    const size_t max = output->log_rotation.messages_per_file;
+
+    if ((0 == path) || (0 == path[0]) || (0 == max) ||
+        (0 >= output->filehandle)) {
+        return 0;
+    }
+
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (0 > fd) {
+        return 0;
+    }
+
+    struct stat file = {0};
+    struct stat written = {0};
+
+    if ((0 != fstat(fd, &file)) || (!S_ISREG(file.st_mode)) ||
+        (0 != fstat(output->filehandle, &written)) ||
+        (!same_file(&file, &written))) {
+        close(fd);
+        return 0;
+    }
+
+    /* A line each, whose first character is none of those of the other lines
+     * of a message: a tab where a message of the text format goes on, and
+     * all but the "{" in the JSON format */
+    char buffer[16384];
+    size_t count = 0;
+    size_t bytes = 0;
+    bool at_start = true;
+
+    while ((count < max) && (bytes < g_count_max_bytes)) {
+
+        ssize_t got = read(fd, buffer, sizeof(buffer));
+
+        if ((0 > got) && (EINTR == errno)) {
+            continue;
+        }
+        if (0 >= got) {
+            break;
+        }
+
+        for (ssize_t i = 0; i < got; ++i) {
+            if (at_start && (0 == strchr("\t \n}", buffer[i]))) {
+                ++count;
+            }
+            at_start = ('\n' == buffer[i]);
+        }
+
+        bytes += (size_t)got;
+    }
+
+    close(fd);
+
+    if ((count < max) && (0 < bytes) && ((uintmax_t)file.st_size > bytes)) {
+        const double all =
+            (double)count * ((double)file.st_size / (double)bytes);
+        count = (all < (double)max) ? (size_t)all : max;
+    }
+
+    return (count < max) ? count : max;
+}
+
+/*----------------------------------------------------------------------------*/
+
 int ov_log_set_output(char const *module_name, char const *function_name,
                       ov_log_level level, const ov_log_output output) {
 
     module_output *scope = 0;
+    const size_t messages = messages_in_file(&output);
 
     lock();
     int old =
         set_output_nolock(module_name, function_name, level, output, &scope);
+    int error = errno;
+    if (0 == error) {
+        scope->message_counter = messages;
+    }
     unlock();
 
+    errno = error;
     return old;
 }
 
@@ -845,6 +971,7 @@ int ov_log_set_output_file(char const *module_name, char const *function_name,
     ov_log_output shared = output;
     bool owned = (2 < given);
     module_output *scope = 0;
+    const size_t messages = messages_in_file(&output);
 
     lock();
 
@@ -864,6 +991,7 @@ int ov_log_set_output_file(char const *module_name, char const *function_name,
     if (0 == error) {
 
         scope->filehandle_owned = owned;
+        scope->message_counter = messages;
 
         if (given != shared.filehandle) {
             close(given);
@@ -925,16 +1053,146 @@ static module_output *output_for(char const *module, char const *func) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Outputs whose last record was cut (no space left, nobody read): the next one
+ * starts a new line, else it is appended to the part. By file, not by
+ * descriptor: a record is written to a copy of it. Atomic instead of a lock,
+ * which a fork had to care for; with more of them the oldest is forgotten. */
+#define CUT_MAX 8
+static atomic_uint_fast64_t g_cut[CUT_MAX];
+static atomic_size_t g_cut_count = 0; // used: 0, and nothing is looked up
+static atomic_size_t g_cut_next = 0;
+
+/* 0: unknown */
+static uint_fast64_t cut_key(int fh) {
+
+    struct stat st = {0};
+    if (0 != fstat(fh, &st)) return 0;
+
+    const uint_fast64_t key =
+        ((uint_fast64_t)st.st_dev * 0x9E3779B97F4A7C15ULL) ^
+        (uint_fast64_t)st.st_ino;
+    return key ? key : 1;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static void cut_note(int fh) {
+
+    const uint_fast64_t key = cut_key(fh);
+    if (0 == key) return;
+
+    for (size_t i = 0; i < CUT_MAX; i++)
+        if (key == atomic_load(&g_cut[i])) return;
+
+    // (counted before it is there: never less than there are)
+    atomic_fetch_add(&g_cut_count, 1);
+    if (0 != atomic_exchange(
+                 &g_cut[atomic_fetch_add(&g_cut_next, 1) % CUT_MAX], key))
+        atomic_fetch_sub(&g_cut_count, 1);
+}
+
+/*----------------------------------------------------------------------------*/
+
 /* Time a descriptor which does not block gets to take the rest of a record */
 #define WRITE_REST_MSEC 100
+
+/* Who reads our log and hangs (journald) is waited for this long, then not at
+ * all for a while: the thread which logs may be the one of the audio. */
+#define OUTPUT_WAIT_MSEC 100
+#define OUTPUT_HOLD_OFF_MSEC 10000
+
+typedef atomic_uint_fast64_t hold_off; // msec it began, 0: never
+
+static uint_fast64_t now_msec(void) {
+
+    struct timespec now = {0};
+    if (0 != clock_gettime(CLOCK_MONOTONIC, &now)) return 1;
+    return (uint_fast64_t)now.tv_sec * 1000 +
+           (uint_fast64_t)now.tv_nsec / 1000000 + 1;
+}
+
+static void hold_off_start(hold_off *self) { atomic_store(self, now_msec()); }
+
+static bool hold_off_is_on(hold_off *self) {
+
+    const uint_fast64_t begun = atomic_load(self);
+    return (0 != begun) && (now_msec() - begun < OUTPUT_HOLD_OFF_MSEC);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* stdout of a service of systemd is a socket to journald: never waited for
+ * within the system call. (A pipe or terminal is, see ov_log_set_output.) */
+static hold_off g_socket_hold = 0;
+
+static bool is_socket(int fh) {
+
+#if OV_ARCH == OV_LINUX
+    struct stat st = {0};
+    return (0 == fstat(fh, &st)) && S_ISSOCK(st.st_mode);
+#else
+    // no journald, and send() of macOS blocks with MSG_DONTWAIT as well
+    UNUSED(fh);
+    return false;
+#endif
+}
+
+static ssize_t output(int fh, bool to_socket, char const *data, size_t length) {
+
+    int flags = MSG_DONTWAIT;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+
+    return to_socket ? send(fh, data, length, flags) : write(fh, data, length);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* @returns false if the line which was cut cannot be ended yet */
+static bool cut_end(int fh, bool to_socket) {
+
+    if (0 == atomic_load(&g_cut_count)) return true;
+
+    const uint_fast64_t key = cut_key(fh);
+    if (0 == key) return true;
+
+    for (size_t i = 0; i < CUT_MAX; i++) {
+
+        if (key != atomic_load(&g_cut[i])) continue;
+
+        ssize_t written = -1;
+        do {
+            written = output(fh, to_socket, "\n", 1);
+        } while ((0 > written) && (EINTR == errno));
+
+        if (1 != written) return false;
+
+        uint_fast64_t expected = key;
+        if (atomic_compare_exchange_strong(&g_cut[i], &expected, 0))
+            atomic_fetch_sub(&g_cut_count, 1);
+    }
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
 
 static bool write_all(int fh, char const *data, size_t length) {
 
     bool begun = false;
+    uint_fast64_t until = 0; // of all waits for this message
+    const size_t size = length;
+
+    const bool to_socket = is_socket(fh);
+    const bool wait_for_socket =
+        to_socket && (0 == (O_NONBLOCK & fcntl(fh, F_GETFL)));
+
+    if (!cut_end(fh, to_socket)) return false;
 
     while (0 < length) {
 
-        ssize_t written = write(fh, data, length);
+        ssize_t written = output(fh, to_socket, data, length);
 
         if (0 > written) {
 
@@ -944,21 +1202,35 @@ static bool write_all(int fh, char const *data, size_t length) {
 
             /* Nobody reads fast enough. A record which was not begun is
              * dropped; one which was is finished, else the next one is
-             * appended to half a line. Waited for once. */
-            if (begun && ((EAGAIN == errno) || (EWOULDBLOCK == errno))) {
+             * appended to half a line. All waits together are bounded. */
+            const bool full = (EAGAIN == errno) || (EWOULDBLOCK == errno);
 
-                begun = false;
+            if (full && (begun || (wait_for_socket &&
+                                   !hold_off_is_on(&g_socket_hold)))) {
+
+                const uint_fast64_t now = now_msec();
+                if (0 == until) until = now + WRITE_REST_MSEC;
+
                 struct pollfd wait = {.fd = fh, .events = POLLOUT};
 
-                if (0 < poll(&wait, 1, WRITE_REST_MSEC)) {
-                    continue;
+                if (now < until) {
+
+                    const int ready = poll(&wait, 1, (int)(until - now));
+
+                    // a signal (as of a child which ended) is no timeout
+                    if ((0 < ready) || ((0 > ready) && (EINTR == errno)))
+                        continue;
                 }
+
+                if (wait_for_socket) hold_off_start(&g_socket_hold);
             }
 
+            if (length < size) cut_note(fh);
             return false;
         }
 
         if (0 == written) {
+            if (length < size) cut_note(fh);
             return false;
         }
 
@@ -1069,10 +1341,171 @@ static bool writer_fd_is_copy(int write_fd, int fd) {
                                SYSTEMD SPECIFICS
  ****************************************************************************/
 
+/* sd_journal_send() waits without a limit until journald takes the message. One
+ * which hangs (its disk) stopped every thread which logs, the event loops as
+ * well: no audio, and the watchdog of systemd ended the service. So the records
+ * are sent here, in the native protocol of the journal
+ * (https://systemd.io/JOURNAL_NATIVE_PROTOCOL): waited for a moment, then
+ * dropped and counted. */
+
 #if OV_ARCH == OV_LINUX
-/* Report the caller's source location rather than ov_log.c */
-#define SD_JOURNAL_SUPPRESS_LOCATION
-#include <systemd/sd-journal.h>
+
+#include <stdint.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <sys/un.h>
+
+extern char *program_invocation_short_name; // glibc and musl
+
+static char const *g_journal_path = "/run/systemd/journal/socket";
+static atomic_int g_journal_fd = -1; // shared with a child after fork
+static hold_off g_journal_hold = 0;
+static atomic_uint_fast64_t g_journal_dropped = 0;
+
+/*----------------------------------------------------------------------------*/
+
+static int journal_socket(void) {
+
+    int fd = atomic_load(&g_journal_fd);
+    if (0 <= fd) return fd;
+
+    fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (0 > fd) return -1;
+
+    // how long sendmsg waits at most, without MSG_DONTWAIT
+    struct timeval wait = {.tv_usec = OUTPUT_WAIT_MSEC * 1000};
+
+    if (0 != setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof(wait))) {
+        close(fd);
+        return -1;
+    }
+
+    int expected = -1;
+    if (atomic_compare_exchange_strong(&g_journal_fd, &expected, fd)) return fd;
+
+    // another thread was faster
+    close(fd);
+    return expected;
+}
+
+/*----------------------------------------------------------------------------*/
+
+#define JOURNAL_FIELDS 6
+
+/* A field KEY=value whose value may have any content */
+static size_t journal_field(struct iovec *iov, char const *key,
+                            uint64_t *size_le, char const *value) {
+
+    const uint64_t size = strlen(value);
+    uint8_t *le = (uint8_t *)size_le;
+    for (size_t i = 0; i < 8; i++) le[i] = (uint8_t)(size >> (8 * i));
+
+    iov[0] = (struct iovec){(void *)(uintptr_t)key, strlen(key)};
+    iov[1] = (struct iovec){(void *)(uintptr_t)"\n", 1};
+    iov[2] = (struct iovec){size_le, 8};
+    iov[3] = (struct iovec){(void *)(uintptr_t)value, (size_t)size};
+    iov[4] = (struct iovec){(void *)(uintptr_t)"\n", 1};
+    return 5;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool journal_send(int level, char const *file, char const *func,
+                         size_t line, char const *message) {
+
+    char priority[16] = {0};
+    char code_line[32] = {0};
+    snprintf(priority, sizeof(priority), "%i", level);
+    snprintf(code_line, sizeof(code_line), "%zu", line);
+
+    struct iovec iov[5 * JOURNAL_FIELDS];
+    uint64_t size[JOURNAL_FIELDS];
+    size_t n = 0;
+
+    n += journal_field(iov + n, "MESSAGE", size + 0, message);
+    n += journal_field(iov + n, "PRIORITY", size + 1, priority);
+    n += journal_field(iov + n, "CODE_FILE", size + 2, file);
+    n += journal_field(iov + n, "CODE_LINE", size + 3, code_line);
+    n += journal_field(iov + n, "CODE_FUNC", size + 4, func);
+    n += journal_field(iov + n, "SYSLOG_IDENTIFIER", size + 5,
+                       program_invocation_short_name
+                           ? program_invocation_short_name
+                           : "openvocs");
+
+    struct sockaddr_un to = {.sun_family = AF_UNIX};
+    snprintf(to.sun_path, sizeof(to.sun_path), "%s", g_journal_path);
+
+    struct msghdr msg = {.msg_name = &to,
+                         .msg_namelen = sizeof(to),
+                         .msg_iov = iov,
+                         .msg_iovlen = n};
+
+    // of all waits together: each signal began another one
+    const uint_fast64_t until = now_msec() + OUTPUT_WAIT_MSEC;
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+
+        int fd = journal_socket();
+        if (0 > fd) return false;
+
+        ssize_t sent = -1;
+        do {
+            sent = sendmsg(fd, &msg,
+                           MSG_NOSIGNAL | ((hold_off_is_on(&g_journal_hold) ||
+                                            (now_msec() >= until))
+                                               ? MSG_DONTWAIT
+                                               : 0));
+        } while ((0 > sent) && (EINTR == errno));
+
+        if (0 <= sent) return true;
+
+        if ((EAGAIN == errno) || (EWOULDBLOCK == errno)) {
+            hold_off_start(&g_journal_hold);
+            return false;
+        }
+
+        // no journal at this system: nothing to tell
+        if ((ENOENT == errno) || (ECONNREFUSED == errno)) return true;
+
+        // somebody closed all descriptors: another socket is opened, once
+        if ((EBADF != errno) && (ENOTSOCK != errno)) return false;
+        atomic_compare_exchange_strong(&g_journal_fd, &fd, -1);
+    }
+
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Whether what is written to fd gets to the journal anyway: systemd tells the
+ * stream it gave to a service as stdout and stderr (systemd.exec(5)) */
+static bool is_journal_stream(int fd) {
+
+    char const *stream = getenv("JOURNAL_STREAM");
+    if ((0 == stream) || (0 > fd)) return false;
+
+    // device:inode
+    char *end = 0;
+    const unsigned long long device = strtoull(stream, &end, 10);
+    if ((end == stream) || (':' != *end)) return false;
+
+    char const *const second = end + 1;
+    const unsigned long long inode = strtoull(second, &end, 10);
+    if ((end == second) || (0 != *end)) return false;
+
+    struct stat st = {0};
+
+    return (0 == fstat(fd, &st)) && (device == (unsigned long long)st.st_dev) &&
+           (inode == (unsigned long long)st.st_ino);
+}
+
+#else
+
+static bool is_journal_stream(int fd) {
+    UNUSED(fd);
+    return false;
+}
+
 #endif
 
 /*----------------------------------------------------------------------------*/
@@ -1080,8 +1513,6 @@ static bool writer_fd_is_copy(int write_fd, int fd) {
 static bool log_to_systemd(int level, char const *file, char const *func,
                            size_t line, char const *const text) {
 
-/* As the include above: the include guard of sd-journal.h is private to
- * systemd, with another one nothing was sent to the journal. */
 #if OV_ARCH == OV_LINUX
 
     /* Journal priorities match syslog (0..7) */
@@ -1089,10 +1520,30 @@ static bool log_to_systemd(int level, char const *file, char const *func,
         level = OV_LOG_DEBUG;
     }
 
-    return 0 <= sd_journal_send("MESSAGE=%s:%zu (%s): %s", file, line, func,
-                                text, "PRIORITY=%i", level, "CODE_FILE=%s",
-                                file, "CODE_LINE=%zu", line, "CODE_FUNC=%s",
-                                func, NULL);
+    // (the text has a limit, OV_LOG_MESSAGE_MAX_CHARS)
+    char message[OV_LOG_MESSAGE_MAX_CHARS + 512] = {0};
+    snprintf(message, sizeof(message), "%s:%zu (%s): %s", file, line, func,
+             text);
+
+    if (!journal_send(level, file, func, line, message)) {
+        atomic_fetch_add(&g_journal_dropped, 1);
+        return false;
+    }
+
+    const uint_fast64_t dropped = atomic_exchange(&g_journal_dropped, 0);
+
+    if (0 != dropped) {
+
+        snprintf(message, sizeof(message),
+                 "%" PRIuFAST64 " messages are missing before this one: the "
+                 "journal did not take them",
+                 dropped);
+
+        if (!journal_send(OV_LOG_WARNING, file, func, line, message))
+            atomic_fetch_add(&g_journal_dropped, dropped);
+    }
+
+    return true;
 
 #else
 
@@ -1266,22 +1717,70 @@ static bool max_files_kept(void const *key, void const *value, void *arg) {
 
 /*----------------------------------------------------------------------------*/
 
-static bool rotate_log_if_required(module_output *mout, complaint *out) {
+/* A rotation is begun under g_lock (the decision, the number of files to
+ * keep), its files are created and renamed without g_lock (a slow disk
+ * stopped every thread which logs), and it is ended under g_lock again,
+ * where the output gets the new file if it is still the one the rotation
+ * was begun for. One rotation at a time: another thread which reaches the
+ * limit meanwhile leaves its counter, and rotates with its next message
+ * if the limit is still reached by then. */
+struct rotation {
+    bool active;
+    int old;
+    int fh;
+    size_t max_num_files;
+    char path[PATH_MAX];
+};
+
+/*----------------------------------------------------------------------------*/
+
+/* Under g_lock: wait while the descriptor of the output of module and func
+ * is rotated. Its counter is at the limit until then: a message more ended
+ * in the file of the past. */
+static void wait_for_rotation_nolock(char const *module, char const *func) {
+
+    while (g_rotating &&
+           (output_for(module, func)->output.filehandle == g_rotation_fd)) {
+        pthread_cond_wait(&g_rotated, &g_lock);
+    }
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Under g_lock: true if mout has to be rotated, r is begun then */
+static bool rotation_begin_nolock(module_output *mout, struct rotation *r,
+                                  complaint *out) {
 
     LOG_ASSERT(0 != mout);
+    LOG_ASSERT(0 != r);
+
+    r->active = false;
+    r->fh = -1;
 
     char const *path = mout->output.log_rotation.path;
 
     if (0 == path) {
-        return true;
+        return false;
     }
 
     if (mout->output.log_rotation.messages_per_file > mout->message_counter) {
-        return true;
+        return false;
+    }
+
+    if (g_rotating) {
+        return false;
     }
 
     /* Reset counter so a failing rotation retries after the next interval */
     mout->message_counter = 0;
+
+    size_t length = strlen(path);
+
+    if (length >= sizeof(r->path)) {
+        snprintf(out->text, sizeof(out->text),
+                 "Could not rotate log file: path too long\n");
+        return false;
+    }
 
     /* The scopes which rotate the same file may keep different numbers of
      * files: no scope loses one it wants to keep */
@@ -1298,33 +1797,98 @@ static bool rotate_log_if_required(module_output *mout, complaint *out) {
                                &kept);
     }
 
+    memcpy(r->path, path, length + 1);
+    r->old = mout->output.filehandle;
+    r->max_num_files = kept.max_num_files;
+    r->active = true;
+    g_rotating = true;
+    g_rotation_fd = r->old;
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Without g_lock: the files of a rotation begun, r->fh the new one */
+static void rotation_files(struct rotation *r, complaint *out) {
+
+    LOG_ASSERT(0 != r);
+
+    if (!r->active) {
+        return;
+    }
+
+#ifdef OV_LOG_TEST_ROTATION_FILES
+    // the test of a rotation which takes its time
+    OV_LOG_TEST_ROTATION_FILES;
+#endif
+
     /* The new file first, under a name of its own: the log goes on with the
      * file it has if there is none (no descriptor or inode left). The files
      * were renamed before, with each attempt, and so the older ones deleted
      * one after the other. */
     char fresh[PATH_MAX] = {0};
-    int length = snprintf(fresh, sizeof(fresh), "%s.new.XXXXXX", path);
+    int length = snprintf(fresh, sizeof(fresh), "%s.new.XXXXXX", r->path);
 
     if ((0 > length) || ((size_t)length >= sizeof(fresh))) {
         snprintf(out->text, sizeof(out->text),
                  "Could not rotate log file: path too long\n");
-        return false;
+        return;
     }
 
     int fh = create_log_file(fresh, out);
 
     if (0 > fh) {
-        return false;
+        return;
     }
 
-    if (!ov_log_rotate_files(path, kept.max_num_files) ||
-        (0 != rename(fresh, path))) {
+    if (!ov_log_rotate_files(r->path, r->max_num_files) ||
+        (0 != rename(fresh, r->path))) {
 
         snprintf(out->text, sizeof(out->text), "Could not rotate log file %s\n",
-                 path);
+                 r->path);
         close(fh);
         unlink(fresh);
-        return false;
+        return;
+    }
+
+    r->fh = fh;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Under g_lock: the output of module and func gets the new file of r */
+static void rotation_end_nolock(struct rotation *r, char const *module,
+                                char const *func) {
+
+    LOG_ASSERT(0 != r);
+
+    if (!r->active) {
+        return;
+    }
+
+    r->active = false;
+    g_rotating = false;
+    g_rotation_fd = -1;
+    pthread_cond_broadcast(&g_rotated);
+
+    int fh = r->fh;
+    r->fh = -1;
+
+    if (0 > fh) {
+        return;
+    }
+
+    module_output *mout = output_for(module, func);
+
+    if ((0 == mout->output.log_rotation.path) ||
+        (0 != strcmp(mout->output.log_rotation.path, r->path)) ||
+        (mout->output.filehandle != r->old)) {
+
+        /* The output was changed meanwhile: nobody writes to the new file,
+         * it stays at path (empty) for the next one which rotates it */
+        close(fh);
+        return;
     }
 
     int old = mout->output.filehandle;
@@ -1342,7 +1906,7 @@ static bool rotate_log_if_required(module_output *mout, complaint *out) {
          * Not the scopes which rotate another file (follows_rotation): all
          * of them were taken along, into the file of whichever scope
          * rotated last. */
-        struct fd_move move = {.from = old, .to = fh, .path = path};
+        struct fd_move move = {.from = old, .to = fh, .path = r->path};
 
         // the global scope, then its modules and their functions
         move_fd_user(0, &g_default_output, &move);
@@ -1359,16 +1923,18 @@ static bool rotate_log_if_required(module_output *mout, complaint *out) {
             close(old);
         }
     }
-
-    return true;
 }
 
 /*****************************************************************************
                                       LOG
  ****************************************************************************/
 
-bool ov_log_vng(ov_log_level level, char const *file, char const *function,
-                size_t line, char const *format, va_list ap) {
+static bool log_vng(ov_log_level level, char const *file, char const *function,
+                    size_t line, char const *format, va_list ap)
+    __attribute__((format(printf, 5, 0)));
+
+static bool log_vng(ov_log_level level, char const *file, char const *function,
+                    size_t line, char const *format, va_list ap) {
 
     int saved_errno = errno;
     bool result = true;
@@ -1451,8 +2017,12 @@ bool ov_log_vng(ov_log_level level, char const *file, char const *function,
     bool wait_for_writer = false;
     complaint failed;
     failed.text[0] = 0;
+    struct rotation rotation; // (not zeroed: its path is set when begun)
+    rotation.active = false;
+    rotation.fh = -1;
 
     lock();
+    wait_for_rotation_nolock(file, function);
 
     /* Re-resolve under lock in case outputs changed concurrently */
     module_output *fout = output_for(file, function);
@@ -1463,12 +2033,19 @@ bool ov_log_vng(ov_log_level level, char const *file, char const *function,
 
         int fd = fout->output.filehandle;
 
+        /* The same text would be twice in the journal. (JSON is not the same:
+         * who reads it there gets it still.) */
+        if (use_systemd && (OV_LOG_TEXT == fout->output.format) &&
+            is_journal_stream(fd)) {
+            fd = -1;
+        }
+
         if (0 < fd) {
 
             if (!formatted || (fout->output.format != fmt)) {
-                formatted = ov_log_format_entry(&line_buf, fout->output.format,
-                                                level, file, shown, line,
-                                                tb.data);
+                fmt = fout->output.format;
+                formatted = ov_log_format_entry(&line_buf, fmt, level, file,
+                                                shown, line, tb.data);
             }
 
             if (formatted) {
@@ -1512,30 +2089,66 @@ bool ov_log_vng(ov_log_level level, char const *file, char const *function,
         }
 
         if (!wait_for_writer) {
-            rotate_log_if_required(fout, &failed);
+            rotation_begin_nolock(fout, &rotation, &failed);
         }
     }
 
     unlock();
 
-    if (wait_for_writer) {
+    /* Twice at most: a rotation (or a new output) while the lock of the
+     * descriptor was waited for gives the output another descriptor, the
+     * line goes there then, once. */
+    for (int attempt = 0; wait_for_writer && (attempt < 2); ++attempt) {
+
+        bool again = false;
 
         // order: the lock of the descriptor, then g_lock
         pthread_mutex_lock(&writer->mutex);
         lock();
+        wait_for_rotation_nolock(file, function);
 
         // the output may have changed meanwhile
         fout = output_for(file, function);
 
-        if ((level <= fout->level) && (writer->fd == fout->output.filehandle) &&
-            write_all(writer->fd, line_buf.data, line_buf.len)) {
+        if ((level <= fout->level) && (writer->fd == fout->output.filehandle)) {
 
-            ++fout->message_counter;
-            rotate_log_if_required(fout, &failed);
+            /* A descriptor may have become free meanwhile: then the write
+             * goes to a copy, without g_lock, as any other one. Without a
+             * copy fd is written to under g_lock: it may be closed (and its
+             * number taken by another file) by whoever holds g_lock. */
+            int copy = writer_fd_nolock(writer->fd);
+
+            if (writer_fd_is_copy(copy, writer->fd)) {
+
+                ++fout->message_counter;
+                rotation_begin_nolock(fout, &rotation, &failed);
+                unlock();
+
+                if (!write_all(copy, line_buf.data, line_buf.len)) {
+                    result = false;
+                }
+
+                close(copy);
+                lock();
+
+            } else if (write_all(writer->fd, line_buf.data, line_buf.len)) {
+
+                ++fout->message_counter;
+                rotation_begin_nolock(fout, &rotation, &failed);
+
+            } else {
+                result = false;
+            }
+
+        } else if ((level <= fout->level) && (0 == attempt) &&
+                   (0 < fout->output.filehandle)) {
+
+            // another descriptor by now (rotated): written there
+            again = true;
 
         } else if (level <= fout->level) {
 
-            // another output by now, or the write failed: not written
+            // another output by now: not written
             result = false;
         }
 
@@ -1544,6 +2157,47 @@ bool ov_log_vng(ov_log_level level, char const *file, char const *function,
         writer_release_nolock(writer);
         writer = 0;
 
+        if (again && (fout->output.format != fmt)) {
+            fmt = fout->output.format;
+            if (!ov_log_format_entry(&line_buf, fmt, level, file, shown, line,
+                                     tb.data)) {
+                again = false;
+                result = false;
+            }
+        }
+
+        if (again) {
+            writer = writer_acquire_nolock(fout->output.filehandle);
+        }
+
+        if (again && (0 == writer)) {
+
+            /* No memory for the lock of the descriptor: none writes to it
+             * then (see above), written under g_lock */
+            if (write_all(fout->output.filehandle, line_buf.data,
+                          line_buf.len)) {
+                ++fout->message_counter;
+                rotation_begin_nolock(fout, &rotation, &failed);
+            } else {
+                result = false;
+            }
+            again = false;
+        }
+
+        unlock();
+
+        // (never set again by the second attempt)
+        wait_for_writer = again;
+    }
+
+    /* Before the write below: a thread which waits for the rotation may
+     * hold the lock of the descriptor (wait_for_writer) */
+    if (rotation.active) {
+
+        rotation_files(&rotation, &failed);
+
+        lock();
+        rotation_end_nolock(&rotation, file, function);
         unlock();
     }
 
@@ -1576,6 +2230,18 @@ bool ov_log_vng(ov_log_level level, char const *file, char const *function,
     ov_log_text_buf_clear(&tb);
 
     errno = saved_errno;
+    return result;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_log_vng(ov_log_level level, char const *file, char const *function,
+                size_t line, char const *format, va_list ap) {
+
+    const int cancel = cancel_disable();
+    const bool result = log_vng(level, file, function, line, format, ap);
+    cancel_restore(cancel);
+
     return result;
 }
 

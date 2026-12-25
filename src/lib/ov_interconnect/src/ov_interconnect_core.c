@@ -344,6 +344,93 @@ bool ov_interconnect_i_loop_allowed(Peer *peer, int socket, const char *name) {
 
 /*----------------------------------------------------------------------------*/
 
+void ov_interconnect_i_unconnected_add(Unconnected *loops, const char *name) {
+
+    if (!loops || !name)
+        return;
+
+    loops->count++;
+
+    const size_t used = strlen(loops->names);
+    const char *text = ov_string_sanitize(name);
+    const char *separator = (0 == used) ? "" : ", ";
+
+    // whole names only, unless it is the first one
+    if ((0 == used) ||
+        (used + strlen(separator) + strlen(text) < sizeof(loops->names)))
+        snprintf(loops->names + used, sizeof(loops->names) - used, "%s%s",
+                 separator, text);
+}
+
+/*----------------------------------------------------------------------------*/
+
+struct unconnected_search {
+
+    const Identity *identity;
+    const ov_interconnect_session *session;
+    Unconnected *loops;
+};
+
+/*----------------------------------------------------------------------------*/
+
+static bool find_unconnected(const void *key, void *val, void *data) {
+
+    UNUSED(val);
+
+    struct unconnected_search *search = data;
+
+    // (those which are not for this remote were not asked for)
+    if (key && identity_allows(search->identity, key) &&
+        !ov_dict_is_set(search->session->loops, key))
+        ov_interconnect_i_unconnected_add(search->loops, key);
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+void ov_interconnect_i_unconnected_find(ov_interconnect *self, const Peer *peer,
+                                        const ov_interconnect_session *session,
+                                        Unconnected *loops) {
+
+    if (!self || !peer || !session || !loops)
+        return;
+
+    struct unconnected_search search = {
+        .identity = peer->identity, .session = session, .loops = loops};
+
+    ov_dict_for_each(self->loops, &search, find_unconnected);
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_interconnect_i_unconnected_log(Peer *peer, int socket,
+                                       const char *reason,
+                                       const Unconnected *loops) {
+
+    if (!peer || !reason || !loops || (0 == loops->count))
+        return false;
+
+    const uint64_t now = ov_time_get_current_time_usecs();
+
+    if (peer->unconnected.logged && (now >= peer->unconnected.last_usec) &&
+        (now - peer->unconnected.last_usec <
+         IMPL_UNCONNECTED_LOG_INTERVAL_USEC))
+        return false;
+
+    ov_log_warning("%zu loops without audio at the connection %i with |%s|, "
+                   "%s: %s",
+                   loops->count, socket,
+                   peer->identity ? peer->identity->name : "", reason,
+                   loops->names);
+
+    peer->unconnected.last_usec = now;
+    peer->unconnected.logged = true;
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
 struct identity_sessions {
 
     ov_interconnect *self;
@@ -635,7 +722,7 @@ ov_interconnect_i_session_create(ov_interconnect *self, ov_interconnect_session_
         /* The peer of a session which uses the address might be the one
          * which asks: its connection dropped without a close, and it
          * connected again. Its old session would keep the address until
-         * its keepalives are missed (25 minutes by default) - it is
+         * its keepalives are missed (about 150 s by default) - it is
          * probed now, and reset within seconds if nobody answers. */
         if (ov_interconnect_session_i_handshaked(existing))
             ov_interconnect_session_i_probe(existing);
@@ -1048,6 +1135,14 @@ static bool check_config(ov_interconnect_config *config) {
         goto error;
     }
 
+    /* Not refused: it was accepted before. But the client verifies the
+     * certificate of the server with it, and refuses each one without. */
+    if (config->socket.client && (0 == config->dtls.ca.file[0]) &&
+        (0 == config->dtls.ca.path[0]))
+        ov_log_error("interconnect client config without CA file or CA path "
+                     "of the media (tls/dtls): each DTLS handshake will fail, "
+                     "there will be no audio.");
+
     if ((0 != config->socket.cc.host[0]) &&
         !ov_peer_login_socket_allowed(&config->socket.cc, config->plaintext,
                                       "interconnect cc socket"))
@@ -1098,7 +1193,7 @@ static bool check_config(ov_interconnect_config *config) {
     }
 
     if (0 == config->limits.keepalive_trigger_usec)
-        config->limits.keepalive_trigger_usec = 300000000;
+        config->limits.keepalive_trigger_usec = 30000000;
 
     /* Media between sites is always DTLS/SRTP: a config (or a caller which
      * left it 0) cannot switch it off */
@@ -1513,6 +1608,9 @@ ov_interconnect *ov_interconnect_create(ov_interconnect_config config) {
     self->socket.cc = -1;
 
     self->respawn.timer = OV_TIMER_INVALID;
+    self->ignore.timer = OV_TIMER_INVALID;
+    self->spare_timer = OV_TIMER_INVALID;
+    ov_interconnect_i_spare_timer(self);
 
     memcpy(self->mixer_login, mixer_login, sizeof(self->mixer_login));
 
@@ -1650,6 +1748,77 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+static bool register_pending(const void *key, void *loop, void *data) {
+
+    UNUSED(data);
+
+    if (key && loop)
+        ov_interconnect_i_loop_register_pending(loop);
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool cb_spare_timer(uint32_t timer, void *data) {
+
+    UNUSED(timer);
+
+    ov_interconnect *self = ov_interconnect_cast(data);
+    if (!self)
+        return false;
+
+    self->spare_timer = OV_TIMER_INVALID;
+
+    if (self->closing)
+        return true;
+
+    ov_interconnect_i_spare_timer(self);
+    ov_interconnect_i_mixer_supervise(self);
+    ov_interconnect_i_for_each_lane(self->loops, NULL, register_pending);
+
+    // unless its timer does it
+    if (OV_TIMER_INVALID == self->ignore.timer)
+        ov_interconnect_i_ignore_update(self);
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+void ov_interconnect_i_spare_timer(ov_interconnect *self) {
+
+    if (!self || self->closing || (OV_TIMER_INVALID != self->spare_timer))
+        return;
+
+    self->spare_timer = ov_event_loop_timer_set(
+        self->config.loop, IMPL_SPARE_TIMER_USEC, self, cb_spare_timer);
+}
+
+/*----------------------------------------------------------------------------*/
+
+uint32_t ov_interconnect_i_timer_set(ov_interconnect *self, uint64_t usec,
+                                     void *data,
+                                     bool (*callback)(uint32_t id,
+                                                      void *data)) {
+
+    if (!self)
+        return OV_TIMER_INVALID;
+
+    uint32_t id =
+        ov_event_loop_timer_set(self->config.loop, usec, data, callback);
+
+    if ((OV_TIMER_INVALID != id) || (OV_TIMER_INVALID == self->spare_timer))
+        return id;
+
+    ov_event_loop_timer_unset(self->config.loop, self->spare_timer, NULL);
+    self->spare_timer = OV_TIMER_INVALID;
+
+    return ov_event_loop_timer_set(self->config.loop, usec, data, callback);
+}
+
+/*----------------------------------------------------------------------------*/
+
 ov_interconnect *ov_interconnect_free(ov_interconnect *self) {
 
     if (!ov_interconnect_cast(self))
@@ -1665,6 +1834,16 @@ ov_interconnect *ov_interconnect_free(ov_interconnect *self) {
         self->respawn.timer = OV_TIMER_INVALID;
     }
 
+    if (OV_TIMER_INVALID != self->spare_timer) {
+        ov_event_loop_timer_unset(self->config.loop, self->spare_timer, NULL);
+        self->spare_timer = OV_TIMER_INVALID;
+    }
+
+    if (OV_TIMER_INVALID != self->ignore.timer) {
+        ov_event_loop_timer_unset(self->config.loop, self->ignore.timer, NULL);
+        self->ignore.timer = OV_TIMER_INVALID;
+    }
+
     if (-1 != self->socket.media) {
         ov_event_loop_unset(self->config.loop, self->socket.media, NULL);
         close(self->socket.media);
@@ -1678,6 +1857,7 @@ ov_interconnect *ov_interconnect_free(ov_interconnect *self) {
     self->app.mixer = ov_app_free(self->app.mixer);
 
     self->loops = ov_dict_free(self->loops);
+    ov_mc_sender_close(&self->sender);
     self->session.by_signaling = ov_dict_free(self->session.by_signaling);
     self->session.by_media_remote = ov_dict_free(self->session.by_media_remote);
     self->peers = ov_dict_free(self->peers);
@@ -1953,6 +2133,11 @@ ov_interconnect_config_from_value(const ov_value *val) {
     // refused by each mixer: they would come and go without end
     if (config.mixer.agc.enabled && !ov_pcm_agc_config_valid(config.mixer.agc)) {
         ov_log_error("invalid agc config of the mixers");
+        goto error;
+    }
+
+    if (0 < config.mixer.comfort_noise_max_amplitude) {
+        ov_log_error("config of the mixers with a noise above 0 dB");
         goto error;
     }
 
@@ -2311,6 +2496,62 @@ static bool commit_staged_loop(const void *key, void *val, void *data) {
 
 /*----------------------------------------------------------------------------*/
 
+struct loops_of_server {
+
+    const ov_value *loaded;
+    const Identity *identity;
+    size_t count;
+};
+
+static bool count_loaded_loop(const char *key, ov_value *val, void *data) {
+
+    UNUSED(val);
+    struct loops_of_server *c = data;
+
+    if (key && identity_allows(c->identity, key))
+        c->count++;
+    return true;
+}
+
+static bool count_present_loop(const void *key, void *val, void *data) {
+
+    UNUSED(val);
+    struct loops_of_server *c = data;
+
+    if (key && identity_allows(c->identity, key) &&
+        !ov_value_object_get(c->loaded, key))
+        c->count++;
+    return true;
+}
+
+/* A client sends all loops of its server at once, a session has
+ * OV_INTERCONNECT_SESSION_LOOPS_MAX at most: the server refused more of them,
+ * the client connected again, without end. */
+static bool loops_fit_session(const ov_interconnect *self,
+                              const ov_value *loops) {
+
+    if (!self->config.socket.client)
+        return true;
+
+    struct loops_of_server c = {.loaded = loops,
+                                .identity =
+                                    ov_interconnect_i_server_identity(self)};
+
+    ov_value_object_for_each((ov_value *)loops, &c, count_loaded_loop);
+    ov_dict_for_each(self->loops, &c, count_present_loop);
+
+    if (c.count <= OV_INTERCONNECT_SESSION_LOOPS_MAX)
+        return true;
+
+    ov_log_error("interconnect client with %zu loops for its server, a "
+                 "session has %i at most: none is loaded. Name the loops of "
+                 "the server (loops of the peer), or use more than one client.",
+                 c.count, OV_INTERCONNECT_SESSION_LOOPS_MAX);
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
 bool ov_interconnect_load_loops(ov_interconnect *self,
                                 const ov_value *config) {
 
@@ -2329,6 +2570,9 @@ bool ov_interconnect_load_loops(ov_interconnect *self,
         ov_log_error("interconnect loops are not an object.");
         goto error;
     }
+
+    if (!loops_fit_session(self, loops))
+        goto error;
 
     /* The loops are loaded first: the mixers were started before, and were
      * left alone with a config which was not to be loaded.

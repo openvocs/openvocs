@@ -53,9 +53,10 @@ typedef struct {
     uint32_t magic_bytes;
     ov_format_udp_header header;
 
-    /* For the checksum: the datagram as read, the IP version (0 if the
-     * layer below is no IP) and the addresses of the pseudo header */
-    uint8_t const *raw_datagram;
+    /* For the checksum: whether it was right when the datagram was read,
+     * the IP version (0 if the layer below is no IP) and the addresses of
+     * the pseudo header */
+    bool checksum_valid;
     unsigned ip_version;
     uint8_t src_ip[16];
     uint8_t dst_ip[16];
@@ -237,6 +238,74 @@ static bool check_ip_protocol(udp_data *rdata, ov_format const *lower) {
     return true;
 }
 
+/*----------------------------------------------------------------------------*/
+
+static uint32_t sum16(uint32_t sum, uint8_t const *data, size_t length) {
+
+    for (size_t i = 0; i + 1 < length; i += 2) {
+        sum += rd16(data + i);
+    }
+
+    // an odd octet at the end is padded with 0
+    if (0 != (length % 2)) {
+        sum += (uint32_t)data[length - 1] << 8;
+    }
+
+    return sum;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The header, the IP version and the addresses are set, all octets of the
+ * datagram are there */
+static bool datagram_checksum_is_valid(udp_data const *rdata,
+                                       uint8_t const *datagram) {
+
+    const size_t length = rdata->header.length_octets;
+    uint32_t sum = 0;
+
+    switch (rdata->ip_version) {
+
+    case 4:
+
+        // RFC 768: a checksum of 0 is "none"
+        if (0 == rdata->header.checksum) {
+            return true;
+        }
+
+        // pseudo header: addresses, 0, protocol, UDP length
+        sum = sum16(sum, rdata->src_ip, 4);
+        sum = sum16(sum, rdata->dst_ip, 4);
+        break;
+
+    case 6:
+
+        // RFC 8200 8.1: the checksum is not optional
+        if (0 == rdata->header.checksum) {
+            return false;
+        }
+
+        // pseudo header: addresses, length (32 bits), 0, next header
+        sum = sum16(sum, rdata->src_ip, 16);
+        sum = sum16(sum, rdata->dst_ip, 16);
+        break;
+
+    default:
+
+        return false;
+    }
+
+    sum += IP_PROTOCOL_UDP;
+    sum += (uint32_t)length;
+    sum = sum16(sum, datagram, length);
+
+    while (sum > 0xffff) {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+
+    return 0xffff == sum;
+}
+
 /*****************************************************************************
                                    Interface
  ****************************************************************************/
@@ -260,7 +329,7 @@ static ov_buffer impl_next_chunk(ov_format *f, size_t requested_bytes,
      * out after a datagram which could not be read */
 
     rdata->header = (ov_format_udp_header){0};
-    rdata->raw_datagram = 0;
+    rdata->checksum_valid = false;
     rdata->ip_version = 0;
     rdata->valid = false;
 
@@ -294,7 +363,7 @@ static ov_buffer impl_next_chunk(ov_format *f, size_t requested_bytes,
         goto error;
     }
 
-    rdata->raw_datagram = raw_datagram;
+    rdata->checksum_valid = datagram_checksum_is_valid(rdata, raw_datagram);
     rdata->valid = true;
 
     payload = buf;
@@ -404,22 +473,6 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-static uint32_t sum16(uint32_t sum, uint8_t const *data, size_t length) {
-
-    for (size_t i = 0; i + 1 < length; i += 2) {
-        sum += rd16(data + i);
-    }
-
-    // an odd octet at the end is padded with 0
-    if (0 != (length % 2)) {
-        sum += (uint32_t)data[length - 1] << 8;
-    }
-
-    return sum;
-}
-
-/*----------------------------------------------------------------------------*/
-
 bool ov_format_udp_checksum_valid(ov_format const *f) {
 
     udp_data *rdata = as_udp_data(ov_format_get_custom_data(f));
@@ -427,63 +480,21 @@ bool ov_format_udp_checksum_valid(ov_format const *f) {
     if (0 == rdata) {
 
         ov_log_error("Expected UDP format");
-        goto error;
+        return false;
     }
 
-    if ((!rdata->valid) || (0 == rdata->raw_datagram)) {
-        goto error;
+    if (!rdata->valid) {
+        return false;
     }
 
-    size_t length = rdata->header.length_octets;
-    uint32_t sum = 0;
-
-    switch (rdata->ip_version) {
-
-    case 4:
-
-        // RFC 768: a checksum of 0 is "none"
-        if (0 == rdata->header.checksum) {
-            return true;
-        }
-
-        // pseudo header: addresses, 0, protocol, UDP length
-        sum = sum16(sum, rdata->src_ip, 4);
-        sum = sum16(sum, rdata->dst_ip, 4);
-        sum += IP_PROTOCOL_UDP;
-        sum += (uint32_t)length;
-        break;
-
-    case 6:
-
-        // RFC 8200 8.1: the checksum is not optional
-        if (0 == rdata->header.checksum) {
-            goto error;
-        }
-
-        // pseudo header: addresses, length (32 bits), 0, next header
-        sum = sum16(sum, rdata->src_ip, 16);
-        sum = sum16(sum, rdata->dst_ip, 16);
-        sum += (uint32_t)length;
-        sum += IP_PROTOCOL_UDP;
-        break;
-
-    default:
+    if (0 == rdata->ip_version) {
 
         ov_log_error("UDP checksum requires an IP layer below");
-        goto error;
+        return false;
     }
 
-    sum = sum16(sum, rdata->raw_datagram, length);
-
-    while (sum > 0xffff) {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-
-    return 0xffff == sum;
-
-error:
-
-    return false;
+    // (of the octets as they were read: the buffer may be gone by now)
+    return rdata->checksum_valid;
 }
 
 /*----------------------------------------------------------------------------*/

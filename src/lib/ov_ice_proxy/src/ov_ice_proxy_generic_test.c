@@ -276,6 +276,16 @@ int test_ov_ice_proxy_generic_config_from_value(void) {
     testrun(0 == c.dynamic.turn.password[0]);
     v = ov_value_free(v);
 
+    // UDP only, whatever is asked for
+    v = ov_value_json_decode("{\"dynamic\":{\"turn\":{\"server\":{\"host\":"
+                             "\"10.0.0.2\",\"port\":3479,\"type\":\"TLS\"}}}}");
+    testrun(v);
+    c = ov_ice_proxy_generic_config_from_value(v);
+    testrun(UDP == c.dynamic.turn.server.type);
+    testrun(0 == strcmp("10.0.0.2", c.dynamic.turn.server.host));
+    testrun(0 == c.dynamic.stun.server.host[0]);
+    v = ov_value_free(v);
+
     // empty or no input: all 0
     c = ov_ice_proxy_generic_config_from_value(NULL);
     testrun(0 == c.external.host[0]);

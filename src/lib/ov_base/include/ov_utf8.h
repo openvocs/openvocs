@@ -73,6 +73,10 @@
 #include <stdbool.h>
 #include <stdlib.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /**
@@ -196,5 +200,10 @@ uint64_t ov_utf8_decode_code_point(const uint8_t *start, uint64_t length,
 */
 bool ov_utf8_generate_random_buffer(uint8_t **buffer, size_t *size,
                                     uint16_t unicode_chars);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_utf8_h */

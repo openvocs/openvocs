@@ -39,6 +39,8 @@
 #
 #       OV_DEB_LIBRARIES    replaces @OV_DEB_LIBRARIES@ of control: the packages
 #                           of the libraries needed
+#       OV_DEB_COPYRIGHT    file which becomes /usr/share/doc/<package>/copyright of
+#                           each package
 #
 #       ------------------------------------------------------------------------
 
@@ -89,12 +91,18 @@ for PACKAGE in "${PACKAGES[@]}"; do
     done < "$RESOURCES/$PACKAGE/files"
 done
 
+BUILT_DEBS=()
+
 for PACKAGE in "${PACKAGES[@]}"; do
 
     DEBIAN="$WORK/$PACKAGE/DEBIAN"
     mkdir "$DEBIAN"
 
-    sed -e "s/@OV_DEB_LIBRARIES@/${OV_DEB_LIBRARIES:-}/" \
+    DEB_LIBS_ESCAPED="${OV_DEB_LIBRARIES:-}"
+    DEB_LIBS_ESCAPED="${DEB_LIBS_ESCAPED//\\/\\\\}"
+    DEB_LIBS_ESCAPED="${DEB_LIBS_ESCAPED//&/\\&}"
+    DEB_LIBS_ESCAPED="${DEB_LIBS_ESCAPED//|/\\|}"
+    sed -e "s|@OV_DEB_LIBRARIES@|${DEB_LIBS_ESCAPED}|" \
         "$RESOURCES/$PACKAGE/control" | "$@" > "$DEBIAN/control"
 
     if [ -e "$RESOURCES/$PACKAGE/conffiles" ]; then
@@ -111,6 +119,20 @@ for PACKAGE in "${PACKAGES[@]}"; do
     VERSION="$(sed -n 's/^Version: //p' "$DEBIAN/control")"
     ARCH="$(sed -n 's/^Architecture: //p' "$DEBIAN/control")"
 
-    dpkg-deb --build --root-owner-group "$WORK/$PACKAGE" \
-        "$OUT/${NAME}_${VERSION}_${ARCH}.deb"
+    if [ -n "${OV_DEB_COPYRIGHT:-}" ]; then
+        mkdir -p "$WORK/$PACKAGE/usr/share/doc/$NAME"
+        cp "$OV_DEB_COPYRIGHT" "$WORK/$PACKAGE/usr/share/doc/$NAME/copyright"
+    fi
+
+    # (whatever the umask of who builds it: written by root only)
+    chmod -R u+rwX,go+rX,go-w "$WORK/$PACKAGE"
+
+    DEB_OUT="$OUT/${NAME}_${VERSION}_${ARCH}.deb"
+    dpkg-deb --build --root-owner-group "$WORK/$PACKAGE" "$DEB_OUT"
+    BUILT_DEBS+=("$DEB_OUT")
 done
+
+if [ "${#BUILT_DEBS[@]}" -gt 0 ] && { [ -n "${OV_GPG_KEY_ID:-}" ] || [ -n "${OV_GPG_PRIVATE_KEY:-}" ]; }; then
+    bash "$(dirname "${BASH_SOURCE[0]}")/sign_packages.sh" sign \
+        --export-key "$OUT" "${BUILT_DEBS[@]}"
+fi

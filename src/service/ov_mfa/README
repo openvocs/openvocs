@@ -27,10 +27,13 @@ Config
     "io"        : { "domain" : { "path" : <dir of the domain configs> } }
     "db"        : { "path" : <dir of the DB> , ... }   as for ov_cc_vocs
     "webauthn"  : { "rp_name" : "openvocs",
+                    "rp_id" : <domain>,
+                    "allowed_origins" : <https://domain:port>,
+                    "require_user_verification" : false,
                     "challenge_timeout_secs" : 60,
                     "max_challenges" : 10000 }       all optional
     "webserver" : { "socket" : { "host" : "127.0.0.1", "port" : 1444,
-                                 "type" : "TCP" } }
+                                 "type" : "TLS" } }
 
 The default config listens on 127.0.0.1:1444 (ov_cc_vocs uses 1443) with the
 test certificate of the repository. Set host 0.0.0.0 and a real certificate
@@ -47,7 +50,8 @@ answered, with "response" or with "error" {"code", "description"}.
 
     login           {user, password}
                     -> {session, mfa_registration_required: true}
-                       if the user has no authenticator yet, else
+                       if the user has no authenticator yet (to register one
+                       it needs "mfa_enrol", see below), else
                     -> {session, mfa: <options of navigator.credentials.get>}
 
     mfa_login       {session, <the assertion of the authenticator>}
@@ -65,7 +69,10 @@ connection ends its session before. A user has at most 5 sessions, the
 oldest goes.
 
 register and mfa_register need a session after the password if the user has
-no authenticator yet, else a session after both factors.
+no authenticator yet, else a session after both factors. The first one is
+registered only if the user has "mfa_enrol" : true in the DB, else register is
+answered with error 4 ("enrolment not allowed"). The users of the example DB do
+not have it.
 
 Error codes
 
@@ -93,5 +100,5 @@ Open
 * A login with both factors gives nothing other services accept: the
   session is known to ov_mfa only.
 
-* The first authenticator of a user is registered with the password only:
-  whoever knows it first registers theirs.
+* The first authenticator of a user with "mfa_enrol" is registered with the
+  password only: whoever knows it first registers theirs.

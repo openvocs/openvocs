@@ -35,6 +35,7 @@
 #include <ov_log/ov_log.h>
 
 #include <stdlib.h>
+#include <string.h>
 
 #define OV_ICE_PROXY_VOCS_DAEMON_MAGIC_BYTES 0x1cea
 
@@ -53,15 +54,6 @@ struct ov_ice_proxy_vocs_daemon {
 
 /*----------------------------------------------------------------------------*/
 
-/* Only a regular file below DIR without symlinks or ".." */
-static bool password_path_allowed(const char *path) {
-
-    return ov_peer_login_path_allowed(path,
-                                      OV_ICE_PROXY_VOCS_DAEMON_PASSWORD_DIR);
-}
-
-/*----------------------------------------------------------------------------*/
-
 static bool proxy_config_valid(const ov_ice_proxy_vocs_app_config *config) {
 
     if (!config || !config->loop || !config->io) return false;
@@ -69,13 +61,7 @@ static bool proxy_config_valid(const ov_ice_proxy_vocs_app_config *config) {
         return false;
     if (0 == config->login.path[0]) {
         ov_log_error("ICE proxy: config without password of the manager "
-                     "(login/path)");
-        return false;
-    }
-    if (!password_path_allowed(config->login.path)) {
-        ov_log_error("ICE proxy: password file %s is not allowed below %s",
-                     ov_string_sanitize(config->login.path),
-                     OV_ICE_PROXY_VOCS_DAEMON_PASSWORD_DIR);
+                     "(control/service/login/path of the local config)");
         return false;
     }
     return true;
@@ -104,6 +90,17 @@ static bool cb_configuration(void *userdata, const ov_value *input) {
         ov_ice_proxy_vocs_app_config_from_value(value);
     config.loop = self->config.loop;
     config.io = self->config.io;
+
+    /* The password and whether it may be sent in the clear are the ones of
+     * the local config: the control must not send the password to a host of
+     * its choice. */
+    ov_peer_login_local local = {.plaintext = self->config.plaintext};
+    memcpy(local.path, self->config.login.path, sizeof(local.path));
+
+    if (!ov_peer_login_local_apply(&local, config.login.path,
+                                   sizeof(config.login.path), &config.plaintext,
+                                   "ICE proxy"))
+        config.login.path[0] = 0;
 
     if (!proxy_config_valid(&config)) {
         ov_log_error("invalid ICE proxy config assigned by the control");
@@ -156,6 +153,13 @@ ov_ice_proxy_vocs_daemon_create(ov_ice_proxy_vocs_daemon_config config) {
     if (!self) goto error;
 
     self->magic_bytes = OV_ICE_PROXY_VOCS_DAEMON_MAGIC_BYTES;
+
+    // the password file of the services, if none is configured
+    if (0 == config.login.path[0]) {
+        ov_peer_login_local local = ov_peer_login_local_from_value(
+            NULL, OV_ICE_PROXY_VOCS_DAEMON_PASSWORD_DIR);
+        memcpy(config.login.path, local.path, sizeof(config.login.path));
+    }
 
     config.control.loop = config.loop;
     config.control.io = config.io;
@@ -212,6 +216,15 @@ ov_ice_proxy_vocs_daemon_config_from_value(const ov_value *input) {
     const ov_value *config = ov_value_object_get(input, "control");
     if (!config) config = input;
 
-    return (ov_ice_proxy_vocs_daemon_config){
+    ov_ice_proxy_vocs_daemon_config out = {
         .control = ov_core_client_config_from_value(config)};
+
+    // the login at the manager is never the one of the control
+    ov_peer_login_local local = ov_peer_login_local_from_value(
+        config, OV_ICE_PROXY_VOCS_DAEMON_PASSWORD_DIR);
+
+    out.plaintext = local.plaintext;
+    memcpy(out.login.path, local.path, sizeof(out.login.path));
+
+    return out;
 }

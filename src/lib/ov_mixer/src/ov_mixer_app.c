@@ -38,6 +38,7 @@
 
 #include <ov_value/ov_value_api.h>
 #include <ov_app/ov_app.h>
+#include <ov_app/ov_app_protocol.h>
 
 #include <unistd.h>
 
@@ -95,10 +96,24 @@ static void cb_connected(void *userdata, int socket) {
 
     ov_value *out = ov_mixer_msg_register(self->uuid, OV_KEY_AUDIO);
 
-    if (!ov_app_send(self->app, socket, out))
-        ov_log_error("failed to register at the manager");
+    // whoever started us can tell which of its processes we are
+    ov_value *pid = ov_value_number((double)getpid());
+    if (!ov_value_object_set(ov_value_api_get_parameter(out),
+                             OV_MIXER_MSG_KEY_PID, pid))
+        ov_value_free(pid);
 
+    // (an optional one)
+    (void)ov_app_protocol_set(ov_value_api_get_parameter(out));
+
+    const bool sent = ov_app_send(self->app, socket, out);
     ov_value_free(out);
+
+    if (sent)
+        return;
+
+    // the manager would never use this mixer: connect again
+    ov_log_error("failed to register at the manager");
+    ov_app_close(self->app, socket);
 }
 
 /*
@@ -325,6 +340,37 @@ static void cb_event_volume(void *userdata, const char *name, int socket,
 
 /*----------------------------------------------------------------------------*/
 
+/* The SSRCs which are not mixed, all of them each time. There is no response,
+ * as for configure: the list may be long, and an answer has its request. */
+static void cb_event_ignore(void *userdata, const char *name, int socket,
+                            const ov_value *input) {
+
+    UNUSED(name);
+
+    ov_mixer_app *self = ov_mixer_app_cast(userdata);
+    if (!self || !input)
+        return;
+
+    // of a user only: the next one brings its own
+    if (!ov_mixer_core_get_name(self->mixer)) {
+        ov_log_debug("SSRCs to ignore without a user");
+        return;
+    }
+
+    uint32_t ssrcs[OV_MIXER_MSG_IGNORE_MAX];
+    size_t count = 0;
+
+    if (ov_mixer_msg_ignore_get_ssrcs(input, ssrcs, &count) &&
+        ov_mixer_core_set_ignored(self->mixer, ssrcs, count))
+        return;
+
+    // the manager acquires the mixer again once it is connected again
+    ov_log_error("Failed to set the SSRCs to ignore.");
+    ov_app_close(self->app, socket);
+}
+
+/*----------------------------------------------------------------------------*/
+
 static void cb_event_shutdown(void *userdata, const char *name, int socket,
                               const ov_value *input) {
 
@@ -383,6 +429,7 @@ static bool register_events(ov_mixer_app *self) {
                   {OV_KEY_JOIN, cb_event_join},
                   {OV_KEY_LEAVE, cb_event_leave},
                   {OV_KEY_VOLUME, cb_event_volume},
+                  {OV_MIXER_MSG_IGNORE, cb_event_ignore},
                   {OV_KEY_SHUTDOWN, cb_event_shutdown},
                   {OV_KEY_STATE, cb_event_state}};
 

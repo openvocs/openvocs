@@ -69,6 +69,8 @@
 #include <ov_base/ov_thread_lock.h>
 #include <ov_base/ov_utils.h>
 #include "../include/ov_callback.h"
+#include "../include/ov_disk_format.h"
+#include <ov_net/ov_timer_keep.h>
 #include <ov_net/ov_thread_loop.h>
 #include <ov_net/ov_thread_message.h>
 #include <ov_value/ov_value.h>
@@ -116,12 +118,9 @@
 /* Maximum concurrent in-flight LDAP import requests (matches thread_loop queue) */
 #define IMPL_LDAP_IN_FLIGHT_MAX 100
 
-/* Maximum size of a single config.json or state.json, read or written: what
- * was saved is to be loaded again. The limits of the parser for input of
- * others (nodes, depth) do not apply to these files. 1000 users with 1000 loops
- * each are 20 MB of state, 1000 roles and loops, each with each, 50 MB of
- * auth. */
-#define IMPL_MAX_JSON_FILE_BYTES (512ULL * 1024ULL * 1024ULL)
+/* Maximum size of a single config.json or state.json, read or written, is the
+ * one of ov_disk_format.h. 1000 users with 1000 loops each are 20 MB of state,
+ * 1000 roles and loops, each with each, 50 MB of auth. */
 
 /* The file I/O of a save may be replaced by a test which includes this
  * file, to make a save fail on the way. */

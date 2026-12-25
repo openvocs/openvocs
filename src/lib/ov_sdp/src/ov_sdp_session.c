@@ -270,7 +270,7 @@ bool ov_sdp_session_persist(ov_sdp_session *session) {
 
 error:
     session_free(persisted);
-    ov_data_pointer_free(string);
+    ov_sdp_string_free_wiped(string, 0);
     return result;
 }
 
@@ -295,11 +295,11 @@ ov_sdp_session *ov_sdp_session_copy(const ov_sdp_session *session) {
     if (!ov_sdp_parse_session(string, strlen(string), copy))
         goto error;
 
-    string = ov_data_pointer_free(string);
+    string = ov_sdp_string_free_wiped(string, 0);
     return copy;
 
 error:
-    ov_data_pointer_free(string);
+    ov_sdp_string_free_wiped(string, 0);
     ov_sdp_session_free(copy);
     return NULL;
 }

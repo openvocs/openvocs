@@ -589,7 +589,8 @@ static bool accept_callback(int socket_fd, uint8_t events, void *data) {
     if (!loop)
         goto error;
 
-    if (socket_fd < 1)
+    // (0 is a descriptor like any other, of a process without stdin)
+    if (socket_fd < 0)
         goto error;
 
     if ((events & OV_EVENT_IO_CLOSE) || (events & OV_EVENT_IO_ERR)) {
@@ -754,8 +755,9 @@ bool ov_event_add_default_connection_accept(
 
     if (!loop->callback.set(
             loop, socket, OV_EVENT_IO_IN | OV_EVENT_IO_CLOSE | OV_EVENT_IO_ERR,
-            container, accept_callback))
+            container, accept_callback)) {
         goto error;
+    }
 
     accept_container_remove_slot(loop, socket);
     accept_container_register(container);
@@ -815,6 +817,10 @@ ov_event_loop_config_from_value(const ov_value *value) {
 
     return config;
 error:
+    // (else it cannot be told from an empty one)
+    if (value)
+        ov_log_error("config of the event loop broken: max sockets or timers "
+                     "out of range - the defaults are used");
     return (ov_event_loop_config){0};
 }
 

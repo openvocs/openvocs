@@ -40,6 +40,10 @@
 #include <openssl/sha.h>
 #include <stdbool.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Supported cryptographic hash algorithms. */
 typedef enum {
 
@@ -133,5 +137,10 @@ bool ov_hash(ov_hash_function func, const char *array[], size_t items,
 */
 bool ov_hash_string(ov_hash_function func, const uint8_t *source,
                     size_t src_len, uint8_t **result, size_t *length);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_hash_h */

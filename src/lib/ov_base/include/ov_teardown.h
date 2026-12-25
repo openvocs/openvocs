@@ -76,6 +76,10 @@
 
 #include <stdbool.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /**
@@ -99,4 +103,9 @@ bool ov_teardown_register_multiple(void (*destructor)(void), char const *name);
 bool ov_teardown(void);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif

@@ -40,6 +40,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 #define OV_FILE_IS_DIR "file is directory"        /**< Error message when target path is a directory. */
@@ -198,19 +202,27 @@ ov_file_handle_state ov_file_write(const char *path, const uint8_t *buffer,
 
         The content is written to a file next to it (path.tmp.PID.N),
         synced, and renamed to path. A new file gets mode 0644 (minus the
-        umask), as with ov_file_write. An existing file keeps its mode, owner
-        and group.
+        umask), as with ov_file_write. An existing file keeps its mode, owner,
+        group and its access ACL (Linux, macOS), but no other extended
+        attributes.
 
         It falls back to writing in place as ov_file_write(path, ..., "w")
-        does, if the file next to it cannot be created (directory not
-        writable, path too long), the file has more (hard) links, or the
-        owner, group or mode of the existing file cannot be set on the new
-        one. Not atomic then: the file is truncated first, a reader or a
-        crash may see it empty or in part. The return value is the same in
-        both cases; the fallback is logged as a warning, with its reason. A caller which needs
-        the replacement atomic must make sure none of these holds (e.g. a
-        writable directory of its own). A crash may leave the file next to
-        it behind.
+        does (but synced), if no file next to it can be created for want of permission or
+        because of the path (EACCES, EPERM, EROFS, ENAMETOOLONG), the file has
+        more (hard) links, or the owner, group, ACL or mode of the existing
+        file cannot be set on the new one. Not atomic then: the file is truncated
+        first, a reader or a crash may see it empty or in part, and it is lost
+        if there is no space for the new content. The return value is the same
+        in both cases; the fallback is logged as a warning, with its reason. A
+        caller which needs the replacement atomic must make sure none of these
+        holds (e.g. a writable directory of its own). A crash may leave the
+        file next to it behind.
+
+        A file system which has no fsync (EINVAL, ENOTSUP) is no error.
+
+        Any other error (no space, quota or inodes left, too many open files,
+        I/O error) is OV_FILE_FAILURE, with errno set: the existing file is
+        left as it was.
 
         Symbolic links are not followed, only a regular file is replaced.
 
@@ -297,5 +309,10 @@ bool ov_file_write_16(uint8_t **write_ptr, size_t *length, uint16_t value);
 bool ov_file_write_32(uint8_t **write_ptr, size_t *length, uint32_t value);
 
 /*----------------------------------------------------------------------------*/
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_file_h */

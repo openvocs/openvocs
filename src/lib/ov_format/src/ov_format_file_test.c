@@ -1327,6 +1327,44 @@ static int test_write_read_round_trip(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* An error of close() is the last chance to learn that something is lost. Here:
+ * EBADF, the descriptor was closed before. */
+static int test_close_error_is_told(void) {
+
+    char path[PATH_MAX] = {0};
+    snprintf(path, sizeof(path), "%s/close_error", test_dir);
+
+    for (size_t fails = 0; fails < 2; ++fails) {
+
+        ov_format *f = ov_format_open(path, OV_WRITE);
+        testrun(0 != f);
+        testrun(3 == write_str(f, "abc"));
+
+        file_data *file = get_file_data(f);
+        testrun(0 != file);
+
+        int const fd = file->filedescriptor;
+        testrun(-1 < fd);
+
+        if (fails) {
+            testrun(0 == close(fd));
+        }
+
+        bool ok = (0 != fails);
+        testrun(0 == ov_format_close_checked(f, &ok));
+        testrun(ok == (0 == fails));
+
+        // closed, once
+        testrun(-1 == fcntl(fd, F_GETFD));
+    }
+
+    testrun(0 == unlink(path));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 static int tear_down(void) {
 
     // each test removed what it created: the directory is empty
@@ -1352,6 +1390,7 @@ OV_TEST_RUN("ov_format_file", set_up, test_read_file_unsafe, test_write_all,
             test_open_read_is_snapshot, test_open_read_refused, test_open_write,
             test_open_write_refused, test_file_write_payload_chunk,
             test_overwrite_on_fd_nocheck, test_file_overwrite,
-            test_file_free_data, test_write_read_round_trip, tear_down);
+            test_file_free_data, test_write_read_round_trip,
+            test_close_error_is_told, tear_down);
 
 /*----------------------------------------------------------------------------*/

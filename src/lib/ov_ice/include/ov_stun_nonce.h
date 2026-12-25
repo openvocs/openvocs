@@ -42,6 +42,10 @@
 #ifndef ov_stun_nonce_h
 #define ov_stun_nonce_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define STUN_NONCE 0x0015 /**< STUN NONCE attribute type (RFC 5389). */
 
 #include <string.h>
@@ -162,5 +166,10 @@ bool ov_stun_nonce_decode_rfc8489_username_anonymity_set(const uint8_t *buffer,
 
 /** Check whether the nonce carries the RFC 8489 security feature cookie prefix. */
 bool ov_stun_nonce_is_rfc8489(const uint8_t *buffer, size_t length);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_stun_nonce_h */

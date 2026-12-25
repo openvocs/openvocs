@@ -29,6 +29,7 @@
 */
 #include "../include/ov_vad_app_msg.h"
 
+#include <ov_app/ov_app_protocol.h>
 #include <ov_base/ov_config_keys.h>
 #include <ov_value/ov_value_api.h>
 
@@ -37,6 +38,9 @@
 ov_value *ov_vad_app_msg_register(void) {
 
     ov_value *out = ov_value_api_message_create(OV_KEY_REGISTER, NULL, 0);
+
+    // (an optional one)
+    (void)ov_app_protocol_set(ov_value_api_set_parameter(out));
     return out;
 }
 

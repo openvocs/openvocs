@@ -421,11 +421,13 @@ static size_t decode_capacity(struct resampling *resampling,
     /* The resampler holds some samples back (its delay) or gives out what
      * it held: start at the ratio, go down until it fits, and up while the
      * next one fits too */
-    size_t frames = (size_t)(((double)max_frames_out * (double)codec_rate_hz) /
-                             (double)OV_DEFAULT_SAMPLERATE);
+    const double ratio = ((double)max_frames_out * (double)codec_rate_hz) /
+                         (double)OV_DEFAULT_SAMPLERATE;
 
-    /* No codec decodes more than that: if it fits, everything fits */
-    frames = OV_MIN(frames, (size_t)OV_CODEC_MAX_DECODED_OCTETS / frame_bytes);
+    /* No codec decodes more than that: if it fits, everything fits. (Compared
+     * before the cast: a double beyond SIZE_MAX has no size_t.) */
+    size_t frames = (size_t)OV_CODEC_MAX_DECODED_OCTETS / frame_bytes;
+    if (ratio < (double)frames) frames = (size_t)ratio;
 
     while (0 < frames) {
 
@@ -832,15 +834,17 @@ bool ov_codec_enable_resampling(ov_codec *codec) {
         return false;
     }
 
-    char const *id = ov_codec_type_id(codec);
-
-    if (0 == strcmp(id, ov_codec_g711_id())) {
+    /* Select by the type magic, not by the id string: a plugin installed
+     * under a built-in id (e.g. "opus" at another rate) is unknown here and
+     * must neither be checked by the built-in size check nor get the
+     * reduced decode capacity */
+    if (ov_codec_g711_is_builtin(codec)) {
         codec->resampling->encode_size_ok = ov_codec_g711_encode_size_ok;
-    } else if (0 == strcmp(id, ov_codec_opus_id())) {
+    } else if (ov_codec_opus_is_builtin(codec)) {
         codec->resampling->encode_size_ok = ov_codec_opus_encode_size_ok;
-    } else if (0 == strcmp(id, ov_codec_amr_wb_id())) {
+    } else if (ov_codec_amr_wb_is_builtin(codec)) {
         codec->resampling->encode_size_ok = ov_codec_amr_wb_encode_size_ok;
-    } else if (0 == strcmp(id, ov_codec_mp3_id())) {
+    } else if (ov_codec_mp3_is_builtin(codec)) {
         codec->resampling->encode_size_ok = ov_codec_mp3_encode_size_ok;
     }
 

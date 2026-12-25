@@ -427,6 +427,25 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+/* The parameter of a message, or msg itself if it is the parameter object
+ * already (no event). A message without parameter is refused: its keys of
+ * the top level (event, uuid, ...) were read as parameters. No producer of
+ * these messages puts their parameters at the top level. */
+static const ov_value *parameter_of(const ov_value *msg) {
+
+    const ov_value *par = ov_value_api_get_parameter(msg);
+
+    if (par)
+        return par;
+
+    if (!ov_value_is_object(msg) || ov_value_api_get_event(msg))
+        return NULL;
+
+    return msg;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static ov_mixer_forward msg_forward_from_value(const ov_value *msg) {
 
     ov_mixer_forward out = {0};
@@ -434,9 +453,9 @@ static ov_mixer_forward msg_forward_from_value(const ov_value *msg) {
     if (!msg)
         goto error;
 
-    const ov_value *par = ov_value_api_get_parameter(msg);
+    const ov_value *par = parameter_of(msg);
     if (!par)
-        par = msg;
+        goto error;
 
     out.socket = ov_socket_configuration_from_value(
         ov_value_pointer_get(par, "/" OV_KEY_SOCKET), (ov_socket_configuration){0});
@@ -465,9 +484,9 @@ const char *ov_mixer_msg_acquire_get_username(const ov_value *msg) {
     if (!msg)
         goto error;
 
-    const ov_value *par = ov_value_api_get_parameter(msg);
+    const ov_value *par = parameter_of(msg);
     if (!par)
-        par = msg;
+        goto error;
 
     const char *loop = ov_value_get_string(ov_value_pointer_get(par, "/" OV_KEY_NAME));
     return loop;
@@ -532,9 +551,9 @@ ov_mc_loop_data ov_mixer_msg_join_from_value(const ov_value *msg) {
     if (!msg)
         goto error;
 
-    const ov_value *par = ov_value_api_get_parameter(msg);
+    const ov_value *par = parameter_of(msg);
     if (!par)
-        par = msg;
+        goto error;
 
     return ov_mc_loop_data_from_value(par);
 error:
@@ -575,9 +594,9 @@ const char *ov_mixer_msg_leave_from_value(const ov_value *msg) {
     if (!msg)
         goto error;
 
-    const ov_value *par = ov_value_api_get_parameter(msg);
+    const ov_value *par = parameter_of(msg);
     if (!par)
-        par = msg;
+        goto error;
 
     const char *loop = ov_value_get_string(ov_value_pointer_get(par, "/" OV_KEY_LOOP));
     return loop;
@@ -623,9 +642,9 @@ const char *ov_mixer_msg_volume_get_name(const ov_value *msg) {
     if (!msg)
         goto error;
 
-    const ov_value *par = ov_value_api_get_parameter(msg);
+    const ov_value *par = parameter_of(msg);
     if (!par)
-        par = msg;
+        goto error;
 
     const char *loop = ov_value_get_string(ov_value_pointer_get(par, "/" OV_KEY_LOOP));
     return loop;
@@ -640,9 +659,9 @@ uint8_t ov_mixer_msg_volume_get_volume(const ov_value *msg) {
     if (!msg)
         goto error;
 
-    const ov_value *par = ov_value_api_get_parameter(msg);
+    const ov_value *par = parameter_of(msg);
     if (!par)
-        par = msg;
+        goto error;
 
     double vol = ov_value_get_number(ov_value_pointer_get(par, "/" OV_KEY_VOLUME));
 
@@ -655,6 +674,78 @@ uint8_t ov_mixer_msg_volume_get_volume(const ov_value *msg) {
     return (uint8_t)vol;
 error:
     return 0;
+}
+
+/*----------------------------------------------------------------------------*/
+
+ov_value *ov_mixer_msg_ignore(const uint32_t *ssrcs, size_t count) {
+
+    ov_value *out = NULL;
+    ov_value *array = NULL;
+    ov_value *val = NULL;
+
+    if ((count > OV_MIXER_MSG_IGNORE_MAX) || (!ssrcs && (0 < count)))
+        goto error;
+
+    array = ov_value_array();
+    if (!array)
+        goto error;
+
+    for (size_t i = 0; i < count; i++) {
+
+        if (0 == ssrcs[i])
+            goto error;
+
+        val = ov_value_number(ssrcs[i]);
+        if (!ov_value_array_push(array, val))
+            goto error;
+
+        val = NULL;
+    }
+
+    out = ov_value_api_message_create(OV_MIXER_MSG_IGNORE, NULL, 0);
+
+    if (!ov_value_object_set(ov_value_api_set_parameter(out),
+                             OV_MIXER_MSG_KEY_SSRCS, array))
+        goto error;
+
+    return out;
+
+error:
+    ov_value_free(out);
+    ov_value_free(array);
+    ov_value_free(val);
+    return NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_mixer_msg_ignore_get_ssrcs(const ov_value *msg, uint32_t *ssrcs,
+                                   size_t *count) {
+
+    if (!ssrcs || !count)
+        return false;
+
+    *count = 0;
+
+    ov_value *array =
+        ov_value_object_get(parameter_of(msg), OV_MIXER_MSG_KEY_SSRCS);
+
+    const size_t items = ov_value_array_count(array);
+
+    if (!ov_value_is_array(array) || (items > OV_MIXER_MSG_IGNORE_MAX))
+        return false;
+
+    for (size_t i = 0; i < items; i++) {
+
+        ssrcs[i] = (uint32_t)number_within(ov_value_array_get(array, i), 1,
+                                           UINT32_MAX);
+        if (0 == ssrcs[i])
+            return false;
+    }
+
+    *count = items;
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/

@@ -1634,11 +1634,18 @@ size_t ov_sip_message_header_count(const ov_sip_message *msg,
 
 /*----------------------------------------------------------------------------*/
 
+/* The offset of an iterator which ended at a malformed value */
+#define VALUE_ITERATOR_MALFORMED SIZE_MAX
+
 bool ov_sip_message_value_next(const ov_sip_message *msg, const char *name,
                                ov_sip_value_iterator *iter,
                                ov_memory_pointer *item) {
 
     if (!msg || !name || !iter || !item)
+        return false;
+
+    // ended at a malformed line before
+    if (VALUE_ITERATOR_MALFORMED == iter->offset)
         return false;
 
     while (true) {
@@ -1659,9 +1666,39 @@ bool ov_sip_message_value_next(const ov_sip_message *msg, const char *name,
         if (ov_sip_value_next(header->value, &iter->offset, item))
             return true;
 
+        /* Malformed: offset left before the end. Not skipped - the next
+         * line was taken for the first one (a top Via e.g.) */
+        if (header->value.start && (iter->offset < header->value.length)) {
+            iter->offset = VALUE_ITERATOR_MALFORMED;
+            return false;
+        }
+
         iter->line = index;
         iter->offset = 0;
     }
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_sip_value_iterator_malformed(const ov_sip_value_iterator *iter) {
+
+    return iter && (VALUE_ITERATOR_MALFORMED == iter->offset);
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_sip_message_values_valid(const ov_sip_message *msg, const char *name) {
+
+    ov_sip_value_iterator iter = {0};
+    ov_memory_pointer item = {0};
+
+    if (!msg || !name)
+        return false;
+
+    while (ov_sip_message_value_next(msg, name, &iter, &item)) {
+    }
+
+    return !ov_sip_value_iterator_malformed(&iter);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -1869,6 +1906,22 @@ bool ov_sip_message_validate(const ov_sip_message *msg, uint16_t *code) {
     while (ov_sip_message_value_next(msg, OV_SIP_VIA, &iter, &item)) {
 
         if (!ov_sip_via_parse(item, &via))
+            goto error;
+    }
+
+    /* No list with a malformed line (brackets or quotes which do not end):
+     * it was skipped, the Via behind a malformed top one taken, a
+     * Record-Route left out of the route set, a Require ignored */
+
+    static const char *lists[] = {
+        OV_SIP_VIA,     OV_SIP_ROUTE,         OV_SIP_RECORD_ROUTE,
+        OV_SIP_CONTACT, OV_SIP_REQUIRE,       OV_SIP_PROXY_REQUIRE,
+        OV_SIP_ALLOW,   OV_SIP_SUPPORTED,     OV_SIP_UNSUPPORTED,
+    };
+
+    for (size_t i = 0; i < sizeof(lists) / sizeof(lists[0]); ++i) {
+
+        if (!ov_sip_message_values_valid(msg, lists[i]))
             goto error;
     }
 

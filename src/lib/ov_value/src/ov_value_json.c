@@ -34,6 +34,8 @@
 */
 #include "ov_value_internal.h"
 
+#include <ov_arch/ov_arch_memory.h>
+
 #include <errno.h>
 #include <float.h>
 #include <limits.h>
@@ -43,6 +45,48 @@
 #include <string.h>
 
 #define JSON_ENCODE_MAX_DEPTH OV_VALUE_MAX_DEPTH_LIMIT
+
+/*----------------------------------------------------------------------------*/
+
+/* ov_buffer_push, but nothing of the text is left in memory which is freed: a
+ * realloc which moves the buffer leaves a copy behind. The buffers are wiped
+ * as they are freed (ov_buffer_free), JSON may hold secrets: passwords, or a
+ * record of ov_worm.
+ * @param data  not within buf */
+static bool text_buf_push(ov_buffer *buf, const void *data, size_t len) {
+
+    if (len > SIZE_MAX / 4 - buf->length)
+        return false;
+
+    const size_t needed = buf->length + len;
+
+    if (needed > buf->capacity) {
+
+        size_t capacity = (0 < buf->capacity) ? buf->capacity : 64;
+        while (capacity < needed)
+            capacity *= 2;
+
+        uint8_t *grown = malloc(capacity + 1);
+        if (!grown)
+            return false;
+
+        if (0 < buf->length)
+            memcpy(grown, buf->start, buf->length);
+        grown[buf->length] = 0;
+        grown[capacity] = 0;
+
+        // (without capacity it is memory of somebody else)
+        if (0 < buf->capacity) {
+            ov_arch_explicit_bzero(buf->start, buf->capacity);
+            free(buf->start);
+        }
+
+        buf->start = grown;
+        buf->capacity = capacity;
+    }
+
+    return ov_buffer_push(buf, (void *)data, len);
+}
 
 /*
  *      ------------------------------------------------------------------------
@@ -158,6 +202,19 @@ static bool parse_hex4(JsonParser *p, uint32_t *out) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Frees what parse_string_raw returned as owned, wiped: a value is one of a
+ * secret maybe, and so is a key (a map of tokens or of passwords) */
+static void free_owned(const char *text, size_t len, bool owned) {
+
+    if (!owned)
+        return;
+
+    ov_arch_explicit_bzero((void *)text, len);
+    free((void *)text);
+}
+
+/*----------------------------------------------------------------------------*/
+
 /* Parse a JSON string.
  * Fast path: if no escapes are present, returns a direct slice pointer into
  * p->buf with *out_owned = false (zero allocation!).
@@ -209,16 +266,21 @@ static const char *parse_string_raw(JsonParser *p, size_t *out_len,
     }
 
     /* Slow path: string contains escape sequences */
-    ov_buffer *out = ov_buffer_create((p->pos - start) + 32);
+    size_t prefix_len = p->pos - start;
+    if (prefix_len > p->cfg.limits.max_string_length) {
+        json_error(p, OV_VALUE_ERR_LIMIT_EXCEEDED,
+                   "JSON string limit exceeded");
+        return NULL;
+    }
+
+    ov_buffer *out = ov_buffer_create(prefix_len + 32);
     if (!out) {
         json_error(p, OV_VALUE_ERR_MEMORY, "Out of memory");
         return NULL;
     }
 
-    size_t prefix_len = p->pos - start;
     if (prefix_len > 0) {
-        if (prefix_len > p->cfg.limits.max_string_length ||
-            !ov_buffer_push(out, (void *)(b + start), prefix_len)) {
+        if (!text_buf_push(out, (void *)(b + start), prefix_len)) {
             ov_buffer_free(out);
             json_error(p, OV_VALUE_ERR_LIMIT_EXCEEDED,
                        "JSON string limit or memory exceeded");
@@ -266,7 +328,7 @@ static const char *parse_string_raw(JsonParser *p, size_t *out_len,
                            "JSON string exceeds max length");
                 return NULL;
             }
-            if (!ov_buffer_push(out, (void *)(b + span), slen)) {
+            if (!text_buf_push(out, (void *)(b + span), slen)) {
                 ov_buffer_free(out);
                 json_error(p, OV_VALUE_ERR_MEMORY, "Out of memory");
                 return NULL;
@@ -358,7 +420,7 @@ static const char *parse_string_raw(JsonParser *p, size_t *out_len,
                 return NULL;
             }
             if (out->length + (size_t)used > p->cfg.limits.max_string_length ||
-                !ov_buffer_push(out, enc, (size_t)used)) {
+                !text_buf_push(out, enc, (size_t)used)) {
                 ov_buffer_free(out);
                 json_error(p, OV_VALUE_ERR_LIMIT_EXCEEDED,
                            "JSON string limit or memory exceeded");
@@ -374,7 +436,7 @@ static const char *parse_string_raw(JsonParser *p, size_t *out_len,
         }
 
         if (out->length + 1 > p->cfg.limits.max_string_length ||
-            !ov_buffer_push(out, &single, 1)) {
+            !text_buf_push(out, &single, 1)) {
             ov_buffer_free(out);
             json_error(p, OV_VALUE_ERR_LIMIT_EXCEEDED,
                        "JSON string limit or memory exceeded");
@@ -625,8 +687,7 @@ static ov_value *parse_object(JsonParser *p) {
 
         skip_ws(p);
         if (p->pos >= p->len || p->buf[p->pos] != ':') {
-            if (kowned)
-                free((void *)key);
+            free_owned(key, klen, kowned);
             json_error(p, OV_VALUE_ERR_SYNTAX,
                        "Expected ':' after object key");
             goto fail;
@@ -636,8 +697,7 @@ static ov_value *parse_object(JsonParser *p) {
 
         ov_value *val = parse_value(p);
         if (!val) {
-            if (kowned)
-                free((void *)key);
+            free_owned(key, klen, kowned);
             goto fail;
         }
 
@@ -650,14 +710,12 @@ static ov_value *parse_object(JsonParser *p) {
         if (exists) {
             json_error(p, OV_VALUE_ERR_DUPLICATE_KEY,
                        "Duplicate JSON object key '%.*s'", (int)klen, key);
-            if (kowned)
-                free((void *)key);
+            free_owned(key, klen, kowned);
             ov_value_free(val);
             goto fail;
         }
 
-        if (kowned)
-            free((void *)key);
+        free_owned(key, klen, kowned);
         if (!set_ok) {
             ov_value_free(val);
             json_error(p, OV_VALUE_ERR_MEMORY, "Out of memory");
@@ -719,8 +777,7 @@ static ov_value *parse_value(JsonParser *p) {
         if (!s)
             return NULL;
         ov_value *v = ov_value_string_len(s, slen);
-        if (owned)
-            free((void *)s);
+        free_owned(s, slen, owned);
         if (!v)
             json_error(p, OV_VALUE_ERR_MEMORY, "Out of memory");
         return v;
@@ -780,11 +837,11 @@ static const uint8_t JSON_NEEDS_ESC[256] = {
 };
 
 static bool json_buf_push(ov_buffer *buf, const void *data, size_t len) {
-    return (0 == len) ? true : ov_buffer_push(buf, (void *)data, len);
+    return (0 == len) ? true : text_buf_push(buf, (void *)data, len);
 }
 
 static bool json_buf_char(ov_buffer *buf, char c) {
-    return ov_buffer_push(buf, &c, 1);
+    return text_buf_push(buf, &c, 1);
 }
 
 static bool json_buf_indent(ov_buffer *buf, size_t n) {
@@ -792,7 +849,7 @@ static bool json_buf_indent(ov_buffer *buf, size_t n) {
     const size_t block = sizeof(spaces) - 1;
     while (n > 0) {
         size_t chunk = (n > block) ? block : n;
-        if (!ov_buffer_push(buf, (void *)spaces, chunk))
+        if (!text_buf_push(buf, (void *)spaces, chunk))
             return false;
         n -= chunk;
     }
@@ -933,6 +990,7 @@ static bool encode_json_node(const ov_value *v, ov_buffer *buf, bool pretty,
             return false;
         bool ok = json_buf_char(buf, '"') && json_buf_push(buf, b64, b64_len) &&
                   json_buf_char(buf, '"');
+        ov_arch_explicit_bzero(b64, b64_len);
         free(b64);
         return ok;
     }
@@ -1128,6 +1186,7 @@ ov_value *ov_value_json_read_file(const char *path, ov_value_config config,
     }
 
     ov_value *v = ov_value_json_parse((const char *)raw, raw_size, config, err);
+    ov_arch_explicit_bzero(raw, raw_size);
     free(raw);
     return v;
 }
@@ -1183,8 +1242,10 @@ bool ov_value_json_write_file(const char *path, const ov_value *value,
     if (!json)
         return false;
 
+    const size_t length = strlen(json);
     ov_file_handle_state state =
-        ov_file_write_atomic(path, (const uint8_t *)json, strlen(json));
+        ov_file_write_atomic(path, (const uint8_t *)json, length);
+    ov_arch_explicit_bzero(json, length);
     free(json);
     return OV_FILE_SUCCESS == state;
 }

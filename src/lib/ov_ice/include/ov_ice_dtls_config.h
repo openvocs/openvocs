@@ -33,6 +33,10 @@
 #include <ov_net/ov_socket.h>
 #include <ov_encryption/ov_hash.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define OV_ICE_SSL_KEY "ssl" /**< JSON key for SSL section. */
 #define OV_ICE_SSL_KEY_CERTIFICATE_FILE "certificate" /**< JSON key for cert file. */
 #define OV_ICE_SSL_KEY_CERTIFICATE_KEY "key" /**< JSON key for private key file. */
@@ -113,6 +117,8 @@ typedef struct ov_ice_dtls_config {
 
     uint64_t reconnect_interval_usec; /**< Handshaking interval in usecs. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 } ov_ice_dtls_config;
 
 /*
@@ -128,5 +134,10 @@ ov_ice_dtls_config ov_ice_dtls_config_from_value(const ov_value *v);
 
 /** Fill missing fields of c with default values. */
 bool ov_ice_dtls_config_init(ov_ice_dtls_config *c);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_ice_core_dtls_config_h */

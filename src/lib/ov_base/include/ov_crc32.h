@@ -33,6 +33,10 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /**
  * Generate a CRC32 lookup table for a specific polynome.
  * If reveted_in is true, the table will be calculated for a crc32 that
@@ -127,4 +131,9 @@ uint32_t ov_crc32_ogg(uint32_t init, uint8_t const *data, size_t len_octets);
 uint32_t ov_crc32_zlib(uint32_t init, uint8_t const *data, size_t len_octets);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif

@@ -45,6 +45,7 @@
 #include <inttypes.h>
 #include <math.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -75,6 +76,25 @@
 #define SENDERS 64 // daemons tracked at once
 #define SENDER_SIZE 256
 
+/* Packages remembered at once, a daemon waits for the answer to one before it
+ * sends the next one */
+#define PACKAGES 128
+#define UUID_SIZE 64
+
+/* A store with a lasting read error is set aside after this time, which doubles
+ * if the next store has it as well: it is the disk then. Whoever did not write
+ * for FAILING_FORGET_SEC begins again. */
+#define FAILING 64 // stores tracked at once
+#define FAILING_SEC 60
+#define FAILING_TRIES 10
+#define FAILING_FORGET_SEC 600
+
+/* <path>/.clock: what clock_ahead knows, seen in the first line, top, doubt
+ * and behind in the second one */
+#define CLOCK_FILE ".clock"
+#define CLOCK_SLACK_SEC 60
+#define DAY_SEC (24 * 60 * 60)
+
 /* <path>/<name of the daemon>/0.client: a store of the clients, which have a
  * part of the size only, so that it removes no messages of the daemons. */
 #define OVERFLOW_PID 0
@@ -98,6 +118,39 @@ struct ov_core_log {
         uint64_t stores[DAEMON_STORES];
     } senders[SENDERS];
 
+    /* The last packages of the daemons, locked by lock: one is sent again if
+     * it was written in part only, or if its answer was lost. What is in the
+     * stores is not written once more. */
+    struct package {
+        char sender[SENDER_SIZE];
+        char uuid[UUID_SIZE];
+        uint64_t hash; // of the messages
+        size_t count;
+        bool complete;
+        bool *stored; // of each message, NULL if complete
+    } packages[PACKAGES];
+    size_t next_package; // the oldest one
+
+    /* The stores which cannot be written to, locked by lock */
+    struct failing {
+        uint64_t store; // hash of the path
+        int64_t since;  // monotonic clock, of the first failure, 0: works
+        int64_t last;   // of the last one, 0: not used
+        unsigned tries; // to set it aside
+    } failing[FAILING];
+
+    /* What is known of the time, see clock_ahead. Locked by lock. */
+    struct {
+        int64_t seen; // latest time known, seconds since 1970
+        int64_t mono; // monotonic clock then
+
+        int64_t top;    // latest time of the clock
+        int64_t doubt;  // seconds this host was running with a clock ahead
+        int64_t behind; // seconds without a break it was behind top
+
+        int64_t taken; // small jumps not counted since the start, not saved
+    } clock;
+
     struct {
 
         pthread_t id;
@@ -118,6 +171,34 @@ struct ov_core_log {
  *      ------------------------------------------------------------------------
  */
 
+/* At its place in one step, and never instead of one which is there */
+static bool put_key(const char *temporary, const char *path, const char *dir) {
+
+    if ((0 != link(temporary, path)) && (EEXIST != errno)) {
+
+        // a file system without links
+        const int error = errno;
+        if ((EPERM != error) && (ENOTSUP != error) && (EOPNOTSUPP != error) &&
+            (ENOSYS != error))
+            return false;
+
+        // (another process was first: its key is used)
+        if ((0 != access(path, F_OK)) && (0 != rename(temporary, path)))
+            return false;
+    }
+
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (-1 != fd) {
+        fsync(fd);
+        close(fd);
+    }
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A key which is there in part only, as the host went down, is none: nothing
+ * was logged any more until somebody removed it */
 static bool create_key(const char *path) {
 
     static const char digits[] = "0123456789abcdef";
@@ -129,23 +210,36 @@ static bool create_key(const char *path) {
     snprintf(dir, sizeof(dir), "%s", path);
 
     char *slash = strrchr(dir, '/');
-    if (slash && (slash != dir)) {
+    if (!slash) {
+        snprintf(dir, sizeof(dir), ".");
+    } else if (slash == dir) {
+        slash[1] = 0;
+    } else {
         *slash = 0;
         if (!ov_dir_tree_create(dir)) return false;
     }
 
+    char temporary[PATH_MAX + 8] = {0};
+    snprintf(temporary, sizeof(temporary), "%s.XXXXXX", path);
+
     if (!ov_random_string(&ptr, sizeof(key), digits)) return false;
 
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
-                  S_IRUSR | S_IWUSR);
-    if (-1 == fd) return false;
+    int fd = mkstemp(temporary); // (for the owner only)
+    if (-1 == fd) {
+        ov_arch_explicit_bzero(key, sizeof(key));
+        return false;
+    }
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
 
     bool ok = (KEY_LENGTH == write(fd, key, KEY_LENGTH)) && (0 == fsync(fd));
     ok = (0 == close(fd)) && ok;
     ov_arch_explicit_bzero(key, sizeof(key));
 
-    // a part of a key was used as key by the next start
-    if (!ok) unlink(path);
+    ok = ok && put_key(temporary, path, dir);
+
+    const int error = errno;
+    unlink(temporary);
+    errno = error;
     return ok;
 }
 
@@ -241,7 +335,8 @@ static void host_to_name(const char *host, char out[NAME_MAX + 1]) {
 
 /* A store nothing can be written to any more is set aside: refused again and
  * again, it kept back the messages of all other processes of its package, or had
- * them written once more with each try */
+ * them written once more with each try. The same for one which cannot be read,
+ * see store_failed. */
 static bool set_aside(const char *path) {
 
     char other[PATH_MAX] = {0};
@@ -253,11 +348,12 @@ static bool set_aside(const char *path) {
                             now + i);
         if ((0 > size) || (PATH_MAX <= size)) return false;
 
-        if ((0 == access(other, F_OK)) || (ENOENT != errno)) continue;
+        if (0 == access(other, F_OK)) continue;
+        if (ENOENT != errno) return false; // the file system is gone
 
         if (0 != rename(path, other)) return false;
 
-        ov_log_error("the log store %s is damaged, kept as %s", path, other);
+        ov_log_error("the log store %s is damaged or cannot be read, kept as %s", path, other);
         return true;
     }
 
@@ -284,7 +380,135 @@ static bool is_store_name(const char *name) {
 
 /*----------------------------------------------------------------------------*/
 
-/* One record: messages of one process */
+static int64_t monotonic_sec(void) {
+
+    struct timespec ts = {0};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static uint64_t path_hash(const char *path) {
+
+    // FNV-1a
+    uint64_t hash = 0xcbf29ce484222325ULL;
+
+    for (const char *c = path; *c; c++)
+        hash = (hash ^ (uint8_t)*c) * 0x100000001b3ULL;
+
+    return hash;
+}
+
+/* NULL if the store did not fail lately */
+static struct failing *failing_of(ov_core_log *self, const char *path,
+                                  int64_t now) {
+
+    const uint64_t store = path_hash(path);
+
+    for (size_t i = 0; i < FAILING; i++) {
+
+        struct failing *f = &self->failing[i];
+
+        if ((0 == f->last) || (store != f->store)) continue;
+        if (now - f->last <= FAILING_FORGET_SEC) return f;
+
+        *f = (struct failing){0};
+    }
+
+    return NULL;
+}
+
+/* Whether there is any store which cannot be written to */
+static bool is_any_failing(const ov_core_log *self, int64_t now) {
+
+    for (size_t i = 0; i < FAILING; i++)
+        if ((0 != self->failing[i].last) && (0 != self->failing[i].since) &&
+            (now - self->failing[i].last <= FAILING_FORGET_SEC))
+            return true;
+
+    return false;
+}
+
+/* The error is of the store, and not of this process or of its rights. Not
+ * damage, which is EBADMSG: the disk may read the file again a moment later. */
+static bool is_read_error(int err) {
+
+#ifdef EUCLEAN
+    if (EUCLEAN == err) return true;
+#endif
+    return (EIO == err) || (ESTALE == err);
+}
+
+/* No store can be written to with it */
+static bool is_error_of_all(int err) {
+
+    switch (err) {
+    case EMFILE:
+    case ENFILE:
+    case ENOMEM:
+    case ENOSPC:
+    case EROFS:
+#ifdef EDQUOT
+    case EDQUOT:
+#endif
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* Remember that the store failed with err.
+ * @returns true if it did for long enough to be set aside */
+static bool store_failed(ov_core_log *self, const char *path, int err,
+                         int64_t now) {
+
+    struct failing *f = failing_of(self, path, now);
+
+    if (!f) {
+
+        // (none left: the ones there are set aside or forgotten first)
+        for (size_t i = 0; !f && (i < FAILING); i++)
+            if ((0 == self->failing[i].last) ||
+                (now - self->failing[i].last > FAILING_FORGET_SEC))
+                f = &self->failing[i];
+
+        if (!f) return false;
+
+        *f = (struct failing){.store = path_hash(path), .since = now};
+    }
+
+    // (0 is not used)
+    f->last = (0 < now) ? now : 1;
+    if (0 == f->since) f->since = f->last;
+
+    if (!is_read_error(err)) {
+        f->since = now;
+        return false;
+    }
+
+    if (now - f->since < ((int64_t)FAILING_SEC << f->tries)) return false;
+
+    if (FAILING_TRIES > f->tries) f->tries++;
+    f->since = now;
+    return true;
+}
+
+/* The first write to a new store reads nothing: the tries are kept, or one was
+ * set aside each minute while the disk fails */
+static void store_works(ov_core_log *self, const char *path, int64_t now) {
+
+    struct failing *f = failing_of(self, path, now);
+    if (!f) return;
+
+    f->since = 0;
+    if (0 == f->tries) *f = (struct failing){0};
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* One record: messages of one process.
+ * @returns false with errno */
 static bool write_record(ov_core_log *self, const ov_value *daemon,
                          const char *host, uint64_t pid, bool client,
                          ov_value *messages) {
@@ -292,6 +516,7 @@ static bool write_record(ov_core_log *self, const ov_value *daemon,
     char name[NAME_MAX + 1] = {0};
     char path[PATH_MAX] = {0};
     bool ok = false;
+    int err = ENOMEM;
 
     ov_value *record = ov_value_object();
     ov_value *copy = ov_value_clone(messages);
@@ -334,14 +559,30 @@ static bool write_record(ov_core_log *self, const ov_value *daemon,
     if (!load_key(self)) goto done;
 
     ok = ov_worm_log(path, record, self->key);
+    if (!ok) err = errno;
 
-    if (!ok && (EBADMSG == errno) && set_aside(path))
-        ok = ov_worm_log(path, record, self->key);
+    const int64_t now = monotonic_sec();
+
+    if (!ok) {
+
+        /* A read error may be gone with the next try. One which lasts kept back
+         * all messages of the process for good. */
+        const bool lasting = store_failed(self, path, err, now);
+
+        if (((EBADMSG == err) || lasting) && set_aside(path)) {
+            errno = 0;
+            ok = ov_worm_log(path, record, self->key);
+            if (!ok) err = errno;
+        }
+    }
+
+    if (ok) store_works(self, path, now);
 
 done:
     ov_value_free(from);
     ov_value_free(copy);
     ov_value_free(record);
+    if (!ok) errno = err;
     return ok;
 }
 
@@ -468,9 +709,15 @@ static bool sender_allows(struct sender *sender, uint64_t store) {
  * daemon may have stores for (see PACKAGE_STORES) are written in one record
  * to its overflow store, with their own host and pid.
  *
- * @param messages  checked by ov_log_value_check */
+ * A process whose store cannot be written to does not keep back the others. Not
+ * without stored: all of them were written once more with the next try.
+ *
+ * @param messages  checked by ov_log_value_check
+ * @param stored    set for each message which is in a store, also if others
+ *                  could not be written. The ones set already are not written.
+ *                  For count of them, may be NULL */
 static bool write_messages(ov_core_log *self, const ov_value *daemon,
-                           const ov_value *messages) {
+                           const ov_value *messages, bool *stored) {
 
     const size_t count = ov_value_array_count(messages);
     if (0 == count) return true;
@@ -483,8 +730,12 @@ static bool write_messages(ov_core_log *self, const ov_value *daemon,
 
     bool *written = calloc(count, sizeof(bool));
     ov_value *overflow = ov_value_array();
-    bool ok = (NULL != written) && (NULL != overflow);
+    bool *late = calloc(count, sizeof(bool)); // the ones of overflow
+    bool ok = (NULL != written) && (NULL != overflow) && (NULL != late);
+    bool all = true;
     size_t stores = 0;
+
+    if (ok && stored) memcpy(written, stored, count * sizeof(bool));
 
     for (size_t i = 0; ok && (i < count); i++) {
 
@@ -498,6 +749,7 @@ static bool write_messages(ov_core_log *self, const ov_value *daemon,
 
         ov_value *group = allowed ? ov_value_array() : overflow;
 
+        // (the overflow store is written last: these are not stored yet)
         for (size_t k = i; ok && (k < count); k++) {
 
             const ov_value *message = ov_value_array_get(messages, k);
@@ -508,15 +760,26 @@ static bool write_messages(ov_core_log *self, const ov_value *daemon,
             ok = copy && ov_value_array_push(group, copy);
             if (!ok) ov_value_free(copy);
             written[k] = true;
+            late[k] = !allowed;
         }
 
         if (!allowed) continue;
 
-        ok = ok &&
-             write_record(self, daemon, host_of(first), pid_of(first),
-                          is_of_client(first), group);
+        const bool done =
+            ok && write_record(self, daemon, host_of(first), pid_of(first),
+                               is_of_client(first), group);
+        const int err = errno;
 
         ov_value_free(group);
+
+        if (!done) {
+            all = false;
+            ok = ok && stored && (0 != self->key[0]) && !is_error_of_all(err);
+        }
+
+        for (size_t k = i; done && stored && (k < count); k++)
+            if (same_process(ov_value_array_get(messages, k), first))
+                stored[k] = true;
     }
 
     const size_t left = ov_value_array_count(overflow);
@@ -533,30 +796,113 @@ static bool write_messages(ov_core_log *self, const ov_value *daemon,
 
         ok = write_record(self, daemon, daemon_name ? daemon_name : "",
                           OVERFLOW_PID, true, overflow);
+
+        for (size_t k = 0; ok && stored && (k < count); k++)
+            if (late[k]) stored[k] = true;
     }
 
     ov_value_free(overflow);
     free(written);
-    return ok;
+    free(late);
+    return ok && all;
 }
 
 /*----------------------------------------------------------------------------*/
 
+static uint64_t messages_hash(const ov_value *messages) {
+
+    // FNV-1a
+    uint64_t hash = 0xcbf29ce484222325ULL;
+    char *text = ov_value_json_encode(messages);
+
+    for (const char *c = text ? text : ""; *c; c++)
+        hash = (hash ^ (uint8_t)*c) * 0x100000001b3ULL;
+
+    free(text);
+    return hash;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* With the lock held: the package of uuid, a new one if it is not known. NULL
+ * without uuid (not remembered). */
+static struct package *package_of(ov_core_log *self, const ov_value *daemon,
+                                  const char *uuid, const ov_value *messages) {
+
+    char sender[SENDER_SIZE] = {0};
+    const size_t count = ov_value_array_count(messages);
+
+    if (!uuid || !uuid[0] || (UUID_SIZE <= strlen(uuid)) || (0 == count))
+        return NULL;
+
+    sender_name(daemon, sender);
+    const uint64_t hash = messages_hash(messages);
+
+    for (size_t i = 0; i < PACKAGES; i++) {
+
+        struct package *package = &self->packages[i];
+
+        // (others with the uuid of one before are written as any other)
+        if ((count == package->count) && (hash == package->hash) &&
+            (0 == strcmp(uuid, package->uuid)) &&
+            (0 == strcmp(sender, package->sender)))
+            return package;
+    }
+
+    bool *stored = calloc(count, sizeof(bool));
+    if (!stored) return NULL;
+
+    struct package *package = &self->packages[self->next_package];
+    self->next_package = (self->next_package + 1) % PACKAGES;
+
+    free(package->stored);
+    *package = (struct package){.hash = hash, .count = count, .stored = stored};
+    snprintf(package->sender, sizeof(package->sender), "%s", sender);
+    snprintf(package->uuid, sizeof(package->uuid), "%s", uuid);
+    return package;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* @param uuid  of the package of a daemon, NULL: not remembered
+ * @param again may be NULL, set to true if all of it was written before */
 static bool write_locked(ov_core_log *self, const ov_value *daemon,
-                         const ov_value *messages) {
+                         const char *uuid, const ov_value *messages,
+                         bool *stored, bool *again) {
 
     pthread_mutex_lock(&self->lock);
 
-    bool ok = write_messages(self, daemon, messages);
-    bool changed = (ok == self->failed);
-    self->failed = !ok;
+    struct package *package = package_of(self, daemon, uuid, messages);
+
+    if (package && package->complete) {
+        pthread_mutex_unlock(&self->lock);
+        if (again) *again = true;
+        return true;
+    }
+
+    if (package) stored = package->stored;
+
+    bool ok = write_messages(self, daemon, messages, stored);
+
+    if (ok && package) {
+        package->complete = true;
+        free(package->stored);
+        package->stored = NULL;
+    }
+
+    /* (not with the next package of another process, while a store still
+     * fails: both were logged again and again) */
+    const bool failed =
+        !ok || (self->failed && is_any_failing(self, monotonic_sec()));
+    const bool changed = (failed != self->failed);
+    self->failed = failed;
 
     pthread_mutex_unlock(&self->lock);
 
-    if (changed && ok)
+    if (changed && !failed)
         ov_log_info("log messages are written to %s again", self->config.path);
 
-    if (changed && !ok)
+    if (changed && failed)
         ov_log_error("failed to write log messages to %s, tried again",
                      self->config.path);
 
@@ -655,15 +1001,167 @@ static void remove_if_empty(const char *store) {
 
 /*----------------------------------------------------------------------------*/
 
+static bool clock_path(const ov_core_log *self, const char *suffix,
+                       char out[PATH_MAX]) {
+
+    int size = snprintf(out, PATH_MAX, "%s/" CLOCK_FILE "%s",
+                        self->config.path, suffix);
+    return (0 < size) && (PATH_MAX > size);
+}
+
+/* The time seen last, 0 if there is none (nothing else is set then) */
+static int64_t clock_load(ov_core_log *self) {
+
+    char path[PATH_MAX] = {0};
+    char text[100] = {0};
+
+    if (!clock_path(self, "", path)) return 0;
+
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (-1 == fd) return 0;
+
+    struct stat st = {0};
+    if ((0 != fstat(fd, &st)) || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return 0;
+    }
+
+    ssize_t size = read(fd, text, sizeof(text) - 1);
+    close(fd);
+
+    // (not a part of a number: with the newline)
+    char *end = NULL;
+    const long long seen = (0 < size) ? strtoll(text, &end, 10) : 0;
+    if ((0 >= seen) || !end || ('\n' != *end)) return 0;
+
+    // all of the second line, or none
+    char *next = NULL;
+    long long top = strtoll(end + 1, &next, 10);
+    long long doubt = (' ' == *next) ? strtoll(next + 1, &next, 10) : -1;
+    long long behind = (' ' == *next) ? strtoll(next + 1, &next, 10) : -1;
+
+    if (('\n' != *next) || (0 >= top) || (0 > doubt) || (0 > behind)) {
+        top = seen;
+        doubt = 0;
+        behind = 0;
+    }
+
+    self->clock.top = (int64_t)top;
+    self->clock.doubt = (int64_t)doubt;
+    self->clock.behind = (int64_t)behind;
+    return (int64_t)seen;
+}
+
+/* Nothing depends on it but the time messages are kept: not told if it fails,
+ * there is no directory before the first messages */
+static void clock_save(const ov_core_log *self, int64_t seen, int64_t top,
+                       int64_t doubt, int64_t behind) {
+
+    char path[PATH_MAX] = {0};
+    char tmp[PATH_MAX] = {0};
+    char text[100] = {0};
+
+    if (!clock_path(self, "", path) || !clock_path(self, ".tmp", tmp)) return;
+
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                  S_IRUSR | S_IWUSR);
+    if (-1 == fd) return;
+
+    const int size =
+        snprintf(text, sizeof(text),
+                 "%" PRId64 "\n%" PRId64 " %" PRId64 " %" PRId64 "\n", seen,
+                 top, doubt, behind);
+    bool ok = (size == write(fd, text, (size_t)size)) && (0 == fsync(fd));
+    ok = (0 == close(fd)) && ok;
+
+    if (!ok || (0 != rename(tmp, path))) unlink(tmp);
+}
+
+/* Seconds the clock is ahead of the time known: the one seen last, and what the
+ * monotonic clock went on since. Whoever has set the clock to next year has not
+ * all messages removed.
+ *
+ * A host which was off is ahead as well. So the clock is taken for right once
+ * this host was running for twice the days messages are kept while it was ahead:
+ * whatever was written before is older than these by then, whichever clock is
+ * right. Without this limit one start with a clock of 2020 (no battery, before
+ * NTP) had messages kept for years. The time goes on from one start with an old
+ * clock to the next, a host which begins each time with one would never get
+ * there: it begins again only if the clock is right and at its latest time, or
+ * was behind that time for as long without a break (it was wrong then).
+ *
+ * The time the clock is behind does not count for the one ahead: with both in one
+ * sum, a host which is wrong for some days of each week was accepted at the
+ * wrong moment again and again, and removed nothing.
+ *
+ * A jump of a day at most is taken for right: ov_cc was restarted, or the host
+ * was off at night. These counted as ahead, and a healthy host was near the
+ * limit at some time, when a clock which is wrong for an hour removed all
+ * messages. While ov_cc is running the jumps are a day in all, with one more
+ * for each time the days are over, so that many small ones do not add up. */
+static int64_t clock_ahead(ov_core_log *self, int64_t now, int64_t mono) {
+
+    const int64_t limit = 2 * (int64_t)self->config.days * DAY_SEC;
+    const bool first = (0 == self->clock.seen);
+
+    if (first) self->clock.top = now;
+
+    // (started again: nothing is known of the time between)
+    const int64_t elapsed =
+        (mono > self->clock.mono) ? mono - self->clock.mono : 0;
+
+    // set back, or the first time: the earlier one keeps more messages
+    const int64_t known = (first || (now < self->clock.seen))
+                              ? now
+                              : self->clock.seen + elapsed;
+
+    int64_t ahead =
+        (now > known + CLOCK_SLACK_SEC) ? now - known - CLOCK_SLACK_SEC : 0;
+
+    self->clock.taken -= elapsed / (int64_t)self->config.days;
+    if (0 > self->clock.taken) self->clock.taken = 0;
+
+    if ((0 < ahead) && (ahead <= DAY_SEC - self->clock.taken)) {
+        self->clock.taken += ahead;
+        ahead = 0;
+    }
+
+    self->clock.seen = (0 < ahead) ? known : now;
+    self->clock.mono = mono;
+
+    if (0 < ahead) {
+
+        self->clock.behind = 0;
+        self->clock.doubt += elapsed;
+        if (now > self->clock.top) self->clock.top = now;
+        if (self->clock.doubt < limit) return ahead;
+
+    } else if (now < self->clock.top) {
+
+        self->clock.behind += elapsed;
+        if (self->clock.behind < limit) return 0;
+    }
+
+    self->clock.seen = now;
+    self->clock.top = now;
+    self->clock.doubt = 0;
+    self->clock.behind = 0;
+    return 0;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* @param data  int, the days */
 static void purge_store(ov_core_log *self, const char *host,
                         const char *store, void *data) {
 
     UNUSED(host);
-    UNUSED(data);
+    const int *days = data;
 
     pthread_mutex_lock(&self->lock);
 
-    if (!ov_worm_purge_old_logs(store, (int)self->config.days))
+    if (!ov_worm_purge_old_logs(store, *days))
         ov_log_error("failed to remove old log messages at %s", store);
     else
         remove_if_empty(store);
@@ -673,7 +1171,30 @@ static void purge_store(ov_core_log *self, const char *host,
 
 static void purge(ov_core_log *self) {
 
-    for_each_store(self, purge_store, NULL);
+    pthread_mutex_lock(&self->lock);
+    const int64_t ahead =
+        clock_ahead(self, (int64_t)time(NULL), monotonic_sec());
+    const int64_t seen = self->clock.seen;
+    const int64_t top = self->clock.top;
+    const int64_t doubt = self->clock.doubt;
+    const int64_t behind = self->clock.behind;
+    pthread_mutex_unlock(&self->lock);
+
+    clock_save(self, seen, top, doubt, behind);
+
+    // kept longer by the days the clock may be wrong
+    const int64_t more = (ahead + DAY_SEC - 1) / DAY_SEC;
+    int days = (int)self->config.days;
+    days = (more > INT_MAX - days) ? INT_MAX : days + (int)more;
+
+    // (not after each restart which took some minutes)
+    if (DAY_SEC < ahead)
+        ov_log_info("log messages: the clock went on by %" PRId64
+                    " days more than this host was running, old messages are "
+                    "kept that much longer for now",
+                    more);
+
+    for_each_store(self, purge_store, &days);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -766,7 +1287,13 @@ static int compare_written(const void *a, const void *b) {
     const struct log_file *one = a;
     const struct log_file *two = b;
 
-    return (one->written > two->written) - (one->written < two->written);
+    if (one->written != two->written)
+        return (one->written > two->written) ? 1 : -1;
+
+    /* Of one second: the names of a store are in the order of the files (at most
+     * .999, see ov_worm), any other one left a gap, which looks like a file taken
+     * away */
+    return strcmp(one->path, two->path);
 }
 
 static bool remove_file(ov_core_log *self, struct log_files *files,
@@ -841,7 +1368,32 @@ static void limit_size(ov_core_log *self, uint64_t max_bytes) {
  *      ------------------------------------------------------------------------
  */
 
-/* Messages which cannot be written are kept for the next time */
+/* Free the ones which are stored. @returns the others */
+static ov_log_entry *drop_stored(ov_log_entry *list, const bool *stored) {
+
+    ov_log_entry *left = NULL;
+    ov_log_entry **last = &left;
+
+    for (size_t i = 0; list; i++) {
+
+        ov_log_entry *entry = list;
+        list = entry->next;
+        entry->next = NULL;
+
+        if (stored[i]) {
+            ov_log_entry_free(entry);
+        } else {
+            *last = entry;
+            last = &entry->next;
+        }
+    }
+
+    return left;
+}
+
+/* Messages which cannot be written are kept for the next time: only these, the
+ * ones of the processes before are in their stores already, and were written
+ * there again each second. */
 static void write_own(ov_core_log *self) {
 
     while (true) {
@@ -852,12 +1404,19 @@ static void write_own(ov_core_log *self) {
         if (!self->thread.own) return;
 
         ov_value *messages = ov_log_value_from_entries(self->thread.own);
-        bool ok = messages && write_locked(self, NULL, messages);
+        bool *stored = calloc(ov_value_array_count(messages) + 1, sizeof(bool));
+        bool ok = messages && stored &&
+                  write_locked(self, NULL, NULL, messages, stored, NULL);
+
+        if (ok)
+            self->thread.own = ov_log_entry_free(self->thread.own);
+        else if (messages && stored)
+            self->thread.own = drop_stored(self->thread.own, stored);
+
         ov_value_free(messages);
+        free(stored);
 
         if (!ok) return;
-
-        self->thread.own = ov_log_entry_free(self->thread.own);
     }
 }
 
@@ -941,7 +1500,19 @@ ov_core_log *ov_core_log_create(ov_core_log_config config) {
         return NULL;
     }
 
-    if (0 == pthread_create(&self->thread.id, NULL, run, self)) return self;
+    self->clock.seen = clock_load(self);
+    self->clock.mono = monotonic_sec();
+
+    // signals are for the threads of the service
+    sigset_t all;
+    sigset_t old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old);
+    const bool created =
+        (0 == pthread_create(&self->thread.id, NULL, run, self));
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+
+    if (created) return self;
 
     ov_log_error("failed to start the thread of the log messages");
     pthread_cond_destroy(&self->thread.wake);
@@ -963,6 +1534,8 @@ ov_core_log *ov_core_log_free(ov_core_log *self) {
     pthread_mutex_unlock(&self->thread.lock);
 
     pthread_join(self->thread.id, NULL);
+
+    for (size_t i = 0; i < PACKAGES; i++) free(self->packages[i].stored);
 
     ov_log_entry_free(self->thread.own);
     pthread_cond_destroy(&self->thread.wake);
@@ -988,6 +1561,17 @@ ov_core_log *ov_core_log_cast(const void *data) {
 
 bool ov_core_log_write(ov_core_log *self, const ov_value *daemon,
                           const ov_value *messages) {
+
+    return ov_core_log_write_package(self, daemon, NULL, messages, NULL);
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_core_log_write_package(ov_core_log *self, const ov_value *daemon,
+                               const char *uuid, const ov_value *messages,
+                               bool *again) {
+
+    if (again) *again = false;
 
     if (!ov_core_log_cast(self) || !ov_value_is_array(messages))
         return false;
@@ -1015,7 +1599,7 @@ bool ov_core_log_write(ov_core_log *self, const ov_value *daemon,
 
         // it would be one more message to be written
         ov_log_forward_pause(true);
-        ok = write_locked(self, daemon, valid);
+        ok = write_locked(self, daemon, uuid, valid, NULL, again);
         ov_log_forward_pause(false);
     }
 

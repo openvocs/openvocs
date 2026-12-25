@@ -245,6 +245,9 @@ ov_socket_configuration ov_socket_configuration_from_value(
 
     return config;
 error:
+    // none at all is no error, a broken one cannot be told from it otherwise
+    if (object && !ov_value_is_null(object))
+        ov_log_error("socket config broken (type, host or port) - ignored");
     return default_values;
 }
 

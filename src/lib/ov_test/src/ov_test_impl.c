@@ -141,27 +141,41 @@ int ov_test_run_tests(char const *test_name, char const *binary_path,
 
     size_t tests_run = 0;
     size_t tests_failed = 0;
+    size_t tests_skipped = 0;
 
     clock_t start_t = clock();
 
     testrun_log("............................................");
     testrun_log("RUNNING\t%s (%s)", binary_path, test_name);
+    testrun_installation_before();
 
     /* All of them, a failure does not hide the ones after it */
     for (; (0 != tests) && (0 != *tests); ++tests) {
 
         tests_run++;
 
-        if (0 >= (*tests)()) {
+        const int result = (*tests)();
+
+        if (0 >= result) {
             ++tests_failed;
             fprintf(stderr, "TEST %zu FAILED\n", tests_run);
+        } else if (TESTRUN_SKIPPED == result) {
+            ++tests_skipped;
         }
     }
 
     clock_t end_t = clock();
 
-    fprintf(stderr, "ALL TESTS RUN - %zu/%zu succeeded, %zu failed\n",
-            tests_run - tests_failed, tests_run, tests_failed);
+    fprintf(stderr,
+            "ALL TESTS RUN - %zu/%zu succeeded, %zu failed, %zu skipped\n",
+            tests_run - tests_failed - tests_skipped, tests_run, tests_failed,
+            tests_skipped);
+
+    // all left out by mistake: no success, as with testrun_run
+    if (0 == tests_run) {
+        testrun_log_failure("NO TEST RUN");
+    }
+
     testrun_log_clock(start_t, end_t);
 
     void (*exit_hook)(void) = ov_test_get_exit_hook();
@@ -171,8 +185,10 @@ int ov_test_run_tests(char const *test_name, char const *binary_path,
     }
 
     ov_test_clear_test_directory();
+    testrun_installation_after();
 
-    return (0 == tests_failed) ? EXIT_SUCCESS : EXIT_FAILURE;
+    return ((0 == tests_failed) && (0 < tests_run)) ? EXIT_SUCCESS
+                                                    : EXIT_FAILURE;
 }
 
 /*----------------------------------------------------------------------------*/

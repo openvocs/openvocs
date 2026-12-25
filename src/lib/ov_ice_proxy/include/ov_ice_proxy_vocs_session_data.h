@@ -35,6 +35,10 @@
 #include <ov_sdp/ov_sdp.h>
 #include <ov_net/ov_socket.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Metadata and SDP description returned when creating a VOCS ICE proxy session. */
@@ -45,6 +49,8 @@ typedef struct ov_ice_proxy_vocs_session_data {
     ov_sdp_session *desc; /**< Generated local SDP session description. */
     ov_socket_data proxy; /**< Internal proxy socket address allocated for the session. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 } ov_ice_proxy_vocs_session_data;
 
 /*
@@ -78,5 +84,10 @@ ov_value *ov_ice_proxy_vocs_session_data_to_value(
  *
  *      ------------------------------------------------------------------------
  */
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_ice_proxy_vocs_session_data_h */

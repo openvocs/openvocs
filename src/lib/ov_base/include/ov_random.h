@@ -45,6 +45,10 @@
 #include <stdbool.h>
 #include <stdlib.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /**
@@ -130,4 +134,9 @@ uint64_t ov_random_range(uint64_t min, uint64_t max);
 bool ov_random_gaussian(double *r1, double *r2);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif /* ov_random_h */

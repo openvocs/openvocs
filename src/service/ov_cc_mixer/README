@@ -60,6 +60,8 @@ The configuration at ov_cc, set with the event set_configuration:
 
 - manager: who assigns users and loops to the mixer (REQUIRED), the socket of
   the backend of ov_cc_vocs.
+- login: used without ov_cc only. In a configuration at ov_cc it is ignored, see
+  "Login at the manager" below (-l, or the local config).
 - agc: the level of each speaker is brought to target_level_dbfs (-60 up to
   below 0, default -18). The volume of a loop is applied afterwards: with volume
   100 a speaker has this level, with 50 half of its amplitude. Optional limits:
@@ -75,6 +77,25 @@ The configuration at ov_cc, set with the event set_configuration:
   the speakers is set by agc, and the mix is always limited softly.
 
 The manager may replace all of these but manager and login (event configure).
+
+## Login at the manager
+
+Password and plaintext of the login at the manager are taken from the local
+config file only, never from the configuration at ov_cc: whoever controls ov_cc
+must not send the password to a host of its choice, or in the clear.
+
+    control:
+      service:
+        login:
+          path: /etc/openvocs/services/password_media   # the default
+        plaintext: false                              # the default
+
+"login" and "plaintext" of the configuration at ov_cc are ignored (a warning is
+logged if they differ). A manager it assigns is reached over TCP at a loopback
+address only, unless "control/service/plaintext" is true. TLS is not available
+for this connection: set "plaintext" within a protected network or a tunnel only.
+
+A mixer started with -l sends the password of this file.
 
 ## Copyright
 

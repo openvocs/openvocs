@@ -578,7 +578,7 @@ const char *ov_string_find(const char *source, size_t sc_len, const char *delim,
             continue;
 
         valid = true;
-        if (dm_len + i > sc_len)
+        if (dm_len > sc_len - i)
             goto error;
 
         for (k = 0; k < dm_len; k++) {
@@ -591,7 +591,7 @@ const char *ov_string_find(const char *source, size_t sc_len, const char *delim,
 
         if (valid) {
 
-            if ((i + dm_len) > sc_len)
+            if (dm_len > sc_len - i)
                 break;
 
             return source + i;

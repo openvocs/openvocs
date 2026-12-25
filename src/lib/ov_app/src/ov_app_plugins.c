@@ -426,47 +426,147 @@ static bool directory_is_safe(const char *name, const char *directory) {
 
 /*----------------------------------------------------------------------------*/
 
-/* Loads the file checked at fd: Linux by the descriptor, so the file
+/* Who may write to a directory above the plugin may rename it, and put
+ * another one in its place: each directory of resolved (a path without
+ * links, of realpath) up to / is one of root or the user of the service,
+ * which nobody else may write to. Checked without following links: there
+ * are none in resolved, one which is there now was put in place meanwhile. */
+static bool parents_are_safe(const char *name, const char *resolved) {
+
+    char path[PATH_MAX] = {0};
+    size_t length = strlen(resolved);
+
+    if (('/' != resolved[0]) || (length >= sizeof(path))) return false;
+    memcpy(path, resolved, length + 1);
+
+    char *slash = strrchr(path, '/');
+
+    while (slash) {
+
+        // the directory of this part, "/" for the root
+        if (slash == path) {
+            slash[1] = 0;
+        } else {
+            *slash = 0;
+        }
+
+        struct stat st = {0};
+        if ((0 != lstat(path, &st)) || !S_ISDIR(st.st_mode) ||
+            !owned_safely(&st)) {
+            ov_log_error("plugin %s not loaded: %s is no directory of root or "
+                         "this user, or others may write to it",
+                         name, path);
+            return false;
+        }
+
+        if (0 == strcmp(path, "/")) break;
+        slash = strrchr(path, '/');
+    }
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Loads the file checked at *fd_io: Linux by the descriptor, so the file
  * cannot be swapped between the check and the load. The loader knows an
- * object by its name, /proc/self/fd/<fd>: fd stays open while the handle
- * lives, so no other plugin gets this name. A name still taken by an object
- * which was not unloaded is not used. Elsewhere (macOS), and then, by path,
- * and the file at path afterwards must be the one checked. The checks of
- * the directory make a swap impossible without the rights of the owner
- * anyway. */
-static void *load_checked(const char *path, int fd, const struct stat *st) {
+ * object by its name, /proc/self/fd/<fd>: *fd_io stays open while the handle
+ * lives, so no other plugin gets this name. If a descriptor number is still
+ * taken by an object which was not unloaded, a fresh unused descriptor copy
+ * is obtained via F_DUPFD_CLOEXEC.
+ *
+ * On systems without /proc/self/fd (macOS), or with each name of 64 taken,
+ * the canonical path checked by parents_are_safe() is loaded. Device and
+ * inode of the path (lstat) are compared to the ones of the file checked
+ * (st, of fstat) before dlopen - no constructor of another file is run if
+ * it was swapped before - and after it. This is detection, no prevention:
+ * the window between the check before and dlopen remains (in a directory
+ * only root or this user may write to, see directory_is_safe). */
+/* The file at path (not following a link) is the one of st */
+static bool same_file_at(const char *path, const struct stat *st,
+                         struct stat *now) {
+
+    return (0 == lstat(path, now)) && S_ISREG(now->st_mode) &&
+           (now->st_dev == st->st_dev) && (now->st_ino == st->st_ino);
+}
+
+static void *load_checked(const char *path, int *fd_io,
+                          const struct stat *st) {
 
 #if defined(__linux__)
 
-    char fd_path[64] = {0};
-    snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%i", fd);
+    int fd = *fd_io;
 
-    void *loaded = dlopen(fd_path, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+    if (0 == access("/proc/self/fd", F_OK)) {
 
-    dlerror(); // of the name not taken
+        char fd_path[64] = {0};
+        int candidate = fd;
 
-    if (loaded)
-        dlclose(loaded);
-    else if (0 == access(fd_path, F_OK))
-        return dlopen(fd_path, RTLD_NOW | RTLD_LOCAL);
+        for (int tries = 0; tries < 64; tries++) {
+
+            int use_fd = (0 == tries)
+                             ? fd
+                             : fcntl(fd, F_DUPFD_CLOEXEC, candidate);
+            if (use_fd < 0)
+                break;
+
+            snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%i", use_fd);
+
+            void *loaded =
+                dlopen(fd_path, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+            dlerror();
+
+            if (!loaded) {
+                void *handle = dlopen(fd_path, RTLD_NOW | RTLD_LOCAL);
+                if (handle && (use_fd != fd)) {
+                    close(fd);
+                    *fd_io = use_fd;
+                } else if (!handle && (use_fd != fd)) {
+                    close(use_fd);
+                }
+                return handle;
+            }
+
+            dlclose(loaded);
+            candidate = use_fd + 1;
+            if (use_fd != fd)
+                close(use_fd);
+        }
+
+        // each name taken: by the path, checked below as elsewhere
+    }
 
 #else
-    (void)fd;
+    (void)fd_io;
 #endif
+
+    struct stat now = {0};
+
+    if (!same_file_at(path, st, &now)) {
+        ov_log_error("plugin %s changed after it was checked", path);
+        return NULL;
+    }
 
     void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!handle) return NULL;
 
-    struct stat now = {0};
-
-    if ((0 != stat(path, &now)) || (now.st_dev != st->st_dev) ||
-        (now.st_ino != st->st_ino)) {
+    if (!same_file_at(path, st, &now)) {
         dlclose(handle);
         ov_log_error("plugin %s changed while it was loaded", path);
         return NULL;
     }
 
     return handle;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* An older plugin reads the first members of the host, and has the first ones of
+ * ov_app_plugin only: whatever was appended is not to be read of it */
+static bool is_known_version(uint32_t version) {
+
+    return (OV_APP_PLUGIN_VERSION_MIN <= version) &&
+           (OV_APP_PLUGIN_VERSION >= version);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -486,7 +586,18 @@ static bool open_module(Plugin *self, const char *directory) {
 
     if (!directory_is_safe(self->name, directory)) return false;
 
-    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    /* The file of the plugin, wherever links of the path lead, is loaded by
+     * the path checked: the one without links */
+    char resolved[PATH_MAX] = {0};
+    if (!realpath(path, resolved)) {
+        ov_log_error("plugin %s not loaded: cannot open %s", self->name, path);
+        return false;
+    }
+
+    if (!parents_are_safe(self->name, resolved)) return false;
+    memcpy(path, resolved, sizeof(path));
+
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
         ov_log_error("plugin %s not loaded: cannot open %s", self->name, path);
         return false;
@@ -501,7 +612,7 @@ static bool open_module(Plugin *self, const char *directory) {
     }
 
     dlerror();
-    self->handle = load_checked(path, fd, &st);
+    self->handle = load_checked(path, &fd, &st);
 
     if (!self->handle) {
         const char *reason = dlerror();
@@ -520,9 +631,12 @@ static bool open_module(Plugin *self, const char *directory) {
         return false;
     }
 
-    if (OV_APP_PLUGIN_VERSION != self->module->version) {
-        ov_log_error("plugin %s has version %u instead of %u", self->name,
-                     (unsigned)self->module->version, OV_APP_PLUGIN_VERSION);
+    if (!is_known_version(self->module->version)) {
+        ov_log_error("plugin %s has version %u, this service loads the "
+                     "versions %u to %u: build it for this service, or update "
+                     "the service",
+                     self->name, (unsigned)self->module->version,
+                     OV_APP_PLUGIN_VERSION_MIN, OV_APP_PLUGIN_VERSION);
         return false;
     }
 
@@ -655,7 +769,8 @@ ov_app_plugins *ov_app_plugins_create(ov_app_plugins_config config,
     atomic_init(&self->stopped, false);
     atomic_init(&self->log_calls, 0);
 
-    self->host = (ov_app_plugin_host){.service = service,
+    self->host = (ov_app_plugin_host){.size = sizeof(ov_app_plugin_host),
+                                       .service = service,
                                        .loop = loop,
                                        .app = app,
                                        .db = db,
@@ -667,7 +782,8 @@ ov_app_plugins *ov_app_plugins_create(ov_app_plugins_config config,
                                        .is_service_admin =
                                            config.is_service_admin
                                                ? is_service_admin
-                                               : NULL};
+                                               : NULL,
+                                       .licensed = (NULL != config.license)};
     memcpy(self->path, config.path, sizeof(self->path));
     self->userdata = userdata;
     self->db_changed = changed;
@@ -734,4 +850,16 @@ size_t ov_app_plugins_count(const ov_app_plugins *self) {
     size_t out = 0;
     for (const Plugin *p = self ? self->first : NULL; p; p = p->next) out++;
     return out;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_app_plugins_is_loaded(const ov_app_plugins *self, const char *name) {
+
+    if (!self || !name) return false;
+
+    for (const Plugin *p = self->first; p; p = p->next)
+        if (0 == strcmp(p->name, name)) return true;
+
+    return false;
 }

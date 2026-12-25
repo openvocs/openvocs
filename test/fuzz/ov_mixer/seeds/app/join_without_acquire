@@ -1,0 +1,4 @@
+1{"event":"register","uuid":"1","response":{}}
+1{"event":"join","uuid":"3","parameter":{"name":"loop1","volume":50,"host":"224.0.0.1","port":5000,"type":"UDP"}}
+1{"event":"volume","uuid":"4","parameter":{"loop":"loop1","volume":5}}
+1{"event":"leave","uuid":"5","parameter":{"loop":"loop1"}}

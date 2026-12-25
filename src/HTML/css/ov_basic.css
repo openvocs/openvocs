@@ -228,6 +228,8 @@ body {
     -webkit-touch-callout: none;
     user-select: none;
     -webkit-user-select: none;
+    /* pinch to zoom, but not by two quick taps on a loop or a button */
+    touch-action: manipulation;
     overflow: hidden;
 }
 

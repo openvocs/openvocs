@@ -41,6 +41,8 @@ OV_FLAGS       += `pkg-config --cflags openssl`
 OV_LIBS        = -L$(OV_LIBDIR)
 
 OV_TEST_LIBS  += -l ov_test$(OV_EDITION)
+OV_TEST_LIBS  += -l ov_interconnect$(OV_EDITION)
+OV_TEST_LIBS  += -l ov_merge$(OV_EDITION)
 OV_LIBS       += -l ov_log$(OV_EDITION)
 OV_LIBS       += -l ov_rtp$(OV_EDITION)
 OV_LIBS       += -l ov_net$(OV_EDITION)

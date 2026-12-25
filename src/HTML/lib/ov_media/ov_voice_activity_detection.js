@@ -30,44 +30,41 @@
 
 // DEF POWERLEVEL CALC FOR AUDIO DATA FRAME AS level_calc
 function level_calc(audio_frame) {
-    var threshold_power_level = -60;  // TODO ENTER CORRECT VALUE AFTER CHECKING THE MIC input
+    if (!audio_frame || audio_frame.length === 0)
+        return false;
+    const threshold_power_level = -60;  // TODO ENTER CORRECT VALUE AFTER CHECKING THE MIC input
     // CALCULATION OF THE POWER OF THE FRAME IN dB
-    var power_level = audio_frame.map(item => (item * item / audio_frame.length));
-    var sum_power_level = power_level.reduce((res, val) => {
-        return res + val;
-    });
-    var power_level_dB = 20 * Math.log10(sum_power_level);
-    //console.log(power_level_dB)
-    let vad_power_level = false;
-    if (power_level_dB >= threshold_power_level)
-        vad_power_level = true;
-    return vad_power_level;
+    let sum_power_level = 0;
+    for (let i = 0; i < audio_frame.length; i++) {
+        const s = audio_frame[i];
+        sum_power_level += (s * s) / audio_frame.length;
+    }
+    if (sum_power_level <= 0)
+        return false;
+    const power_level_dB = 10 * Math.log10(sum_power_level);
+    return power_level_dB >= threshold_power_level;
 }
 
 
 // DEF. ZEROCROSSING AS ZC
 function zc(audio_frame) {
-    var threshold_zc = 2000;
-    var zc_array;
-    (zc_array = []).length = 1024;
-    zc_array.fill(0);
-    for (let idx = 0; idx < audio_frame.length; idx++) {
-        if ((audio_frame[idx] >= 0 && audio_frame[idx - 1] < 0)
-            ||
+    if (!audio_frame || audio_frame.length < 2)
+        return false;
+    const threshold_zc = 2000;
+    let zc_count = 0;
+    for (let idx = 1; idx < audio_frame.length; idx++) {
+        if ((audio_frame[idx] >= 0 && audio_frame[idx - 1] < 0) ||
             (audio_frame[idx] < 0 && audio_frame[idx - 1] >= 0)) {
-            zc_array[idx] = 1;
-        } else {
-            zc_array[idx] = 0;
-        };
-    };
-    const zc_count = zc_array.reduce((result, number) => result + number);
-    //var threshold_zc_check = (zc_count <= threshold_zc) ? 'Speech' : 'Noise'; // 200 #160 = 8kHz #200 = 10kHz
-    var threshold_zc_check = (zc_count <= threshold_zc) ? true : false;
-    return threshold_zc_check
-};
+            zc_count++;
+        }
+    }
+    return zc_count <= threshold_zc;
+}
 
 // DEF. FUNCTION FOR VAD DECISION
 export function process_audio_buffer(microphone_output_buffer) { // invoked by event loop
+    if (!microphone_output_buffer || microphone_output_buffer.length < 2)
+        return false;
 
     // VAD FEATURE CALCULATION:
     let vad_zc = zc(microphone_output_buffer);

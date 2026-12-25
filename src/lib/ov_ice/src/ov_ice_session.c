@@ -27,6 +27,7 @@
 
         ------------------------------------------------------------------------
 */
+#include "ov_ice_internal.h"
 #include "ov_ice_session_internal.h"
 
 #include <ov_base/ov_random.h>
@@ -241,6 +242,8 @@ bool ov_ice_session_i_has_gathering(const ov_ice_stream *stream,
 
 /*----------------------------------------------------------------------------*/
 
+static bool nominate_timer_set(ov_ice_session *session);
+
 static bool start_nominate(uint32_t timer_id, void *data) {
 
     /* Runs again until no candidate waits for its server: candidates are
@@ -276,19 +279,78 @@ static bool start_nominate(uint32_t timer_id, void *data) {
         stream = ov_node_next(stream);
     }
 
-    if (gathering && (OV_ICE_RUNNING == session->state)) {
-
-        ov_ice_config config = ov_ice_get_config(session->ice);
-
-        session->timer.nominate_timeout = ov_event_loop_timer_set(
-            config.loop, config.limits.stun.connectivity_pace_usecs * 10,
-            session, start_nominate);
-    }
+    if (gathering && (OV_ICE_RUNNING == session->state) &&
+        !nominate_timer_set(session))
+        ov_ice_i_timer_lost(session->ice);
 
     ov_ice_session_update(session);
     return true;
 error:
     return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool nominate_timer_set(ov_ice_session *session) {
+
+    const ov_ice_config *config = ov_ice_config_of(session->ice);
+
+    session->timer.nominate_timeout = ov_event_loop_timer_set(
+        config->loop, config->limits.stun.connectivity_pace_usecs * 10, session,
+        start_nominate);
+
+    return (OV_TIMER_INVALID != session->timer.nominate_timeout);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool trickling_timer_set(ov_ice_session *session) {
+
+    const ov_ice_config *config = ov_ice_config_of(session->ice);
+
+    session->timer.trickling = ov_event_loop_timer_set(
+        config->loop, config->limits.stun.connectivity_pace_usecs, session,
+        start_trickling);
+
+    return (OV_TIMER_INVALID != session->timer.trickling);
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_ice_session_i_timers_ensure(ov_ice_session *session) {
+
+    if (!session || session->drop_pending || (OV_ICE_FAILED == session->state))
+        return true;
+
+    bool ok = true;
+    bool gathering = false;
+
+    for (ov_ice_stream *stream = session->streams; stream;
+         stream = ov_node_next(stream)) {
+
+        if (ov_ice_session_i_has_gathering(stream, OV_ICE_GATHERING))
+            gathering = true;
+
+        for (ov_ice_pair *pair = stream->pairs; pair; pair = ov_node_next(pair))
+            if (!ov_ice_pair_i_timers_ensure(pair))
+                ok = false;
+    }
+
+    // (a session which is completed has unset them)
+    if (OV_ICE_RUNNING != session->state)
+        return ok;
+
+    if (!session->trickling_started &&
+        (OV_TIMER_INVALID == session->timer.trickling) &&
+        !trickling_timer_set(session))
+        ok = false;
+
+    if ((!session->nominate_started || gathering) &&
+        (OV_TIMER_INVALID == session->timer.nominate_timeout) &&
+        !nominate_timer_set(session))
+        ok = false;
+
+    return ok;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -326,23 +388,22 @@ static ov_ice_session *create_session(ov_ice *ice) {
         goto error;
     }
 
-    ov_ice_config config = ov_ice_get_config(ice);
+    const ov_ice_config *config = ov_ice_config_of(ice);
 
     session->timer.session_timeout = ov_event_loop_timer_set(
-        config.loop, config.limits.stun.session_timeout_usecs, session,
+        config->loop, config->limits.stun.session_timeout_usecs, session,
         timeout_session);
 
     // without it a session which does not complete stays forever
     if (OV_TIMER_INVALID == session->timer.session_timeout)
         goto error;
 
-    session->timer.trickling = ov_event_loop_timer_set(
-        config.loop, config.limits.stun.connectivity_pace_usecs, session,
-        start_trickling);
+    // without them no candidate is trickled, and no pair nominated
+    const bool trickling = trickling_timer_set(session);
+    const bool nominate = nominate_timer_set(session);
 
-    session->timer.nominate_timeout = ov_event_loop_timer_set(
-        config.loop, config.limits.stun.connectivity_pace_usecs * 10, session,
-        start_nominate);
+    if (!trickling || !nominate)
+        ov_ice_i_timer_lost(ice);
 
     return session;
 
@@ -555,7 +616,7 @@ static void stream_set_remote_ssrc(ov_ice_stream *stream, uint32_t ssrc);
 
 ov_ice_session *ov_ice_session_create_answer(ov_ice *ice, ov_sdp_session *sdp) {
 
-    char ssrc[OV_UDP_PAYLOAD_OCTETS] = {0};
+    char ssrc[128] = {0};
 
     ov_ice_session *session = NULL;
 
@@ -766,11 +827,11 @@ ov_ice_session *ov_ice_session_create_answer(ov_ice *ice, ov_sdp_session *sdp) {
          *      a persistant uuid.
          */
 
-        memset(ssrc, 0, OV_UDP_PAYLOAD_OCTETS);
+        memset(ssrc, 0, sizeof(ssrc));
 
-        int ssrc_len = snprintf(ssrc, OV_UDP_PAYLOAD_OCTETS, "%" PRIu32 " cname:%s",
+        int ssrc_len = snprintf(ssrc, sizeof(ssrc), "%" PRIu32 " cname:%s",
                                 stream->local.ssrc, stream->uuid);
-        if ((ssrc_len < 0) || ((size_t)ssrc_len >= OV_UDP_PAYLOAD_OCTETS))
+        if ((ssrc_len < 0) || ((size_t)ssrc_len >= sizeof(ssrc)))
             goto error;
 
         if (!ov_sdp_attribute_add(&description->attributes, OV_KEY_SSRC, ssrc))
@@ -814,6 +875,11 @@ ov_ice_session *ov_ice_session_create_answer(ov_ice *ice, ov_sdp_session *sdp) {
     ov_sdp_attribute_del(&sdp->attributes, OV_KEY_FINGERPRINT);
     ov_sdp_attribute_del(&sdp->attributes, OV_ICE_STRING_USER);
     ov_sdp_attribute_del(&sdp->attributes, OV_ICE_STRING_PASS);
+
+    /* Without media description no pass persisted the SDP: its name was
+     * the uuid of the session, which the SDP would outlive. */
+    if ((0 == count) && !ov_sdp_session_persist(sdp))
+        goto error;
 
     /* The offer had the credentials and the candidates of the peer: our
      * checks start now (RFC 8445 6.1.4). They were sent as answers to the
@@ -1413,8 +1479,18 @@ bool ov_ice_session_candidate(ov_ice_session *session, int stream_id,
     if (!session || !candidate)
         return false;
 
-    if (!ov_ice_stream_candidate(ov_node_get(session->streams, (uint64_t)stream_id + 1),
-                                 candidate))
+    ov_ice_stream *stream =
+        ov_node_get(session->streams, (uint64_t)stream_id + 1);
+
+    // of another generation of the peer (RFC 8838 11): ignored
+    if (stream &&
+        !ov_ice_candidate_is_of_ufrag(candidate, stream->remote.user)) {
+        ov_log_info("ICE %s|%i candidate of another ufrag ignored",
+                    session->uuid, stream_id);
+        return true;
+    }
+
+    if (!ov_ice_stream_candidate(stream, candidate))
         return false;
 
     start_checks(session);

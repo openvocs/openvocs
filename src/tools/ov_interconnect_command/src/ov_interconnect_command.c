@@ -269,6 +269,11 @@ static input read_user_input(int argc, char *argv[], char **host,
 
         case 'x':
 
+            if (0 == optarg[0]) {
+                fprintf(stderr, "empty password refused\n");
+                goto error;
+            }
+
             *password = password_free(*password);
             *password = strdup(optarg);
 

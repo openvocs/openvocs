@@ -98,11 +98,35 @@
 #include <ov_vocs_db/ov_vocs_db.h>
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
-/** To be changed with each change of the structs below which is not
- * compatible. A plugin with another version is not loaded. */
-#define OV_APP_PLUGIN_VERSION 3
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
+/** Version of the structs below. Members are appended only, with a new version:
+ * the ones of ov_app_plugin from its reserved ones or after them, the ones of
+ * ov_app_plugin_host always after its reserved ones, so that its size tells
+ * whether they are there. A service loads the plugins of the
+ * versions OV_APP_PLUGIN_VERSION_MIN to its own: a plugin is not to be built
+ * again for a newer service of the same major version, if it links no library
+ * of openvocs (their names have the minor release: libov_*.so.4.8). A plugin of
+ * a later version than the one of the service is not loaded.
+ *
+ * 4: ov_app_plugin_host.is_service_admin and licensed
+ * 5: ov_app_plugin_host.size, room for later members */
+#define OV_APP_PLUGIN_VERSION 5
+
+/** The oldest version of a plugin which is loaded. */
+#define OV_APP_PLUGIN_VERSION_MIN 4
+
+/** Whether the host has a member, which was appended after version 5: to be
+ * checked by a plugin before it is used, if the plugin is to be loaded by
+ * services without it as well (its version is the one of these then). */
+#define OV_APP_PLUGIN_HOST_HAS(host, member)                                   \
+    ((host)->size >= offsetof(ov_app_plugin_host, member) +                    \
+                         sizeof((host)->member))
 
 /** Name of the ov_app_plugin each plugin exports. */
 #define OV_APP_PLUGIN_SYMBOL openvocs_plugin_app
@@ -255,15 +279,29 @@ struct ov_app_plugin_host {
                                              const ov_app_login *login));
 
     /**
-        Whether user is an admin of the service itself (ov_cc: control/admins,
-        without them each admin of a domain), who sees what is of all domains.
-        The admin of a domain is none with admins set: to check what is of one
-        domain only see ov_vocs_db_authorize. By any thread.
+        Whether user is an admin of the service itself (ov_cc: one of
+        control/admins, without them nobody), who sees what is of all domains.
+        The admin of a domain is none: to check what is of one domain only see
+        ov_vocs_db_authorize. By any thread.
 
-        NULL for a service without such admins (ov_cc_vocs), or a host older
-        than the member: check it before the call.
+        NULL for a service without such admins (ov_cc_vocs): check it
+        before the call.
     */
     bool (*is_service_admin)(const ov_app_plugin_host *self, const char *user);
+
+    /** Whether the plugin was loaded as the license of the service allows it
+     *  (a license store checks each plugin, see ov_license.h). False without
+     *  one: a plugin which needs a license refuses to be created then, it is
+     *  not loaded by a configuration without "license". */
+    bool licensed;
+
+    /** Size of this struct as the service has it, see OV_APP_PLUGIN_HOST_HAS.
+     * (Since version 5) */
+    size_t size;
+
+    /** NULL, never given another meaning: members of later versions are
+     * appended after them, see OV_APP_PLUGIN_HOST_HAS. */
+    void (*reserved[8])(void);
 };
 
 /*----------------------------------------------------------------------------*/
@@ -295,6 +333,24 @@ typedef struct ov_app_plugin {
      * runs any more. */
     void (*free)(void *self);
 
+    /** For later versions, MUST be NULL. (Since version 5: a plugin of version 4
+     * ends before, the service reads them only of the later ones) */
+    void (*reserved[4])(void);
+
 } ov_app_plugin;
+
+/* Export the standard plugin entrypoints when plugins are built with
+ * -fvisibility=hidden. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("default"))) extern const ov_app_plugin
+    OV_APP_PLUGIN_SYMBOL;
+__attribute__((visibility("default"))) extern const char
+    OV_APP_PLUGIN_NAME_SYMBOL[];
+#endif
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_app_plugin_h */

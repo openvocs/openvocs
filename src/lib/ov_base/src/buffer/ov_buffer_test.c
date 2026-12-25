@@ -451,7 +451,9 @@ int test_ov_buffer_push(void) {
     testrun(4 <= buffer->capacity);
     testrun(0 == strncmp((char *)buffer->start, "test", 4));
 
-    testrun(ov_buffer_push(buffer, "abcd", 2));
+    // data is read only
+    static const char abcd[] = "abcd";
+    testrun(ov_buffer_push(buffer, abcd, 2));
     testrun(NULL != buffer->start);
     testrun(6 == buffer->length);
     testrun(6 <= buffer->capacity);

@@ -35,8 +35,6 @@
 #       Fails if a library is linked which is not within SYSTEM, or if there is
 #       a file within THIRD_PARTY_DIRS which is not within BUNDLED: add it there.
 #
-#       Runs with Python 3.6 (openSUSE Leap 15).
-#
 #       ------------------------------------------------------------------------
 
 import datetime
@@ -69,7 +67,7 @@ SYSTEM = {
     "alsa-lib": (r"asound", "alsa", "LGPL-2.1-or-later",
                  "Sound devices, Linux only", "https://www.alsa-project.org"),
     "zlib": (r"z", None, "Zlib",
-             "Compression, linked with libsrtp2 on openSUSE Leap 15",
+             "Compression, linked with libsrtp2 on some distributions",
              "https://zlib.net"),
     "glibc": (r"c|m|dl|rt|pthread|resolv|ld-linux.*", None,
               "LGPL-2.1-or-later", "C library, Linux only",
@@ -121,7 +119,8 @@ BUNDLED = [
         "copyright": "Copyright (c) 2020 Microsoft Corporation",
         "url": "https://github.com/microsoft/fluentui-system-icons",
         "note": "The version is not known.",
-        "paths": ["src/HTML/fonts/fluentui-system-icons"],
+        "paths": ["src/HTML/fonts/fluentui-system-icons",
+                  "src/HTML/images/speaker_3.svg"],
     }, {
         "name": "Abel",
         "version": "1.002",
@@ -138,14 +137,6 @@ BUNDLED = [
                "Progressive_web_apps/Guides/Caching",
         "note": "The service worker is based on it.",
         "paths": ["src/HTML/app/vocs/service-worker.js"],
-    }, {
-        "name": "Example: localStorage with TTL expiry",
-        "license": None,
-        "url": "https://www.sohamkamani.com/javascript/"
-               "localstorage-with-ttl-expiry/",
-        "note": "set_session and get_session are based on it. "
-                "Its license is not known.",
-        "paths": ["src/HTML/lib/ov_utils/ov_web_storage.js"],
     },
 ]
 

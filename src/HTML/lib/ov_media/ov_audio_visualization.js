@@ -24,7 +24,7 @@
     @ingroup        ov_lib/ov_media
 
     @brief          visualize an audio stream
-    	
+
     ---------------------------------------------------------------------------
 */
 
@@ -36,47 +36,69 @@ const STYLE_DEFAULT_LINE = "#000000";
 export default class ov_Audio_Visualization {
     /**
     * @constructor
-    * @param {Object} element - HTML Canvas Element
-    * @param {Object} source_node
+    * @param {HTMLCanvasElement} element - HTML Canvas Element
     */
 
+    #element;
     #context;
-    #waveform_color;
+    #waveform_color = STYLE_DEFAULT_LINE;
     #analyser;
-    #source
+    #source;
+    #connected = false;
+    #raf_id;
+    #running = false;
 
     constructor(element) {
-        if (!element)
-            console.error("(ov) audio vis: no DOM element passed in constructor");
+        if (!element || typeof element.getContext !== "function") {
+            console.error("(ov) audio vis: no valid canvas DOM element passed in constructor");
+            return;
+        }
 
+        this.#element = element;
         this.#context = element.getContext("2d");
-        this.#context.fillStyle = this.#waveform_color;
         this.#context.lineWidth = STYLE_DEFAULT_LINE_WIDTH;
-        this.#context.canvas.width = element.offsetWidth;
-        this.#context.canvas.height = element.offsetHeight;
+        this.#sync_size();
+    }
 
-        this.waveform_color = STYLE_DEFAULT_LINE;
+    #sync_size() {
+        if (!this.#element || !this.#context)
+            return;
+        if (this.#element.offsetWidth > 0 && this.#context.canvas.width !== this.#element.offsetWidth)
+            this.#context.canvas.width = this.#element.offsetWidth;
+        if (this.#element.offsetHeight > 0 && this.#context.canvas.height !== this.#element.offsetHeight)
+            this.#context.canvas.height = this.#element.offsetHeight;
     }
 
     start(source_node, audio_context) {
+        if (!this.#context || !source_node || !audio_context)
+            return;
+
+        if (this.#running)
+            this.stop();
+
         if (!this.#analyser) {
             this.#analyser = audio_context.createAnalyser();
             this.#analyser.fftSize = ANALYSER_FFT_SIZE;
-
-            this.#source = source_node;
-            this.#source.connect(this.#analyser);
         }
 
-        // for every pixel in width one waveform value
-        let waveform_data = new Uint8Array(ANALYSER_FFT_SIZE);
+        this.#source = source_node;
+        if (!this.#connected) {
+            this.#source.connect(this.#analyser);
+            this.#connected = true;
+        }
 
+        let waveform_data = new Uint8Array(ANALYSER_FFT_SIZE);
+        this.#running = true;
         this.#draw(waveform_data);
     }
 
-
     #draw(waveform_data) {
-        requestAnimationFrame(() => { this.#draw(waveform_data) });
+        if (!this.#running)
+            return;
 
+        this.#raf_id = requestAnimationFrame(() => { this.#draw(waveform_data); });
+
+        this.#sync_size();
         this.#context.clearRect(0, 0, this.#context.canvas.width,
             this.#context.canvas.height);
 
@@ -105,7 +127,21 @@ export default class ov_Audio_Visualization {
     }
 
     stop() {
-        this.#source.disconnect(this.#analyser);
+        this.#running = false;
+        if (this.#raf_id !== undefined) {
+            cancelAnimationFrame(this.#raf_id);
+            this.#raf_id = undefined;
+        }
+        if (this.#connected && this.#source && this.#analyser) {
+            try {
+                this.#source.disconnect(this.#analyser);
+            } catch (e) { }
+            this.#connected = false;
+        }
+    }
+
+    get running() {
+        return this.#running;
     }
 
     set waveform_color(color) {

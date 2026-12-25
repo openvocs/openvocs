@@ -1260,7 +1260,7 @@ char *ov_sdp_stringify(const ov_sdp_session *session, bool escaped) {
         if (size >= IMPL_MAX_STRING_SIZE)
             goto error;
 
-        string = ov_data_pointer_free(string);
+        string = ov_sdp_string_free_wiped(string, size);
         size = size * 2;
         string = calloc(size, sizeof(char));
         if (!string)
@@ -1269,6 +1269,6 @@ char *ov_sdp_stringify(const ov_sdp_session *session, bool escaped) {
 
     return string;
 error:
-    string = ov_data_pointer_free(string);
+    string = ov_sdp_string_free_wiped(string, size);
     return NULL;
 }

@@ -372,8 +372,17 @@ int test_ov_interconnect_session_handshake_fingerprint(void) {
      * remote: nothing is answered, nothing is kept. Whoever sent from the
      * media address signaled got the keys. */
 
+    // (an intermediate of the certificate file is sent as well)
+    X509 *between = SSL_CTX_get0_certificate(ov_dtls_get_ctx(passive.dtls));
+    testrun(1 == SSL_CTX_add1_chain_cert(ov_dtls_get_ctx(active.dtls), between));
+
     testrun(ov_interconnect_session_handshake_active(
         active.base.session, ov_dtls_get_fingerprint(passive.dtls)));
+
+    STACK_OF(X509) *chain = NULL;
+    testrun(1 == SSL_get0_chain_certs(active.base.session->dtls.ssl, &chain));
+    testrun(1 == sk_X509_num(chain));
+    testrun(0 == X509_cmp(between, sk_X509_value(chain, 0)));
 
     run(loop, 30);
 

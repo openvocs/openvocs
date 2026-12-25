@@ -18,7 +18,9 @@ test used a result without checking it. It is counted, not listed.
 
     scripts/fault_inject.py [options] build/test/ov_base/*.run
 
-Exit code 1 if there is a finding which is not listed in --known.
+Exit code 1 if there is a finding which is not listed in --known, or if a
+test was not looked at: it fails or does not end without a failure as well, or
+no allocation of all tests failed (the library is not loaded).
 """
 
 import argparse
@@ -27,8 +29,10 @@ import glob
 import os
 import platform
 import re
+import signal
 import subprocess
 import sys
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -54,6 +58,53 @@ def build_library(out_dir):
 
     subprocess.run(cmd, check=True)
     return lib
+
+
+RUNNING = set()
+RUNNING_LOCK = threading.Lock()
+
+
+def kill_group(process):
+    """The process, and what it started: they are a group of their own"""
+
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def run_test(run, env, timeout):
+    """Exit code of a test program, or "timeout". What it started ends with
+    it then: a child which is left keeps its ports, and its processor, for
+    all runs to come."""
+
+    process = subprocess.Popen([run], cwd=ROOT, env=env,
+                               stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL,
+                               start_new_session=True)
+
+    with RUNNING_LOCK:
+        RUNNING.add(process)
+
+    try:
+        return process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # (not waited for yet: its id is not the one of another group)
+        kill_group(process)
+        process.wait()
+        return "timeout"
+    finally:
+        with RUNNING_LOCK:
+            RUNNING.discard(process)
+
+
+def kill_running(signum, _frame):
+    """The tests are no longer in the group of the terminal"""
+
+    for process in list(RUNNING):
+        kill_group(process)
+    os._exit(128 + signum)
 
 
 FUNCTION = re.compile(
@@ -124,6 +175,9 @@ def crashed_in_test(log, functions):
         if not symbol:
             continue
 
+        # variants gcc makes: name.constprop.0, name.isra.0, name.cold
+        symbol = symbol.split(".", 1)[0]
+
         if symbol in ("on_crash", "_sigtramp") or symbol.startswith("fault_"):
             continue
 
@@ -140,6 +194,10 @@ def lines_of(path):
             return [line.rstrip("\n") for line in f]
     except OSError:
         return []
+
+
+# of the end of a test which was not looked at
+NOT_RUN = "without a failure: "
 
 
 def inject(run, lib, args):
@@ -190,12 +248,17 @@ def inject(run, lib, args):
     limit = max(10 * args.timeout, 300)
     start = time.time()
 
-    try:
-        subprocess.run([run], cwd=ROOT, env=plain, stdin=subprocess.DEVNULL,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       timeout=limit)
-    except subprocess.TimeoutExpired:
-        return (name, 0, 0, "does not end without a failure", [], 0, [])
+    result = run_test(run, plain, limit)
+
+    # (once more: a test which depends on the time, while others run)
+    if result not in (0, "timeout"):
+        start = time.time()
+        result = run_test(run, plain, limit)
+
+    if result != 0:
+        return (name, 0, 0, NOT_RUN + ("does not end" if result == "timeout"
+                                       else "exit code %s" % result),
+                [], 0, [])
 
     timeout = max(args.timeout, 3 * (time.time() - start) + 5)
 
@@ -213,16 +276,7 @@ def inject(run, lib, args):
             break
 
         before = len(lines_of(state))
-        result = None
-
-        try:
-            result = subprocess.run([run], cwd=ROOT, env=env,
-                                    stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL,
-                                    timeout=timeout).returncode
-        except subprocess.TimeoutExpired:
-            result = "timeout"
+        result = run_test(run, env, timeout)
 
         runs += 1
 
@@ -287,6 +341,9 @@ def main():
 
     lib = build_library(args.out)
 
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, kill_running)
+
     known = set()
     if args.known:
         for line in lines_of(args.known):
@@ -300,6 +357,7 @@ def main():
     hangs = []
     test_crashes = 0
     cut = []
+    not_run = []
 
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
 
@@ -316,7 +374,9 @@ def main():
             total_sites += sites
             findings += found
 
-            if ended != "all sites":
+            if ended.startswith(NOT_RUN):
+                not_run.append("%s (%s)" % (name, ended))
+            elif ended != "all sites":
                 cut.append("%s (%s after %i sites)" % (name, ended, sites))
 
     print("[FAULT  ] %i sites failed in %i runs of %i tests, %i crashes "
@@ -337,8 +397,21 @@ def main():
         new.append(item)
         print("[FAULT  ] CRASH " + item)
 
+    failed = False
+
+    for item in sorted(not_run):
+        print("[FAULT  ] ERROR: not looked at: " + item)
+        failed = True
+
+    if total_sites == 0:
+        print("[FAULT  ] ERROR: no allocation failed: nothing was looked at")
+        failed = True
+
     if new:
         print("[FAULT  ] %i findings, logs in %s" % (len(new), args.out))
+        failed = True
+
+    if failed:
         return 1
 
     return 0

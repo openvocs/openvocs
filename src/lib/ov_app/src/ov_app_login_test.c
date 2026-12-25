@@ -29,7 +29,30 @@
         ------------------------------------------------------------------------
 */
 #include <ov_test/testrun.h>
+
+#include "../include/ov_event_session.h"
+#include <ov_base/ov_time.h>
+
+/* What only has to happen gets 10 s, counted by the clock: the turns of a loop
+ * are no time, there are many of them while a thread waits for a processor */
+#define WAIT_USEC (10ULL * 1000 * 1000)
+
+/* The sessions cannot be deleted, if set */
+static bool g_sessions_stay = false;
+
+static bool delete_user_sessions(ov_event_session *self, const char *user,
+                                 size_t *deleted) {
+
+    if (!g_sessions_stay)
+        return ov_event_session_delete_user_checked(self, user, deleted);
+
+    if (deleted) *deleted = 0;
+    return false;
+}
+
+#define ov_event_session_delete_user_checked delete_user_sessions
 #include "ov_app_login.c"
+#undef ov_event_session_delete_user_checked
 #include "ov_app_test_helper.h"
 
 int test_auth_state(void){
@@ -211,7 +234,7 @@ int test_login_flow(void){
 
 int test_ov_app_is_authenticated(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
     f.app->config.mfa = true;
 
@@ -285,7 +308,7 @@ int test_ov_app_is_authenticated(void) {
 
 int test_disconnect_drops_login(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     set_flags(f.app, f.conn, true, true, NULL);
@@ -319,7 +342,7 @@ int test_disconnect_drops_login(void) {
 
 int test_result_of_closed_connection(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
     testrun(0 != ov_app_i_connection_id(f.app, f.conn));
 
@@ -391,7 +414,7 @@ int test_result_of_closed_connection(void) {
 
 int test_async_timeout_answered(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
     f.app->config.limits.response_usec = 100000;
     f.app->config.limits.login_usec = 100000;
@@ -424,7 +447,7 @@ int test_expired_login_answered(void) {
      * request, nobody answered, and the connection stayed "login pending"
      * - refusing each later login. */
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
     f.app->config.limits.response_usec = 100000;
     f.app->config.limits.login_usec = 100000;
@@ -494,7 +517,7 @@ int test_late_result_of_timed_out_check(void) {
      * timeout, but still runs: it stays begun at the throttle, and its
      * wrong password is a failure when the result comes. */
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
     f.app->config.limits.response_usec = 100000;
     f.app->config.limits.login_usec = 100000;
@@ -569,7 +592,7 @@ int test_late_result_of_timed_out_check(void) {
 
 int test_ov_app_enable_login(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     testrun(!ov_app_enable_login(NULL));
@@ -612,7 +635,7 @@ int test_ov_app_enable_login(void) {
 
 int test_set_async(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     ov_value *msg = event_msg("x", "a-1");
@@ -656,7 +679,7 @@ int test_cb_event_login(void) {
     ov_vocs_db *db = app_test_db();
     testrun(db);
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, db, 500000));
 
     /* invalid input, nothing sent */
@@ -731,7 +754,7 @@ int test_cb_event_login(void) {
 
 int test_cb_event_login_without_db(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     ov_value *msg = login_params_msg("n-1", "alice", "secret");
@@ -782,7 +805,7 @@ static const char *grant_login(fixture *f, const char *uuid, const char *user,
 
 int test_cb_event_auth_password_cb(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
     f.app->config.mfa = true;
 
@@ -897,7 +920,7 @@ static ov_value *relogin_msg(const char *uuid, const char *client,
 
 int test_cb_event_login_session(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     char session[128] = {0};
@@ -1023,7 +1046,7 @@ static ov_value *update_msg(const char *uuid, const char *client,
 
 int test_cb_event_login_update(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     ov_id sid = {0};
@@ -1186,7 +1209,7 @@ int test_events_need_login(void) {
     /* With login enabled, a peer not logged in gets the events of the
      * login and public ones only */
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
     f.app->config.mfa = true;
 
@@ -1259,7 +1282,7 @@ int test_sessions_revoked(void) {
      * a login granted by LDAP is one of a user of the LDAP domain only */
 
     ov_vocs_db *db = app_test_db();
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, db, 500000));
 
     char session[128] = {0};
@@ -1317,7 +1340,7 @@ int test_sessions_revoked(void) {
 int test_login_flood(void) {
 
     ov_vocs_db *db = app_test_db();
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, db, 500000));
     testrun(ov_app_enable_login(f.app));
     // (the client is not logged in)
@@ -1349,7 +1372,7 @@ int test_login_flood(void) {
 int test_login_limits(void) {
 
     ov_vocs_db *db = app_test_db();
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, db, 500000));
     uint64_t id = ov_app_i_connection_id(f.app, f.conn);
 
@@ -1498,7 +1521,7 @@ int test_security_and_concurrency_hardening(void) {
 
     /* 4. Per-user throttle persists across connections + stale-context logout */
     ov_vocs_db *db = app_test_db();
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, db, 500000));
 
     uint64_t id1 = ov_app_i_connection_id(f.app, f.conn);
@@ -1567,7 +1590,7 @@ static int test_session_relogin_throttle_and_bucket_isolation(void) {
     ov_vocs_db *db = app_test_db();
     testrun(db);
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, db, 500000));
     f.app->config.mfa = false;
 
@@ -1641,7 +1664,7 @@ static Connection *fixture_connection(fixture *f) {
  * relogin of a valid session of the name from a peer which did not fail */
 static int test_relogin_while_user_in_backoff(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
     f.app->config.mfa = false;
 
@@ -1743,7 +1766,7 @@ static int test_relogin_while_user_in_backoff(void) {
  * valid sessions of everybody behind the same NAT. */
 static int test_login_while_user_in_backoff_counted(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
     f.app->config.mfa = false;
 
@@ -1866,7 +1889,7 @@ static int test_login_reserved_while_user_in_backoff(void) {
     ov_vocs_db *db = app_test_db();
     testrun(db);
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, db, 5000000));
     f.app->config.mfa = false;
 
@@ -1913,7 +1936,7 @@ static int test_login_reserved_while_user_in_backoff(void) {
  * back as often as it wanted */
 static int test_relogin_keeps_connection_failures(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
     f.app->config.mfa = false;
 
@@ -1943,7 +1966,7 @@ static int test_relogin_keeps_connection_failures(void) {
  * failed, are not refused by that. */
 static int test_relogin_while_network_in_backoff(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
     f.app->config.mfa = false;
 
@@ -2000,7 +2023,7 @@ static int test_relogin_while_network_in_backoff(void) {
  * got its socket */
 static int test_record_authenticated_of_former_connection(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     uint64_t id = ov_app_i_connection_id(f.app, f.conn);
@@ -2051,7 +2074,7 @@ static Input *queued_result(const char *user, const char *ip,
  * the throttle, and is counted if rejected */
 static int test_queued_result_of_freed_connection(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     const char *ip = "198.51.100.9";
@@ -2136,7 +2159,7 @@ int test_login_begin_and_end(void) {
     testrun(NULL == login_begin_user(&stub, 5, "alice"));
     stub_app_clear(&stub);
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     Connection *conn = fixture_connection(&f);
@@ -2291,7 +2314,7 @@ int test_pending_request_data(void) {
 
     /* What is kept of a request until its password is checked */
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     Connection *conn = fixture_connection(&f);
@@ -2386,12 +2409,12 @@ int test_pending_request_data(void) {
 
     /* no check possible (no db) for a request which is not pending: nobody
      * is answered; for a pending one the client is, and the login ended */
-    ov_app_i_login_check_password(f.app, "q-5", "alice", "secret");
+    ov_app_i_login_check_password(f.app, "q-5", "alice", "secret", false);
     testrun(client_recv_nothing(&f));
 
     testrun(NULL == login_begin_user(f.app, f.conn, "alice"));
     testrun(set_async(f.app, "q-6", f.conn, msg));
-    ov_app_i_login_check_password(f.app, "q-6", "alice", "secret");
+    ov_app_i_login_check_password(f.app, "q-6", "alice", "secret", false);
     ov_value *in = client_recv(&f);
     testrun(is_error(in, OV_ERROR_CODE_PROCESSING_ERROR));
     testrun(0 == strcmp("q-1", ov_value_api_get_uuid(in)));
@@ -2451,7 +2474,7 @@ int test_process_auth_result(void) {
     testrun(app_test_mark_ldap(db, "domain1", "alice"));
     testrun(app_test_mark_ldap(db, "domain2", "bob"));
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, db, 500000));
 
     Connection *conn = fixture_connection(&f);
@@ -2667,7 +2690,7 @@ int test_cb_auth_result(void) {
      * the event loop): it is input of the connection, processed by its
      * worker */
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     cb_auth_result(NULL, "r-0", OV_LDAP_AUTH_GRANTED);
@@ -2686,6 +2709,8 @@ int test_cb_auth_result(void) {
     ov_value *in = client_recv(&f);
     testrun(is_success(in, "r-1"));
     testrun(ov_value_get_string(ov_value_pointer_get(in, "/response/session")));
+    // without MFA: nothing to follow
+    testrun(NULL == ov_value_pointer_get(in, "/response/mfa_required"));
     char *str = ov_value_json_encode(in);
     testrun(str && (NULL == strstr(str, ASYNC_KEY_CONNECTION)));
     testrun(NULL == strstr(str, ASYNC_KEY_PEER_IP));
@@ -2799,7 +2824,7 @@ int test_login_update_refused(void) {
     ov_vocs_db *db = app_test_db();
     testrun(db);
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, db, 500000));
 
     ov_id sid = {0};
@@ -2828,7 +2853,17 @@ int test_login_update_refused(void) {
     testrun(is_error(in, OV_ERROR_CODE_AUTH));
     in = ov_value_free(in);
 
-    set_flags(f.app, f.conn, true, true, NULL);
+    /* both factors, of another user: the session of alice is not kept
+     * alive by bob, who knows it */
+    data_set_user(f.app, f.conn, "bob");
+    testrun(ov_app_is_authenticated(f.app, f.conn));
+    cb_event_login_update(f.app, "login_update", f.conn, msg);
+    in = client_recv(&f);
+    testrun(is_error(in, OV_ERROR_CODE_AUTH));
+    in = ov_value_free(in);
+    testrun(session_verify(f.app, "client-1", "alice", session));
+
+    data_set_user(f.app, f.conn, "alice");
     cb_event_login_update(f.app, "login_update", f.conn, msg);
     in = client_recv(&f);
     testrun(is_success(in, "w-1"));
@@ -2968,7 +3003,7 @@ int test_login_update_refused(void) {
 
 int test_session_helpers(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     ov_id sid = {0};
@@ -3081,7 +3116,7 @@ int test_login_messages(void) {
     ov_vocs_db *db = app_test_db();
     testrun(db);
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, db, 500000));
 
     Connection *conn = fixture_connection(&f);
@@ -3130,8 +3165,15 @@ int test_login_messages(void) {
 
     /* --- LDAP: checked within the loop ---------------------------------- */
 
-    /* (the auth of the fixture has no LDAP, the db answers the check) */
+    /* The app and its auth with LDAP, as one with ldap enabled: a fake
+     * directory answers with the passwords of the db. alice is a user of
+     * the import, the auth routes her to LDAP as the app does. */
+    ov_ldap *former_ldap =
+        ov_auth_i_swap_ldap(f.app->auth, app_test_fake_ldap(db));
+    testrun(NULL == former_ldap);
     f.app->config.ldap.enabled = true;
+    testrun(app_test_set_ldap(db, "domain1", "alice", true));
+    testrun(ov_auth_uses_ldap(f.app->auth, "alice"));
 
     /* the request of a connection closed meanwhile is dropped, its check
      * ended */
@@ -3203,12 +3245,18 @@ int test_login_messages(void) {
 
     /* --- the whole way with LDAP ----------------------------------------- */
 
+    // alice is a local user again
+    testrun(app_test_set_ldap(db, "domain1", "alice", false));
+    testrun(!ov_auth_uses_ldap(f.app->auth, "alice"));
+
     /* a user of the DB is checked by a worker, also with LDAP on: its slow
      * hash is not one of the loop */
     msg = login_params_msg("m-5c", "alice", "secret");
     cb_event_login(f.app, "login", f.conn, msg);
     msg = ov_value_free(msg);
-    testrun(1 == atomic_load(&f.app->login.queued));
+    /* queued for the worker, which may have taken it already (it counts
+     * it off as it starts): pending until the loop of this thread answers */
+    testrun(1 >= atomic_load(&f.app->login.queued));
     testrun(conn->login.pending);
     in = client_recv(&f);
     testrun(is_success(in, "m-5c"));
@@ -3216,7 +3264,7 @@ int test_login_messages(void) {
     testrun(0 == atomic_load(&f.app->login.queued));
     testrun(ov_app_logout(f.app, f.conn));
 
-    // one of the import of LDAP (the auth of the fixture asks the DB)
+    // one of the import of LDAP (the fake directory of the auth)
     testrun(app_test_mark_ldap(db, "domain1", "alice"));
 
     /* called within the loop: checked at once */
@@ -3262,6 +3310,9 @@ int test_login_messages(void) {
     testrun(ov_app_is_authenticated(f.app, f.conn));
 
     f.app->config.ldap.enabled = false;
+    testrun(app_test_fake_ldap(db) ==
+            ov_auth_i_swap_ldap(f.app->auth, former_ldap));
+    testrun(app_test_set_ldap(db, "domain1", "alice", false));
     testrun(ov_app_logout(f.app, f.conn));
 
     /* --- limits of the time a login may take ----------------------------- */
@@ -3288,6 +3339,95 @@ int test_login_messages(void) {
     in = ov_value_free(in);
     testrun(ov_app_is_authenticated(f.app, f.conn));
     testrun(0 == atomic_load(&f.app->login.queued));
+
+    fixture_teardown(&f);
+    db = ov_vocs_db_free(db);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_login_backend_changed(void) {
+
+    /* An LDAP import changed the backend of a user between the routing of
+     * its login and the check: not checked (neither a slow hash within the
+     * loop nor LDAP within a worker), answered with a processing error, and
+     * no failure of the throttle */
+
+    ov_vocs_db *db = app_test_db();
+    testrun(db);
+
+    FIXTURE(f);
+    testrun(fixture_setup(&f, db, 500000));
+
+    Connection *conn = fixture_connection(&f);
+    testrun(conn);
+    uint64_t id = ov_app_i_connection_id(f.app, f.conn);
+    char ip[OV_HOST_NAME_MAX] = {0};
+    snprintf(ip, sizeof(ip), "%s", conn->peer_ip);
+    testrun(ip[0]);
+
+    ov_ldap *former_ldap =
+        ov_auth_i_swap_ldap(f.app->auth, app_test_fake_ldap(db));
+    testrun(NULL == former_ldap);
+    f.app->config.ldap.enabled = true;
+
+    /* the internal check refuses a routing which is no longer the one of
+     * the user, without a callback */
+    testrun(!ov_auth_uses_ldap(f.app->auth, "alice"));
+    testrun(!ov_auth_i_authenticate_password(f.app->auth, "x-0", "alice",
+                                             "secret", true,
+                                             (ov_ldap_auth_callback){0}));
+
+    /* more than the free failures of the throttle: none is counted */
+    for (size_t i = 0; i < 2 * OV_AUTH_THROTTLE_DEFAULT_FREE_FAILURES; ++i) {
+
+        char uuid[32] = {0};
+        snprintf(uuid, sizeof(uuid), "x-%zu", i + 1);
+
+        /* routed to LDAP (the loop), a local user of the DB meanwhile */
+        testrun(login_begin_user(f.app, f.conn, "alice") == NULL);
+        testrun(conn->login.pending);
+
+        ov_value *msg = login_params_msg(uuid, "alice", "secret");
+        testrun(set_async(f.app, uuid, f.conn, msg));
+        msg = ov_value_free(msg);
+
+        atomic_store(&f.app->login.queued, 1);
+        AppMessage *amsg =
+            login_message(&f, APP_MSG_LDAP, id, uuid, "alice", "secret");
+        amsg->deadline_usec = ov_time_get_current_time_usecs() + 5000000;
+        testrun(ov_app_i_handle_in_app_loop(f.app->tloop, &amsg->public));
+        testrun(0 == atomic_load(&f.app->login.queued));
+
+        ov_value *in = client_recv(&f);
+        testrun(is_error(in, OV_ERROR_CODE_PROCESSING_ERROR));
+        testrun(0 == strcmp(uuid, ov_value_api_get_uuid(in)));
+        in = ov_value_free(in);
+
+        testrun(!ov_app_is_authenticated(f.app, f.conn));
+        testrun(!conn->login.pending);
+        AppAsyncData left = ov_app_i_async_unset(f.app->async, uuid);
+        testrun(NULL == left.value);
+    }
+
+    testrun(!ov_auth_throttle_is_blocked(f.app->throttle, -1, ip, NULL));
+    testrun(!ov_auth_throttle_is_blocked(f.app->throttle, -1, NULL, "alice"));
+    testrun(!ov_auth_throttle_is_blocked(f.app->throttle, f.conn, NULL, NULL));
+
+    /* the next one, routed as the user is now, is checked */
+    ov_value *msg = login_params_msg("x-ok", "alice", "secret");
+    cb_event_login(f.app, "login", f.conn, msg);
+    msg = ov_value_free(msg);
+    ov_value *in = client_recv(&f);
+    testrun(is_success(in, "x-ok"));
+    in = ov_value_free(in);
+    testrun(ov_app_is_authenticated(f.app, f.conn));
+    testrun(ov_app_logout(f.app, f.conn));
+
+    f.app->config.ldap.enabled = false;
+    testrun(app_test_fake_ldap(db) ==
+            ov_auth_i_swap_ldap(f.app->auth, former_ldap));
 
     fixture_teardown(&f);
     db = ov_vocs_db_free(db);
@@ -3380,7 +3520,9 @@ static bool told(fixture *f, const logins *self, size_t count,
                  const char *user, ov_app_login_step step,
                  ov_app_login_result result) {
 
-    for (size_t i = 0; (i < 200) && (self->count < count); ++i)
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (self->count < count) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)
         ov_event_loop_run(f->loop, 5000);
 
     return (count == self->count) && (0 == strcmp(user, self->user)) &&
@@ -3394,7 +3536,7 @@ static int test_ov_app_subscribe_login(void) {
     ov_vocs_db *db = app_test_db();
     testrun(db);
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, db, 500000));
 
     logins got = {0};
@@ -3515,11 +3657,39 @@ static int test_ov_app_subscribe_login(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Sessions which cannot be deleted are told, the logins are closed all the same */
+int test_drop_user_sessions_stay(void) {
+
+    FIXTURE(f);
+    testrun(fixture_setup(&f, NULL, 500000));
+
+    const int socket = 4711; // no connection
+    set_password_user(f.app, socket, "alice");
+    char *user = ov_app_i_auth_password_user(f.app, socket);
+    testrun(user);
+    user = ov_data_pointer_free(user);
+
+    g_sessions_stay = true;
+    testrun(!ov_app_drop_user(f.app, "alice"));
+    testrun(0 == ov_app_drop_sessions(f.app, "alice"));
+    g_sessions_stay = false;
+    testrun(!ov_app_i_auth_password_user(f.app, socket));
+
+    // none is no failure
+    testrun(ov_app_drop_user(f.app, "alice"));
+
+    fixture_teardown(&f);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int all_tests(void) {
 
         testrun_init();
         signal(SIGPIPE, SIG_IGN);
         testrun_test(test_auth_state);
+    testrun_test(test_drop_user_sessions_stay);
         testrun_test(test_login_flow);
         testrun_test(test_ov_app_is_authenticated);
         testrun_test(test_disconnect_drops_login);
@@ -3555,6 +3725,7 @@ int all_tests(void) {
         testrun_test(test_login_update_refused);
         testrun_test(test_session_helpers);
         testrun_test(test_login_messages);
+        testrun_test(test_login_backend_changed);
         testrun_test(test_internal_helpers);
         testrun_test(test_ov_app_subscribe_login);
 

@@ -95,7 +95,8 @@ static bool async_collect_expired(const void *key, void *val, void *userdata) {
 
 struct async_remove_ctx {
     ov_dict *dict;
-    ov_list *expired;
+    AppAsyncEntry *expired; // linked by themselves: no memory is needed
+    AppAsyncEntry **last;
 };
 
 static bool async_remove_expired(void *item, void *userdata) {
@@ -105,20 +106,16 @@ static bool async_remove_expired(void *item, void *userdata) {
 
     AppAsyncEntry *entry = ov_dict_remove(rc->dict, item);
     if (entry) {
-        if (!ov_list_push(rc->expired, entry)) {
-            app_async_entry_free(entry);
-        }
+        entry->next = NULL;
+        *rc->last = entry;
+        rc->last = &entry->next;
     }
     return true;
 }
 
 /*----------------------------------------------------------------------------*/
 
-static bool async_notify_expired(void *item, void *userdata) {
-
-    UNUSED(userdata);
-    AppAsyncEntry *entry = item;
-    if (!entry) return true;
+static void async_notify_expired(AppAsyncEntry *entry) {
 
     if (entry->data.timedout.callback) {
         AppAsyncData data = entry->data;
@@ -127,7 +124,6 @@ static bool async_notify_expired(void *item, void *userdata) {
     }
 
     app_async_entry_free(entry);
-    return true;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -135,7 +131,11 @@ static bool async_notify_expired(void *item, void *userdata) {
 static bool app_async_invalidate_run(uint32_t id, void *userdata) {
 
     AppAsyncStore *store = userdata;
-    if (!store || (id != store->invalidate_timer)) return false;
+
+    // (one which was set late has an id only the loop knows, see ov_timer_keep.h)
+    if (!store || ((OV_TIMER_INVALID != store->invalidate_timer) &&
+                   (id != store->invalidate_timer)))
+        return false;
 
     store->invalidate_timer = OV_TIMER_INVALID;
 
@@ -145,12 +145,11 @@ static bool app_async_invalidate_run(uint32_t id, void *userdata) {
         .keys = ov_linked_list_create((ov_list_config){0}),
         .now = ov_time_get_current_time_usecs()
     };
-    struct async_remove_ctx rctx = {
-        .dict = store->dict,
-        .expired = ov_linked_list_create((ov_list_config){0})
-    };
+    struct async_remove_ctx rctx = {.dict = store->dict};
+    rctx.last = &rctx.expired;
 
-    if (sctx.keys && rctx.expired) {
+    // (without memory for the keys: with the next sweep)
+    if (sctx.keys) {
         ov_dict_for_each(store->dict, &sctx, async_collect_expired);
         ov_list_for_each(sctx.keys, &rctx, async_remove_expired);
     }
@@ -158,17 +157,18 @@ static bool app_async_invalidate_run(uint32_t id, void *userdata) {
     sctx.keys = ov_list_free(sctx.keys);
     ov_thread_lock_unlock(&store->lock);
 
-    if (rctx.expired) {
-        ov_list_for_each(rctx.expired, NULL, async_notify_expired);
-        rctx.expired = ov_list_free(rctx.expired);
+    while (rctx.expired) {
+        AppAsyncEntry *entry = rctx.expired;
+        rctx.expired = entry->next;
+        async_notify_expired(entry);
     }
 
 rearm:
-    store->invalidate_timer = store->loop->timer.set(
-        store->loop, APP_ASYNC_SWEEP_INTERVAL_USEC, store,
-        app_async_invalidate_run);
+    if (store->swept) store->swept(store->userdata);
 
-    return (OV_TIMER_INVALID != store->invalidate_timer);
+    return ov_timer_keep_set(store->loop, APP_ASYNC_SWEEP_INTERVAL_USEC, store,
+                             app_async_invalidate_run,
+                             &store->invalidate_timer);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -177,10 +177,9 @@ AppAsyncStore *ov_app_i_async_store_free(AppAsyncStore *store) {
 
     if (!store) return NULL;
 
-    if (store->loop && (OV_TIMER_INVALID != store->invalidate_timer)) {
-        store->loop->timer.unset(store->loop, store->invalidate_timer, NULL);
-        store->invalidate_timer = OV_TIMER_INVALID;
-    }
+    ov_timer_keep_unset(store->loop, store->invalidate_timer, store,
+                        app_async_invalidate_run);
+    store->invalidate_timer = OV_TIMER_INVALID;
 
     store->dict = ov_dict_free(store->dict);
     if (store->lock_init) {
@@ -618,6 +617,9 @@ ov_app *ov_app_create(ov_app_config config){
     if (!self->async)
         goto error;
 
+    self->async->swept = ov_app_i_ready_sweep;
+    self->async->userdata = self;
+
     ov_event_session_config session = (ov_event_session_config){
         .loop = config.loop,
         .limit.max_lifetime_usec = config.limits.max_lifetime_usec,
@@ -635,9 +637,11 @@ ov_app *ov_app_create(ov_app_config config){
     self->sessions = ov_event_session_create(session);
     if (!self->sessions) goto error;
 
-    // LDAP has threads of its own
+    // LDAP has threads of its own, but local DB users (including admin) are
+    // still verified in login.tloop so slow password hashes never stall the
+    // event loop even when LDAP is enabled.
 
-    if (!self->config.ldap.enabled) {
+    if (!self->config.ldap.enabled || self->config.db) {
 
         self->login.tloop = ov_thread_loop_create(self->config.loop,
             (ov_thread_loop_callbacks){
@@ -790,6 +794,20 @@ ov_app *ov_app_free(ov_app *self){
     self->magic_bytes = 0;
     self = ov_data_pointer_free(self);
     return NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_app_set_webauthn_relying_party(ov_app *self, const ov_value *config){
+
+    if (!ov_app_cast(self))
+        return false;
+
+    // (events_in_loop: no logins, no MFA)
+    if (!self->auth)
+        return true;
+
+    return ov_auth_set_webauthn_relying_party(self->auth, config);
 }
 
 /*----------------------------------------------------------------------------*/

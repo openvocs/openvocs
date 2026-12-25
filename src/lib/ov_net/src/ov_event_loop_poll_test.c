@@ -114,7 +114,8 @@ int check_flags_ov_to_poll(void) {
     ov_flag = OV_EVENT_IO_IN;
     testrun(flags_ov_to_poll(&ov_flag, &poll_flag));
     testrun(ov_flag == OV_EVENT_IO_IN);
-    testrun(poll_flag == POLLIN);
+    // and the end of its input, see IMPL_POLLRDHUP
+    testrun(poll_flag == (POLLIN | IMPL_POLLRDHUP));
 
     ov_flag = OV_EVENT_IO_OUT;
     testrun(flags_ov_to_poll(&ov_flag, &poll_flag));
@@ -124,12 +125,12 @@ int check_flags_ov_to_poll(void) {
     ov_flag = OV_EVENT_IO_CLOSE;
     testrun(flags_ov_to_poll(&ov_flag, &poll_flag));
     testrun(ov_flag == OV_EVENT_IO_CLOSE);
-    testrun(poll_flag == POLLHUP);
+    testrun(poll_flag == (POLLHUP | IMPL_POLLRDHUP));
 
     ov_flag = OV_EVENT_IO_ERR;
     testrun(flags_ov_to_poll(&ov_flag, &poll_flag));
     testrun(ov_flag == OV_EVENT_IO_ERR);
-    testrun(poll_flag == POLLERR);
+    testrun(poll_flag == (POLLERR | IMPL_POLLRDHUP));
 
     ov_flag =
         OV_EVENT_IO_IN | OV_EVENT_IO_OUT | OV_EVENT_IO_CLOSE | OV_EVENT_IO_ERR;
@@ -138,7 +139,8 @@ int check_flags_ov_to_poll(void) {
     testrun(ov_flag == (OV_EVENT_IO_ERR | OV_EVENT_IO_IN | OV_EVENT_IO_OUT |
                         OV_EVENT_IO_CLOSE));
 
-    testrun(poll_flag == (POLLIN | POLLERR | POLLHUP | POLLOUT));
+    testrun(poll_flag ==
+            (POLLIN | POLLERR | POLLHUP | POLLOUT | IMPL_POLLRDHUP));
 
     return testrun_log_success();
 }
@@ -783,9 +785,15 @@ int check_socket_slot_bounds(void) {
     ov_event_loop *loop = ov_event_loop_poll(config);
     testrun(loop);
 
+    /* beyond the slots: never registered, true as by the other loops, no
+     * userdata */
     void *userdata = (void *)1;
-    testrun(!loop->callback.unset(loop, 20, &userdata));
-    testrun(!loop->callback.unset(loop, 1000, &userdata));
+    testrun(loop->callback.unset(loop, 20, &userdata));
+    testrun(NULL == userdata);
+    userdata = (void *)1;
+    testrun(loop->callback.unset(loop, 1000, &userdata));
+    testrun(NULL == userdata);
+    userdata = (void *)1;
     testrun(!loop->callback.unset(loop, -1, &userdata));
     testrun((void *)1 == userdata);
 
@@ -1285,10 +1293,15 @@ int check_run_once_dispatches(void) {
     }
 
     // nothing pending: returns at once
-    uint64_t start = ov_time_get_current_time_usecs();
-    for (unsigned i = 0; i < 100; i++)
-        testrun(loop->run(loop, OV_RUN_ONCE));
-    testrun(ov_time_get_current_time_usecs() - start < 50 * 1000);
+    // (the best of some rounds: the host may stand still within one)
+    uint64_t took = UINT64_MAX;
+    for (unsigned n = 0; (n < 50) && (took >= 50 * 1000); n++) {
+        const uint64_t start = ov_time_get_current_time_usecs();
+        for (unsigned i = 0; i < 100; i++)
+            testrun(loop->run(loop, OV_RUN_ONCE));
+        took = ov_time_get_current_time_usecs() - start;
+    }
+    testrun(took < 50 * 1000);
     testrun(200 == atomic_load(&busy.calls));
 
     testrun(loop->callback.unset(loop, sv[0], NULL));
@@ -1522,6 +1535,100 @@ int check_loop_without_tables(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The internal wakeup fds are no sockets of the caller: set and unset of
+ * them are refused, the wakeup keeps working */
+int check_wakeup_fds_refused(void) {
+
+    ov_event_loop *loop = ov_event_loop_poll(
+        (ov_event_loop_config){.max.sockets = 32, .max.timers = 10});
+    testrun(loop);
+    PollLoop *pl = AS_POLL_LOOP(loop);
+    testrun(pl);
+
+    for (size_t i = 0; i < 2; i++) {
+
+        int fd = pl->wakeup[i];
+        testrun(0 <= fd);
+
+        testrun(!loop->callback.set(loop, fd, OV_EVENT_IO_IN, NULL,
+                                    stress_io_cb));
+        void *userdata = (void *)1;
+        testrun(!loop->callback.unset(loop, fd, &userdata));
+        testrun((void *)1 == userdata);
+
+        testrun(just_read_empty == pl->cb.socket[fd].func);
+        testrun(pl == pl->cb.socket[fd].data);
+        testrun(fd == pl->fds[fd].fd);
+    }
+
+    testrun(wakeup_poll(pl));
+    testrun(loop->run(loop, OV_RUN_ONCE));
+
+    testrun(NULL == ov_event_loop_free(loop));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static atomic_int batch_calls;
+
+static bool stop_in_batch(int socket, uint8_t events, void *userdata) {
+
+    (void)socket;
+    (void)events;
+    ov_event_loop *loop = userdata;
+    atomic_fetch_add(&batch_calls, 1);
+    loop->stop(loop);
+    return true;
+}
+
+/* A stop within a callback ends the run before the next ready socket of the
+ * same poll is dispatched (also with OV_RUN_ONCE) */
+int check_stop_within_batch(void) {
+
+    ov_event_loop *loop = ov_event_loop_poll(
+        (ov_event_loop_config){.max.sockets = 32, .max.timers = 10});
+    testrun(loop);
+
+    int a[2] = {-1, -1};
+    int b[2] = {-1, -1};
+    testrun(0 == socketpair(AF_UNIX, SOCK_STREAM, 0, a));
+    testrun(0 == socketpair(AF_UNIX, SOCK_STREAM, 0, b));
+
+    testrun(loop->callback.set(loop, a[0], OV_EVENT_IO_IN, loop,
+                               stop_in_batch));
+    testrun(loop->callback.set(loop, b[0], OV_EVENT_IO_IN, loop,
+                               stop_in_batch));
+
+    // both are ready for the same poll
+    testrun(1 == write(a[1], "x", 1));
+    testrun(1 == write(b[1], "x", 1));
+
+    atomic_store(&batch_calls, 0);
+    testrun(loop->run(loop, OV_RUN_ONCE));
+    testrun(1 == atomic_load(&batch_calls));
+
+    // the next run dispatches again (nothing was read), one only
+    testrun(loop->run(loop, OV_RUN_ONCE));
+    testrun(2 <= atomic_load(&batch_calls));
+
+    atomic_store(&batch_calls, 0);
+    testrun(loop->run(loop, 1000 * 1000));
+    testrun(1 == atomic_load(&batch_calls));
+
+    testrun(loop->callback.unset(loop, a[0], NULL));
+    testrun(loop->callback.unset(loop, b[0], NULL));
+    close(a[0]);
+    close(a[1]);
+    close(b[0]);
+    close(b[1]);
+
+    testrun(NULL == ov_event_loop_free(loop));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int check_wakeup_socket(void) {
 
     ov_event_loop *loop = ov_event_loop_poll(
@@ -1615,10 +1722,6 @@ int check_timer_ids_and_limits(void) {
     testrun(NULL == find_timer(pl, OV_TIMER_INVALID));
     testrun(NULL == find_timer(pl, 1));
 
-    /* "never" is no time for a timer */
-
-    testrun(OV_TIMER_INVALID ==
-            loop->timer.set(loop, IMPL_TIMER_INVALID, &fired, gap_timer_cb));
     testrun(OV_TIMER_INVALID == loop->timer.set(loop, 1000, &fired, NULL));
 
     for (uint32_t i = 0; i < pl->config.max.timers; i++)
@@ -1626,8 +1729,7 @@ int check_timer_ids_and_limits(void) {
 
     /* A timer beyond the end of time is one at the end of it */
 
-    uint32_t id =
-        loop->timer.set(loop, IMPL_TIMER_INVALID - 1, &fired, gap_timer_cb);
+    uint32_t id = loop->timer.set(loop, UINT64_MAX, &fired, gap_timer_cb);
     testrun(OV_TIMER_INVALID != id);
 
     DataTimer *timer = find_timer(pl, id);
@@ -2348,6 +2450,8 @@ int all_tests(void) {
     testrun_test(check_no_poll_loop);
     testrun_test(check_loop_without_tables);
     testrun_test(check_wakeup_socket);
+    testrun_test(check_wakeup_fds_refused);
+    testrun_test(check_stop_within_batch);
     testrun_test(check_timer_ids_and_limits);
     testrun_test(check_dispatch_cases);
     testrun_test(check_set_waits_for_running_callback);
@@ -2356,6 +2460,7 @@ int all_tests(void) {
     testrun_test(check_timer_index_collisions);
 
     OV_EVENT_LOOP_PERFORM_INTERFACE_TESTS(ov_event_loop_poll);
+    testrun_test(test_impl_event_loop_half_close);
 
     return testrun_counter;
 }

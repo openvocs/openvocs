@@ -30,6 +30,10 @@
 #ifndef ov_turn_attr_dont_fragment_h
 #define ov_turn_attr_dont_fragment_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define TURN_DONT_FRAGMENT 0x01A /**< TURN DONT-FRAGMENT attribute type (RFC 8656). */
 
 #include "ov_stun_attribute.h"
@@ -75,5 +79,10 @@ bool ov_turn_attr_dont_fragment_encode(uint8_t *buffer, size_t length,
                                        uint8_t **next);
 
 // NOTE no decode ov_turn_attr_is_dont_fragment is sufficiant
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_turn_attr_dont_fragment_h */

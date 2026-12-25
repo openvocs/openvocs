@@ -40,6 +40,10 @@
 #include "ov_format.h"
 #include "ov_format_registry.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -61,6 +65,7 @@ typedef struct {
 
     uint8_t version; /**< SLL header version (0 or 1 for SLL, 2 for SLL2). */
 
+    uint64_t reserved[8]; /**< For later versions, MUST be 0. */
 } ov_format_option_linux_sll;
 
 /*----------------------------------------------------------------------------*/
@@ -81,6 +86,7 @@ typedef struct {
     uint32_t interface_index;
 
 } ov_format_linux_sll_header;
+/* The layout is frozen: no member is added to it. */
 
 /*****************************************************************************
                     INSTALL function for the format registry
@@ -102,6 +108,11 @@ bool ov_format_linux_sll_get_header(ov_format const *f,
 /*----------------------------------------------------------------------------*/
 #ifdef __cplusplus
 }
+#endif
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
 #endif
 
 #endif

@@ -32,6 +32,10 @@
 
 #include "ov_vocs_db.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -42,5 +46,10 @@
 
 /** Create a pre-populated in-memory ov_vocs_db instance for unit and integration tests. */
 ov_vocs_db *ov_vocs_test_db_create(void);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_vocs_test_db_h */

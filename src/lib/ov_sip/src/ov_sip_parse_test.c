@@ -588,6 +588,9 @@ int test_regression_message_pop(void) {
     testrun(input);
     testrun(input != buffer);
     testrun(ov_buffer_equals(input, "BYE sip"));
+    // all of its header slots are known: usable again from the cache
+    testrun(msg->header_allocated == msg->config.header.capacity);
+    testrun(0 < msg->header_allocated);
     msg = ov_sip_message_free(msg);
 
     /* SUCCESS without anything left */
@@ -797,6 +800,18 @@ int test_parse_status_line(void) {
     testrun(699 == status.code);
     testrun(5 == status.phrase.length);
 
+    /* 7xx .. 9xx are parsed (the validation refuses them) */
+    testrun(OV_SIP_PARSER_SUCCESS ==
+            status_of("SIP/2.0 700 OK\r\n", &status, &next));
+    testrun(700 == status.code);
+    testrun(OV_SIP_PARSER_SUCCESS ==
+            status_of("SIP/2.0 999 OK\r\n", &status, &next));
+    testrun(999 == status.code);
+
+    testrun(OV_SIP_PARSER_SUCCESS ==
+            status_of("SIP/2.0 100 Trying\r\n", &status, &next));
+    testrun(100 == status.code);
+
     /* not complete */
 
     testrun(OV_SIP_PARSER_PROGRESS == status_of("", &status, &next));
@@ -825,6 +840,10 @@ int test_parse_status_line(void) {
                          "SIP/2.0 +20 OK\r\n",
                          "SIP/2.0  20 OK\r\n",
                          "SIP/2.0 2000 OK\r\n",
+                         /* codes below 100 (000 would be taken for a
+                          * request) */
+                         "SIP/2.0 000 OK\r\n",
+                         "SIP/2.0 099 OK\r\n",
                          "SIP/2.0 200\r\n\r\n",
                          "SIP/2.0 200\tOK\r\n",
                          "SIP/2.0 200 O\x01K\r\n",
@@ -1060,7 +1079,28 @@ int test_parse_header_line(void) {
     testrun(line_is(&line, "A", "b\r\n c\r\n\td"));
     testrun(next == (const uint8_t *)data + strlen(data) - 1);
 
+    /* a fold of whitespace only at the end is cut (LWS), it was taken
+     * as value and refused as no field content */
+    data = "A: b\r\n \r\nX";
+    testrun(OV_SIP_PARSER_SUCCESS == line_of(data, 0, &line, &next));
+    testrun(line_is(&line, "A", "b"));
+    testrun(next == (const uint8_t *)data + strlen(data) - 1);
+
+    data = "A: b \r\n\t \r\n  \r\nX";
+    testrun(OV_SIP_PARSER_SUCCESS == line_of(data, 0, &line, &next));
+    testrun(line_is(&line, "A", "b"));
+
+    data = "A: b\r\n c\r\n\t\r\nX";
+    testrun(OV_SIP_PARSER_SUCCESS == line_of(data, 0, &line, &next));
+    testrun(line_is(&line, "A", "b\r\n c"));
+
+    // nothing but folds: empty
+    data = "A:\r\n \r\nX";
+    testrun(OV_SIP_PARSER_SUCCESS == line_of(data, 0, &line, &next));
+    testrun(line_is(&line, "A", ""));
+
     // the last CR is byte 12
+    data = "A: b\r\n c\r\n\td\r\nX";
     testrun(OV_SIP_PARSER_SUCCESS == line_of(data, 12, &line, &next));
     testrun(OV_SIP_PARSER_ERROR == line_of(data, 11, &line, &next));
     testrun(OV_SIP_PARSER_ERROR == line_of(data, 5, &line, &next));
@@ -1744,6 +1784,45 @@ int test_regression_obs_fold_max_line(void) {
 
 /*----------------------------------------------------------------------------*/
 
+int test_regression_whitespace_fold_at_end(void) {
+
+    /* A continuation line of whitespace only at the end of a value is LWS,
+     * the message is no error */
+    const char *raw[] = {
+        "OPTIONS sip:a@1.2.3.4 SIP/2.0\r\n"
+        "Via: SIP/2.0/UDP 10.0.0.1;branch=z9hG4bKb\r\n"
+        "From: <sip:x@y>;tag=1\r\nTo: <sip:a@b>\r\nCall-ID: c1\r\n"
+        "CSeq: 1 OPTIONS\r\n"
+        "Subject: a\r\n \r\n"
+        "Content-Length: 0\r\n\r\n",
+        "OPTIONS sip:a@1.2.3.4 SIP/2.0\r\n"
+        "Via: SIP/2.0/UDP 10.0.0.1;branch=z9hG4bKb\r\n"
+        "From: <sip:x@y>;tag=1\r\nTo: <sip:a@b>\r\nCall-ID: c1\r\n"
+        "CSeq: 1 OPTIONS\r\n"
+        "Subject: a\r\n\t\r\n"
+        "Content-Length: 0\r\n\r\n",
+    };
+
+    for (size_t i = 0; i < sizeof(raw) / sizeof(raw[0]); ++i) {
+
+        ov_sip_message *msg = ov_sip_parse_datagram(
+            (const uint8_t *)raw[i], strlen(raw[i]), (ov_sip_message_config){0});
+        testrun(msg);
+
+        const ov_sip_header *subject = ov_sip_message_header(msg, "Subject");
+        testrun(subject);
+        testrun(1 == subject->value.length);
+        testrun('a' == subject->value.start[0]);
+        testrun(ov_sip_message_validate(msg, NULL));
+
+        msg = ov_sip_message_free(msg);
+    }
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int all_tests(void) {
 
     testrun_init();
@@ -1758,6 +1837,7 @@ int all_tests(void) {
     testrun_test(test_regression_message_pop);
     testrun_test(test_regression_parse_message_buffer_input);
     testrun_test(test_regression_obs_fold_max_line);
+    testrun_test(test_regression_whitespace_fold_at_end);
     testrun_test(test_parse_version);
     testrun_test(test_parse_status_line);
     testrun_test(test_parse_request_line);

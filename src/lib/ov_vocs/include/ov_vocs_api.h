@@ -28,6 +28,7 @@
             ov_vocs_frontend    the ICE proxies, media of the clients
             ov_vocs_backend     the mixers, loops the clients listen to
             ov_vocs_vad         the voice detection, optional
+            ov_vocs_merge       the merges of loops, optional
             ov_vocs_db          users, roles, loops, and what the users set
 
         The clients connect to a websocket and log in with a user of the DB
@@ -51,6 +52,12 @@
 
             loops           db_get_role_loops, client_switch_loop_state,
                             client_switch_loop_volume, client_talking
+
+            merges          merge_loops, unmerge_loops, loop_merges
+
+            modules         is_module_enabled {"name":"<name of a plugin>"},
+                            answered with {"name", "enabled"}: whether this
+                            vocs loaded it (see ov_app_plugins_is_loaded)
 
             DB              db_get, db_get_user_roles, ..., to read what the
                             user may see, and db_set_user_data (see
@@ -77,6 +84,14 @@
                             admin is admin of only. The admins of ov_cc have
                             the same from there, see
                             ov_vocs_api_control_admin.
+                            db_get_clients tells of
+                            OV_CORE_ADMIN_CLIENTS_MAX clients at most,
+                            "truncated" (beside "result") whether there were
+                            more. The parameter of a broadcast is an object of
+                            OV_CORE_ADMIN_MESSAGE_MAX bytes of JSON at most,
+                            OV_VOCS_API_BROADCAST_MAX of them within
+                            OV_VOCS_API_BROADCAST_WINDOW_USEC per user (of all its connections)
+                            (else OV_ERROR_CODE_MAX_ERROR).
 
         Each request is answered once. An error has a code and a description,
         for a loop to be switched the response tells the state it is in
@@ -103,6 +118,25 @@
             {"event":"vad","type":"loop_broadcast",
              "parameter":{"loop":"<id>","on":true}}
 
+        Merges of loops (config "merge", see ov_vocs_merge.h):
+
+            merge_loops     {"loops":["<id>","<id>"]}, answered with the "id"
+                            of the merge. The role has to have the permission
+                            to talk in both loops (else
+                            OV_ERROR_CODE_AUTH_PERMISSION).
+            unmerge_loops   {"id":"<id of the merge>"}, for each client with a
+                            role, whatever its permissions are
+            loop_merges     all merges, see ov_vocs_merge_to_value. From then
+                            on the client is told them again after each
+                            change, whether it has the loops or not:
+
+            {"event":"loop_merges","type":"system_broadcast",
+             "parameter":{"enabled":true,"available":true,"revision":7,
+                          "merges":[...]}}
+
+                            A message may overtake another one: the one with
+                            the highest revision counts.
+
         Messages about recording and SIP are not part of this API.
 
         Plugins add events of their own, see ov_app_plugin.h.
@@ -119,6 +153,7 @@
 
 #include "ov_vocs_backend.h"
 #include "ov_vocs_frontend.h"
+#include "ov_vocs_merge.h"
 #include "ov_vocs_turn.h"
 #include "ov_vocs_vad.h"
 
@@ -134,10 +169,19 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Media sessions of one user at once, if not configured: some consoles of
  * the user, each one connected again while the former connection is not
  * closed yet. */
 #define OV_VOCS_API_MEDIA_PER_USER_DEFAULT 10
+
+/** Broadcasts an admin may send per connection within the window. */
+#define OV_VOCS_API_BROADCAST_MAX 10
+/** Window of OV_VOCS_API_BROADCAST_MAX in microseconds (10 s). */
+#define OV_VOCS_API_BROADCAST_WINDOW_USEC (10ULL * 1000 * 1000)
 
 /** Opaque API instance. */
 typedef struct ov_vocs_api ov_vocs_api;
@@ -164,6 +208,10 @@ typedef struct ov_vocs_api_config {
      * used without a socket. */
     ov_vocs_vad_config vad;
 
+    /** Manager of the merges of loops (config "merge"), as the frontend. Not
+     * used without a socket. */
+    ov_vocs_merge_config merge;
+
     struct {
 
         /** Directory to keep the sessions of the logins in, which have to
@@ -181,6 +229,14 @@ typedef struct ov_vocs_api_config {
 
     /** Second factor required to log in (config "mfa"). */
     bool mfa;
+
+    struct {
+
+        /** With mfa: the user has to be verified by the authenticator (PIN,
+         * biometrics), see ov_app_config.webauthn. */
+        bool require_user_verification;
+
+    } webauthn; /**< WebAuthn (config "webauthn"). */
 
     /** Passwords with an end for the TURN server (config "turn"), see
      * ov_vocs_turn.h. Not used without secret and urls. */
@@ -212,13 +268,16 @@ typedef struct ov_vocs_api_config {
 
     struct {
 
-        void *userdata;
+        void *userdata; /**< Passed to the callbacks. */
 
         /** Optional: a plugin changed users, roles or loops of the DB. Called
          * by any thread. */
         void (*db_changed)(void *userdata);
 
     } callback; /**< Callbacks, left to the caller. */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_vocs_api_config;
 
@@ -254,6 +313,7 @@ ov_vocs_api *ov_vocs_api_cast(const void *data);
             "frontend" : { see ov_vocs_frontend_config_from_value },
             "backend"  : { see ov_vocs_backend_config_from_value },
             "vad"      : { see ov_vocs_vad_config_from_value },
+            "merge"    : { see ov_vocs_merge_config_from_value },
             "session"  : { "path" : "<directory>" },
             "ldap"     : { "enabled" : false, see ov_ldap_config_from_value },
             "mfa"      : false,
@@ -266,6 +326,15 @@ ov_vocs_api *ov_vocs_api_cast(const void *data);
     has to be there until ov_vocs_api_create was called.
 */
 ov_vocs_api_config ov_vocs_api_config_from_value(const ov_value *input);
+
+/**
+    Optional relying party of the WebAuthn MFA of the logins (with "mfa"):
+    "webauthn"/"rp_id" and "allowed_origins" of config, see
+    ov_webauthn_set_relying_party. ov_vocs calls it with the configuration
+    the control assigned.
+*/
+bool ov_vocs_api_set_webauthn_relying_party(ov_vocs_api *self,
+                                            const ov_value *config);
 
 /** Accept clients at the websocket uri of domain, which has to be one of the
  * webserver of io. */
@@ -310,5 +379,10 @@ size_t ov_vocs_api_count_proxies(const ov_vocs_api *self);
 
 /** Number of mixers ready, and of the ones used by some client. */
 ov_mixer_registry_count ov_vocs_api_count_mixers(const ov_vocs_api *self);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_vocs_api_h */

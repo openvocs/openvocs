@@ -38,6 +38,10 @@
 #include <stdbool.h>
 #include <string.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define OV_ICE_STRING_ACTIVE_PASSIVE "actpass" /**< ICE/SDP string token 'actpass'. */
 #define OV_ICE_STRING_ACTIVE "active" /**< ICE/SDP string token 'active'. */
 #define OV_ICE_STRING_PASSIVE "passive" /**< ICE/SDP string token 'passive'. */
@@ -168,5 +172,10 @@ bool ov_ice_string_is_ice_pwd(const char *start, size_t length);
 bool ov_ice_string_is_ice_ufrag(const char *start, size_t length);
 /** Validate RFC 8445 ice-option-tag value. */
 bool ov_ice_string_is_ice_option_tag(const char *start, size_t length);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_ice_string_h */

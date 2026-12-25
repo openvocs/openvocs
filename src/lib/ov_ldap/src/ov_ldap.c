@@ -32,7 +32,9 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <ldap.h>
@@ -42,6 +44,7 @@
 #include <ov_base/ov_error_codes.h>
 #include <ov_base/ov_list.h>
 #include <ov_base/ov_utils.h>
+#include <ov_net/ov_timer_keep.h>
 
 #define IMPL_DEFAULT_TYPE 0x0001
 #define IMPL_DN_LENGTH (3 * OV_LDAP_USER_MAX + OV_LDAP_USER_DN_TREE + 8)
@@ -386,6 +389,57 @@ static bool path_is_directory(const char *path) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The timeouts of libldap are checked between its reads only: with a message
+ * (or TLS record) of which some bytes are missing it stayed in recv for good.
+ * So the socket has the timeout as well, set once it is connected and before
+ * TLS. */
+static int cb_connected(LDAP *ld, Sockbuf *sb, LDAPURLDesc *url,
+                        struct sockaddr *address, struct ldap_conncb *self) {
+
+    UNUSED(url);
+    UNUSED(address);
+    UNUSED(self);
+
+    ber_socket_t fd = -1;
+    struct timeval *timeout = NULL;
+
+    ber_sockbuf_ctrl(sb, LBER_SB_OPT_GET_FD, &fd);
+
+    bool ok =
+        (0 <= fd) &&
+        (LDAP_OPT_SUCCESS ==
+         ldap_get_option(ld, LDAP_OPT_NETWORK_TIMEOUT, &timeout)) &&
+        timeout &&
+        (0 == setsockopt((int)fd, SOL_SOCKET, SO_RCVTIMEO, timeout,
+                         sizeof(*timeout))) &&
+        (0 == setsockopt((int)fd, SOL_SOCKET, SO_SNDTIMEO, timeout,
+                         sizeof(*timeout)));
+
+    if (timeout) ldap_memfree(timeout);
+
+    // as before then, which works unless the server stops within a message
+    if (!ok) ov_log_warning("LDAP: no timeout for the socket %i", (int)fd);
+
+    return LDAP_SUCCESS;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static void cb_disconnected(LDAP *ld, Sockbuf *sb, struct ldap_conncb *self) {
+
+    UNUSED(ld);
+    UNUSED(sb);
+    UNUSED(self);
+}
+
+/*----------------------------------------------------------------------------*/
+
+// used by all handles, never written to
+static struct ldap_conncb g_connection = {.lc_add = cb_connected,
+                                          .lc_del = cb_disconnected};
+
+/*----------------------------------------------------------------------------*/
+
 void *ov_ldap_connect(const ov_ldap_config *config) {
 
     char url[IMPL_URL_LENGTH] = {0};
@@ -449,6 +503,8 @@ void *ov_ldap_connect(const ov_ldap_config *config) {
         (LDAP_OPT_SUCCESS !=
          ldap_set_option(ld, LDAP_OPT_NETWORK_TIMEOUT, &timeout)) ||
         (LDAP_OPT_SUCCESS != ldap_set_option(ld, LDAP_OPT_TIMEOUT, &timeout)) ||
+        (LDAP_OPT_SUCCESS !=
+         ldap_set_option(ld, LDAP_OPT_CONNECT_CB, &g_connection)) ||
         // credentials are never sent to a server some answer refers to
         (LDAP_OPT_SUCCESS !=
          ldap_set_option(ld, LDAP_OPT_REFERRALS, LDAP_OPT_OFF))) {
@@ -877,13 +933,10 @@ static void parked_retry_arm(Ldap *ldap) {
     if (OV_TIMER_INVALID != ldap->parked_retry_timer)
         return;
 
-    ldap->parked_retry_timer = ov_event_loop_timer_set(
-        ldap->public.config.loop, IMPL_PARKED_RETRY_USEC, ldap,
-        cb_parked_retry);
-
     /* Without the timer everything works as long as the loop takes the
      * results: no reason to refuse a request */
-    if (OV_TIMER_INVALID == ldap->parked_retry_timer)
+    if (!ov_timer_keep_set(ldap->public.config.loop, IMPL_PARKED_RETRY_USEC,
+                           ldap, cb_parked_retry, &ldap->parked_retry_timer))
         ov_log_error("LDAP: no timer to retry results the loop did not take");
 }
 
@@ -902,11 +955,9 @@ static ov_ldap *impl_free(ov_ldap *self) {
         return self;
 
     // (the timer does not hurt an instance which is kept below)
-    if (OV_TIMER_INVALID != ldap->parked_retry_timer) {
-        ov_event_loop_timer_unset(ldap->public.config.loop,
-                                  ldap->parked_retry_timer, NULL);
-        ldap->parked_retry_timer = OV_TIMER_INVALID;
-    }
+    ov_timer_keep_unset(ldap->public.config.loop, ldap->parked_retry_timer,
+                        ldap, cb_parked_retry);
+    ldap->parked_retry_timer = OV_TIMER_INVALID;
 
     // the threads are done before anything they use is freed
     ov_thread_loop_stop_threads(ldap->thread_loop);

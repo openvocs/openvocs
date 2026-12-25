@@ -32,10 +32,19 @@
 
 #include "ov_arch.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /**
  * Reset the POSIX getopt(3) global parser state (optind / optreset) so
  * getopt() can be invoked again cleanly on a new argument vector.
  */
 void ov_reset_getopt(void);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_getopt_h */

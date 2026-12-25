@@ -38,6 +38,10 @@
 #include "ov_stun_attribute.h"
 #include <ov_base/ov_endian.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define ICE_PRIORITY 0x0024      /**< ICE PRIORITY STUN attribute type (RFC 5245). */
 #define ICE_USE_CANDIDATE 0x0025 /**< ICE USE-CANDIDATE STUN attribute type (RFC 5245). */
 #define ICE_CONTROLLED 0x8029    /**< ICE-CONTROLLED STUN attribute type (RFC 5245). */
@@ -128,5 +132,10 @@ bool ov_stun_ice_controlling_decode(const uint8_t *buffer, size_t length,
 /** Encode a STUN 487 Role Conflict ERROR-CODE attribute into buffer. */
 bool ov_stun_error_code_set_ice_role_conflict(uint8_t *buffer, size_t length,
                                               uint8_t **next);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_stun_attributes_rfc5245_h */

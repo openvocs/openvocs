@@ -45,7 +45,43 @@
 
         ------------------------------------------------------------------------
 */
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__APPLE__)
+#include <malloc/malloc.h>
+#define block_size malloc_size
+#else
+#include <malloc.h>
+#define block_size malloc_usable_size
+#endif
+
+/* Each block ov_value_json.c frees itself: whether the secret is in it */
+static const char SECRET[] = "S3cretPassw0rd";
+static size_t g_secrets_freed = 0;
+
+static void checked_free(void *block) {
+
+    const size_t length = sizeof(SECRET) - 1;
+    const size_t size = block ? block_size(block) : 0;
+
+    for (size_t i = 0; i + length <= size; i++) {
+        if (0 == memcmp((const char *)block + i, SECRET, length)) {
+            ++g_secrets_freed;
+            break;
+        }
+    }
+
+    free(block);
+}
+
+#include "ov_value_internal.h" // (it must not see the macro)
+
+#define free(block) checked_free(block)
 #include "ov_value_json.c"
+#undef free
 
 #include <math.h>
 #include <ov_test/testrun.h>
@@ -4124,6 +4160,68 @@ int test_json_encode_and_files(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The buffers of the functions themselves are wiped before they are freed: raw
+ * content of a file, JSON written to a file, strings and keys unescaped */
+static int test_json_wiped(void) {
+
+    char path[] = "/tmp/ov_value_json_wiped_XXXXXX";
+    int fd = mkstemp(path);
+    testrun(0 <= fd);
+    close(fd);
+
+    // it does see one
+    char *block = strdup(SECRET);
+    testrun(block);
+    checked_free(block);
+    testrun(1 == g_secrets_freed);
+    g_secrets_freed = 0;
+
+    ov_value *value = ov_value_json_decode(
+        "{\"S3cretPassw0rd\":\"S3cretPassw0rd\","
+        "\"S3cretPassw0rd\\n\":\"S3cretPassw0rd\\n\"}");
+    testrun(value);
+    testrun(0 == g_secrets_freed);
+
+    testrun(ov_value_json_write_file(path, value, false));
+    testrun(0 == g_secrets_freed);
+    testrun(ov_value_json_write_file(path, value, true));
+    testrun(0 == g_secrets_freed);
+
+    ov_value *again =
+        ov_value_json_read_file(path, ov_value_config_default(), NULL);
+    testrun(again);
+    testrun(ov_value_equals(value, again));
+    testrun(0 == g_secrets_freed);
+    ov_value_free(again);
+    ov_value_free(value);
+
+    // each way out with a key which was unescaped, and a file which is no JSON
+    static const char *const bad[] = {
+        "{\"S3cretPassw0rd\\n\" 1}", "{\"S3cretPassw0rd\\n\":x}",
+        "{\"S3cretPassw0rd\\n\":1,\"S3cretPassw0rd\\n\":2}"};
+
+    ov_value_config config = ov_value_config_default();
+    config.options.reject_duplicate_keys = true;
+
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+
+        testrun(!ov_value_json_parse(bad[i], strlen(bad[i]), config, NULL));
+        testrun(0 == g_secrets_freed);
+
+        FILE *file = fopen(path, "w");
+        testrun(file);
+        testrun(0 <= fputs(bad[i], file));
+        testrun(0 == fclose(file));
+        testrun(!ov_value_json_read_file(path, config, NULL));
+        testrun(0 == g_secrets_freed);
+    }
+
+    testrun(0 == unlink(path));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int all_tests(void) {
 
     testrun_init();
@@ -4137,6 +4235,7 @@ int all_tests(void) {
     testrun_test(test_json_duplicate_keys);
     testrun_test(test_json_encode_invalid_utf8);
     testrun_test(test_json_encode_and_files);
+    testrun_test(test_json_wiped);
 
     return testrun_counter;
 }

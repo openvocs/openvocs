@@ -34,6 +34,10 @@
 #include "ov_value.h"
 #include <ov_log/ov_log_forward.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /**
     @param list     messages of ov_log_forward_take, left to the caller
     @returns an array with an object for each message, NULL without memory:
@@ -73,5 +77,10 @@ ov_value *ov_log_value_check(const ov_value *value);
                     Required: false for NULL or ""
 */
 bool ov_log_value_forward(const ov_value *message, const char *origin);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_log_value_h */

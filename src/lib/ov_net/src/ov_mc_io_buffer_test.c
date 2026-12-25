@@ -821,6 +821,35 @@ static int check_push_arguments_and_modes(void) {
 
     testrun(NULL == ov_mc_io_buffer_free(self));
 
+    // the default limit of a value which does not end
+    memset(&dummy, 0, sizeof(dummy));
+
+    self = ov_mc_io_buffer_create((ov_mc_io_buffer_config){
+        .callback.userdata = &dummy,
+        .callback.success = dummy_success,
+        .callback.failure = dummy_failure});
+
+    testrun(self);
+    dummy.self = self;
+
+    static uint8_t datagram[32 * 1024];
+    memset(datagram, 'x', sizeof(datagram));
+
+    const ov_memory_pointer content = {.start = datagram,
+                                       .length = sizeof(datagram)};
+
+    testrun(push(self, remote, "[\""));
+
+    for (size_t sent = sizeof(datagram); sent < 1024 * 1024;
+         sent += sizeof(datagram))
+        testrun(ov_mc_io_buffer_push(self, remote, content));
+
+    testrun(!ov_mc_io_buffer_push(self, remote, content));
+    testrun(1 == dummy.failures);
+    testrun(0 == self->entry_count);
+
+    testrun(NULL == ov_mc_io_buffer_free(self));
+
     return testrun_log_success();
 }
 

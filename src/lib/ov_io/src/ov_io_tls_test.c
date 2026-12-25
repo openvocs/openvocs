@@ -194,9 +194,14 @@ static bool write_certificate(const char *name, const char *san,
         goto done;
     fclose(fp);
 
-    fp = fopen(key_path, "w");
-    if (!fp)
+    // a private key others may read is refused (ov_io)
+    int key_fd = open(key_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    fp = (0 <= key_fd) ? fdopen(key_fd, "w") : NULL;
+    if (!fp) {
+        if (0 <= key_fd)
+            close(key_fd);
         goto done;
+    }
     if (1 != PEM_write_PrivateKey(fp, pkey, NULL, NULL, 0, NULL, NULL))
         goto done;
 
@@ -909,12 +914,13 @@ int test_load_verify_locations(void) {
     testrun(!load_verify_locations(NULL, &config));
     testrun(!load_verify_locations(ctx, NULL));
 
-    // (1) a CA file: the certificate of a peer is verified, if it has one
+    // (1) a CA file (for our own chain) without client_ca: no client is
+    //     asked for a certificate
 
     testrun(0 == config.verify_depth);
     testrun(load_verify_locations(ctx, &config));
     testrun(4 == config.verify_depth);
-    testrun(SSL_VERIFY_PEER == SSL_CTX_get_verify_mode(ctx));
+    testrun(SSL_VERIFY_NONE == SSL_CTX_get_verify_mode(ctx));
     testrun(SSL_MODE_AUTO_RETRY & SSL_CTX_get_mode(ctx));
     testrun(0 >= sk_X509_NAME_num(SSL_CTX_get_client_CA_list(ctx)));
     SSL_CTX_free(ctx);
@@ -929,7 +935,7 @@ int test_load_verify_locations(void) {
 
     testrun(load_verify_locations(ctx, &config));
     testrun(4 == config.verify_depth);
-    testrun(SSL_VERIFY_PEER == SSL_CTX_get_verify_mode(ctx));
+    testrun(SSL_VERIFY_NONE == SSL_CTX_get_verify_mode(ctx));
     SSL_CTX_free(ctx);
 
     // (3) without CA nothing is to be verified with: refused
@@ -1245,7 +1251,7 @@ int test_open_listener_ctx(void) {
     testrun(TLS1_3_VERSION == SSL_CTX_get_min_proto_version(conn->tls.ctx));
     testrun(TLS1_3_VERSION == SSL_CTX_get_max_proto_version(conn->tls.ctx));
     testrun(1 == SSL_CTX_check_private_key(conn->tls.ctx));
-    testrun(SSL_VERIFY_PEER == SSL_CTX_get_verify_mode(conn->tls.ctx));
+    testrun(SSL_VERIFY_NONE == SSL_CTX_get_verify_mode(conn->tls.ctx));
     testrun(4 == conn->config.ssl.verify_depth);
 
     const char *domain = SSL_CTX_get_ex_data(conn->tls.ctx, g_ctx_domain_index);
@@ -3280,7 +3286,7 @@ int test_accept_tls(void) {
         .socket = ov_socket_load_dynamic_port(
             (ov_socket_configuration){.type = TLS, .host = "127.0.0.1"}),
         .callbacks.userdata = &data,
-        .require_origin = true};
+        .allow_missing_origin = false};
 
     int https_listener = ov_io_open_https(io, https);
     testrun(-1 != https_listener);
@@ -3313,7 +3319,7 @@ int test_accept_tls(void) {
     testrun(io_stream_https == conn->io_data.callback);
     testrun(is_tls(conn));
     testrun(&data == conn->https.callbacks.userdata);
-    testrun(conn->https.require_origin);
+    testrun(!conn->https.allow_missing_origin);
     testrun(conn->tls.ssl);
     testrun(!conn->tls.handshaked);
     testrun(SSL_is_server(conn->tls.ssl));
@@ -5614,6 +5620,50 @@ int check_read_wants_write_with_close(void) {
 
 /*----------------------------------------------------------------------------*/
 
+static int check_sni_switch_adopts_verify(void) {
+
+    /* a connection created with the context of a domain without client
+     * certificates, switched by SNI to the one of an mTLS domain */
+    SSL_CTX *plain = SSL_CTX_new(TLS_server_method());
+    SSL_CTX *mtls = SSL_CTX_new(TLS_server_method());
+    testrun(plain && mtls);
+
+    SSL_CTX_set_verify(plain, SSL_VERIFY_NONE, NULL);
+    SSL_CTX_set_verify(mtls, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+                       NULL);
+    SSL_CTX_set_verify_depth(mtls, 3);
+    SSL_CTX_set_options(mtls, SSL_OP_NO_TICKET);
+    SSL_CTX_set_num_tickets(mtls, 0);
+    SSL_CTX_set_options(plain, SSL_OP_CIPHER_SERVER_PREFERENCE);
+    SSL_CTX_clear_options(mtls, SSL_OP_CIPHER_SERVER_PREFERENCE);
+
+    SSL *ssl = SSL_new(plain);
+    testrun(ssl);
+    testrun(SSL_VERIFY_NONE == SSL_get_verify_mode(ssl));
+
+    testrun(SSL_set_SSL_CTX(ssl, mtls));
+    tls_adopt_ctx_settings(ssl, mtls);
+
+    testrun((SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT) ==
+            SSL_get_verify_mode(ssl));
+    testrun(3 == SSL_get_verify_depth(ssl));
+    testrun(SSL_OP_NO_TICKET & SSL_get_options(ssl));
+    testrun(!(SSL_OP_CIPHER_SERVER_PREFERENCE & SSL_get_options(ssl)));
+    testrun(0 == SSL_get_num_tickets(ssl));
+
+    // NULL is no harm
+    tls_adopt_ctx_settings(NULL, mtls);
+    tls_adopt_ctx_settings(ssl, NULL);
+
+    SSL_free(ssl);
+    SSL_CTX_free(plain);
+    SSL_CTX_free(mtls);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_tls_security_hardening(void) {
 
     record data = {0};
@@ -5853,6 +5903,39 @@ int check_free_within_callback(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* A private key others may access, or its group may write, is refused; the
+ * group may read it (root:openvocs 0640) */
+static int check_private_key_mode(void) {
+
+    char path[] = "/tmp/ov_io_key_mode_XXXXXX";
+    int fd = mkstemp(path);
+    testrun(0 <= fd);
+    testrun(1 == write(fd, "k", 1));
+    close(fd);
+
+    static const struct {
+        mode_t mode;
+        bool accepted;
+    } modes[] = {
+        {0600, true},  {0400, true},  {0640, true},  {0644, false},
+        {0604, false}, {0602, false}, {0601, false}, {0620, false},
+        {0660, false}, {0666, false},
+    };
+
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        testrun(0 == chmod(path, modes[i].mode));
+        testrun(modes[i].accepted ==
+                io_check_regular_readable_file(path, true));
+        // no private key: no check of its mode
+        testrun(io_check_regular_readable_file(path, false));
+    }
+
+    testrun(0 == unlink(path));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 OV_TEST_RUN("ov_io_tls", tls_init, test_parse_sni_extension,
             test_load_certificate, test_load_verify_locations,
             test_open_listener_ctx,
@@ -5877,4 +5960,5 @@ OV_TEST_RUN("ov_io_tls", tls_init, test_parse_sni_extension,
             check_pipelined_requests_wait_for_output,
             check_paused_connection_of_a_peer_which_goes,
             check_free_within_callback,
-            test_tls_security_hardening, tls_deinit);
+            test_tls_security_hardening, check_sni_switch_adopts_verify,
+            check_private_key_mode, tls_deinit);

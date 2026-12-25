@@ -39,7 +39,9 @@
 
 #include <ov_encryption/ov_dtls.h>
 
-#include <srtp2/srtp.h>
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 /*----------------------------------------------------------------------------*/
 
@@ -240,18 +242,28 @@ typedef struct ov_interconnect_config {
 
     struct {
 
-        /** Interval in microseconds between STUN keepalive probes. */
+        /** Microseconds between two STUN keepalives of a session, 0 for the
+         * default of 30 seconds (300 in former versions). A session is
+         * set up again
+         * if 4 of them are not answered, with the default 150 seconds
+         * after the last answer. The remote may have another interval. */
         uint64_t keepalive_trigger_usec;
 
     } limits; /**< Timing limits for interconnect sessions. */
 
-    ov_dtls_config dtls; /**< DTLS context configuration for media sessions. */
+    /** DTLS context configuration for media sessions. The client role verifies
+     * the server with its CA: without one each handshake fails, an error is
+     * logged by ov_interconnect_create. */
+    ov_dtls_config dtls;
 
     ov_mixer_config mixer; /**< Audio mixer configuration parameters. */
 
     /** Send mixer to each mixer (JSON: if there is "mixer"), false: they keep
      * the settings of their own. */
     bool mixer_configure;
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_interconnect_config;
 
@@ -296,6 +308,9 @@ ov_interconnect_config_from_value(const ov_value *val);
  *  `"<loop name>" : { "host" : "<multicast ip>", "port" : <port> }`, and
  *  starts one mixer process for each loop (see mixer_process of the
  *  config). No loops within val is no error.
+ *
+ *  A client with more loops for its server than a session has
+ *  (OV_INTERCONNECT_SESSION_LOOPS_MAX) is an error, nothing is loaded.
  */
 bool ov_interconnect_load_loops(ov_interconnect *self,
                                 const ov_value *val);
@@ -362,5 +377,10 @@ bool ov_interconnect_is_encrypted(const ov_interconnect *self);
  */
 bool ov_interconnect_reset_session(ov_interconnect *self, const char *id,
                                    int socket);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_interconnect_h */

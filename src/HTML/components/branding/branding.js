@@ -73,11 +73,7 @@ export default class ov_Branding extends HTMLElement {
     }
 
     static style_sheet = CSS.fetch_style_sheet("/components/branding/branding.css");
-    static template = async function () {
-        const response = await fetch('/components/branding/branding.html');
-        let dom = new DOMParser().parseFromString(await response.text(), 'text/html');
-        return dom.querySelector('template');
-    }();
+    static template = CSS.fetch_template('/components/branding/branding.html');
 }
 
 customElements.define('ov-branding', ov_Branding);

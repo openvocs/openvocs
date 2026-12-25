@@ -65,7 +65,14 @@
         control are without.
 
         Files which were not written to for some days are removed, with the
-        directories left empty. The tool ov_cc_log shows the messages of a file.
+        directories left empty. If the clock went on by over a day more than this host was
+        running (it was off for days, or the clock is wrong), they are kept that
+        much longer: a clock which is ahead does not remove all messages. Once
+        the host was running for twice the days with this clock it is taken for
+        right, and nothing is kept longer any more. The time known is in the
+        file .clock within path.
+
+        The tool ov_cc_log shows the messages of a file.
 
         ------------------------------------------------------------------------
 */
@@ -78,6 +85,10 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 /** Days the messages are kept. */
 #define OV_CORE_LOG_DEFAULT_DAYS 10
@@ -105,6 +116,9 @@ typedef struct ov_core_log_config {
      * old. The ones of the clients have a quarter of it. Each file counts with
      * 64 kB in addition. Checked each few minutes. */
     uint64_t max_bytes;
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_core_log_config;
 
@@ -135,5 +149,27 @@ ov_core_log *ov_core_log_cast(const void *data);
 */
 bool ov_core_log_write(ov_core_log *self, const ov_value *daemon,
                           const ov_value *messages);
+
+/**
+    ov_core_log_write() for a package which may be sent more than once, with the
+    same uuid: after a failure the messages which are on disk already are not
+    written again, nor is a package all of which was written (its answer was
+    lost). Known of the last 128 packages, until the log is freed.
+
+    @param self     the log
+    @param daemon   object with type and name of the daemon
+    @param uuid     of the package, up to 63 characters. NULL, or a longer one:
+                    as ov_core_log_write()
+    @param messages array of messages
+    @param again    set to true if all of it was written before, may be NULL
+*/
+bool ov_core_log_write_package(ov_core_log *self, const ov_value *daemon,
+                               const char *uuid, const ov_value *messages,
+                               bool *again);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_core_log_h */

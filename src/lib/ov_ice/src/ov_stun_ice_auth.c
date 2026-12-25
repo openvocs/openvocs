@@ -44,7 +44,10 @@
 #include <stdio.h>
 #include <string.h>
 
-#define IMPL_STUN_USER_MAX 513
+/* "remote:local" of two ufrags of at most 256 characters (RFC 8839 5.4):
+ * 513 bytes, the most of a USERNAME (RFC 8489 14.3), and the zero */
+#define IMPL_STUN_UFRAG_MAX 256
+#define IMPL_STUN_USER_MAX (2 * IMPL_STUN_UFRAG_MAX + 1 + 1)
 
 /*----------------------------------------------------------------------------*/
 

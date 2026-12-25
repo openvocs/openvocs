@@ -781,7 +781,10 @@ static int check_register_configurer(void) {
 
     testrun(ov_registered_cache_register_configurer("cfg_a", configure_a));
     testrun(before + 1 == g_num_configurers);
-    testrun(ov_registered_cache_register_configurer("cfg_b", configure_b));
+    // the name is copied, it is changed right after
+    char name[] = "cfg_b";
+    testrun(ov_registered_cache_register_configurer(name, configure_b));
+    memset(name, 'x', sizeof(name) - 1);
     testrun(before + 2 == g_num_configurers);
 
     ov_registered_cache_sizes *sizes = ov_registered_cache_sizes_create(true);

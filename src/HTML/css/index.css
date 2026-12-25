@@ -1,0 +1,30 @@
+/* the entry page (index.html): no inline style, the CSP allows none */
+@import "/css/ov_basic.css";
+
+body {
+    margin: 0.5rem;
+}
+
+header {
+    text-align: center;
+    margin: 2rem;
+}
+
+figure {
+    display: flex;
+    flex-flow: column;
+    max-width: 10rem;
+    margin: auto;
+}
+
+img {
+    max-width: 10rem;
+    max-height: 10rem;
+}
+
+figcaption {
+    padding: 0.5rem;
+    text-align: center;
+    margin-top: -1.5rem;
+    font-size: 1.5rem;
+}

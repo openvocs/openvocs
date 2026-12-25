@@ -433,6 +433,53 @@ int test_ov_http_pointer_parse_request_line(void) {
 
 /*----------------------------------------------------------------------------*/
 
+int test_request_line_uri_limit(void) {
+
+    /* the limit is OV_HTTP_MAX_URI_BYTES on each platform, not PATH_MAX */
+    static char buf[OV_HTTP_MAX_URI_BYTES + 64] = {0};
+    ov_http_request line = {0};
+    ov_http_version version = {0};
+
+    size_t uri_len = 5000; // beyond PATH_MAX of macOS and Linux
+    memcpy(buf, "GET /", 5);
+    memset(buf + 5, 'a', uri_len - 1);
+    memcpy(buf + 4 + uri_len, " HTTP/1.1\r\n", 11);
+    size_t len = 4 + uri_len + 11;
+
+    testrun(OV_HTTP_PARSER_SUCCESS ==
+            ov_http_pointer_parse_request_line((uint8_t *)buf, len, &line,
+                                               &version, 0, NULL));
+    testrun(uri_len == line.uri.length);
+
+    // exactly at the limit
+    uri_len = OV_HTTP_MAX_URI_BYTES;
+    memset(buf + 5, 'a', uri_len - 1);
+    memcpy(buf + 4 + uri_len, " HTTP/1.1\r\n", 11);
+    len = 4 + uri_len + 11;
+    testrun(OV_HTTP_PARSER_SUCCESS ==
+            ov_http_pointer_parse_request_line((uint8_t *)buf, len, &line,
+                                               &version, 0, NULL));
+
+    // one beyond, complete and incomplete
+    uri_len = OV_HTTP_MAX_URI_BYTES + 1;
+    memset(buf + 5, 'a', uri_len - 1);
+    memcpy(buf + 4 + uri_len, " HTTP/1.1\r\n", 11);
+    len = 4 + uri_len + 11;
+    testrun(OV_HTTP_PARSER_ERROR ==
+            ov_http_pointer_parse_request_line((uint8_t *)buf, len, &line,
+                                               &version, 0, NULL));
+    testrun(OV_HTTP_PARSER_ERROR ==
+            ov_http_pointer_parse_request_line((uint8_t *)buf, 4 + uri_len,
+                                               &line, &version, 0, NULL));
+    testrun(OV_HTTP_PARSER_PROGRESS ==
+            ov_http_pointer_parse_request_line((uint8_t *)buf, 4 + uri_len - 1,
+                                               &line, &version, 0, NULL));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_ov_http_pointer_parse_header_line(void) {
 
     ov_http_header line = {0};
@@ -449,7 +496,8 @@ int test_ov_http_pointer_parse_header_line(void) {
     testrun(OV_HTTP_PARSER_PROGRESS == ov_http_pointer_parse_header_line(
                                            (uint8_t *)buf, 0, &line, 0, NULL));
 
-    // A header line ends at CRLF (obs-fold is rejected per RFC 9112 Section 5.1)
+    // A header line ends at CRLF (obs-fold is rejected per RFC 9112
+    // Section 5.1)
     for (size_t i = 0; i < 13; i++) {
         testrun(OV_HTTP_PARSER_PROGRESS ==
                 ov_http_pointer_parse_header_line((uint8_t *)buf, i, &line, 0,
@@ -484,16 +532,14 @@ int test_ov_http_pointer_parse_header_line(void) {
     // Leading whitespace before field-name is rejected (RFC 9112 Section 5.1)
     buf = "\t field: value\r\nnext";
     len = strlen(buf);
-    testrun(OV_HTTP_PARSER_ERROR ==
-            ov_http_pointer_parse_header_line((uint8_t *)buf, len, &line, 0,
-                                              &next));
+    testrun(OV_HTTP_PARSER_ERROR == ov_http_pointer_parse_header_line(
+                                        (uint8_t *)buf, len, &line, 0, &next));
 
     // obs-fold is rejected (RFC 9112 Section 5.1)
     buf = "field: value\r\n 1\r\n 2\r\nnext";
     len = strlen(buf);
-    testrun(OV_HTTP_PARSER_ERROR ==
-            ov_http_pointer_parse_header_line((uint8_t *)buf, len, &line, 0,
-                                              &next));
+    testrun(OV_HTTP_PARSER_ERROR == ov_http_pointer_parse_header_line(
+                                        (uint8_t *)buf, len, &line, 0, &next));
 
     // error name
     buf = "fie{ld:value\r\nnext";
@@ -638,10 +684,8 @@ int test_ov_http_header_get_next(void) {
 
 /*----------------------------------------------------------------------------*/
 
-
-static ov_http_parser_state regression_parse(ov_http_message *msg,
-                                             const char *string,
-                                             uint8_t **next) {
+static ov_http_parser_state
+regression_parse(ov_http_message *msg, const char *string, uint8_t **next) {
 
     if (!ov_buffer_set(msg->buffer, string, strlen(string)))
         return OV_HTTP_PARSER_ERROR;
@@ -759,8 +803,8 @@ int test_regression_header_line_bounds(void) {
     testrun(msg);
 
     testrun(OV_HTTP_PARSER_SUCCESS ==
-            regression_parse(msg, "GET / HTTP/1.1\r\nX-Empty: \r\nHost: a\r\n\r\n",
-                             &next));
+            regression_parse(
+                msg, "GET / HTTP/1.1\r\nX-Empty: \r\nHost: a\r\n\r\n", &next));
     testrun(next == msg->buffer->start + msg->buffer->length);
     testrun(msg->header[0].value.length == 0);
     testrun(msg->header[1].value.length == 1);
@@ -768,9 +812,8 @@ int test_regression_header_line_bounds(void) {
 
     /* obs-fold in a full message is rejected (RFC 9112 Section 5.1) */
     testrun(OV_HTTP_PARSER_ERROR ==
-            regression_parse(msg,
-                             "GET / HTTP/1.1\r\nA: b\r\n c\r\nHost: a\r\n\r\n",
-                             &next));
+            regression_parse(
+                msg, "GET / HTTP/1.1\r\nA: b\r\n c\r\nHost: a\r\n\r\n", &next));
 
     /* A valid multi-header message never reads behind the buffer */
 
@@ -817,8 +860,8 @@ int test_regression_startline_bounds(void) {
     /* Leading whitespace before HTTP-Version, Status-Line, and Request-Line
      * is rejected immediately without reading behind the buffer. */
 
-    const char *items[] = {"  HTTP/1.1", " ", " \t ", "\tHTTP/1.1", " HTTP/1.1",
-                           "   HT"};
+    const char *items[] = {"  HTTP/1.1", " ",         " \t ",
+                           "\tHTTP/1.1", " HTTP/1.1", "   HT"};
 
     for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
 
@@ -827,9 +870,9 @@ int test_regression_startline_bounds(void) {
 
         testrun(OV_HTTP_PARSER_ERROR ==
                 ov_http_pointer_parse_version(exact, len, &version));
-        testrun(OV_HTTP_PARSER_ERROR == ov_http_pointer_parse_status_line(
-                                            exact, len, &status, &version,
-                                            &next));
+        testrun(OV_HTTP_PARSER_ERROR ==
+                ov_http_pointer_parse_status_line(exact, len, &status, &version,
+                                                  &next));
         free(exact);
     }
 
@@ -969,8 +1012,8 @@ int check_parse_header_clears_array(void) {
             ov_http_pointer_parse_header((const uint8_t *)one, strlen(one),
                                          array, 5, 0, &next));
     testrun(OV_HTTP_PARSER_ERROR ==
-            ov_http_pointer_parse_header((const uint8_t *)worse,
-                                         strlen(worse), array, 5, 0, &next));
+            ov_http_pointer_parse_header((const uint8_t *)worse, strlen(worse),
+                                         array, 5, 0, &next));
     testrun(next == (const uint8_t *)worse);
 
     for (size_t i = 0; i < 5; i++) {
@@ -985,8 +1028,7 @@ int check_parse_header_clears_array(void) {
      * headers: one less than fit, the most which fit, one more. */
     const char *fits = "p: 1\r\nq: 2\r\nr: 3\r\ns: 4\r\n\r\n";
     const char *full = "p: 1\r\nq: 2\r\nr: 3\r\ns: 4\r\nt: 5\r\n\r\n";
-    const char *over =
-        "p: 1\r\nq: 2\r\nr: 3\r\ns: 4\r\nt: 5\r\nu: 6\r\n\r\n";
+    const char *over = "p: 1\r\nq: 2\r\nr: 3\r\ns: 4\r\nt: 5\r\nu: 6\r\n\r\n";
 
     testrun(OV_HTTP_PARSER_SUCCESS ==
             ov_http_pointer_parse_header((const uint8_t *)one, strlen(one),
@@ -1023,11 +1065,11 @@ int check_parse_header_clears_array(void) {
         const uint8_t *end = start + strlen(too_many[n]);
 
         testrun(OV_HTTP_PARSER_SUCCESS ==
-                ov_http_pointer_parse_header((const uint8_t *)one,
-                                             strlen(one), array, 5, 0, &next));
-        testrun(OV_HTTP_PARSER_OOB ==
-                ov_http_pointer_parse_header(start, strlen(too_many[n]),
+                ov_http_pointer_parse_header((const uint8_t *)one, strlen(one),
                                              array, 5, 0, &next));
+        testrun(OV_HTTP_PARSER_OOB ==
+                ov_http_pointer_parse_header(start, strlen(too_many[n]), array,
+                                             5, 0, &next));
         testrun(next == start);
 
         testrun(!ov_http_header_get(array, 5, "a"));
@@ -1066,6 +1108,7 @@ int all_tests(void) {
     testrun_test(test_ov_http_pointer_parse_version);
     testrun_test(test_ov_http_pointer_parse_status_line);
     testrun_test(test_ov_http_pointer_parse_request_line);
+    testrun_test(test_request_line_uri_limit);
     testrun_test(test_ov_http_pointer_parse_header_line);
     testrun_test(test_ov_http_header_get);
     testrun_test(test_ov_http_header_get_next);

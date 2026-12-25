@@ -32,6 +32,12 @@
 
 #include <ov_net/ov_event_loop.h>
 
+#include <stdint.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Default directory of the store. */
@@ -59,6 +65,9 @@ typedef struct ov_core_config_store_config {
 
     char path[PATH_MAX]; /**< Directory of the file, empty: the default. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
+
 } ov_core_config_store_config;
 
 /*
@@ -69,7 +78,13 @@ typedef struct ov_core_config_store_config {
  *      ------------------------------------------------------------------------
  */
 
-/** Create the store, and read the configs of its file. */
+/** Create the store, and read the configs of its file.
+ *
+ * A file which has no configs in it (damaged) is kept beside it, the store
+ * starts empty.
+ *
+ * @returns NULL on error, also if the file is there but cannot be read (an I/O
+ * error, no permission, no memory, a link): it is left as it is. */
 ov_core_config_store *ov_core_config_store_create(ov_core_config_store_config config);
 /** @returns NULL, or self if self is no store */
 ov_core_config_store *ov_core_config_store_free(ov_core_config_store *self);
@@ -84,7 +99,8 @@ ov_core_config_store *ov_core_config_store_cast(const void *self);
  *      ------------------------------------------------------------------------
  */
 
-/** Copy of the config of a daemon, NULL if there is none. */
+/** Copy of the config of a daemon, an empty object if there is none. NULL on
+ * error only. */
 ov_value *ov_core_config_store_get(ov_core_config_store *self, 
     const char *type, const char *name);
 
@@ -99,5 +115,10 @@ bool ov_core_config_store_set(ov_core_config_store *self,
 /** Copy of all configs: { "<type>" : { "<name>" : { config } } }, NULL on
  * error. */
 ov_value *ov_core_config_store_get_all(ov_core_config_store *self);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_core_config_store_h */

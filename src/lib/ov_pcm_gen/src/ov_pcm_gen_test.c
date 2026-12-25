@@ -53,6 +53,7 @@ Copyright   2018,2020   German Aerospace Center DLR e.V.,
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 /*----------------------------------------------------------------------------*/
 
@@ -726,6 +727,66 @@ static double sine_deviation(double rate, double frequency, size_t frames) {
 /*----------------------------------------------------------------------------*/
 
 static int test_sinusoid_accuracy(void) {
+
+    /* The phase step is reduced modulo 2 pi once (fmod of a huge step for
+     * each sample took seconds for a long frame): a frequency of many
+     * times the rate sounds as the one it aliases to */
+    ov_pcm_gen_sinusoids huge = {.frequency_hertz =
+                                     OV_PCM_GEN_FREQUENCY_MAX_RATES * 8000};
+    internal_sinusoids *reduced = create_internal_sinusoids(&huge, 8000);
+    testrun(0 != reduced);
+    testrun((0 <= reduced->base_step) && (2.0 * M_PI > reduced->base_step));
+    free(reduced);
+
+    /* Beyond OV_PCM_GEN_FREQUENCY_MAX_RATES times the rate: refused, the
+     * frequency as well as the displacement of the wobble (whose step is
+     * not reduced: each sample wrapped a step of up to 1e297) */
+    huge = (ov_pcm_gen_sinusoids){.frequency_hertz = 1e300};
+    testrun(0 == create_internal_sinusoids(&huge, 8000));
+    huge = (ov_pcm_gen_sinusoids){.frequency_hertz =
+                                      -2 * OV_PCM_GEN_FREQUENCY_MAX_RATES *
+                                      8000};
+    testrun(0 == create_internal_sinusoids(&huge, 8000));
+    huge = (ov_pcm_gen_sinusoids){.frequency_hertz = 440,
+                                  .wobble.period_secs = 1,
+                                  .wobble.frequency_disp_hertz = 1e300};
+    testrun(0 == create_internal_sinusoids(&huge, 8000));
+    huge.wobble.frequency_disp_hertz = -1e300;
+    testrun(0 == create_internal_sinusoids(&huge, 8000));
+    huge.wobble.frequency_disp_hertz = OV_PCM_GEN_FREQUENCY_MAX_RATES * 8000;
+    reduced = create_internal_sinusoids(&huge, 8000);
+    testrun(0 != reduced);
+    free(reduced);
+
+    // a frame of 240 s at 8 kHz with the largest displacement: no fmod of
+    // a huge step for each sample
+    ov_pcm_gen_config long_frame = {
+        .sample_rate_hertz = 8000,
+        .frame_length_usecs = 240000000,
+    };
+    ov_pcm_gen *slow = ov_pcm_gen_create(OV_SINUSOIDS, long_frame, &huge);
+    testrun(0 != slow);
+    clock_t const START = clock();
+    ov_buffer *frame = ov_pcm_gen_generate_frame(slow);
+    testrun(0 != frame);
+    testrun(2 * 8000 * 240 == frame->length);
+    testrun(5 * CLOCKS_PER_SEC > clock() - START);
+    frame = ov_buffer_free(frame);
+    slow = ov_pcm_gen_free(slow);
+
+    // the step of the wobble as well (a tiny period is a huge step)
+    huge = (ov_pcm_gen_sinusoids){.frequency_hertz = 440,
+                                  .wobble.period_secs = 1e-290,
+                                  .wobble.frequency_disp_hertz = 10};
+    reduced = create_internal_sinusoids(&huge, 8000);
+    testrun(0 != reduced);
+    testrun(reduced->wobble);
+    testrun((0 <= reduced->wobble_step) &&
+            (2.0 * M_PI > reduced->wobble_step));
+    free(reduced);
+
+    testrun(1.5 > sine_deviation(8000, 1000 + 8000 * 1000, 100));
+    testrun(1.5 > sine_deviation(8000, -1000 - 8000 * 1000, 100));
 
     // Up to the Nyquist frequency, across frame borders and many periods
     testrun(1.5 > sine_deviation(8000, 1000, 100));
@@ -2133,6 +2194,31 @@ static int test_decode_payload_limit_or_damage(void) {
 
 /*----------------------------------------------------------------------------*/
 
+static int test_codec_config_for_file(void) {
+
+    uint8_t const content[4] = {0};
+
+    ov_value *config = ov_value_object();
+    ov_value *changed =
+        codec_config_for_file(FILE_AMR_WB, config, content, sizeof(content));
+    testrun(0 != changed);
+    testrun(ov_value_is_true(
+        ov_value_object_get(changed, OV_CODEC_AMR_WB_KEY_OCTET_ALIGN)));
+    testrun(0 == ov_value_free(changed));
+    testrun(0 == ov_value_free(config));
+
+    // no object: nothing to change, and nothing is lost (LeakSanitizer)
+    config = ov_value_string("amr-wb");
+    testrun(0 != config);
+    testrun(0 == codec_config_for_file(FILE_AMR_WB, config, content,
+                                       sizeof(content)));
+    testrun(0 == ov_value_free(config));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 OV_TEST_RUN("ov_pcm_gen", test_ov_pcm_gen_create, test_ov_pcm_gen_free,
             test_ov_pcm_gen_generate_frame, test_impl_generate_sinusoids,
             test_impl_generate_white_noise, test_impl_generate_from_file,
@@ -2146,6 +2232,6 @@ OV_TEST_RUN("ov_pcm_gen", test_ov_pcm_gen_create, test_ov_pcm_gen_free,
             test_from_file_no_regular_file,
             test_from_file_decoding, test_from_file_shrinking,
             test_from_file_frames, test_from_file_resample_long,
-            test_decode_payload_limit_or_damage);
+            test_decode_payload_limit_or_damage, test_codec_config_for_file);
 
 /*----------------------------------------------------------------------------*/

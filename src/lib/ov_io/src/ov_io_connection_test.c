@@ -32,7 +32,27 @@
 
         ------------------------------------------------------------------------
 */
+// as ov_io_connection.c, before the first header
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+#include <ov_base/ov_thread_lock.h>
+
+/* The locks of the io, counted; see check_connect_due_lock */
+static bool test_thread_lock(ov_thread_lock *lock);
+static bool test_thread_unlock(ov_thread_lock *lock);
+#define ov_thread_lock_lock test_thread_lock
+#define ov_thread_lock_unlock test_thread_unlock
+// a resolver which does not answer, see test_connecting_lookup
+#include <netdb.h>
+static int test_getaddrinfo(const char *host, const char *port,
+                            const struct addrinfo *hints,
+                            struct addrinfo **out);
+#define getaddrinfo test_getaddrinfo
 #include "ov_io_connection.c"
+#undef getaddrinfo
+#undef ov_thread_lock_lock
+#undef ov_thread_lock_unlock
 #include <ov_test/testrun.h>
 
 #include <ov_test/ov_test.h>
@@ -50,6 +70,41 @@
  *
  *      ------------------------------------------------------------------------
  */
+
+/* on: the first `first` locks are taken as usual, all others time out, and
+ * the io is freed meanwhile */
+static struct {
+    bool on;
+    size_t first;
+    size_t locked;
+    size_t refused;
+    size_t unlocked;
+    ov_io *io;
+} lock_script;
+
+static bool test_thread_lock(ov_thread_lock *lock) {
+
+    if (!lock_script.on)
+        return ov_thread_lock_lock(lock);
+
+    if (lock_script.locked >= lock_script.first) {
+        lock_script.refused++;
+        atomic_store(&lock_script.io->freeing, true);
+        return false;
+    }
+
+    lock_script.locked++;
+    return ov_thread_lock_lock(lock);
+}
+
+static bool test_thread_unlock(ov_thread_lock *lock) {
+
+    if (lock_script.on)
+        lock_script.unlocked++;
+    return ov_thread_lock_unlock(lock);
+}
+
+/*----------------------------------------------------------------------------*/
 
 /* A socketpair whose first socket is the fd at, which is to be free */
 static bool socketpair_at(int at, int sp[2]) {
@@ -809,22 +864,32 @@ int test_set_events(void) {
 
 /*----------------------------------------------------------------------------*/
 
-static bool cancel_reconnects(ov_io *io, const void *userdata,
-                              uint64_t serial) {
+/* One more reconnect with a thread */
+static Flight *flight_add(ov_io *io, const void *userdata) {
 
-    Cancelled *item = calloc(1, sizeof(Cancelled));
-    if (!item)
-        return false;
+    Flight *flight = calloc(1, sizeof(Flight));
+    if (!flight)
+        return NULL;
 
-    item->userdata = userdata;
-    item->serial = serial;
+    atomic_init(&flight->cancelled, false);
+    atomic_init(&flight->done, false);
+    flight->io = io;
+    flight->userdata = userdata;
+    flight->next = io->reconnects.flights;
+    io->reconnects.flights = flight;
+    atomic_fetch_add(&io->reconnects.in_flight, 1);
+    return flight;
+}
 
-    if (!ov_list_queue_push(io->reconnects.cancelled, item)) {
-        free(item);
-        return false;
-    }
+/*----------------------------------------------------------------------------*/
 
-    return true;
+static size_t count_flights(const ov_io *io) {
+
+    size_t count = 0;
+    for (const Flight *f = io->reconnects.flights; f; f = f->next)
+        count++;
+
+    return count;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -911,27 +976,33 @@ int test_reconnect_bookkeeping(void) {
     testrun(0 == ov_list_count(io->reconnects.list));
     testrun(2 == atomic_load(&io->reconnects.in_flight));
 
-    /* (4) cancelled for userdata a up to serial 2: a reconnect in flight
-     * is not queued again, a new one is, and one of someone else */
+    /* (4) cancelled for userdata a: a reconnect in flight is not queued
+     * again, a new one is, and one of someone else */
 
-    testrun(cancel_reconnects(io, &a, 2));
+    testrun(2 == count_flights(io));
 
-    testrun(reconnect_is_cancelled(io, &a, 1));
-    testrun(reconnect_is_cancelled(io, &a, 2));
-    testrun(!reconnect_is_cancelled(io, &a, 3));
-    testrun(!reconnect_is_cancelled(io, &b, 1));
-    testrun(!reconnect_is_cancelled(io, NULL, 1));
+    // (a queue: the first one is the last of the list)
+    Reconnect *item_a = ov_list_get(first->list, 2);
+    Reconnect *item_b = ov_list_get(first->list, 1);
+    testrun(item_a && item_a->flying && (&a == item_a->flight->userdata));
+    testrun(item_b && item_b->flying && (&b == item_b->flight->userdata));
 
-    testrun(queue_reconnect_again(io, &config_a, 1));
-    testrun(queue_reconnect_again(io, &config_a, 2));
+    flights_cancel(NULL, &a);
+    flights_cancel(io, &a);
+
+    testrun(flight_cancelled(item_a->flight));
+    testrun(!flight_cancelled(item_b->flight));
+    testrun(!flight_cancelled(NULL));
+
+    testrun(queue_reconnect_again(io, &config_a, item_a->flight));
     testrun(0 == ov_list_count(io->reconnects.list));
     testrun(2 == io->reconnects.serial);
 
-    testrun(queue_reconnect_again(io, &config_b, 2));
+    testrun(queue_reconnect_again(io, &config_b, item_b->flight));
     testrun(1 == ov_list_count(io->reconnects.list));
     testrun(3 == io->reconnects.serial);
 
-    testrun(queue_reconnect_again(io, &config_a, 3));
+    testrun(queue_reconnect(io, &config_a));
     testrun(queue_reconnect(io, &config_a));
     testrun(3 == ov_list_count(io->reconnects.list));
     testrun(5 == io->reconnects.serial);
@@ -944,30 +1015,33 @@ int test_reconnect_bookkeeping(void) {
     item = reconnect_with_serial(io, 5);
     testrun(item && (&a == item->config.callbacks.userdata));
 
-    testrun(!queue_reconnect_again(NULL, &config_a, 1));
-    testrun(!queue_reconnect_again(io, NULL, 1));
+    testrun(!queue_reconnect_again(NULL, &config_a, NULL));
+    testrun(!queue_reconnect_again(io, NULL, NULL));
 
-    // (5) as long as something is in flight, what is cancelled is kept
+    // (5) more in flight
 
     ThreadMsg *second = (ThreadMsg *)thread_message_reconnect(io);
     testrun(second);
     testrun(3 == ov_list_count(second->list));
     testrun(5 == atomic_load(&io->reconnects.in_flight));
-    testrun(1 == ov_list_count(io->reconnects.cancelled));
-
+    testrun(5 == count_flights(io));
     testrun(NULL == thread_message_reconnect(io));
-    testrun(1 == ov_list_count(io->reconnects.cancelled));
 
-    // (6) a message which is freed is not in flight any more
+    /* (6) a message which is freed is not in flight any more. Its flights go
+     * with the next one, although something else is still in flight: what was
+     * cancelled was kept until nothing was. */
 
     testrun(NULL == ov_thread_message_free((ov_thread_message *)first));
     testrun(3 == atomic_load(&io->reconnects.in_flight));
+    testrun(NULL == thread_message_reconnect(io));
+    testrun(3 == count_flights(io));
     testrun(NULL == ov_thread_message_free((ov_thread_message *)second));
     testrun(0 == atomic_load(&io->reconnects.in_flight));
 
-    // nothing in flight: nothing is left to be cancelled
+    // nothing in flight: nothing is left
     testrun(NULL == thread_message_reconnect(io));
-    testrun(0 == ov_list_count(io->reconnects.cancelled));
+    testrun(0 == count_flights(io));
+    testrun(NULL == io->reconnects.flights);
 
     // (7) a message with a connected socket closes it
 
@@ -983,7 +1057,8 @@ int test_reconnect_bookkeeping(void) {
     testrun(NULL == connected->list);
 
     connected->socket = sp[0];
-    atomic_store(&io->reconnects.in_flight, 1);
+    connected->flight = flight_add(io, &a);
+    testrun(1 == atomic_load(&io->reconnects.in_flight));
 
     testrun(NULL == thread_message_free((ov_thread_message *)connected));
     testrun(0 == atomic_load(&io->reconnects.in_flight));
@@ -998,8 +1073,8 @@ int test_reconnect_bookkeeping(void) {
     testrun(&other == thread_message_free(&other));
     testrun(NULL == thread_message_free(NULL));
 
-    reconnects_done(NULL, 1);
-    reconnects_done(io, 0);
+    flight_done(NULL);
+    flights_purge(NULL, true);
     testrun(0 == atomic_load(&io->reconnects.in_flight));
 
     testrun(NULL == ov_io_free(io));
@@ -1028,6 +1103,73 @@ static Connecting *connecting_create(ov_socket_configuration config) {
     item->config.socket = config;
     entry->item = item;
     return entry;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static atomic_bool g_resolver_hangs = false;
+static atomic_int g_lookups_done = 0;
+
+static int test_getaddrinfo(const char *host, const char *port,
+                            const struct addrinfo *hints,
+                            struct addrinfo **out) {
+
+    while (atomic_load(&g_resolver_hangs)) usleep(1000);
+    int result = getaddrinfo(host, port, hints, out);
+    atomic_fetch_add(&g_lookups_done, 1);
+    return result;
+}
+
+static void *set_freeing(void *data) {
+
+    usleep(50 * 1000);
+    atomic_store((atomic_bool *)data, true);
+    return NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The end of the io does not wait for the resolver */
+int test_connecting_lookup(void) {
+
+    ov_socket_configuration config = {.type = TCP, .port = 1234};
+    snprintf(config.host, sizeof(config.host), "localhost");
+
+    atomic_bool freeing = false;
+
+    // found
+    Connecting *entry = connecting_create(config);
+    testrun(entry);
+    testrun(connecting_lookup(entry, &freeing));
+    testrun(entry->addresses);
+    testrun(entry->open == entry->addresses);
+    connecting_free(entry);
+
+    // not answered, and the io is freed meanwhile
+    entry = connecting_create(config);
+    testrun(entry);
+    atomic_store(&g_resolver_hangs, true);
+    const int done = atomic_load(&g_lookups_done);
+
+    pthread_t thread;
+    testrun(0 == pthread_create(&thread, NULL, set_freeing, &freeing));
+
+    const uint64_t start = ov_time_get_current_time_usecs();
+    testrun(!connecting_lookup(entry, &freeing));
+    testrun(ov_time_get_current_time_usecs() - start < 2 * 1000 * 1000);
+    testrun(!entry->addresses);
+    testrun(done == atomic_load(&g_lookups_done));
+    connecting_free(entry);
+    testrun(0 == pthread_join(thread, NULL));
+
+    // the thread ends once it is answered, and frees what it has
+    atomic_store(&g_resolver_hangs, false);
+    for (int i = 0; (i < 5000) && (done == atomic_load(&g_lookups_done)); i++)
+        usleep(1000);
+    testrun(done + 1 == atomic_load(&g_lookups_done));
+    usleep(20 * 1000);
+
+    return testrun_log_success();
 }
 
 /*----------------------------------------------------------------------------*/
@@ -1110,7 +1252,7 @@ int test_handle_in_thread(void) {
 
     msg = thread_message_reconnect(io);
     testrun(msg);
-    testrun(cancel_reconnects(io, &data, 2));
+    flights_cancel(io, &data);
 
     testrun(handle_in_thread(io->tloop, msg));
     testrun(0 == atomic_load(&io->reconnects.in_flight));
@@ -1131,7 +1273,8 @@ int test_handle_in_thread(void) {
 
     ThreadMsg *wrong = thread_message_create(io, OV_IO_THREAD_MSG_CONNECTED);
     testrun(wrong);
-    atomic_store(&io->reconnects.in_flight, 1);
+    wrong->flight = flight_add(io, &data);
+    testrun(1 == atomic_load(&io->reconnects.in_flight));
     testrun(handle_in_thread(io->tloop, (ov_thread_message *)wrong));
     testrun(0 == atomic_load(&io->reconnects.in_flight));
 
@@ -1182,6 +1325,41 @@ int test_handle_in_thread(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The thread which connects gives up its turn when the io is freed: it
+ * unlocked the lock also if it did not get it (it is the one of another
+ * thread then) */
+int check_connect_due_lock(void) {
+
+    ov_event_loop *loop = NULL;
+    ov_io *io = io_open(&loop, (ov_io_config){0});
+    testrun(io);
+
+    for (size_t first = 0; first < 3; first++) {
+
+        memset(&lock_script, 0, sizeof(lock_script));
+        lock_script.io = io;
+        lock_script.first = first;
+        lock_script.on = true;
+        connect_due(io->tloop, io);
+        lock_script.on = false;
+
+        // nothing is due: locked twice (start, end) if it may be
+        testrun(((first < 2) ? first : 2) == lock_script.locked);
+        testrun((first < 2) == (0 < lock_script.refused));
+        testrun(lock_script.locked == lock_script.unlocked);
+
+        atomic_store(&io->freeing, false);
+        io->reconnects.connector = false;
+    }
+
+    testrun(NULL == ov_io_free(io));
+    testrun(NULL == ov_event_loop_free(loop));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 static ThreadMsg *connected_message(ov_io *io, record *data, int *peer) {
 
     int sp[2] = {-1, -1};
@@ -1196,13 +1374,19 @@ static ThreadMsg *connected_message(ov_io *io, record *data, int *peer) {
         return NULL;
     }
 
+    Flight *flight = flight_add(io, data);
+    if (!flight) {
+        close(sp[1]);
+        ov_thread_message_free((ov_thread_message *)msg);
+        close(sp[0]);
+        return NULL;
+    }
+
     msg->socket = sp[0];
-    msg->serial = 1;
+    msg->flight = flight;
     msg->config = (ov_io_socket_config){
         .socket = {.type = TCP, .host = "127.0.0.1", .port = 1001},
         .callbacks = record_callbacks(data)};
-
-    atomic_fetch_add(&io->reconnects.in_flight, 1);
 
     *peer = sp[1];
     return msg;
@@ -1249,10 +1433,9 @@ int test_handle_in_loop(void) {
     /* (2) cancelled for its userdata while the thread connected: closed,
      * the callbacks are not called */
 
-    testrun(cancel_reconnects(io, &data, 1));
-
     msg = connected_message(io, &data, &peer);
     testrun(msg);
+    flights_cancel(io, &data);
 
     testrun(handle_in_loop(io->tloop, (ov_thread_message *)msg));
     testrun(0 == atomic_load(&io->reconnects.in_flight));
@@ -1266,7 +1449,6 @@ int test_handle_in_loop(void) {
 
     msg = connected_message(io, &data, &peer);
     testrun(msg);
-    msg->serial = 2;
     socket = msg->socket;
 
     testrun(handle_in_loop(io->tloop, (ov_thread_message *)msg));
@@ -1290,7 +1472,6 @@ int test_handle_in_loop(void) {
 
     msg = connected_message(io, &data, &peer);
     testrun(msg);
-    msg->serial = 100;
 
     atomic_store(&io->freeing, true);
     testrun(handle_in_loop(io->tloop, (ov_thread_message *)msg));
@@ -1398,14 +1579,16 @@ int test_check_connection_timeout(void) {
     ov_io io = {0};
     io.config.limits.timeout_usec = 100;
 
-    // without key nothing is checked
+    // the key is the fd: NULL is fd 0, which is checked as any other
     struct container1 none = {.now = UINT64_MAX,
                               .list = ov_list_create((ov_list_config){0})};
     testrun(none.list);
 
     Connection old = {.io = &io, .type = OV_IO_CONNECTION, .created_usec = 1};
-    testrun(check_connection_timeout(NULL, &old, &none));
+    testrun(check_connection_timeout(NULL, NULL, &none));
     testrun(0 == ov_list_count(none.list));
+    testrun(check_connection_timeout(NULL, &old, &none));
+    testrun(1 == ov_list_count(none.list));
     none.list = ov_list_free(none.list);
 
     // (1) authentication
@@ -1889,9 +2072,16 @@ int test_evict_order(void) {
         if (0 == i) {
             testrun(evict_for_peer(io, "192.0.2.9", NULL));
         } else {
+            const uint64_t start = ov_time_get_current_time_usecs();
             ov_event_loop_run(loop, OV_IO_CLOSE_LINGER_USEC / 2);
-            testrun(has_connection(io, socket_c));
-            ov_event_loop_run(loop, OV_IO_CLOSE_LINGER_USEC * 3 / 4);
+            const bool there = has_connection(io, socket_c);
+
+            // (not if the host stood still for as long)
+            testrun(there || (ov_time_get_current_time_usecs() - start >=
+                              OV_IO_CLOSE_LINGER_USEC * 3 / 4));
+
+            for (size_t n = 0; (n < 100) && has_connection(io, socket_c); n++)
+                ov_event_loop_run(loop, OV_IO_CLOSE_LINGER_USEC / 10);
         }
 
         testrun(!has_connection(io, socket_c));
@@ -3282,6 +3472,62 @@ static bool own_address(char *out, size_t size) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Whether a plain connect to the listener server at config is answered
+ * within 2 s. A host firewall may drop or refuse connects to an address of
+ * the host other than the loopback (EACCES, ECONNREFUSED, EHOSTUNREACH,
+ * ENETUNREACH, no answer). The connection probed is accepted and closed. */
+static bool own_address_reachable(ov_socket_configuration config, int server) {
+
+    struct sockaddr_in sa = {.sin_family = AF_INET,
+                             .sin_port = htons(config.port)};
+    if (1 != inet_pton(AF_INET, config.host, &sa.sin_addr))
+        return false;
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (0 > fd)
+        return false;
+
+    int flags = fcntl(fd, F_GETFL);
+    bool ok = (0 <= flags) && (0 == fcntl(fd, F_SETFL, flags | O_NONBLOCK));
+
+    int result = ok ? connect(fd, (struct sockaddr *)&sa, sizeof(sa)) : -1;
+    int err = (0 == result) ? 0 : errno;
+
+    if (ok && (0 != result) && (EINPROGRESS == err)) {
+
+        struct pollfd pfd = {.fd = fd, .events = POLLOUT};
+        socklen_t len = sizeof(err);
+
+        if ((1 != poll(&pfd, 1, 2000)) ||
+            (0 != getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len)))
+            err = ETIMEDOUT;
+    }
+
+    ok = ok && (0 == err);
+    if (!ok) {
+        char errbuf[128] = {0};
+        testrun_log("connect to %s:%u failed: %s", config.host,
+                    (unsigned)config.port,
+                    ov_arch_strerror(err, errbuf, sizeof(errbuf)));
+    }
+
+    close(fd);
+
+    if (ok) {
+        // the probe, refused or not by now
+        struct pollfd pfd = {.fd = server, .events = POLLIN};
+        if (1 == poll(&pfd, 1, 1000)) {
+            int accepted = accept(server, NULL, NULL);
+            if (0 <= accepted)
+                close(accepted);
+        }
+    }
+
+    return ok;
+}
+
+/*----------------------------------------------------------------------------*/
+
 int check_open_remote_address_at_once(void) {
 
     // not tried within the call, but handed to the threads at once
@@ -3320,6 +3566,17 @@ int check_open_remote_address_at_once(void) {
     config = ov_socket_load_dynamic_port(config);
     int server = ov_socket_create(config, false, NULL);
     testrun(-1 != server);
+
+    // behind a firewall of the host, which drops or refuses it
+    if (!own_address_reachable(config, server)) {
+        testrun_log("%s not reachable from this host (firewall?), rest of "
+                    "the test skipped",
+                    address);
+        close(server);
+        testrun(NULL == ov_io_free(io));
+        testrun(NULL == ov_event_loop_free(loop));
+        return testrun_log_success();
+    }
 
     testrun(-1 == ov_io_open_connection(
                       io, (ov_io_socket_config){
@@ -4558,16 +4815,16 @@ int check_timeout_listener_and_bucket_arguments(void) {
     conn->closing = false;
     conn->close_after_flush = false;
 
-    // no key, no check
+    // no connection, no check
     container.now = UINT64_MAX;
-    testrun(check_connection_timeout(NULL, conn, &container));
+    testrun(check_connection_timeout(NULL, NULL, &container));
     testrun(2 == ov_list_count(container.list));
 
     /* (4) connections of a listener */
 
     container.listener = 4711;
     conn->listener = 4711;
-    testrun(search_listener(NULL, conn, &container));
+    testrun(search_listener(NULL, NULL, &container));
     testrun(2 == ov_list_count(container.list));
     testrun(search_listener(key, conn, &container));
     testrun(3 == ov_list_count(container.list));
@@ -4642,14 +4899,15 @@ int check_timeout_listener_and_bucket_arguments(void) {
     testrun(peer_ip_bucket(&sa, out, sizeof(out)));
     testrun(0 == strcmp("0.0.0.0", out));
 
-    /* (6) who is given up for a new peer: not asked without a key */
+    /* (6) who is given up for a new peer: NULL is no connection
+     * (as a key it is fd 0) */
 
     testrun(fake_accepted(conn, "192.0.2.3", false, 5));
     struct evict_search search = {.io = io,
                                   .min_count = 0,
                                   .last_update_usec = UINT64_MAX,
                                   .socket = -1};
-    testrun(find_evictable(NULL, conn, &search));
+    testrun(find_evictable(NULL, NULL, &search));
     testrun(-1 == search.socket);
     testrun(find_evictable((void *)(intptr_t)socket, conn, &search));
     testrun(socket == search.socket);
@@ -4863,36 +5121,27 @@ int check_reset_connections_and_unbounded_connect(void) {
     testrun(peer_closed(peer));
     close(peer);
 
-    /* (4) a reconnect is cancelled for its userdata up to the serial of
-     * the time of the cancellation */
+    /* (4) a reconnect which was in flight is queued again unless it was
+     * cancelled */
 
-    Cancelled *cancelled = calloc(1, sizeof(Cancelled));
-    testrun(cancelled);
-    cancelled->userdata = &r;
-    cancelled->serial = 5;
-    testrun(ov_list_queue_push(io->reconnects.cancelled, cancelled));
+    Flight flight = {.io = io, .userdata = &r};
+    Flight cancelled = {.io = io, .userdata = &r};
+    atomic_store(&cancelled.cancelled, true);
 
-    testrun(reconnect_is_cancelled(io, &r, 1));
-    testrun(reconnect_is_cancelled(io, &r, 5));
-    testrun(!reconnect_is_cancelled(io, &r, 6));
-    testrun(!reconnect_is_cancelled(io, io, 5));
-    testrun(!reconnect_is_cancelled(io, NULL, 1));
-
-    // queued again unless cancelled
     ov_io_socket_config config = {
         .socket = {.type = TCP, .host = "127.0.0.1", .port = 1001},
         .callbacks = record_callbacks(&r),
         .auto_reconnect = true};
 
-    testrun(queue_reconnect_again(io, &config, 5));
+    testrun(queue_reconnect_again(io, &config, &cancelled));
     testrun(ov_list_is_empty(io->reconnects.list));
-    testrun(queue_reconnect_again(io, &config, 6));
+    testrun(queue_reconnect_again(io, &config, &flight));
     testrun(1 == ov_list_count(io->reconnects.list));
-    testrun(queue_reconnect_again(io, &config, 0));
+    testrun(queue_reconnect_again(io, &config, NULL));
     testrun(2 == ov_list_count(io->reconnects.list));
 
-    testrun(!queue_reconnect_again(NULL, &config, 0));
-    testrun(!queue_reconnect_again(io, NULL, 0));
+    testrun(!queue_reconnect_again(NULL, &config, NULL));
+    testrun(!queue_reconnect_again(io, NULL, NULL));
     testrun(2 == ov_list_count(io->reconnects.list));
 
     testrun(NULL == ov_io_free(io));
@@ -6155,12 +6404,13 @@ int test_track_b_connection_hardening(void) {
 
 OV_TEST_RUN("ov_io_connection", test_connection_create, test_connection_free,
             test_defer, test_set_events, test_reconnect_bookkeeping,
-            test_handle_in_thread, test_handle_in_loop, test_run_reconnect,
+            test_handle_in_thread, check_connect_due_lock, test_handle_in_loop, test_run_reconnect,
             test_check_connection_timeout, test_run_timeout_check,
             test_ip_buckets, test_evict_order, test_accept_stream,
             test_accept_ipv6, test_close_listener, test_io_stream,
             test_io_send, test_register_client_connection,
-            test_connecting_step, test_connection_input_compact,
+            test_connecting_step, test_connecting_lookup,
+            test_connection_input_compact,
             check_close_after_flush_input,
             check_close_after_flush_half_close,
             check_close_after_flush_progress,

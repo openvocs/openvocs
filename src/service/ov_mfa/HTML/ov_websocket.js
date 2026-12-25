@@ -44,7 +44,9 @@
                 console.error("Protocol: refusing insecure non-HTTPS WebSocket connection");
                 return;
             }
-            address = window.location.href.replace(/^https/, 'wss');
+            // (ov_mfa answers at / only: not at the path, query or
+            // fragment of this page)
+            address = "wss://" + window.location.host + "/";
         }
 
         if (ov_websocket.socket) {
@@ -126,6 +128,10 @@
             ov_websocket.connect(null);
 
         let socket = ov_websocket.socket;
+        if (null == socket) {
+            console.error("Protocol: not connected, nothing sent");
+            return;
+        }
 
         if (WebSocket.OPEN == socket.readyState) {
             socket.send(message);

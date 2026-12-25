@@ -48,6 +48,10 @@
 
 #include <stdbool.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /**
     Changes which make now out of old. Objects are compared key by key,
     anything else (arrays too) as a whole. "users", "roles", "loops" and
@@ -82,5 +86,10 @@ bool ov_vocs_db_changes_add(ov_value *list, ov_value *next);
     @returns array of their ids, NULL on error
 */
 ov_value *ov_vocs_db_changes_users(const ov_value *old, const ov_value *now);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_vocs_db_changes_h */

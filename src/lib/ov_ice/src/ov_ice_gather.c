@@ -166,15 +166,37 @@ static int socket_create_range(ov_ice *core, ov_socket_configuration config) {
 
     if (0 != core->ports.min) {
 
-        /* The range includes its max: a range of one port is one port */
+        /* The range includes its max: a range of one port is one port.
+         * The search starts behind the port taken last (a rotating cursor):
+         * from min each time, each socket probed all ports in use before
+         * it, and a port freed was taken again at once. */
 
-        for (uint32_t i = core->ports.min;
-             (i <= core->ports.max) && (i <= UINT16_MAX); i++) {
+        uint32_t min = core->ports.min;
+        uint32_t max = core->ports.max;
 
-            config.port = (uint16_t)i;
+        if (max > UINT16_MAX)
+            max = UINT16_MAX;
+
+        if (max < min)
+            goto error;
+
+        uint32_t count = max - min + 1;
+        uint32_t start = core->ports.next;
+
+        if ((start < min) || (start > max))
+            start = min;
+
+        for (uint32_t k = 0; k < count; k++) {
+
+            uint32_t port = min + ((start - min + k) % count);
+
+            config.port = (uint16_t)port;
             socket = ov_socket_create(config, false, NULL);
-            if (-1 != socket)
+
+            if (-1 != socket) {
+                core->ports.next = (port < max) ? port + 1 : min;
                 return socket;
+            }
         }
 
         goto error;
@@ -338,10 +360,10 @@ static bool gather_interface(const void *key, void *value, void *data) {
  * of the gathering. */
 static uint64_t gather_time_left(const ov_ice_candidate *candidate) {
 
-    ov_ice_config config =
-        ov_ice_get_config(candidate->base->stream->session->ice);
+    const ov_ice_config *config =
+        ov_ice_config_of(candidate->base->stream->session->ice);
 
-    uint64_t lifetime = config.limits.transaction_lifetime_usecs;
+    uint64_t lifetime = config->limits.transaction_lifetime_usecs;
     uint64_t elapsed =
         ov_time_get_current_time_usecs() - candidate->gather.started_usecs;
 

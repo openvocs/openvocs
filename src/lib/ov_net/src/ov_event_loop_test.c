@@ -1230,6 +1230,57 @@ int check_config_from_value_range(void) {
 
 /*----------------------------------------------------------------------------*/
 
+int check_accept_callback_descriptor_0(void) {
+
+    /* A process without stdin: its first socket is 0, and no connection was
+     * accepted at a listener 0. */
+
+    ov_event_loop loop = mock_loop();
+
+    struct accept_container container = {
+        .loop = &loop, .events = OV_EVENT_IO_IN, .callback = cb};
+
+    ov_socket_configuration config = {.host = "127.0.0.1", .type = TCP};
+
+    int server = ov_socket_create(config, false, NULL);
+    testrun(0 < server);
+    testrun(ov_socket_ensure_nonblocking(server));
+    testrun(ov_socket_get_config(server, &config, NULL, NULL));
+
+    int client = ov_socket_create(config, true, NULL);
+    testrun(0 < client);
+
+    struct pollfd pfd = {.fd = server, .events = POLLIN};
+    testrun(1 == poll(&pfd, 1, 10000));
+
+    // (-1: there is none, closed again below)
+    const int in = dup(0);
+    const bool moved = (0 == dup2(server, 0));
+
+    mock.set_result = true;
+    const bool accepted = accept_callback(0, OV_EVENT_IO_IN, &container);
+
+    if (-1 != in) {
+        dup2(in, 0);
+        close(in);
+    } else {
+        close(0);
+    }
+
+    testrun(moved);
+    testrun(accepted);
+    testrun(1 == mock.set_calls);
+    testrun(0 < mock.set_socket);
+
+    close(mock.set_socket);
+    close(client);
+    close(server);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int check_accept_callback_cases(void) {
 
     ov_event_loop loop = mock_loop();
@@ -1705,6 +1756,7 @@ int all_tests(void) {
     testrun_test(check_config_adapt_to_limit);
     testrun_test(check_config_from_value_range);
     testrun_test(check_accept_callback_cases);
+    testrun_test(check_accept_callback_descriptor_0);
     testrun_test(check_accept_containers);
     testrun_test(check_spare_descriptor);
 

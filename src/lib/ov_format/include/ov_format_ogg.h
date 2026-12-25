@@ -50,7 +50,12 @@
         * A page which is refused (checksum, garbage between pages, a page
           cut off) is skipped: the next page is searched for, the capture
           pattern "OggS" with a page behind it whose checksum fits, up to
-          some 256 kB behind. The search is logged.
+          some 256 kB behind. The search is logged. All searches of a stream
+          together have a limit as well (16 MiB read again, and 8 octets for
+          each one read), far beyond what damage costs: a stream which
+          reaches it ends for good, also after
+          ov_format_ogg_select_stream(), and ov_format_has_more_data() is
+          false then.
         * Packets which are incomplete are dropped (and logged): a packet
           open at the end of a page if the next page of the stream does not
           continue it (continuation flag) or is not the next one (sequence
@@ -65,6 +70,10 @@
 
 #include "ov_format.h"
 #include "ov_format_registry.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -120,6 +129,7 @@ typedef struct {
     /** Writing: maximum audio duration a page holds in ms (0 for default). */
     uint64_t page_duration_ms;
 
+    uint64_t reserved[8]; /**< For later versions, MUST be 0. */
 } ov_format_ogg_options;
 
 /*****************************************************************************
@@ -190,6 +200,11 @@ ov_buffer ov_format_ogg_read_page(ov_format *self);
 /*----------------------------------------------------------------------------*/
 #ifdef __cplusplus
 }
+#endif
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
 #endif
 
 #endif

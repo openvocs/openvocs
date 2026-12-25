@@ -133,7 +133,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         if (conn) {
             conn->type = (data[0] & 0x80) ? OV_IO_WEBSOCKET_CONNECTION
                                           : OV_IO_WEB_CONNECTION;
-            conn->https.require_origin = (0 != (data[0] & 0x40));
+            conn->https.allow_missing_origin = (0 == (data[0] & 0x40));
             snprintf(conn->domain, PATH_MAX, "openvocs.test");
             snprintf(conn->uri, PATH_MAX, "/events");
 

@@ -33,6 +33,8 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <ov_net/ov_config.h>
 #include <ov_base/ov_utils.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,6 +43,7 @@
 #include <unistd.h>
 
 #include <ov_base/ov_config_keys.h>
+#include <ov_encryption/ov_dtls.h>
 #include <ov_encryption/ov_pqc.h>
 #include <ov_base/ov_dir.h>
 #include <ov_base/ov_file.h>
@@ -54,61 +57,6 @@
  */
 
 static const ov_domain init = {.magic_byte = OV_DOMAIN_MAGIC_BYTE};
-
-/*----------------------------------------------------------------------------*/
-
-static bool check_regular_readable_file(const char *path, bool is_private_key) {
-
-    if (!path || (0 == path[0]))
-        return false;
-
-    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0)
-        return false;
-
-    struct stat st = {0};
-    bool ok = (0 == fstat(fd, &st));
-    close(fd);
-
-    if (!ok)
-        return false;
-
-    if (!S_ISREG(st.st_mode)) {
-        ov_log_error("Path %s is not a regular file", path);
-        return false;
-    }
-
-    if (is_private_key && (0 != (st.st_mode & 0077))) {
-        ov_log_warning(
-            "Private key %s has overly permissive mode %04o "
-            "(group/world accessible)",
-            path, (unsigned int)(st.st_mode & 0777));
-    }
-
-    return true;
-}
-
-/*----------------------------------------------------------------------------*/
-
-static bool check_readable_dir(const char *path) {
-
-    if (!path || (0 == path[0]))
-        return false;
-
-    struct stat st = {0};
-    if (0 != stat(path, &st))
-        return false;
-
-    if (!S_ISDIR(st.st_mode)) {
-        ov_log_error("Path %s is not a directory", path);
-        return false;
-    }
-
-    if (0 != access(path, R_OK | X_OK))
-        return false;
-
-    return true;
-}
 
 /*----------------------------------------------------------------------------*/
 
@@ -149,66 +97,25 @@ static bool load_certificate(SSL_CTX *ctx, const ov_domain_config *config) {
     if (!ctx || !config)
         goto error;
 
-    ERR_clear_error();
+    // (terminated, see ov_domain_config_verify)
+    const char *name = (const char *)config->name.start;
 
-    if (!check_regular_readable_file(config->certificate.cert, false)) {
-        ov_log_error("%.*s certificate %s is not a readable regular file",
-                     (int)config->name.length, config->name.start,
-                     config->certificate.cert);
+    if (!io_load_certificate(ctx, name, config->certificate.cert,
+                             config->certificate.key))
         goto error;
-    }
-
-    if (!check_regular_readable_file(config->certificate.key, true)) {
-        ov_log_error("%.*s private key %s is not a readable regular file",
-                     (int)config->name.length, config->name.start,
-                     config->certificate.key);
-        goto error;
-    }
-
-    if (SSL_CTX_use_certificate_chain_file(ctx, config->certificate.cert) !=
-        1) {
-        char errbuf[128] = {0};
-        ov_log_error("%.*s failed to load certificate "
-                     "from %s | error %d | %s",
-                     (int)config->name.length, config->name.start,
-                     config->certificate.cert, errno,
-                     ov_arch_strerror(errno, errbuf, sizeof(errbuf)));
-        goto error;
-    }
-
-    if (SSL_CTX_use_PrivateKey_file(ctx, config->certificate.key,
-                                    SSL_FILETYPE_PEM) != 1) {
-        char errbuf[128] = {0};
-        ov_log_error("%.*s failed to load key "
-                     "from %s | error %d | %s",
-                     (int)config->name.length, config->name.start,
-                     config->certificate.key, errno,
-                     ov_arch_strerror(errno, errbuf, sizeof(errbuf)));
-        goto error;
-    }
-
-    if (SSL_CTX_check_private_key(ctx) != 1) {
-        ov_log_error("%.*s failure private key for\n"
-                     "CERT | %s\n"
-                     " KEY | %s",
-                     (int)config->name.length, config->name.start,
-                     config->certificate.cert,
-                     config->certificate.key);
-        goto error;
-    }
 
     const char *ca_file =
         config->certificate.ca.file[0] ? config->certificate.ca.file : NULL;
     const char *ca_path =
         config->certificate.ca.path[0] ? config->certificate.ca.path : NULL;
 
-    if (ca_file && !check_regular_readable_file(ca_file, false)) {
+    if (ca_file && !io_check_regular_readable_file(ca_file, false)) {
         ov_log_error("%.*s CA file %s is not a readable regular file",
                      (int)config->name.length, config->name.start, ca_file);
         goto error;
     }
 
-    if (ca_path && !check_readable_dir(ca_path)) {
+    if (ca_path && !io_check_readable_dir(ca_path)) {
         ov_log_error("%.*s CA path %s is not a readable directory",
                      (int)config->name.length, config->name.start, ca_path);
         goto error;
@@ -216,17 +123,15 @@ static bool load_certificate(SSL_CTX *ctx, const ov_domain_config *config) {
 
     if (ca_file || ca_path) {
         if (SSL_CTX_load_verify_locations(ctx, ca_file, ca_path) != 1) {
-            ov_log_error("%.*s failed to load CA verify locations",
-                         (int)config->name.length, config->name.start);
+            char reason[OV_SSL_ERROR_STRING_BUFFER_SIZE] = {0};
+            ov_log_error("%s failed to load CA verify locations | %s", name,
+                         io_tls_reason(errno, reason, sizeof(reason)));
             goto error;
         }
     }
 
-    ov_log_debug("DOMAIN %.*s loaded SSL certificate \n file %s\n key %s\n",
-                 (int)config->name.length, config->name.start,
-                 config->certificate.cert, config->certificate.key);
-
     ERR_clear_error();
+    ov_dtls_ctx_log_expiry(ctx, config->certificate.cert);
     return true;
 error:
     ERR_clear_error();
@@ -386,21 +291,21 @@ bool ov_domain_config_verify(const ov_domain_config *config) {
         goto error;
     }
 
-    if (!check_readable_dir(config->path)) {
+    if (!io_check_readable_dir(config->path)) {
         ov_log_error("Unsufficient access to path|%s| domain |%.*s|",
                      config->path, (int)config->name.length,
                      config->name.start);
         goto error;
     }
 
-    if (!check_regular_readable_file(config->certificate.cert, false)) {
+    if (!io_check_regular_readable_file(config->certificate.cert, false)) {
         ov_log_error("Unsufficient access to certificate |%s| domain |%.*s|",
                      config->certificate.cert, (int)config->name.length,
                      config->name.start);
         goto error;
     }
 
-    if (!check_regular_readable_file(config->certificate.key, true)) {
+    if (!io_check_regular_readable_file(config->certificate.key, true)) {
         ov_log_error("Unsufficient access to certificate key |%s| domain "
                      "|%.*s|",
                      config->certificate.key, (int)config->name.length,
@@ -410,7 +315,8 @@ bool ov_domain_config_verify(const ov_domain_config *config) {
 
     if (0 != config->certificate.ca.file[0]) {
 
-        if (!check_regular_readable_file(config->certificate.ca.file, false)) {
+        if (!io_check_regular_readable_file(config->certificate.ca.file,
+                                            false)) {
             ov_log_error("Unsufficient access to certificate authority file"
                          " |%s| domain |%.*s|",
                          config->certificate.ca.file, (int)config->name.length,
@@ -422,7 +328,7 @@ bool ov_domain_config_verify(const ov_domain_config *config) {
 
     if (0 != config->certificate.ca.path[0]) {
 
-        if (!check_readable_dir(config->certificate.ca.path)) {
+        if (!io_check_readable_dir(config->certificate.ca.path)) {
             ov_log_error("Unsufficient access to certificate authority path"
                          " |%s| domain |%.*s|",
                          config->certificate.ca.path, (int)config->name.length,
@@ -481,16 +387,158 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+/* Left behind by editors and package managers, never a domain of its own
+ * (it would be one twice): "x~", "#x#", "x.bak", "x.orig", "x.rej",
+ * "x.swp", "x.tmp", "x.dpkg-old" (any ".dpkg-"), "x.rpmnew", "x.rpmsave",
+ * "x.rpmorig". Hidden files (".x", vim's ".x.swp") are skipped anyway. */
+static bool is_backup_name(const char *name) {
+
+    size_t len = strlen(name);
+    if (0 == len)
+        return true;
+
+    if ('~' == name[len - 1])
+        return true;
+
+    if ((len > 1) && ('#' == name[0]) && ('#' == name[len - 1]))
+        return true;
+
+    if (strstr(name, ".dpkg-"))
+        return true;
+
+    static const char *endings[] = {".bak",    ".orig",    ".rej",
+                                    ".swp",    ".tmp",     ".rpmnew",
+                                    ".rpmsave", ".rpmorig"};
+
+    for (size_t i = 0; i < sizeof(endings) / sizeof(endings[0]); ++i) {
+        size_t elen = strlen(endings[i]);
+        if ((len > elen) && (0 == strcasecmp(name + len - elen, endings[i])))
+            return true;
+    }
+
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* All of fd (at most max bytes), NUL terminated */
+static char *read_all(const char *path, int fd, size_t max, size_t *size) {
+
+    size_t cap = 4096;
+    size_t len = 0;
+    char *buf = malloc(cap + 1);
+
+    while (buf) {
+
+        if (len == cap) {
+
+            if (cap >= max) {
+                ov_log_error("DOMAIN LOAD, file %s exceeds %zu bytes", path,
+                             max);
+                break;
+            }
+
+            size_t next = (cap <= max / 2) ? 2 * cap : max;
+            char *bigger = realloc(buf, next + 1);
+            if (!bigger)
+                break;
+
+            buf = bigger;
+            cap = next;
+        }
+
+        ssize_t got = read(fd, buf + len, cap - len);
+
+        if (0 == got) {
+            buf[len] = 0;
+            *size = len;
+            return buf;
+        }
+
+        if (0 > got) {
+
+            if (EINTR == errno)
+                continue;
+
+            char errbuf[128] = {0};
+            ov_log_error("DOMAIN LOAD, could not read %s: %s", path,
+                         ov_arch_strerror(errno, errbuf, sizeof(errbuf)));
+            break;
+        }
+
+        len += (size_t)got;
+    }
+
+    free(buf);
+    return NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The domain file name within the directory dfd, checked as a config
+ * (ov_config_fd_trusted) and read from the descriptor checked. NULL for
+ * one which is no regular file (skipped quietly) and one refused or no
+ * JSON (logged). A link is followed: what it points to is checked. */
+static ov_value *domain_read_file(int dfd, const char *name,
+                                  const char *filename) {
+
+    /* No open of what is no regular file (a FIFO, a device) */
+    struct stat st = {0};
+    if ((0 != fstatat(dfd, name, &st, 0)) || !S_ISREG(st.st_mode))
+        return NULL;
+
+    int fd = openat(dfd, name, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+    if (0 > fd) {
+        char errbuf[128] = {0};
+        ov_log_error("DOMAIN LOAD, could not open %s: %s", filename,
+                     ov_arch_strerror(errno, errbuf, sizeof(errbuf)));
+        return NULL;
+    }
+
+    // swapped for something else since the fstatat
+    if ((0 != fstat(fd, &st)) || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return NULL;
+    }
+
+    if (!ov_config_fd_trusted(fd, filename, false)) {
+        ov_log_error("DOMAIN LOAD, file %s refused, ignored.", filename);
+        close(fd);
+        return NULL;
+    }
+
+    ov_value_config config = ov_value_config_default();
+
+    size_t size = 0;
+    char *content = read_all(filename, fd, config.limits.max_input_size,
+                             &size);
+    close(fd);
+
+    if (!content) { // why was logged (but for a lack of memory)
+        ov_log_error("DOMAIN LOAD, file %s could not be read, ignored.",
+                     filename);
+        return NULL;
+    }
+
+    ov_value *value = ov_value_json_parse(content, size, config, NULL);
+    free(content);
+
+    if (!value) {
+        // the domain was missing, and nothing told why
+        ov_log_error("DOMAIN LOAD, file %s is no JSON, ignored.", filename);
+    }
+
+    return value;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static ov_value *domain_read_dir(const char *path) {
 
     ov_value *value = NULL;
     DIR *dp = NULL;
 
-    if (!path || !check_readable_dir(path))
-        goto error;
-
-    value = ov_value_object();
-    if (!value)
+    if (!path || !io_check_readable_dir(path))
         goto error;
 
     dp = opendir(path);
@@ -502,6 +550,17 @@ static ov_value *domain_read_dir(const char *path) {
         goto error;
     }
 
+    /* Who may add a file to it may add a domain (with its certificate and
+     * key): of root or the user running it, writable by nobody else */
+    if (!ov_config_fd_trusted(dirfd(dp), path, true)) {
+        ov_log_error("DOMAIN LOAD, directory %s refused.", path);
+        goto error;
+    }
+
+    value = ov_value_object();
+    if (!value)
+        goto error;
+
     size_t dirlen = strlen(path);
     char filename[PATH_MAX + 1];
     struct dirent *ep = NULL;
@@ -512,6 +571,11 @@ static ov_value *domain_read_dir(const char *path) {
         if ('.' == ep->d_name[0])
             continue;
 
+        if (is_backup_name(ep->d_name)) {
+            ov_log_debug("DOMAIN LOAD, backup file %s skipped.", ep->d_name);
+            continue;
+        }
+
         int len = snprintf(
             filename, sizeof(filename), "%s%s%s", path,
             ((dirlen > 0) && (path[dirlen - 1] == '/')) ? "" : "/", ep->d_name);
@@ -521,24 +585,14 @@ static ov_value *domain_read_dir(const char *path) {
             continue;
         }
 
-        /* Skip non-regular files (directories, FIFOs, sockets, devices) */
-        struct stat st = {0};
-        if ((0 != stat(filename, &st)) || !S_ISREG(st.st_mode))
+        ov_value *content = domain_read_file(dirfd(dp), ep->d_name, filename);
+        if (!content)
             continue;
 
-        ov_value *content =
-            ov_value_json_read_file(filename, ov_value_config_default(), NULL);
-        if (!content) {
-
-            // the domain was missing, and nothing told why
-            ov_log_error("DOMAIN LOAD, file %s is no JSON, ignored.", filename);
-
-        } else {
-            if (!ov_value_object_set(value, ep->d_name, content)) {
-                ov_log_debug("DOMAIN LOAD, file (%s) failure adding content.",
-                             filename);
-                content = ov_value_free(content);
-            }
+        if (!ov_value_object_set(value, ep->d_name, content)) {
+            ov_log_debug("DOMAIN LOAD, file (%s) failure adding content.",
+                         filename);
+            content = ov_value_free(content);
         }
     }
 
@@ -662,7 +716,7 @@ ov_domain_config ov_domain_config_from_value(const ov_value *value) {
 
     ov_domain_config cfg = {0};
     if (!value)
-        goto error;
+        return cfg;
 
     const ov_value *config = ov_value_object_get(value, OV_KEY_DOMAIN);
     if (!config)
@@ -748,6 +802,11 @@ ov_domain_config ov_domain_config_from_value(const ov_value *value) {
         }
     }
 
+    /* "hsts": { "subdomains": false } */
+
+    cfg.hsts.no_subdomains = ov_value_is_false(ov_value_object_get(
+        ov_value_object_get(config, "hsts"), "subdomains"));
+
     /* certificate */
 
     ov_value *cert = ov_value_object_get(config, OV_KEY_CERTIFICATE);
@@ -794,6 +853,11 @@ ov_domain_config ov_domain_config_from_value(const ov_value *value) {
 done:
     return cfg;
 error:
+    // (else it cannot be told from an empty one)
+    ov_log_error("config of domain \"%s\" broken: a value is missing, too long "
+                 "or invalid - ignored",
+                 (cfg.name.length < PATH_MAX) ? (const char *)cfg.name.start
+                                              : "");
     return (ov_domain_config){0};
 }
 
@@ -829,10 +893,14 @@ bool ov_domain_csp_origin_valid(const char *origin) {
 
     } else {
 
+        const char *host_start = c;
+
         for (; isalnum((unsigned char)*c) || ('.' == *c) || ('-' == *c); c++)
             n++;
 
-        if ((0 == n) || ('.' == c[-1]) || ('-' == c[-1])) return false;
+        if ((0 == n) || ('.' == *host_start) || ('-' == *host_start) ||
+            ('.' == c[-1]) || ('-' == c[-1]))
+            return false;
     }
 
     if (':' == *c) {
@@ -923,6 +991,19 @@ ov_value *ov_domain_config_to_value(ov_domain_config config) {
                 goto error;
             val = NULL;
         }
+    }
+
+    if (config.hsts.no_subdomains) {
+
+        val = ov_value_object();
+        if (!val || !ov_value_object_set(out, "hsts", val))
+            goto error;
+
+        ov_value *hsts = val;
+        val = ov_value_false();
+        if (!val || !ov_value_object_set(hsts, "subdomains", val))
+            goto error;
+        val = NULL;
     }
 
     /* certificate */

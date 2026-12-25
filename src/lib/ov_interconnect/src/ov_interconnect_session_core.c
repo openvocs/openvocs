@@ -149,6 +149,14 @@ static uint64_t keepalive_interval(const ov_interconnect_session *self) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The number of keepalives without answer which ends the session */
+static uint64_t keepalive_open_max(const ov_interconnect_session *self) {
+
+    return self->keepalive.probing ? KEEPALIVE_OPEN_MAX : KEEPALIVE_OPEN_NORMAL;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool send_keepalive(uint32_t timer, void *data) {
 
     UNUSED(timer);
@@ -159,7 +167,7 @@ static bool send_keepalive(uint32_t timer, void *data) {
     self->timer.keepalive = OV_TIMER_INVALID;
 
     // the reset frees self, nothing of self is used afterwards
-    if (self->keepalive.open >= KEEPALIVE_OPEN_MAX) {
+    if (self->keepalive.open >= keepalive_open_max(self)) {
         reset_session(self);
         return true;
     }
@@ -291,6 +299,11 @@ void ov_interconnect_session_i_srtp_reset(ov_interconnect_session *self) {
 
     ov_data_pointer_free(self->srtp.profile);
 
+    /* No stream of the keys dropped is left: the frames of the SSRCs
+     * replaced fail the check of the next keys. */
+    if (self->retired)
+        ov_dict_clear(self->retired);
+
     // keys, salts and the policies pointing to them
     OPENSSL_cleanse(&self->srtp, sizeof(self->srtp));
 
@@ -398,7 +411,7 @@ ov_interconnect_session_create(ov_interconnect_session_config config) {
             UINT64_MAX / HANDSHAKE_RETRY_INTERVALS;
 
     if (0 == config.keepalive_trigger_usec)
-        config.keepalive_trigger_usec = 300000000;
+        config.keepalive_trigger_usec = KEEPALIVE_DEFAULT_USEC;
 
     self = calloc(1, sizeof(ov_interconnect_session));
     if (!self)
@@ -431,6 +444,10 @@ ov_interconnect_session_create(ov_interconnect_session_config config) {
 
     self->loops = ov_dict_create(d_config);
     if (!self->loops)
+        goto error;
+
+    self->retired = ov_dict_create(ov_dict_intptr_key_config(255));
+    if (!self->retired)
         goto error;
 
     ov_log_debug("created session %s", self->id);
@@ -474,6 +491,7 @@ void *ov_interconnect_session_free(void *data) {
 
     self->ssrcs = ov_dict_free(self->ssrcs);
     self->loops = ov_dict_free(self->loops);
+    self->retired = ov_dict_free(self->retired);
 
     if (self->dtls.ctx) {
         SSL_CTX_free(self->dtls.ctx);
@@ -566,6 +584,26 @@ bool ov_interconnect_session_add(ov_interconnect_session *self,
         goto error;
     }
 
+    /* A SSRC given up is not used again with these keys: its new stream
+     * would accept the frames of the former one again (replay window). */
+    if (ov_dict_is_set(self->retired, (void *)key_ssrc)) {
+
+        ov_log_error("%s loop %s SSRC %" PRIu32 " was replaced before, "
+                     "refused until the next keys",
+                     self->id, loop_name, remote_ssrc);
+        goto error;
+    }
+
+    if ((0 != old_ssrc) && (ov_dict_count(self->retired) >=
+                            OV_INTERCONNECT_SESSION_RETIRED_SSRCS_MAX)) {
+
+        ov_log_error("%s loop %s SSRC %" PRIu32 " refused, %i SSRCs replaced "
+                     "with these keys",
+                     self->id, loop_name, remote_ssrc,
+                     OV_INTERCONNECT_SESSION_RETIRED_SSRCS_MAX);
+        goto error;
+    }
+
     if ((0 == old_ssrc) &&
         (ov_dict_count(self->loops) >= OV_INTERCONNECT_SESSION_LOOPS_MAX)) {
 
@@ -592,13 +630,27 @@ bool ov_interconnect_session_add(ov_interconnect_session *self,
     if (!name || !key)
         goto error;
 
-    if (!ov_dict_set(self->ssrcs, (void *)key_ssrc, name, NULL))
+    bool retired_added = false;
+
+    if (0 != old_ssrc) {
+        if (!ov_dict_set(self->retired, (void *)(uintptr_t)old_ssrc, (void *)1,
+                         NULL))
+            goto error;
+        retired_added = true;
+    }
+
+    if (!ov_dict_set(self->ssrcs, (void *)key_ssrc, name, NULL)) {
+        if (retired_added)
+            ov_dict_del(self->retired, (void *)(uintptr_t)old_ssrc);
         goto error;
+    }
 
     name = NULL;
 
     if (!ov_dict_set(self->loops, key, (void *)key_ssrc, NULL)) {
         ov_dict_del(self->ssrcs, (void *)key_ssrc);
+        if (retired_added)
+            ov_dict_del(self->retired, (void *)(uintptr_t)old_ssrc);
         goto error;
     }
 
@@ -688,7 +740,7 @@ static bool srtp_lost_rollover(ov_interconnect_session *self,
 
     self->srtp.rollover_check_usec = now;
 
-    for (uint32_t i = 0; i <= SRTP_ROLLOVER_AHEAD_MAX; i++) {
+    for (uint32_t i = 1; i <= SRTP_ROLLOVER_AHEAD_MAX; i++) {
 
         if (counter > UINT32_MAX - i)
             break;
@@ -771,6 +823,10 @@ bool ov_interconnect_session_media_io_external(ov_interconnect_session *self,
 
             ov_log_debug("SRTP unprotect error %i", r);
 
+            /* Probe strictly later ROCs (i >= 1 inside srtp_lost_rollover):
+             * a missed rollover can surface as auth_fail OR replay_old when
+             * the wrapped sequence number falls behind the old replay window,
+             * while replays from the current ROC fail auth for all i >= 1. */
             if (kept && srtp_lost_rollover(self, received, size)) {
 
                 ov_log_error("Session %s lost the SRTP rollover counter of "
@@ -789,6 +845,14 @@ bool ov_interconnect_session_media_io_external(ov_interconnect_session *self,
 
     if (l < RTP_HEADER_MIN)
         goto ignore;
+
+    /* Nothing bigger than a datagram of the loops is forwarded to a loop
+     * (unencrypted, or what the SRTP trailer leaves) */
+    if ((size_t)l > OV_UDP_PAYLOAD_OCTETS) {
+        ov_log_debug("RTP of %i bytes, more than %i - ignoring", l,
+                     (int)OV_UDP_PAYLOAD_OCTETS);
+        goto ignore;
+    }
 
     uint32_t remote_ssrc = 0;
     memcpy(&remote_ssrc, buffer + 8, sizeof(remote_ssrc));

@@ -120,7 +120,7 @@ static input_result read_user_input(int argc, char *argv[],
             {"workfactor", required_argument, 0, 'w'},
             {"blocksize", required_argument, 0, 'b'},
             {"length", required_argument, 0, 'l'},
-            {"help", optional_argument, 0, 'h'},
+            {"help", no_argument, 0, 'h'},
             {0, 0, 0, 0}};
 
         /* getopt_long stores the option index here. */
@@ -266,6 +266,17 @@ int main(int argc, char *argv[]) {
             fprintf(stderr, "no password given, none read from stdin\n");
             goto error;
         }
+    }
+
+    /* It stayed within the arguments, for whoever lists the processes of the
+     * host, while it was hashed */
+    if (!password_read) {
+
+        password_read = strdup(password);
+        ov_arch_explicit_bzero(password, strlen(password));
+        password = password_read;
+
+        if (!password) goto error;
     }
 
     if (0 == password[0]) {

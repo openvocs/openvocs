@@ -70,6 +70,10 @@
  * back does not make an expired license valid again, also after a restart */
 #define STATE_SAVE_SECS 3600
 
+/* A time which could not be saved is tried again after that at the earliest,
+ * not with each check */
+#define STATE_SAVE_RETRY_SECS 60
+
 /* The latest time seen advances with the monotonic clock: by the time which
  * passed and this slack. A clock set forward by mistake is used while it is
  * wrong, but is not kept: once it is set right, the licenses are valid
@@ -140,6 +144,7 @@ struct ov_license_store {
 
     ov_license_crl *signed_crl;
     ov_license_crl *local_rejected;
+    bool rejected_unread; // there is a file, which was never read
 
     /* Kept in state_path, next to rejected.json: a restart must not forget
      * them, else an older CRL, or none, and a clock set back made a revoked
@@ -150,6 +155,10 @@ struct ov_license_store {
         bool crl_seen;          // there was one
         int64_t last_seen;      // latest time of the clock
         int64_t saved_seen;     // last_seen when it was saved
+        bool read;              // the file was read once
+        bool unread;            // there is one, which was never read
+        bool save_failed;       // at the last try, which was at
+        int64_t save_failed_at; // (of the monotonic clock)
         bool seen_mono_known;   // last_seen is of this boot
         int64_t seen_mono;      // the monotonic clock at last_seen then
         bool rollback_logged;
@@ -190,6 +199,7 @@ bool ov_license_daemon_is_core(const char *type) {
 
     return (0 == strcmp(type, "vocs")) || (0 == strcmp(type, "mixer")) ||
            (0 == strcmp(type, "ice_proxy")) || (0 == strcmp(type, "vad")) ||
+           (0 == strcmp(type, "merge")) ||
            (0 == strcmp(type, "interconnect")) ||
            (0 == strcmp(type, "control"));
 }
@@ -619,21 +629,27 @@ static ov_license *license_from_value(const ov_value *obj) {
     snprintf(lic->id, sizeof(lic->id), "%s", id);
     snprintf(lic->customer, sizeof(lic->customer), "%s", cust);
 
-    const char *s_issued =
-        ov_value_get_string(ov_value_object_get(obj, "issued_at"));
-    if (s_issued && !ov_license_time_parse_iso8601(s_issued, &lic->issued_at))
-        goto error;
+    const ov_value *v_issued = ov_value_object_get(obj, "issued_at");
+    if (v_issued) {
+        const char *s_issued = ov_value_get_string(v_issued);
+        if (!s_issued || !ov_license_time_parse_iso8601(s_issued, &lic->issued_at))
+            goto error;
+    }
 
-    const char *s_nb =
-        ov_value_get_string(ov_value_object_get(obj, "not_before"));
-    if (s_nb && !ov_license_time_parse_iso8601(s_nb, &lic->not_before))
-        goto error;
+    const ov_value *v_nb = ov_value_object_get(obj, "not_before");
+    if (v_nb) {
+        const char *s_nb = ov_value_get_string(v_nb);
+        if (!s_nb || !ov_license_time_parse_iso8601(s_nb, &lic->not_before))
+            goto error;
+    }
 
-    const char *s_exp =
-        ov_value_get_string(ov_value_object_get(obj, "expires_at"));
-    if (s_exp && (!ov_license_time_parse_iso8601(s_exp, &lic->expires_at) ||
-                  (0 >= lic->expires_at))) // 0: does not expire
-        goto error;
+    const ov_value *v_exp = ov_value_object_get(obj, "expires_at");
+    if (v_exp) {
+        const char *s_exp = ov_value_get_string(v_exp);
+        if (!s_exp || !ov_license_time_parse_iso8601(s_exp, &lic->expires_at) ||
+            (0 >= lic->expires_at)) // 0: does not expire
+            goto error;
+    }
 
     if (lic->not_before > 0 && lic->expires_at > 0 &&
         lic->not_before > lic->expires_at)
@@ -689,8 +705,9 @@ const ov_license_revocation *ov_license_crl_find(const ov_license_crl *self,
     return NULL;
 }
 
-bool ov_license_crl_add(ov_license_crl *self, const char *id,
-                        int64_t revoked_at, const char *reason) {
+/* revoked_at as it is, 0: not known */
+static bool crl_set(ov_license_crl *self, const char *id, int64_t revoked_at,
+                    const char *reason) {
 
     if (!self || !valid_id(id) ||
         !valid_text(reason, OV_LICENSE_REASON_MAX, true))
@@ -698,8 +715,7 @@ bool ov_license_crl_add(ov_license_crl *self, const char *id,
 
     for (size_t i = 0; i < self->count; i++) {
         if (0 == strcmp(self->entries[i].id, id)) {
-            self->entries[i].revoked_at =
-                revoked_at > 0 ? revoked_at : (int64_t)time(NULL);
+            self->entries[i].revoked_at = revoked_at;
             snprintf(self->entries[i].reason, sizeof(self->entries[i].reason),
                      "%s", reason ? reason : "");
             self->updated_at = (int64_t)time(NULL);
@@ -725,10 +741,17 @@ bool ov_license_crl_add(ov_license_crl *self, const char *id,
     ov_license_revocation *e = &self->entries[self->count++];
     memset(e, 0, sizeof(*e));
     snprintf(e->id, sizeof(e->id), "%s", id);
-    e->revoked_at = revoked_at > 0 ? revoked_at : (int64_t)time(NULL);
+    e->revoked_at = revoked_at;
     snprintf(e->reason, sizeof(e->reason), "%s", reason ? reason : "");
     self->updated_at = (int64_t)time(NULL);
     return true;
+}
+
+bool ov_license_crl_add(ov_license_crl *self, const char *id,
+                        int64_t revoked_at, const char *reason) {
+
+    return crl_set(self, id,
+                   revoked_at > 0 ? revoked_at : (int64_t)time(NULL), reason);
 }
 
 bool ov_license_crl_remove(ov_license_crl *self, const char *id) {
@@ -826,10 +849,13 @@ static ov_license_crl *crl_from_value(const ov_value *obj) {
     crl->version = (uint32_t)ver;
     crl->updated_at = 0;
 
-    const char *s_upd =
-        ov_value_get_string(ov_value_object_get(obj, "updated_at"));
-    if (s_upd && !ov_license_time_parse_iso8601(s_upd, &crl->updated_at))
-        goto error;
+    const char *s_upd = NULL;
+    const ov_value *v_upd = ov_value_object_get(obj, "updated_at");
+    if (v_upd) {
+        s_upd = ov_value_get_string(v_upd);
+        if (!s_upd || !ov_license_time_parse_iso8601(s_upd, &crl->updated_at))
+            goto error;
+    }
 
     const ov_value *arr = ov_value_object_get(obj, "revoked");
     if (!ov_value_is_array(arr)) goto error;
@@ -843,16 +869,21 @@ static ov_license_crl *crl_from_value(const ov_value *obj) {
         const char *id = ov_value_get_string(ov_value_object_get(item, "id"));
         const char *reason =
             ov_value_get_string(ov_value_object_get(item, "reason"));
-        const char *s_rev =
-            ov_value_get_string(ov_value_object_get(item, "revoked_at"));
+        const ov_value *v_rev = ov_value_object_get(item, "revoked_at");
 
         int64_t rev_at = 0;
-        if (s_rev && !ov_license_time_parse_iso8601(s_rev, &rev_at)) goto error;
+        if (v_rev) {
+            const char *s_rev = ov_value_get_string(v_rev);
+            if (!s_rev || !ov_license_time_parse_iso8601(s_rev, &rev_at))
+                goto error;
+        }
 
-        if (!ov_license_crl_add(crl, id, rev_at, reason)) goto error;
+        /* A list without the date does not tell it: the current time was one
+         * which was made up, another one each time the list was read */
+        if (!crl_set(crl, id, rev_at, reason)) goto error;
     }
 
-    /* ov_license_crl_add made it now: a list without a date would replace
+    /* crl_set made it now: a list without a date would replace
      * any newer one, and what was revoked since be valid again */
     crl->updated_at = 0;
     if (s_upd) ov_license_time_parse_iso8601(s_upd, &crl->updated_at);
@@ -971,7 +1002,10 @@ static bool ed25519_sign_bytes(const uint8_t *msg, size_t msg_len,
 
     if (!msg || !msg_len || !priv_pem || !sig_out) return false;
 
-    BIO *bio = BIO_new_mem_buf(priv_pem, (int)strlen(priv_pem));
+    size_t pem_len = strlen(priv_pem);
+    if ((0 == pem_len) || (pem_len > (size_t)INT_MAX)) return false;
+
+    BIO *bio = BIO_new_mem_buf(priv_pem, (int)pem_len);
     if (!bio) {
         ERR_clear_error();
         return false;
@@ -1009,7 +1043,10 @@ static bool ed25519_verify_bytes(const uint8_t *msg, size_t msg_len,
     if (!msg || !msg_len || !sig || sig_len != ED25519_SIG_LEN || !pub_pem)
         return false;
 
-    BIO *bio = BIO_new_mem_buf(pub_pem, (int)strlen(pub_pem));
+    size_t pem_len = strlen(pub_pem);
+    if ((0 == pem_len) || (pem_len > (size_t)INT_MAX)) return false;
+
+    BIO *bio = BIO_new_mem_buf(pub_pem, (int)pem_len);
     if (!bio) {
         ERR_clear_error();
         return false;
@@ -1304,6 +1341,19 @@ bool ov_license_crl_verify(const char *signed_json, const char *pub_pem,
 /* Persistent thread-safe license store                                       */
 /*----------------------------------------------------------------------------*/
 
+/* One which is too long is told, and the default is used */
+static void set_config_path(char *out, size_t size, const char *path,
+                            const char *key) {
+
+    if (!path) return;
+
+    if (strlen(path) < size)
+        snprintf(out, size, "%s", path);
+    else
+        ov_log_error("license: license/%s of the configuration is too long, "
+                     "the default is used", key);
+}
+
 ov_license_store_config ov_license_store_config_from_value(
     const ov_value *input, bool *configured, uint64_t *reload_usec) {
 
@@ -1329,14 +1379,10 @@ ov_license_store_config ov_license_store_config_from_value(
     const char *file = ov_value_get_string(ov_value_object_get(lic, "file"));
     const char *crl = ov_value_get_string(ov_value_object_get(lic, "crl"));
 
-    if (dir && strlen(dir) < sizeof(out.dir))
-        snprintf(out.dir, sizeof(out.dir), "%s", dir);
-    if (pub && strlen(pub) < sizeof(out.public_key))
-        snprintf(out.public_key, sizeof(out.public_key), "%s", pub);
-    if (file && strlen(file) < sizeof(out.license_file))
-        snprintf(out.license_file, sizeof(out.license_file), "%s", file);
-    if (crl && strlen(crl) < sizeof(out.crl_file))
-        snprintf(out.crl_file, sizeof(out.crl_file), "%s", crl);
+    set_config_path(out.dir, sizeof(out.dir), dir, "path");
+    set_config_path(out.public_key, sizeof(out.public_key), pub, "public_key");
+    set_config_path(out.license_file, sizeof(out.license_file), file, "file");
+    set_config_path(out.crl_file, sizeof(out.crl_file), crl, "crl");
 
     if (reload_usec) {
         const ov_value *v_rel =
@@ -1392,12 +1438,29 @@ static bool store_load_pubkey_locked(ov_license_store *self) {
 
 /*----------------------------------------------------------------------------*/
 
+/* A file which could not be read is there, or may be: only without one nothing
+ * is lost if it is written. Its directory may be out of reach for now. */
+static bool may_exist(const char *path, struct stat *st) {
+
+    return (0 == lstat(path, st)) || ((ENOENT != errno) && (ENOTDIR != errno));
+}
+
+/*----------------------------------------------------------------------------*/
+
 /* Merges the state of state_path into ours: the higher values win, another
  * process may have saved later ones */
 static void store_load_state_locked(ov_license_store *self) {
 
     char *raw = read_text_file(self->state_path);
-    if (!raw) return;
+    self->state.unread = false; // (there may be none, once it can be reached)
+    if (!raw) {
+        struct stat st = {0};
+        if (may_exist(self->state_path, &st) &&
+            (OV_LICENSE_FILE_MAX >= st.st_size))
+            self->state.unread = !self->state.read;
+        return;
+    }
+    self->state.read = true;
 
     ov_value *val = ov_value_json_decode(raw);
     free(raw);
@@ -1444,6 +1507,13 @@ static void store_load_state_locked(ov_license_store *self) {
 static bool store_save_state_locked(ov_license_store *self) {
 
     store_load_state_locked(self);
+
+    if (self->state.unread) {
+        // what it has may be newer: an older CRL was accepted with the next start
+        ov_log_error("license: %s cannot be read, and is not replaced",
+                     self->state_path);
+        return false;
+    }
 
     ov_value *val = ov_value_object();
     char *str = NULL;
@@ -1549,8 +1619,13 @@ static int64_t store_now_locked(ov_license_store *self, int64_t now_utc) {
     }
     self->state.rollback_logged = false;
 
-    if (self->state.last_seen - self->state.saved_seen >= STATE_SAVE_SECS)
-        store_save_state_locked(self);
+    if ((self->state.last_seen - self->state.saved_seen >= STATE_SAVE_SECS) &&
+        (!self->state.save_failed || (mono < self->state.save_failed_at) ||
+         (mono - self->state.save_failed_at >= STATE_SAVE_RETRY_SECS))) {
+
+        self->state.save_failed = !store_save_state_locked(self);
+        self->state.save_failed_at = mono;
+    }
 
     if (now < self->state.last_seen) {
         if (!self->state.rollback_logged)
@@ -1636,9 +1711,78 @@ static void store_reload_crl_locked(ov_license_store *self) {
 
 /*----------------------------------------------------------------------------*/
 
+static bool save_local_rejected_locked(ov_license_store *self) {
+
+    if (!self->local_rejected) return false;
+    ov_value *val = ov_license_crl_to_value(self->local_rejected);
+    if (!val) return false;
+
+    char *str = ov_value_json_encode(val);
+    ov_value_free(val);
+    if (!str) return false;
+
+    bool ok = ensure_parent_dir(self->rejected_path) &&
+              write_file_atomic(self->rejected_path, (const uint8_t *)str,
+                                strlen(str), 0640, true);
+    free(str);
+    return ok;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* rejected.json is written here only. A damaged one is kept, the next ID
+ * rejected would replace it. */
+static void store_keep_damaged_rejected_locked(ov_license_store *self) {
+
+    char aside[PATH_MAX + 50] = {0};
+
+    snprintf(aside, sizeof(aside), "%s.damaged-%lld", self->rejected_path,
+             (long long)time(NULL));
+
+    if (0 != rename(self->rejected_path, aside)) {
+        ov_log_error("license: %s is invalid, and cannot be renamed - ignored",
+                     self->rejected_path);
+        return;
+    }
+
+    if (!self->local_rejected) {
+        ov_log_error("license: %s is invalid, kept as %s - the license IDs "
+                     "rejected before are NOT rejected any more, reject them "
+                     "again",
+                     self->rejected_path, aside);
+        return;
+    }
+
+    // the ones in use are not lost with the next start
+    ov_log_error("license: %s is invalid, kept as %s - the license IDs in use "
+                 "stay rejected%s",
+                 self->rejected_path, aside,
+                 save_local_rejected_locked(self) ? "" : ", but are not saved");
+}
+
+/*----------------------------------------------------------------------------*/
+
 static void store_reload_rejected_locked(ov_license_store *self) {
 
     char *raw = read_text_file(self->rejected_path);
+    const bool known = self->local_rejected && !self->rejected_unread;
+
+    self->rejected_unread = false;
+
+    if (!raw) {
+
+        struct stat st = {0};
+        const bool found = may_exist(self->rejected_path, &st);
+
+        if (found && (OV_LICENSE_FILE_MAX < st.st_size))
+            store_keep_damaged_rejected_locked(self);
+        else if (found) {
+            ov_log_error("license: failed to read %s - the license IDs within "
+                         "are not known",
+                         self->rejected_path);
+            self->rejected_unread = !known;
+        }
+    }
 
     if (raw) {
         ov_value *val = ov_value_json_decode(raw);
@@ -1650,12 +1794,27 @@ static void store_reload_rejected_locked(ov_license_store *self) {
             ov_license_crl_free(self->local_rejected);
             self->local_rejected = rejected;
         } else {
-            ov_log_error("license: %s is invalid - ignored",
-                         self->rejected_path);
+            store_keep_damaged_rejected_locked(self);
         }
     }
 
     if (!self->local_rejected) self->local_rejected = ov_license_crl_create();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The file is written from the list of this store: IDs which were not read were
+ * lost with the next one. Tried again, the reason may be gone. */
+static bool store_rejected_is_known_locked(ov_license_store *self) {
+
+    if (self->rejected_unread) store_reload_rejected_locked(self);
+
+    if (self->rejected_unread)
+        ov_log_error("license: %s cannot be read, and is not replaced: no "
+                     "license ID is rejected or accepted again until it can",
+                     self->rejected_path);
+
+    return !self->rejected_unread;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -1899,23 +2058,6 @@ bool ov_license_store_apply_crl(ov_license_store *self,
     return true;
 }
 
-static bool save_local_rejected_locked(ov_license_store *self) {
-
-    if (!self->local_rejected) return false;
-    ov_value *val = ov_license_crl_to_value(self->local_rejected);
-    if (!val) return false;
-
-    char *str = ov_value_json_encode(val);
-    ov_value_free(val);
-    if (!str) return false;
-
-    bool ok = ensure_parent_dir(self->rejected_path) &&
-              write_file_atomic(self->rejected_path, (const uint8_t *)str,
-                                strlen(str), 0640, true);
-    free(str);
-    return ok;
-}
-
 bool ov_license_store_reject_id(ov_license_store *self, const char *id,
                                 const char *reason) {
 
@@ -1924,10 +2066,11 @@ bool ov_license_store_reject_id(ov_license_store *self, const char *id,
         !ov_thread_lock_lock(&self->lock))
         return false;
 
+    const bool known = store_rejected_is_known_locked(self);
     if (!self->local_rejected) self->local_rejected = ov_license_crl_create();
 
     bool ok = false;
-    if (self->local_rejected) {
+    if (known && self->local_rejected) {
         int64_t prev_updated = self->local_rejected->updated_at;
         const ov_license_revocation *existing =
             ov_license_crl_find(self->local_rejected, id);
@@ -1941,8 +2084,8 @@ bool ov_license_store_reject_id(ov_license_store *self, const char *id,
                 ok = true;
             } else {
                 if (had_existing) {
-                    (void)ov_license_crl_add(self->local_rejected, prev.id,
-                                             prev.revoked_at, prev.reason);
+                    (void)crl_set(self->local_rejected, prev.id,
+                                  prev.revoked_at, prev.reason);
                 } else {
                     (void)ov_license_crl_remove(self->local_rejected, id);
                 }
@@ -1961,7 +2104,7 @@ bool ov_license_store_unreject_id(ov_license_store *self, const char *id) {
         return false;
 
     bool ok = false;
-    if (self->local_rejected) {
+    if (store_rejected_is_known_locked(self) && self->local_rejected) {
         int64_t prev_updated = self->local_rejected->updated_at;
         const ov_license_revocation *existing =
             ov_license_crl_find(self->local_rejected, id);
@@ -1971,8 +2114,8 @@ bool ov_license_store_unreject_id(ov_license_store *self, const char *id) {
                 if (save_local_rejected_locked(self)) {
                     ok = true;
                 } else {
-                    (void)ov_license_crl_add(self->local_rejected, prev.id,
-                                             prev.revoked_at, prev.reason);
+                    (void)crl_set(self->local_rejected, prev.id,
+                                  prev.revoked_at, prev.reason);
                     self->local_rejected->updated_at = prev_updated;
                 }
             }

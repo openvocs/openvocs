@@ -35,6 +35,10 @@
 
 #include "ov_amr_wb_frame.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /**
@@ -72,4 +76,9 @@ size_t ov_amr_wb_encoder_encode(ov_amr_wb_encoder *self, uint8_t mode, bool dtx,
                                 uint8_t *frame, size_t capacity);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif /* ov_amr_wb_encoder_h */

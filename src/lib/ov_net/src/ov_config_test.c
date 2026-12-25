@@ -30,6 +30,8 @@
 */
 
 #include <fcntl.h>
+#include <grp.h>
+#include <pwd.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "../include/ov_config.h"
@@ -45,11 +47,159 @@
 
 #include <ov_arch/ov_getopt.h>
 
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
+
+/* The blocks read_fd frees, to check they were wiped */
+static void *read_fd_malloc(size_t size);
+static void read_fd_free(void *ptr);
+#define malloc read_fd_malloc
+#define free read_fd_free
+
+/* The users and the group of the process, to be replaced */
+static struct passwd *test_getpwent(void);
+static int test_getgrgid_r(gid_t gid, struct group *grp, char *buf,
+                           size_t size, struct group **out);
+#define getpwent test_getpwent
+#define getgrgid_r test_getgrgid_r
 #include "ov_config.c"
+#undef getpwent
+#undef getgrgid_r
+#undef malloc
+#undef free
+
+/* on: any group has no members, and the only user is the one of the process
+ * (listed as often as set), then comes the end or an error */
+static struct {
+    bool on;
+    size_t at;
+    size_t users;   // listed before the end
+    int end_errno;  // errno at the end
+} fake_users;
+
+static struct passwd *test_getpwent(void) {
+
+    if (!fake_users.on)
+        return getpwent();
+
+    static char name[] = "user";
+    static struct passwd user;
+
+    if (fake_users.at >= fake_users.users) {
+        if (0 != fake_users.end_errno)
+            errno = fake_users.end_errno;
+        return NULL;
+    }
+
+    fake_users.at++;
+    user = (struct passwd){
+        .pw_name = name, .pw_uid = geteuid(), .pw_gid = getegid()};
+    return &user;
+}
+
+static int test_getgrgid_r(gid_t gid, struct group *grp, char *buf,
+                           size_t size, struct group **out) {
+
+    if (!fake_users.on)
+        return getgrgid_r(gid, grp, buf, size, out);
+
+    *grp = (struct group){.gr_gid = gid};
+    *out = grp;
+    return 0;
+}
+
+static void fake_users_set(size_t users, int end_errno) {
+
+    fake_users.on = true;
+    fake_users.at = 0;
+    fake_users.users = users;
+    fake_users.end_errno = end_errno;
+}
+
+#define READ_FD_TRACK_MAX 64
+
+static struct {
+    bool on;
+    size_t count;
+    void *ptr[READ_FD_TRACK_MAX];
+    size_t size[READ_FD_TRACK_MAX];
+    size_t freed;
+    size_t freed_not_wiped;
+} read_fd_track;
+
+static void *read_fd_malloc(size_t size) {
+
+    void *ptr = malloc(size);
+    if (ptr && read_fd_track.on && (read_fd_track.count < READ_FD_TRACK_MAX)) {
+        read_fd_track.ptr[read_fd_track.count] = ptr;
+        read_fd_track.size[read_fd_track.count] = size;
+        read_fd_track.count++;
+    }
+    return ptr;
+}
+
+static void read_fd_free(void *ptr) {
+
+    for (size_t i = 0; ptr && read_fd_track.on && (i < read_fd_track.count);
+         i++) {
+
+        if (ptr != read_fd_track.ptr[i]) continue;
+
+        read_fd_track.freed++;
+        const unsigned char *bytes = ptr;
+        for (size_t j = 0; j < read_fd_track.size[i]; j++) {
+            if (0 != bytes[j]) {
+                read_fd_track.freed_not_wiped++;
+                break;
+            }
+        }
+        read_fd_track.ptr[i] = NULL;
+    }
+    free(ptr);
+}
+
 
 /******************************************************************************
  *                                  HELPERS
  ******************************************************************************/
+
+/* A copy of the resource, of the user who runs the test: root (sudo make)
+ * trusts no config of the user the checkout belongs to */
+static char g_resource[64] = {0};
+
+static void resource_remove(void) {
+
+    unlink(g_resource);
+}
+
+static char *resource_path(void) {
+
+    if (0 != g_resource[0])
+        return g_resource;
+
+    char data[4096] = {0};
+    FILE *from = fopen(OV_TEST_RESOURCE_DIR "JSON/json.ok1", "r");
+    if (!from)
+        return NULL;
+    size_t size = fread(data, 1, sizeof(data), from);
+    bool ok = (0 < size) && (size < sizeof(data));
+    fclose(from);
+
+    char path[] = "/tmp/ov_config_test_XXXXXX.ok1";
+    int fd = ok ? mkstemps(path, 4) : -1;
+    if (0 > fd)
+        return NULL;
+
+    ok = ((ssize_t)size == write(fd, data, size));
+    close(fd);
+
+    snprintf(g_resource, sizeof(g_resource), "%s", path);
+    atexit(resource_remove);
+    return ok ? g_resource : NULL;
+}
+
+/*----------------------------------------------------------------------------*/
 
 bool create_dummy_config_file(char const *filename) {
 
@@ -134,9 +284,39 @@ int test_ov_config_default_config_file_for(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The group of the process has no other user: no member but us, no other
+ * user with it as primary group */
+static bool egid_is_user_private_group(void) {
+
+    struct group *grp = getgrgid(getegid());
+    if (!grp)
+        return false;
+
+    for (size_t i = 0; grp->gr_mem && grp->gr_mem[i]; ++i) {
+        struct passwd *pw = getpwnam(grp->gr_mem[i]);
+        if (!pw || (pw->pw_uid != geteuid()))
+            return false;
+    }
+
+    bool alone = true;
+    setpwent();
+    struct passwd *pw = NULL;
+    while ((pw = getpwent())) {
+        if ((pw->pw_gid == getegid()) && (pw->pw_uid != geteuid())) {
+            alone = false;
+            break;
+        }
+    }
+    endpwent();
+    return alone;
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_ov_config_load(void) {
 
-    const char *path = OV_TEST_RESOURCE_DIR "JSON/json.ok1";
+    const char *path = resource_path();
+    testrun(path);
 
     testrun(!ov_config_load(NULL));
 
@@ -157,11 +337,90 @@ int test_ov_config_load(void) {
     testrun(value);
     value = ov_value_free(value);
 
-    // (warned only)
+    /* writable by its group: refused (the packages never make it so),
+     * unless of the user and the group of the process, which has no other
+     * user (a checkout with umask 002 of a user private group: warned
+     * only). A group of more ("staff" of macOS) is refused. */
+    bool private_group = egid_is_user_private_group();
+    testrun_log("egid %u is %s user private group", (unsigned)getegid(),
+                private_group ? "a" : "no");
+
+    testrun(0 == chown(tmp, (uid_t)-1, getegid()));
     testrun(0 == chmod(tmp, 0664));
     value = ov_config_load(tmp);
-    testrun(value);
+    testrun(private_group == (NULL != value));
     value = ov_value_free(value);
+
+    testrun(0 == chmod(tmp, 0660));
+    value = ov_config_load(tmp);
+    testrun(private_group == (NULL != value));
+    value = ov_value_free(value);
+
+    // the same check for a descriptor, of a file or a directory
+    fd = open(tmp, O_RDONLY);
+    testrun(0 <= fd);
+    testrun(private_group == ov_config_fd_trusted(fd, tmp, false));
+    testrun(0 == chmod(tmp, 0640));
+    testrun(ov_config_fd_trusted(fd, tmp, false));
+    testrun(!ov_config_fd_trusted(fd, tmp, true));
+    testrun(!ov_config_fd_trusted(fd, NULL, true));
+    testrun(0 == chmod(tmp, 0642));
+    testrun(!ov_config_fd_trusted(fd, tmp, false));
+    close(fd);
+    testrun(!ov_config_fd_trusted(-1, tmp, false));
+
+    char dir[] = "/tmp/ov_config_test_dir_XXXXXX";
+    testrun(mkdtemp(dir));
+    fd = open(dir, O_RDONLY | O_DIRECTORY);
+    testrun(0 <= fd);
+    testrun(ov_config_fd_trusted(fd, dir, true));
+    testrun(!ov_config_fd_trusted(fd, dir, false));
+    testrun(0 == chmod(dir, 0703));
+    testrun(!ov_config_fd_trusted(fd, dir, true));
+    testrun(0 == chown(dir, (uid_t)-1, getegid()));
+    testrun(0 == chmod(dir, 0770));
+    testrun(private_group == ov_config_fd_trusted(fd, dir, true));
+    close(fd);
+    testrun(0 == rmdir(dir));
+
+    // another group of the user (if there is one)
+    gid_t groups[64] = {0};
+    int ngroups = getgroups(64, groups);
+    gid_t other = getegid();
+    for (int g = 0; g < ngroups; g++) {
+        if (groups[g] != getegid()) {
+            other = groups[g];
+            break;
+        }
+    }
+
+    if (other != getegid()) {
+        testrun(0 == chown(tmp, (uid_t)-1, other));
+        testrun(0 == chmod(tmp, 0664));
+        testrun(NULL == ov_config_load(tmp));
+        testrun(0 == chmod(tmp, 0640));
+        value = ov_config_load(tmp);
+        testrun(value);
+        value = ov_value_free(value);
+        testrun(0 == chown(tmp, (uid_t)-1, getegid()));
+    } else {
+        testrun_log("no other group: group-writable of another group "
+                    "not tested");
+    }
+
+    /* of another user than root and the one running it: refused (was
+     * warned only). As root only: of root it is used, of another not. */
+    if (0 == geteuid()) {
+        testrun(0 == chmod(tmp, 0644));
+        testrun(0 == chown(tmp, 1, (gid_t)-1));
+        testrun(NULL == ov_config_load(tmp));
+        testrun(0 == chown(tmp, 0, (gid_t)-1));
+        value = ov_config_load(tmp);
+        testrun(value);
+        value = ov_value_free(value);
+    } else {
+        testrun_log("not root: config of another user not tested");
+    }
 
     testrun(0 == chmod(tmp, 0666));
     testrun(NULL == ov_config_load(tmp));
@@ -310,7 +569,8 @@ int test_ov_config_load_formats(void) {
 
 int test_ov_config_path_from_command_line(void) {
 
-    char *path = OV_TEST_RESOURCE_DIR "JSON/json.ok1";
+    char *path = resource_path();
+    testrun(path);
 
     char *argv[] = {"filename", "-v", "-y", "-x"};
     ov_reset_getopt();
@@ -773,7 +1033,8 @@ static int check_config_command_line_refused(void) {
      * with a config given within it: the program does not run with a
      * config which was not meant. */
 
-    char *path = OV_TEST_RESOURCE_DIR "JSON/json.ok1";
+    char *path = resource_path();
+    testrun(path);
 
     char *typo[] = {"filename", "-C", path};
     ov_reset_getopt();
@@ -822,11 +1083,564 @@ static int check_config_command_line_refused(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* read_fd grows its buffer (copied to a new one, the old one wiped): all of
+ * the file is read, across each growth, and no more than max */
+static int check_config_read_fd(void) {
+
+    char path[] = "/tmp/ov_config_read_fd_XXXXXX";
+    int fd = mkstemp(path);
+    testrun(0 <= fd);
+
+    const size_t length = 3 * 4096 + 17;
+    char *data = malloc(length);
+    testrun(data);
+    for (size_t i = 0; i < length; i++)
+        data[i] = (char)('a' + (i % 26));
+
+    testrun((ssize_t)length == write(fd, data, length));
+
+    size_t size = 0;
+    testrun(0 == lseek(fd, 0, SEEK_SET));
+    char *content = read_fd(path, fd, length, &size);
+    testrun(content);
+    testrun(length == size);
+    testrun(0 == memcmp(content, data, length));
+    free(content);
+
+    // larger than max
+    size = 0;
+    testrun(0 == lseek(fd, 0, SEEK_SET));
+    testrun(0 == read_fd(path, fd, 4096, &size));
+    testrun(0 == size);
+
+    // empty
+    testrun(0 == ftruncate(fd, 0));
+    testrun(0 == lseek(fd, 0, SEEK_SET));
+    content = read_fd(path, fd, length, &size);
+    testrun(content);
+    testrun(0 == size);
+    free(content);
+
+    free(data);
+    close(fd);
+    unlink(path);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static char *read_fd_tracked(const char *path, size_t max, size_t *size) {
+
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return NULL;
+
+    memset(&read_fd_track, 0, sizeof(read_fd_track));
+    read_fd_track.on = true;
+    char *buf = read_fd(path, fd, max, size);
+    read_fd_track.on = false;
+
+    close(fd);
+    return buf;
+}
+
+/* read_fd grows its buffer without leaving a copy of the config in a block
+ * freed (realloc did, up to 4.6.6) */
+int check_read_fd_wipes_blocks(void) {
+
+    char path[] = "/tmp/ov_config_read_fd_XXXXXX";
+    int fd = mkstemp(path);
+    testrun(0 <= fd);
+
+    char data[20000];
+    memset(data, 'A', sizeof(data));
+    testrun(sizeof(data) == (size_t)write(fd, data, sizeof(data)));
+    close(fd);
+
+    size_t size = 0;
+    char *buf = read_fd_tracked(path, 100000, &size);
+    testrun(buf);
+    testrun(sizeof(data) == size);
+    testrun(0 == memcmp(buf, data, size));
+    testrun(3 <= read_fd_track.freed);
+    testrun(0 == read_fd_track.freed_not_wiped);
+    ov_arch_explicit_bzero(buf, size);
+    free(buf);
+
+    // too large: each block wiped
+    testrun(NULL == read_fd_tracked(path, 10000, &size));
+    testrun(3 <= read_fd_track.freed);
+    testrun(0 == read_fd_track.freed_not_wiped);
+
+    unlink(path);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A group is one of its user alone only if all of the users were listed:
+ * getpwent returned NULL for an error as for the end, which was taken for
+ * "no other user" */
+static int check_config_users_not_listed(void) {
+
+    char path[] = "/tmp/ov_config_test_XXXXXX";
+    int fd = mkstemp(path);
+    testrun(0 <= fd);
+    testrun(0 == fchown(fd, (uid_t)-1, getegid()));
+    testrun(0 == fchmod(fd, 0660));
+
+    // the end of the users, with errno 0 and the ENOENT of some systems
+    fake_users_set(3, 0);
+    testrun(ov_config_fd_trusted(fd, path, false));
+    testrun(3 == fake_users.at);
+    fake_users_set(3, ENOENT);
+    testrun(ov_config_fd_trusted(fd, path, false));
+
+    // errno of something else before is no error of getpwent
+    fake_users_set(3, 0);
+    errno = EIO;
+    testrun(group_of_user_alone(getegid(), geteuid()));
+
+    const int errors[] = {EIO, EMFILE, ENFILE, EINTR, ENOMEM, ERANGE};
+    for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); i++) {
+        for (size_t users = 0; users < 3; users++) {
+            fake_users_set(users, errors[i]);
+            testrun(!ov_config_fd_trusted(fd, path, false));
+        }
+    }
+
+    // nobody at all: not listed
+    fake_users_set(0, 0);
+    testrun(!ov_config_fd_trusted(fd, path, false));
+    fake_users_set(0, ENOENT);
+    testrun(!ov_config_fd_trusted(fd, path, false));
+
+    // another user of the group
+    fake_users_set(3, 0);
+    testrun(!group_of_user_alone(getegid(), geteuid() + 1));
+
+    fake_users.on = false;
+    close(fd);
+    unlink(path);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+#if defined(__linux__)
+
+#define TEST_ACL_MAX 8
+
+typedef struct {
+    uint16_t tag;
+    uint16_t perm;
+    uint32_t id;
+} test_acl_entry;
+
+static size_t test_acl(uint8_t *out, const test_acl_entry *entries,
+                       size_t count) {
+
+    size_t at = 0;
+    const uint8_t header[] = {ACL_XATTR_VERSION, 0, 0, 0};
+    memcpy(out, header, sizeof(header));
+    at += sizeof(header);
+
+    for (size_t i = 0; i < count; i++) {
+        out[at++] = (uint8_t)(entries[i].tag & 0xff);
+        out[at++] = (uint8_t)(entries[i].tag >> 8);
+        out[at++] = (uint8_t)(entries[i].perm & 0xff);
+        out[at++] = (uint8_t)(entries[i].perm >> 8);
+        for (size_t b = 0; b < 4; b++)
+            out[at++] = (uint8_t)(entries[i].id >> (8 * b));
+    }
+
+    return at;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool acl_grants_write(const uint8_t *acl, size_t size, uid_t owner) {
+
+    acl_rights rights = {0};
+    return !acl_parse(acl, size, owner, &rights) ||
+           ((rights.others | rights.own_groups) & S_IWOTH);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The effective user (another one than the owner), and groups */
+static int check_acl_parse(void) {
+
+    const uint32_t none = UINT32_MAX;
+    const uint32_t self = (uint32_t)geteuid();
+    const uid_t owner = (uid_t)(self + 1);
+    const uint32_t other = self + 2;
+    const uint32_t own_group = (uint32_t)getegid();
+
+    const struct {
+
+        test_acl_entry named;
+        uint16_t group;
+        uint16_t mask;
+        acl_rights expected;
+
+    } cases[] = {
+        {{ACL_TAG_USER, 6, self}, 4, 6, {0, 0, 4}},
+        {{ACL_TAG_USER, 6, self + 1}, 6, 6, {0, 0, 6}},
+        {{ACL_TAG_USER, 6, other}, 4, 6, {6, 0, 4}},
+        {{ACL_TAG_USER, 6, other}, 4, 4, {4, 0, 4}},
+        {{ACL_TAG_USER, 4, other}, 0, 0, {0, 0, 0}},
+        {{ACL_TAG_GROUP, 4, own_group}, 0, 4, {0, 4, 0}},
+        {{ACL_TAG_GROUP, 6, own_group}, 0, 6, {0, 6, 0}},
+        {{ACL_TAG_GROUP, 4, UINT32_MAX - 7}, 0, 4, {4, 0, 0}},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+
+        const test_acl_entry entries[] = {
+            {ACL_TAG_USER_OBJ, 6, none},
+            cases[i].named,
+            {ACL_TAG_GROUP_OBJ, cases[i].group, none},
+            {ACL_TAG_MASK, cases[i].mask, none},
+            {ACL_TAG_OTHER, 0, none}};
+
+        uint8_t acl[ACL_XATTR_HEADER + TEST_ACL_MAX * ACL_XATTR_ENTRY];
+        size_t size = test_acl(acl, entries, 5);
+
+        acl_rights out = {0};
+        testrun(acl_parse(acl, size, owner, &out));
+        testrun(cases[i].expected.others == out.others);
+        testrun(cases[i].expected.own_groups == out.own_groups);
+        testrun(cases[i].expected.group == out.group);
+    }
+
+    if (0 != geteuid())
+        return testrun_log_skipped("a config of root with an ACL for the "
+                                   "effective user (no root)");
+
+    // of root, the service runs as user 1
+    char path[] = "/tmp/ov_config_test_XXXXXX";
+    int fd = mkstemp(path);
+    testrun(0 <= fd);
+
+    const test_acl_entry entries[] = {{ACL_TAG_USER_OBJ, 6, none},
+                                      {ACL_TAG_USER, 6, 1},
+                                      {ACL_TAG_GROUP_OBJ, 4, none},
+                                      {ACL_TAG_MASK, 6, none},
+                                      {ACL_TAG_OTHER, 0, none}};
+    uint8_t acl[ACL_XATTR_HEADER + TEST_ACL_MAX * ACL_XATTR_ENTRY];
+    size_t size = test_acl(acl, entries, 5);
+
+    if (0 != fsetxattr(fd, ACL_XATTR_NAME, acl, size, 0)) {
+        testrun(ENOTSUP == errno);
+        close(fd);
+        unlink(path);
+        return testrun_log_skipped("no ACLs in /tmp");
+    }
+
+    testrun(0 == seteuid(1));
+    bool trusted = ov_config_fd_trusted(fd, path, false);
+    testrun(0 == seteuid(0));
+    testrun(trusted);
+
+    // of another one which runs it that is somebody else
+    testrun(0 == seteuid(2));
+    trusted = ov_config_fd_trusted(fd, path, false);
+    testrun(0 == seteuid(0));
+
+    // seteuid made the process undumpable: LeakSanitizer could not look at
+    // it at the exit, without CAP_SYS_PTRACE (as in a container)
+    testrun(0 == prctl(PR_SET_DUMPABLE, 1, 0, 0, 0));
+    testrun(!trusted);
+
+    close(fd);
+    testrun(0 == unlink(path));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* An ACL which lets others write: with it the bits of the group are its
+ * mask, so user:nobody:rw looked like a user private group */
+static int check_config_acl(void) {
+
+    const uint32_t none = UINT32_MAX;
+    const uint32_t nobody = 65534;
+    const uint32_t self = (uint32_t)geteuid();
+
+    const struct {
+
+        test_acl_entry named;
+        uint16_t mask;
+        bool trusted;
+
+    } cases[] = {
+        {{ACL_TAG_USER, 6, nobody}, 6, false},
+        {{ACL_TAG_USER, 2, nobody}, 6, false},
+        {{ACL_TAG_GROUP, 6, nobody}, 6, false},
+        {{ACL_TAG_USER, 4, nobody}, 4, true},
+        {{ACL_TAG_GROUP, 4, nobody}, 4, true},
+        {{ACL_TAG_USER, 4, nobody}, 6, true},  // nobody writes but the mask
+        {{ACL_TAG_USER, 6, nobody}, 4, true},  // the mask takes the write
+        {{ACL_TAG_USER, 6, self}, 6, true},    // the owner
+        {{ACL_TAG_USER, 6, 0}, 6, true},       // root
+    };
+
+    for (int directory = 0; directory < 2; directory++) {
+
+        char path[] = "/tmp/ov_config_test_XXXXXX";
+        if (directory) {
+            testrun(mkdtemp(path));
+        } else {
+            int tmp = mkstemp(path);
+            testrun(0 <= tmp);
+            close(tmp);
+        }
+
+        int fd = open(path, O_RDONLY);
+        testrun(0 <= fd);
+        testrun(0 == fchown(fd, (uid_t)-1, getegid()));
+
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+
+            const uint16_t x = directory ? 1 : 0;
+            const test_acl_entry entries[] = {
+                {ACL_TAG_USER_OBJ, (uint16_t)(6 | x), none},
+                cases[i].named,
+                {ACL_TAG_GROUP_OBJ, 0, none},
+                {ACL_TAG_MASK, cases[i].mask, none},
+                {ACL_TAG_OTHER, 0, none}};
+
+            // (a named group follows the group of the owner)
+            test_acl_entry sorted[5];
+            memcpy(sorted, entries, sizeof(sorted));
+            if (ACL_TAG_GROUP == cases[i].named.tag) {
+                sorted[1] = entries[2];
+                sorted[2] = entries[1];
+            }
+
+            uint8_t acl[ACL_XATTR_HEADER + TEST_ACL_MAX * ACL_XATTR_ENTRY];
+            size_t size = test_acl(acl, sorted, 5);
+
+            if (0 != fsetxattr(fd, ACL_XATTR_NAME, acl, size, 0)) {
+                testrun(ENOTSUP == errno);
+                testrun_log("no ACLs in /tmp: not tested");
+                break;
+            }
+
+            fake_users_set(1, 0);
+            testrun(cases[i].trusted ==
+                    ov_config_fd_trusted(fd, path, directory));
+        }
+
+        fake_users.on = false;
+        close(fd);
+        testrun(0 == (directory ? rmdir(path) : unlink(path)));
+    }
+
+    // one which is not understood is refused, whatever it grants
+    uint8_t acl[ACL_XATTR_HEADER + TEST_ACL_MAX * ACL_XATTR_ENTRY];
+    const test_acl_entry plain[] = {{ACL_TAG_USER_OBJ, 6, none},
+                                    {ACL_TAG_GROUP_OBJ, 4, none},
+                                    {ACL_TAG_OTHER, 0, none}};
+    size_t size = test_acl(acl, plain, 3);
+    testrun(!acl_grants_write(acl, size, self));
+    testrun(!acl_grants_write(acl, ACL_XATTR_HEADER, self));
+    for (size_t cut = 0; cut < size; cut++) {
+        testrun((ACL_XATTR_HEADER != cut % ACL_XATTR_ENTRY) ==
+                acl_grants_write(acl, cut, self));
+    }
+    acl[0] = 3;
+    testrun(acl_grants_write(acl, size, self));
+    acl[0] = ACL_XATTR_VERSION;
+    acl[ACL_XATTR_HEADER] = 0x40;
+    testrun(acl_grants_write(acl, size, self));
+
+    // named entries without a mask
+    const test_acl_entry unmasked[] = {{ACL_TAG_USER, 2, nobody}};
+    size = test_acl(acl, unmasked, 1);
+    testrun(acl_grants_write(acl, size, self));
+
+    return testrun_log_success();
+}
+
+#elif defined(__APPLE__)
+
+static bool chmod_acl(const char *path, const char *how, const char *entry) {
+
+    char command[256] = {0};
+    snprintf(command, sizeof(command), "/bin/chmod %s '%s' %s", how, entry,
+             path);
+    return 0 == system(command);
+}
+
+static int check_acl_parse(void) {
+
+    // an ACL of the effective user, who is not the owner
+    acl_rights rights = {0};
+    char path[] = "/tmp/ov_config_test_XXXXXX";
+    int fd = mkstemp(path);
+    testrun(0 <= fd);
+
+    const struct passwd *self = getpwuid(geteuid());
+    testrun(self);
+    char entry[128] = {0};
+    snprintf(entry, sizeof(entry), "user:%s allow read,write", self->pw_name);
+    testrun(chmod_acl(path, "+a", entry));
+
+    struct stat st = {0};
+    testrun(0 == fstat(fd, &st));
+    st.st_uid = geteuid() + 1;
+    testrun(fd_acl_rights(fd, &st, &rights));
+    testrun(0 == rights.others);
+
+    close(fd);
+    testrun(0 == unlink(path));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The mode shows nothing of an ACL here */
+static int check_config_acl(void) {
+
+    const struct {
+
+        const char *entry;
+        bool trusted;
+
+    } cases[] = {
+        {"user:nobody allow write", false},
+        {"group:nobody allow append", false},
+        {"group:everyone allow writesecurity", false},
+        {"user:nobody allow chown", false},
+        {"user:nobody allow read", true},
+        {"group:everyone deny delete", true},
+        {"group:everyone deny write", true},
+        {"user:root allow write", true},
+    };
+
+    for (int directory = 0; directory < 2; directory++) {
+
+        char path[] = "/tmp/ov_config_test_XXXXXX";
+        if (directory) {
+            testrun(mkdtemp(path));
+        } else {
+            int tmp = mkstemp(path);
+            testrun(0 <= tmp);
+            close(tmp);
+        }
+
+        int fd = open(path, O_RDONLY);
+        testrun(0 <= fd);
+
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            testrun(chmod_acl(path, "+a", cases[i].entry));
+            testrun(cases[i].trusted ==
+                    ov_config_fd_trusted(fd, path, directory));
+            testrun(chmod_acl(path, "-a", cases[i].entry));
+            testrun(ov_config_fd_trusted(fd, path, directory));
+        }
+
+        close(fd);
+        testrun(0 == (directory ? rmdir(path) : unlink(path)));
+    }
+
+    return testrun_log_success();
+}
+
+#else
+
+static int check_config_acl(void) {
+    return testrun_log_skipped("no ACLs of this system are known");
+}
+
+static int check_acl_parse(void) {
+    return testrun_log_skipped("no ACLs of this system are known");
+}
+
+#endif
+
+/*----------------------------------------------------------------------------*/
+
+static int check_fd_acl_is_private(void) {
+
+    testrun(!ov_config_fd_acl_is_private(-1));
+
+    char path[] = "/tmp/ov_config_test_XXXXXX";
+    int fd = mkstemp(path);
+    testrun(0 <= fd);
+    testrun(ov_config_fd_acl_is_private(fd));
+
+#if defined(__linux__)
+
+    const uint32_t none = UINT32_MAX;
+    const struct {
+        test_acl_entry named;
+        bool private;
+    } cases[] = {{{ACL_TAG_USER, 4, 65534}, false},
+                 {{ACL_TAG_USER, 4, (uint32_t)geteuid()}, true},
+                 {{ACL_TAG_GROUP, 4, (uint32_t)getegid()}, true},
+                 {{ACL_TAG_GROUP, 6, (uint32_t)getegid()}, false}};
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+
+        const bool group = (ACL_TAG_GROUP == cases[i].named.tag);
+        const test_acl_entry own = {ACL_TAG_GROUP_OBJ, 0, none};
+        const test_acl_entry entries[] = {
+            {ACL_TAG_USER_OBJ, 6, none},
+            group ? own : cases[i].named,
+            group ? cases[i].named : own,
+            {ACL_TAG_MASK, 6, none},
+            {ACL_TAG_OTHER, 0, none}};
+
+        uint8_t acl[ACL_XATTR_HEADER + TEST_ACL_MAX * ACL_XATTR_ENTRY];
+        size_t size = test_acl(acl, entries, 5);
+
+        if (0 != fsetxattr(fd, ACL_XATTR_NAME, acl, size, 0)) {
+            testrun(ENOTSUP == errno);
+            close(fd);
+            unlink(path);
+            return testrun_log_skipped("no ACLs in /tmp");
+        }
+
+        testrun(cases[i].private == ov_config_fd_acl_is_private(fd));
+    }
+
+#elif defined(__APPLE__)
+
+    const struct {
+        const char *entry;
+        bool private;
+    } cases[] = {{"user:nobody allow read", false},
+                 {"group:staff allow read", false},
+                 {"user:nobody allow write", false},
+                 {"user:nobody deny read", true},
+                 {"user:nobody allow readattr", true},
+                 {"user:root allow read", true}};
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        testrun(chmod_acl(path, "+a", cases[i].entry));
+        testrun(cases[i].private == ov_config_fd_acl_is_private(fd));
+        testrun(chmod_acl(path, "-a", cases[i].entry));
+    }
+
+#endif
+
+    close(fd);
+    testrun(0 == unlink(path));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 OV_TEST_RUN("ov_config", test_ov_config_default_config_file_for,
+            check_config_users_not_listed, check_config_acl,
+            check_acl_parse, check_fd_acl_is_private,
             test_ov_config_load, test_ov_config_load_formats,
             test_ov_config_path_from_command_line,
             test_ov_config_from_command_line, test_ov_config_double_or_default,
             test_ov_config_u32_or_default, test_ov_config_u64_or_default,
             test_ov_config_bool_or_default,
             check_config_limits, check_config_values,
-            check_config_command_line_refused);
+            check_config_command_line_refused, check_config_read_fd,
+            check_read_fd_wipes_blocks);

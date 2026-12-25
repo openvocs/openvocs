@@ -33,8 +33,86 @@
 #include <ov_base/ov_error_codes.h>
 #include <ov_value/ov_value_api.h>
 
+#include <math.h>
 #include <openssl/crypto.h>
 #include <string.h>
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_interconnect_msg_set_capabilities(ov_value *object) {
+
+    if (!object)
+        return false;
+
+    ov_value *version = ov_value_number(OV_INTERCONNECT_MSG_PROTOCOL);
+
+    if (!ov_value_object_set(object, OV_INTERCONNECT_MSG_VERSION, version)) {
+        ov_value_free(version);
+        return false;
+    }
+
+    ov_value *list = ov_value_array();
+    ov_value *item =
+        ov_value_string(OV_INTERCONNECT_CAPABILITY_SIGNED_KEEPALIVE);
+
+    if (!ov_value_array_push(list, item)) {
+        ov_value_free(item);
+        ov_value_free(list);
+        return false;
+    }
+
+    if (!ov_value_object_set(object, OV_INTERCONNECT_MSG_CAPABILITIES, list)) {
+        ov_value_free(list);
+        return false;
+    }
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+uint32_t ov_interconnect_msg_get_version(const ov_value *object) {
+
+    const ov_value *value =
+        ov_value_object_get(object, OV_INTERCONNECT_MSG_VERSION);
+
+    if (!ov_value_is_number(value))
+        return 1;
+
+    const double version = ov_value_get_number(value);
+
+    if (!isfinite(version) || (version < 1) || (version > UINT32_MAX) ||
+        (floor(version) != version))
+        return 1;
+
+    return (uint32_t)version;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_interconnect_msg_has_capability(const ov_value *object,
+                                        const char *capability) {
+
+    const ov_value *list =
+        ov_value_object_get(object, OV_INTERCONNECT_MSG_CAPABILITIES);
+
+    if (!capability || !ov_value_is_array(list))
+        return false;
+
+    const size_t count = ov_value_array_count(list);
+
+    for (size_t i = 0; i < count; i++) {
+
+        const char *item = ov_value_get_string(ov_value_array_get(list, i));
+
+        if (item && (0 == strcmp(item, capability)))
+            return true;
+    }
+
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
 
 ov_value *ov_interconnect_msg_register(const char *name,
                                             const char *pass) {

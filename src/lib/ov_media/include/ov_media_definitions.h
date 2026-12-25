@@ -29,6 +29,10 @@
 #ifndef ov_media_definitions_h
 #define ov_media_definitions_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Signaling message kind for WebRTC/SDP media negotiation. */
 typedef enum {
 
@@ -60,5 +64,10 @@ typedef enum {
 ov_media_type ov_media_type_from_string(const char *string);
 /** Return the wire string for an ov_media_type, or NULL if invalid. */
 const char *ov_media_type_to_string(ov_media_type type);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_media_definitions_h */

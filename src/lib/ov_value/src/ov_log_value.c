@@ -166,6 +166,19 @@ ov_value *ov_log_value_check(const ov_value *value) {
 
 /*----------------------------------------------------------------------------*/
 
+/* 0 for what is no integer up to NUMBER_MAX: a cast of it is not defined */
+static uint64_t number_of(const ov_value *message, const char *key) {
+
+    uint64_t number = 0;
+
+    return ov_value_get_uint64(ov_value_object_get(message, key), NUMBER_MAX,
+                               &number)
+               ? number
+               : 0;
+}
+
+/*----------------------------------------------------------------------------*/
+
 bool ov_log_value_forward(const ov_value *message, const char *origin) {
 
     const char *uuid = string_of(message, "uuid");
@@ -174,15 +187,13 @@ bool ov_log_value_forward(const ov_value *message, const char *origin) {
     if (!uuid || !time) return false;
 
     ov_log_entry entry = {
-        .pid =
-            (int64_t)ov_value_get_number(ov_value_object_get(message, "pid")),
+        .pid = (int64_t)number_of(message, "pid"),
         .application = string_of(message, "application"),
         .host = string_of(message, "host"),
         .level = ov_log_level_from_string(string_of(message, "level")),
         .file = string_of(message, "file"),
         .function = string_of(message, "function"),
-        .line =
-            (size_t)ov_value_get_number(ov_value_object_get(message, "line")),
+        .line = (size_t)number_of(message, "line"),
         .message = string_of(message, "message"),
         .origin = origin};
 

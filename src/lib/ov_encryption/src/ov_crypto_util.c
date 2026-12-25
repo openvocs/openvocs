@@ -32,6 +32,7 @@
 #include "../include/ov_crypto_util.h"
 
 #include <openssl/crypto.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
@@ -69,7 +70,10 @@ bool ov_crypto_random_bytes(uint8_t *out, size_t size) {
 
     if (!out || (0 == size) || ((size_t)INT_MAX < size)) return false;
 
-    return 1 == RAND_bytes(out, (int)size);
+    if (1 == RAND_bytes(out, (int)size)) return true;
+
+    ERR_clear_error();
+    return false;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -105,7 +109,10 @@ bool ov_crypto_hash(ov_crypto_hash_alg alg, const uint8_t *data, size_t size,
     static const uint8_t empty = 0;
     const uint8_t *src = data ? data : &empty;
 
-    if (1 != EVP_Digest(src, size, out, &len, md, NULL)) return false;
+    if (1 != EVP_Digest(src, size, out, &len, md, NULL)) {
+        ERR_clear_error(); // else the next one to ask for its error gets it
+        return false;
+    }
 
     *out_size = (size_t)len;
     return true;
@@ -150,6 +157,7 @@ bool ov_crypto_hash_fd(ov_crypto_hash_alg alg, int fd, uint8_t *out,
 
     ok = ok && (1 == EVP_DigestFinal_ex(ctx, out, &len));
     EVP_MD_CTX_free(ctx);
+    if (!ok) ERR_clear_error();
     OPENSSL_cleanse(buffer, sizeof(buffer));
 
     if (!ok) return false;
@@ -180,7 +188,10 @@ bool ov_crypto_hmac(ov_crypto_hash_alg alg, const uint8_t *data,
     const void *k = key ? key : (const void *)&empty;
     unsigned int len = 0;
 
-    if (!HMAC(md, k, (int)key_size, msg, data_size, out, &len)) return false;
+    if (!HMAC(md, k, (int)key_size, msg, data_size, out, &len)) {
+        ERR_clear_error();
+        return false;
+    }
 
     *out_size = (size_t)len;
     return true;

@@ -305,6 +305,75 @@ int test_ov_sip_io_buffer_drop(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* No more than max_size bytes are buffered for a socket, also with a
+ * message which is not complete in front of a large input; a drop within
+ * the callback stops the parsing of the rest of a large input */
+int test_ov_sip_io_buffer_bound_and_stop(void) {
+
+    alarm(30);
+
+    struct userdata data = {0};
+    const size_t max = 256;
+
+    ov_sip_io_buffer *io = ov_sip_io_buffer_create((ov_sip_io_buffer_config){
+        .callback.userdata = &data,
+        .callback.success = cb_success,
+        .callback.failure = cb_failure,
+        .message.buffer.max_size = max});
+
+    testrun(io);
+    data.io = io;
+
+    const char *ack = "ACK sip:a@b SIP/2.0\r\n\r\n";
+    const size_t ack_len = strlen(ack);
+    const size_t count = 100;
+
+    char *many = calloc(1, count * ack_len + 64);
+    testrun(many);
+
+    // the start of a message, then a lot of them at once
+    testrun(push(io, 1, "ACK sip:a@b "));
+    for (size_t i = 0; i < count; i++)
+        strcat(many, i ? ack : "SIP/2.0\r\n\r\n");
+    strcat(many, "ACK sip:a@b SIP/2.0\r\n");
+
+    testrun(push(io, 1, many));
+    testrun(count == (size_t)data.success);
+    testrun(0 == data.failure);
+
+    intptr_t key = 1;
+    sip_conn_buf *conn = ov_dict_get(io->dict, (void *)key);
+    testrun(conn);
+    testrun(conn->buf->length <= max);
+    testrun(conn->buf->capacity <= max);
+
+    testrun(push(io, 1, "\r\n"));
+    testrun(count + 1 == (size_t)data.success);
+
+    /* a drop within the callback: nothing of the rest is parsed, there is
+     * no buffer of the socket afterwards */
+
+    data.success = 0;
+    data.drop = true;
+    many[0] = 0;
+    for (size_t i = 0; i < count; i++)
+        strcat(many, ack);
+
+    testrun(push(io, 1, many));
+    testrun(1 == data.success);
+    testrun(0 == data.failure);
+    testrun(NULL == ov_dict_get(io->dict, (void *)key));
+
+    free(many);
+    testrun(NULL == ov_sip_io_buffer_free(io));
+
+    alarm(0);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 /* A body which is bigger than what is parsed with its header, and messages
  * behind it: each one once */
 int test_ov_sip_io_buffer_big_body(void) {
@@ -542,10 +611,16 @@ int test_sip_conn_buf(void) {
     testrun(1100 == c->buf->length);
     testrun(1100 == c->buf->capacity);
 
-    // the limit itself is checked by the push
+    // no more than the max size is ever buffered
+    testrun(!sip_conn_buf_append(c, (const uint8_t *)data, 1, 1100));
+    testrun(1100 == c->buf->length);
+
+    // consumed bytes are compacted to make room
+    c->offset = 100;
     testrun(sip_conn_buf_append(c, (const uint8_t *)data, 100, 1100));
-    testrun(1200 == c->buf->length);
-    testrun(1200 <= c->buf->capacity);
+    testrun(0 == c->offset);
+    testrun(1100 == c->buf->length);
+    testrun(1100 == c->buf->capacity);
 
     testrun(NULL == sip_conn_buf_free(c));
 
@@ -1091,6 +1166,7 @@ int all_tests(void) {
         testrun_test(test_ov_sip_io_buffer_push);
         testrun_test(test_ov_sip_io_buffer_drop);
         testrun_test(test_ov_sip_io_buffer_max_size);
+        testrun_test(test_ov_sip_io_buffer_bound_and_stop);
         testrun_test(test_ov_sip_io_buffer_big_body);
         testrun_test(test_sip_conn_buf);
         testrun_test(test_ov_sip_io_buffer_push_input);

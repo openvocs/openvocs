@@ -32,6 +32,8 @@
 #include "ov_sip_pointer_internal.h"
 #include "../include/ov_sip_header.h"
 
+#include <ctype.h>
+
 
 static ov_sip_parser_state parse_version(const uint8_t *buffer,
                                                    size_t length,
@@ -156,6 +158,15 @@ ov_sip_parser_state ov_sip_i_parse_status_line(const uint8_t *buffer,
         goto error;
 
     if (3 != (end - start))
+        goto error;
+
+    /* Status-Code = 3DIGIT (RFC 3261 25.1): 000 or the like would be a
+     * response of code 0, which is taken for a request. 7xx .. 9xx are
+     * parsed (the framing of the message is intact, a stream transport
+     * skips just that message) and refused by ov_sip_message_validate
+     * (RFC 3261 7.2, 21: 1xx .. 6xx). */
+    if ((!isdigit(start[0])) || (!isdigit(start[1])) || (!isdigit(start[2])) ||
+        (status->code < 100))
         goto error;
 
     // parse phrase
@@ -435,14 +446,27 @@ static ov_sip_parser_state parse_header_line(const uint8_t *buffer,
     OV_ASSERT(lineend);
 
     /* Cut trailing whitespace, a value may be empty
-     * (e.g. "Subject: \r\n") */
+     * (e.g. "Subject: \r\n"). LWS: a fold of whitespace only at the end
+     * ("Subject: a\r\n \r\n") is cut as well, its CRLF is no field
+     * content. Each CRLF within the value is one of a fold. */
 
-    ptr = lineend - 1;
+    size_t value_length = (size_t)(lineend - line->value.start);
 
-    while ((ptr >= line->value.start) && ov_sip_i_is_whitespace(*ptr))
-        ptr--;
+    while (value_length > 0) {
 
-    line->value.length = (size_t)((ptr + 1) - line->value.start);
+        const uint8_t c = line->value.start[value_length - 1];
+
+        if (ov_sip_i_is_whitespace(c)) {
+            value_length--;
+        } else if (('\n' == c) && (value_length > 1) &&
+                   ('\r' == line->value.start[value_length - 2])) {
+            value_length -= 2;
+        } else {
+            break;
+        }
+    }
+
+    line->value.length = value_length;
 
     if (!ov_sip_i_is_field_content(line->value.start, line->value.length))
         goto error;
@@ -889,6 +913,7 @@ ov_sip_message *ov_sip_message_pop(ov_buffer **input,
 
     msg->magic_byte = OV_SIP_MESSAGE_MAGIC_BYTE;
     msg->config = cfg;
+    msg->header_allocated = cfg.header.capacity;
     msg->buffer = buffer;
 
     uint8_t *next = NULL;
