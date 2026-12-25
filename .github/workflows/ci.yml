@@ -34,13 +34,16 @@ jobs:
 
   # Ubuntu 24.04 with all tools (clang, cppcheck, doxygen, codecs). tsan needs
   # setarch -R, which docker only allows without its seccomp profile.
+  # --init, of each job: PID 1 of the container is "tail" else, which does not
+  # collect processes whose parent ended. Tests which look whether such a
+  # process is gone (ov_host_test, scripts/test_ci.sh) fail then.
   test:
     name: ${{ matrix.step }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     container:
       image: ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
-      options: ${{ matrix.options }}
+      options: --init ${{ matrix.options }}
     strategy:
       fail-fast: false
       matrix:
@@ -104,7 +107,9 @@ jobs:
     name: distro (${{ matrix.name }})
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    container: ${{ matrix.image }}
+    container:
+      image: ${{ matrix.image }}
+      options: --init
     strategy:
       fail-fast: false
       matrix:
@@ -160,6 +165,7 @@ jobs:
     timeout-minutes: 90
     container:
       image: ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
+      options: --init
     strategy:
       fail-fast: false
       matrix:

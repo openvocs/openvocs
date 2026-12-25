@@ -37,7 +37,9 @@ jobs:
     name: package (${{ matrix.name }})
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    container: ${{ matrix.image }}
+    container:
+      image: ${{ matrix.image }}
+      options: --init
     strategy:
       fail-fast: false
       matrix:
