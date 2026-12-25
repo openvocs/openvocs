@@ -4075,6 +4075,8 @@ int test_ov_ice_transactions_limits(void) {
 
     /* Expired: as soon as another one is created, all of them */
 
+    // (the clock starts with the host: that may be up for less than the lifetime)
+    ice->config.limits.transaction_lifetime_usecs = 1;
     for (Transaction *t = ice->transaction_list; t; t = ov_node_next(t))
         t->created = 1;
 
