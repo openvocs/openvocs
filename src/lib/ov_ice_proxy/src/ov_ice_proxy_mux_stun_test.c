@@ -974,6 +974,10 @@ int test_invalidate_transactions(void) {
     testrun(transaction);
     transaction->created = 1;
 
+    // (the clock starts with the host: that may be up for less than 5 minutes)
+    proxy->public.config.config.limits.transaction_lifetime_usecs =
+        ov_time_get_current_time_usecs() - transaction->created;
+
     testrun(ov_event_loop_timer_unset(
         t.loop, proxy->timer.transactions_invalidate, NULL));
     testrun(invalidate_transactions(0, proxy));
