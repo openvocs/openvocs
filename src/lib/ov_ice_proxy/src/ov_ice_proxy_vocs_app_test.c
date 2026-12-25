@@ -28,12 +28,17 @@
         ------------------------------------------------------------------------
 */
 #include "ov_ice_proxy_vocs_app.c"
+#include <ov_base/ov_time.h>
 #include <ov_test/testrun.h>
 
 #include <fcntl.h>
 #include <sys/socket.h>
 
-#define TEST_LOGIN_PATH "/tmp/ov_ice_proxy_vocs_app_test_password"
+/* (of this process: the test may run more than once at the same time) */
+static char test_login_path[100] = {0};
+
+/* Deadline for what is to happen, nothing but a defect reaches it */
+#define WAIT_MAX_USECS (60ULL * 1000 * 1000)
 
 static bool write_test_password(const char *path) {
 
@@ -157,7 +162,7 @@ app_config(ov_event_loop *loop, ov_io *io, ov_socket_configuration manager) {
     c.loop = loop;
     c.io = io;
     c.manager = manager;
-    snprintf(c.login.path, sizeof(c.login.path), "%s", TEST_LOGIN_PATH);
+    snprintf(c.login.path, sizeof(c.login.path), "%s", test_login_path);
 
     c.proxy.multiplexing = true;
     c.proxy.socket.internal =
@@ -174,7 +179,10 @@ app_config(ov_event_loop *loop, ov_io *io, ov_socket_configuration manager) {
 
 static int accept_manager_connection(ov_event_loop *loop, int listener) {
 
-    for (size_t i = 0; i < 300; i++) {
+    // (more than the reconnect interval and its jitter)
+    const uint64_t deadline = ov_time_get_current_time_usecs() + WAIT_MAX_USECS;
+
+    while (ov_time_get_current_time_usecs() < deadline) {
 
         loop->run(loop, 10000);
 
@@ -236,9 +244,11 @@ int test_ov_ice_proxy_vocs_app_create(void) {
     int conn = accept_manager_connection(loop, listener);
     testrun(conn >= 0);
 
-    for (size_t i = 0; (i < 100) && (app->socket < 0); i++) {
+    uint64_t start = ov_time_get_current_time_usecs();
+
+    while ((app->socket < 0) &&
+           (ov_time_get_current_time_usecs() - start < WAIT_MAX_USECS))
         loop->run(loop, 10000);
-    }
 
     testrun(app->socket >= 0);
     int socket = app->socket;
@@ -272,9 +282,11 @@ int test_ov_ice_proxy_vocs_app_create(void) {
     res = ov_value_free(res);
     msg = ov_value_free(msg);
 
-    for (size_t i = 0; (i < 300) && (app->socket >= 0); i++) {
+    start = ov_time_get_current_time_usecs();
+
+    while ((app->socket >= 0) &&
+           (ov_time_get_current_time_usecs() - start < WAIT_MAX_USECS))
         loop->run(loop, 10000);
-    }
 
     testrun(-1 == app->socket);
     testrun(0 == ov_ice_proxy_vocs_count_sessions(app->proxy));
@@ -347,7 +359,10 @@ static bool manager_setup(Manager *m) {
         return false;
     ov_socket_ensure_nonblocking(m->conn);
 
-    for (size_t i = 0; (i < 100) && (m->app->socket < 0); i++)
+    const uint64_t start = ov_time_get_current_time_usecs();
+
+    while ((m->app->socket < 0) &&
+           (ov_time_get_current_time_usecs() - start < WAIT_MAX_USECS))
         m->loop->run(m->loop, 10000);
 
     return m->app->socket >= 0;
@@ -417,10 +432,14 @@ static ov_value *manager_next(Manager *m) {
 /*----------------------------------------------------------------------------*/
 
 /* The message sent to the manager with the uuid or event given */
-static ov_value *manager_read_tries(Manager *m, const char *uuid,
-                                    const char *event, size_t tries) {
+static ov_value *manager_read_until(Manager *m, const char *uuid,
+                                    const char *event, uint64_t usecs) {
 
-    for (size_t i = 0; i < tries; i++) {
+    const uint64_t start = ov_time_get_current_time_usecs();
+
+    // (each takes 1 ms: at least 20 of them)
+    for (size_t i = 0;
+         (i < 20) || (ov_time_get_current_time_usecs() - start < usecs); i++) {
 
         ov_value *v = NULL;
         while ((v = manager_next(m))) {
@@ -451,13 +470,13 @@ static ov_value *manager_read_tries(Manager *m, const char *uuid,
 
 static ov_value *manager_read(Manager *m, const char *uuid, const char *event) {
 
-    return manager_read_tries(m, uuid, event, 300);
+    return manager_read_until(m, uuid, event, WAIT_MAX_USECS);
 }
 
 /* Nothing sent: a short wait only */
 static bool manager_read_none(Manager *m, const char *uuid) {
 
-    ov_value *v = manager_read_tries(m, uuid, NULL, 20);
+    ov_value *v = manager_read_until(m, uuid, NULL, 0);
     bool none = (NULL == v);
     v = ov_value_free(v);
     return none;
@@ -1054,7 +1073,9 @@ int test_app_config_from_value_more(void) {
 int all_tests(void) {
 
     testrun_init();
-    if (!write_test_password(TEST_LOGIN_PATH)) return -1;
+    snprintf(test_login_path, sizeof(test_login_path),
+             "/tmp/ov_ice_proxy_vocs_app_test_password_%i", (int)getpid());
+    if (!write_test_password(test_login_path)) return -1;
     testrun_test(test_case);
     testrun_test(test_ov_ice_proxy_vocs_app_config_from_value);
     testrun_test(test_ov_ice_proxy_vocs_app_create);
@@ -1068,7 +1089,7 @@ int all_tests(void) {
     testrun_test(test_app_proxy_callbacks);
     testrun_test(test_app_create_invalid);
     testrun_test(test_app_config_from_value_more);
-    unlink(TEST_LOGIN_PATH);
+    unlink(test_login_path);
 
     return testrun_counter;
 }

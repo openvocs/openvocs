@@ -1,0 +1,15 @@
+{
+  "id": "localhost",
+  "users": {
+    "alice": {
+      "id": "alice",
+      "password": {
+        "workfactor": 1024,
+        "blocksize": 8,
+        "parallel": 1,
+        "hash": "r66FdG9QyKPVXn6hET8G9X6dpi1/wXi1P/soHLjuvcA=",
+        "salt": "XLC0x3MUwN2foUdAdgcuzLUwrar512Q19SszwujaMsw="
+      }
+    }
+  }
+}

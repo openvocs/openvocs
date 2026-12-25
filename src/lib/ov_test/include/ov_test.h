@@ -37,6 +37,10 @@
 
 #include <ov_arch/ov_arch_compile.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /**
@@ -69,7 +73,7 @@ void ov_test_set_exit_hook(void (*hook)(void));
  * which nothing calls: -Wunused-function (in -Wall) reports it with gcc and
  * clang, whether the test is still listed in OV_TEST_RUN or not.
  *
- * test_func itself only logs and succeeds. It carries
+ * test_func itself only logs, and is counted as skipped. It carries
  * OV_ARCH_COMPILE_ATTRIBUTE_WARNING in addition: clang (diagnose_if,
  * -Wuser-defined-warnings) reports each use of it, also its address in
  * OV_TEST_RUN (checked with Apple clang 21); gcc (warning attribute)
@@ -90,8 +94,7 @@ void ov_test_set_exit_hook(void (*hook)(void));
 #define ov_test_disabled(test_func)                                            \
     OV_ARCH_COMPILE_ATTRIBUTE_WARNING("Test " #test_func " disabled")          \
     int test_func(void) {                                                      \
-        testrun_log_function_info("Test " #test_func " Disabled");             \
-        return testrun_log_success();                                          \
+        return testrun_log_skipped("disabled");                                \
     }                                                                          \
     static int test_func##_disabled(void)
 
@@ -107,7 +110,9 @@ unsigned ov_test_random_seed(void);
 
 /**
  * Runs all the tests given in turn and exits: successfully if all of them
- * returned a positive value, with failure if one or more returned 0 or less.
+ * returned a positive value, with failure if one or more returned 0 or less,
+ * or if there was no test at all. A test which returns
+ * testrun_log_skipped("why") is no failure, the summary counts it as skipped.
  * A failed test does not stop the run, the number of failed tests is
  * printed to stderr. The exit hook is called in either case.
  */
@@ -153,7 +158,8 @@ unsigned ov_test_random_seed(void);
 
 /**
  * Runs all of the 0 terminated list of `tests`.
- * @return EXIT_SUCCESS if all passed, else EXIT_FAILURE
+ * @return EXIT_SUCCESS if all passed or were skipped, else EXIT_FAILURE, also
+ * without any test
  */
 int ov_test_run_tests(char const *test_name, char const *binary_path,
                       int (**tests)(void));
@@ -194,5 +200,10 @@ void ov_test_ignore_signals(void);
             abort();                                                           \
         }                                                                      \
     } while (0)
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif

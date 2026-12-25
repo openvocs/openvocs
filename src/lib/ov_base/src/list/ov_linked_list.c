@@ -35,14 +35,15 @@ This file is part of the openvocs project. https://openvocs.org
 #include "../../include/ov_registered_cache.h"
 
 #include "../../include/ov_linked_list.h"
+#include <stdatomic.h>
 
 /******************************************************************************
  *                            Process wide caches
  ******************************************************************************/
 
 /* REMEMBER: Caches are thread-safe ! */
-static ov_registered_cache *g_list_cache = 0;
-static ov_registered_cache *g_list_entity_cache = 0;
+static _Atomic(ov_registered_cache *) g_list_cache = NULL;
+static _Atomic(ov_registered_cache *) g_list_entity_cache = NULL;
 
 /******************************************************************************
  *                          INTERNAL DATA STRUCTURES
@@ -157,7 +158,9 @@ static void release_list_entity(ListEntity *entity) {
     }
 
     memset(entity, 0, sizeof(ListEntity));
-    entity = ov_registered_cache_put(g_list_entity_cache, entity);
+    entity = ov_registered_cache_put(
+        atomic_load_explicit(&g_list_entity_cache, memory_order_acquire),
+        entity);
 
     if (0 != entity) {
 
@@ -170,7 +173,8 @@ static void release_list_entity(ListEntity *entity) {
 
 static ListEntity *acquire_list_entity(void) {
 
-    ListEntity *entity = ov_registered_cache_get(g_list_entity_cache);
+    ListEntity *entity = ov_registered_cache_get(
+        atomic_load_explicit(&g_list_entity_cache, memory_order_acquire));
 
     if (0 == entity) {
 
@@ -223,7 +227,8 @@ ov_list *ov_linked_list_create(ov_list_config config) {
     ov_list_default_implementations default_implementations =
         ov_list_get_default_implementations();
 
-    LinkedList *list = ov_registered_cache_get(g_list_cache);
+    LinkedList *list = ov_registered_cache_get(
+        atomic_load_explicit(&g_list_cache, memory_order_acquire));
 
     if (0 == list) {
         list = calloc(1, sizeof(LinkedList));
@@ -299,6 +304,16 @@ error:
 no_list_error:
 
     return 0;
+}
+
+/*---------------------------------------------------------------------------*/
+
+/* Without memory halfway: the NULL items added are taken back, the list is as
+ * it was before the call which failed */
+static void shrink_list_to(ov_list *self, size_t count) {
+
+    // (counted once: the count walks the list)
+    for (size_t n = self->count(self); n > count; n--) self->pop(self);
 }
 
 /*---------------------------------------------------------------------------*/
@@ -404,7 +419,8 @@ static ov_list *impl_linked_list_free(ov_list *self) {
         goto error;
     }
 
-    self = ov_registered_cache_put(g_list_cache, self);
+    self = ov_registered_cache_put(
+        atomic_load_explicit(&g_list_cache, memory_order_acquire), self);
 
     if (0 != self) {
 
@@ -481,14 +497,24 @@ static bool impl_linked_list_set(ov_list *self,
 
     ASSERT_LIST_INVARIANTS(ll);
 
+    // counted only if it may grow: that walks the list
+    const bool grows = (0 == get_entity_at_position(self, pos));
+    const size_t count = grows ? self->count(self) : 0;
+
     ListEntity *entity = expand_list_to_position(self, pos);
-    if (!entity) goto error;
+    if (!entity) {
+        if (grows) shrink_list_to(self, count);
+        goto error;
+    }
 
     if (!entity->next) {
 
         // nothing replaced, *old kept whatever the caller had in it
         if (old) *old = NULL;
-        return self->push(self, item);
+        if (self->push(self, item)) return true;
+
+        shrink_list_to(self, count);
+        goto error;
     }
 
     if (old) *old = entity->next->content;
@@ -517,12 +543,18 @@ static bool impl_linked_list_insert(ov_list *self, size_t pos, void *item) {
 
     ASSERT_LIST_INVARIANTS(ll);
 
+    const bool grows = (0 == get_entity_at_position(self, pos));
+    const size_t count = grows ? self->count(self) : 0;
+
     ListEntity *new = NULL;
     ListEntity *entity = expand_list_to_position(self, pos);
-    if (!entity) goto error;
 
-    new = acquire_list_entity();
-    if (!new) goto error;
+    if (entity) new = acquire_list_entity();
+
+    if (!new) {
+        if (grows) shrink_list_to(self, count);
+        goto error;
+    }
 
     new->last = entity;
     new->next = entity->next;
@@ -832,7 +864,7 @@ void ov_linked_list_enable_caching(size_t capacity) {
     // (NULL: the one which is there stays)
     ov_registered_cache *cache = ov_registered_cache_extend("linked_list", cfg);
     if (cache)
-        g_list_cache = cache;
+        atomic_store_explicit(&g_list_cache, cache, memory_order_release);
 
     /* The cache of the entities is registered here too: else each push
      * allocates its entity and each pop frees it. */
@@ -841,7 +873,8 @@ void ov_linked_list_enable_caching(size_t capacity) {
 
     cache = ov_registered_cache_extend("linked_list_entity", cfg);
     if (cache)
-        g_list_entity_cache = cache;
+        atomic_store_explicit(&g_list_entity_cache, cache,
+                              memory_order_release);
 }
 
 /*----------------------------------------------------------------------------*/

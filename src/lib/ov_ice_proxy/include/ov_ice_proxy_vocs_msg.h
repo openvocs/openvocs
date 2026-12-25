@@ -31,6 +31,10 @@
 #define ov_ice_proxy_vocs_msg_h
 
 #include "ov_ice_proxy_vocs_stream_forward.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 #define ov_ice_proxy_vocs_API_VERSION 1 /**< Protocol API version for VOCS ICE proxy messages. */
 
 #define OV_KEY_ICE_SESSION_CREATE "ice_session_create" /**< Event name for creating an ICE session. */
@@ -215,5 +219,10 @@ ov_value *ov_ice_proxy_vocs_msg_talk(const char *uuid,
 
 /** Create an ice_session_state query message for session_uuid. */
 ov_value *ov_ice_proxy_vocs_msg_session_state(const char *session_uuid);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_ice_proxy_vocs_msg_h */

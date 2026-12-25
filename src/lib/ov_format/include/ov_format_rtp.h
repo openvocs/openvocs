@@ -43,6 +43,10 @@
 #include "ov_format.h"
 #include "ov_format_registry.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -69,6 +73,7 @@ typedef struct {
     uint32_t ssrc;            /**< 32-bit synchronization source identifier. */
 
 } ov_format_rtp_header;
+/* The layout is frozen: no member is added to it. */
 
 /*----------------------------------------------------------------------------*/
 
@@ -83,6 +88,7 @@ typedef struct {
     uint32_t ids[15]; /**< Array of contributing source (CSRC) identifiers. */
 
 } ov_format_rtp_contributing_sources;
+/* The layout is frozen: no member is added to it. */
 
 /*----------------------------------------------------------------------------*/
 
@@ -102,6 +108,7 @@ typedef struct {
     uint8_t const *payload;
 
 } ov_format_rtp_extension_header;
+/* The layout is frozen: no member is added to it. */
 
 /*****************************************************************************
                     INSTALL function for the format registry
@@ -160,6 +167,11 @@ bool ov_format_rtp_get_padding(ov_format const *f, ov_buffer *padding);
 /*----------------------------------------------------------------------------*/
 #ifdef __cplusplus
 }
+#endif
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
 #endif
 
 #endif

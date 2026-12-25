@@ -128,6 +128,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Type of the daemon within the register message. */
 #define OV_VOCS_DAEMON_TYPE "vocs"
 
@@ -206,6 +210,9 @@ typedef struct ov_vocs_config {
 
     } license; /**< Optional license config for plugin gating */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
+
 } ov_vocs_config;
 
 /*
@@ -261,5 +268,10 @@ ov_vocs *ov_vocs_cast(const void *data);
     loop and io are left to the caller.
 */
 ov_vocs_config ov_vocs_config_from_value(const ov_value *input);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_vocs_h */

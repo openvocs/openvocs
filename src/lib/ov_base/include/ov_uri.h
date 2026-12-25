@@ -39,6 +39,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Parsed RFC 3986 URI components. */
 typedef struct ov_uri {
 
@@ -53,6 +57,7 @@ typedef struct ov_uri {
     char *fragment; /**< Optional fragment identifier (with the leading '#'), or NULL. */
 
 } ov_uri;
+/* The layout is frozen: no member is added to it. */
 
 /*
  *      ------------------------------------------------------------------------
@@ -155,5 +160,10 @@ bool ov_uri_string_is_reference(const char *string, size_t length);
         @returns error if the path will run over (too many ../ contained)
 */
 bool ov_uri_path_remove_dot_segments(const char *in, char *out);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_uri_h */

@@ -30,6 +30,10 @@
 #ifndef ov_turn_create_permission_h
 #define ov_turn_create_permission_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define TURN_CREATE_PERMISSION 0x008 /**< TURN CreatePermission method identifier (RFC 8656). */
 
 #include "ov_stun_frame.h"
@@ -64,5 +68,10 @@ bool ov_turn_create_permission(uint8_t *start, size_t length, uint8_t **next,
                                const uint8_t *key, size_t key_length,
                                const struct sockaddr_storage *address,
                                bool fingerprint);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_turn_create_permission_h */

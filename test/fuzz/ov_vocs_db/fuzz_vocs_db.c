@@ -63,6 +63,20 @@ static const char *pick_id(uint8_t sel, char *dyn_buf, size_t dyn_cap,
     }
 }
 
+/* Cheap password hashes (scrypt N = 1024, the least the DB takes): with
+ * the default parameters each password set or checked took about half a
+ * second, the fuzzer ran 2 inputs a second. */
+static ov_vocs_db_config fuzz_db_config(void) {
+
+    ov_vocs_db_config config = {0};
+    config.password.params = (ov_password_hash_parameter){
+        .workfactor = OV_PASSWORD_WORKFACTOR_LEGACY,
+        .blocksize = 8,
+        .parallel = 1,
+    };
+    return config;
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
     fuzz_setup();
@@ -75,7 +89,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (json) {
         (void)ov_vocs_db_config_from_value(json);
 
-        ov_vocs_db *jdb = ov_vocs_db_create((ov_vocs_db_config){0});
+        ov_vocs_db *jdb = ov_vocs_db_create(fuzz_db_config());
         FUZZ_CHECK(NULL != jdb);
 
         ov_value *copy = NULL;
@@ -88,7 +102,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         if (ejected) {
             FUZZ_CHECK(ov_value_is_object(ejected));
             /* Re-injecting an ejected auth snapshot must always succeed. */
-            ov_vocs_db *jdb2 = ov_vocs_db_create((ov_vocs_db_config){0});
+            ov_vocs_db *jdb2 = ov_vocs_db_create(fuzz_db_config());
             FUZZ_CHECK(NULL != jdb2);
             FUZZ_CHECK(ov_vocs_db_inject(jdb2, OV_VOCS_DB_TYPE_AUTH, ejected));
             jdb2 = ov_vocs_db_free(jdb2);
@@ -98,7 +112,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     }
 
     /* 2. Stateful opcode-driven RBAC & state machine fuzzing */
-    ov_vocs_db *db = ov_vocs_db_create((ov_vocs_db_config){0});
+    ov_vocs_db *db = ov_vocs_db_create(fuzz_db_config());
     FUZZ_CHECK(NULL != db);
 
     /* Seed a base hierarchy so state, permission, layout, and admin ops hit deep paths */

@@ -34,7 +34,7 @@
 #define ov_interconnect_session_internal_h
 
 #include "../include/ov_interconnect_session.h"
-#include "../include/ov_interconnect_dtls_filter.h"
+#include "ov_interconnect_dtls_filter.h"
 
 #include <limits.h>
 #include <netinet/in.h>
@@ -47,6 +47,7 @@
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <srtp2/srtp.h>
 
 #include <ov_base/ov_convert.h>
 #include <ov_base/ov_dict.h>
@@ -66,7 +67,16 @@
 
 /*----------------------------------------------------------------------------*/
 
-/* Keepalives without response until the session is reset. */
+/* Time between two keepalives, if nothing else is configured. Each side
+ * counts the answers to its own requests only: a remote with some other
+ * interval (300 seconds in former versions) answers them as well. */
+#define KEEPALIVE_DEFAULT_USEC (30ULL * 1000 * 1000)
+
+/* Keepalives without response until the session is reset, at the next one:
+ * with the default a dead path is found within 150 seconds. */
+#define KEEPALIVE_OPEN_NORMAL 4
+
+/* ... of a probe, see KEEPALIVE_PROBE_USEC. The larger one of both. */
 #define KEEPALIVE_OPEN_MAX 5
 
 /* Attributes of a keepalive which is verified, more are none of ours */
@@ -173,6 +183,10 @@ struct ov_interconnect_session {
 
     ov_dict *ssrcs; // remote ssrc -> name of the loop
     ov_dict *loops; // name of the loop -> remote ssrc
+
+    /* Remote SSRCs replaced since the SRTP keys were set: a new stream of
+     * one would accept its frames recorded before (new replay window). */
+    ov_dict *retired; // remote ssrc -> (void *)1
 
     struct ov_interconnect_association {
 
@@ -325,7 +339,7 @@ bool ov_interconnect_session_i_handshaked(const ov_interconnect_session *self);
  * sent now, and the next ones every KEEPALIVE_PROBE_USEC until one is
  * answered. A session whose peer is gone (its connection dropped without a
  * close) is reset within seconds instead of KEEPALIVE_OPEN_MAX keepalive
- * intervals (25 minutes by default) - and the address is free again.
+ * intervals (about 150 s by default) - and the address is free again.
  * Nothing changes for a session which is probed already, or whose last
  * probe was answered less than KEEPALIVE_PROBE_HOLDOFF_USEC ago. */
 bool ov_interconnect_session_i_probe(ov_interconnect_session *self);

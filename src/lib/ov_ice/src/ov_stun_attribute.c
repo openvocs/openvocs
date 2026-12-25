@@ -277,3 +277,20 @@ bool ov_stun_attribute_frame_copy(const uint8_t *orig, uint8_t *dest,
 error:
     return false;
 }
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_stun_attribute_frame_copy_from(const uint8_t *orig, size_t orig_size,
+                                       uint8_t *dest, size_t dest_size,
+                                       uint8_t **next) {
+
+    if (!orig || (orig_size < 4))
+        return false;
+
+    const int64_t length = ov_stun_attribute_get_length(orig, orig_size);
+
+    if ((0 > length) || (orig_size - 4 < (size_t)length))
+        return false;
+
+    return ov_stun_attribute_frame_copy(orig, dest, dest_size, next);
+}

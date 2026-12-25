@@ -270,6 +270,35 @@ int test_ov_vocs_turn_ice_servers(void) {
     testrun(1000 + OV_VOCS_TURN_TTL_DEFAULT == number);
     out = ov_value_free(out);
 
+    // up to 2045 bytes, a longer file is no secret
+    char text[2047 + 1];
+    memset(text, 'x', sizeof(text));
+    text[2046] = 0;
+    testrun(write_file(text, 0600));
+    testrun(!ov_vocs_turn_ice_servers(&config, "alice", 1000));
+    text[2045] = 0;
+    testrun(write_file(text, 0600));
+    out = ov_vocs_turn_ice_servers(&config, "alice", 1000);
+    testrun(out);
+    out = ov_value_free(out);
+
+    // a link is followed. No directory, or FIFO (which would wait for a writer for ever)
+    testrun(write_file("north\n", 0600));
+    unlink(SECRET_FILE "_link");
+    testrun(0 == symlink(SECRET_FILE, SECRET_FILE "_link"));
+    strcpy(config.secret.path, SECRET_FILE "_link");
+    out = ov_vocs_turn_ice_servers(&config, "alice", 1000);
+    testrun(out);
+    out = ov_value_free(out);
+    unlink(SECRET_FILE "_link");
+    strcpy(config.secret.path, "/tmp");
+    testrun(!ov_vocs_turn_ice_servers(&config, "alice", 1000));
+    strcpy(config.secret.path, SECRET_FILE "_link");
+    testrun(0 == mkfifo(SECRET_FILE "_link", 0600));
+    testrun(!ov_vocs_turn_ice_servers(&config, "alice", 1000));
+    unlink(SECRET_FILE "_link");
+    strcpy(config.secret.path, SECRET_FILE);
+
     // overflow guard
     config.ttl = 3600;
     testrun(!ov_vocs_turn_ice_servers(&config, "alice", UINT64_MAX));

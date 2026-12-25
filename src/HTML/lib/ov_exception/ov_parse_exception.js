@@ -30,8 +30,9 @@
 */
 
 export default class ov_Parse_Exception extends Error {
-    constructor(message) {
+    constructor(message, context) {
         super(message);
         this.name = "ov_Parse_Exception";
+        this.context = context;
     }
- }
+}

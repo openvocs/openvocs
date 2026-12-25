@@ -159,6 +159,7 @@
 #ifndef ov_registered_cache_h
 #define ov_registered_cache_h
 
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -167,6 +168,10 @@
 #include "ov_utils.h"
 
 #include "ov_hashtable.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 /*----------------------------------------------------------------------------*/
 
@@ -180,6 +185,7 @@ typedef struct {
     void *(*item_free)(void *); /**< Destructor callback for cached items on teardown. */
     size_t capacity;            /**< Maximum number of cached items. */
 
+    uint64_t reserved[8]; /**< For later versions, MUST be 0. */
 } ov_registered_cache_config;
 
 /*----------------------------------------------------------------------------*/
@@ -296,6 +302,7 @@ size_t ov_registered_cache_size_for(ov_registered_cache_sizes *sizes,
 
 /**
  * Register a cache enable callback for `ov_registered_cache_sizes_configure`.
+ * `cache_name` is copied. Registered again, the callback is replaced.
  */
 bool ov_registered_cache_register_configurer(char const *cache_name,
                                              void (*enable_caching)(size_t));
@@ -304,5 +311,10 @@ bool ov_registered_cache_register_configurer(char const *cache_name,
 bool ov_registered_cache_sizes_configure(ov_registered_cache_sizes *sizes);
 
 /*----------------------------------------------------------------------------*/
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_registered_cache_h */

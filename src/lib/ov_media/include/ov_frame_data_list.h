@@ -39,6 +39,10 @@
 
 #include "ov_frame_data.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Fixed-capacity list of ov_frame_data entries deduplicated by SSRC. */
@@ -50,6 +54,7 @@ typedef struct {
     ov_frame_data **frames; /**< Array of capacity ov_frame_data pointers. */
 
 } ov_frame_data_list;
+/* Allocated by the library only: members are appended in later versions. */
 
 /*----------------------------------------------------------------------------*/
 
@@ -73,6 +78,8 @@ ov_frame_data_list *ov_frame_data_list_free(ov_frame_data_list *list);
  * If the list is full, returns the frame_data again.
  * If an older frame with the same SSID was found, overwrite it with the
  * new one and return the old one.
+ * If data itself is in the list already, nothing changes and 0 is returned
+ * (data stays owned by the list).
  *
  * Either way, if the return value is not 0, the returned frame_data must
  * probably be freed!
@@ -87,4 +94,9 @@ ov_frame_data *ov_frame_data_list_pop_data(ov_frame_data_list *list,
                                            uint32_t sid);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif

@@ -56,6 +56,9 @@ _Static_assert(OV_TIMER_INVALID == 0, "OV_TIMER_INVALID is a valid timer id");
 #include <sys/ioctl.h>
 #include <sys/timerfd.h>
 
+/* At most this many idle timerfds are cached for reuse */
+#define OV_EVENT_LOOP_LINUX_TIMER_CACHE_MAX 64
+
 /*-----------------------------------*/
 
 static const uint16_t IMPL_POLL_LOOP_TYPE = 0xf001;
@@ -277,6 +280,17 @@ static uint32_t to_epoll_flags(uint8_t ov_flag) {
 
     if (ov_flag & OV_EVENT_IO_CLOSE) {
         events |= EPOLLHUP;
+    }
+
+    /* A peer which is done sending (half close) is reported as CLOSE, as
+     * the kqueue loop does (EV_EOF of its read filter, which it attaches
+     * for IN, or for CLOSE / ERR without IN and OUT): without EPOLLRDHUP it
+     * was IN only, again with each pass while the socket stayed registered.
+     * (No events at all stay none: refused.) */
+    if ((ov_flag & OV_EVENT_IO_IN) ||
+        (!(ov_flag & OV_EVENT_IO_OUT) &&
+         (ov_flag & (OV_EVENT_IO_CLOSE | OV_EVENT_IO_ERR)))) {
+        events |= EPOLLRDHUP;
     }
 
     if (ov_flag & OV_EVENT_IO_ERR) {
@@ -1286,8 +1300,9 @@ static bool trigger_callback(Loop *loop, struct epoll_event *ep_event) {
         events |= OV_EVENT_IO_OUT;
     }
 
-    if (ep_event->events & EPOLLHUP) {
+    if (ep_event->events & (EPOLLHUP | EPOLLRDHUP)) {
 
+        /* hang up or half close: released below once no input is left */
         events |= OV_EVENT_IO_CLOSE;
         closed = true;
     }
@@ -1399,6 +1414,8 @@ static bool trigger_callback(Loop *loop, struct epoll_event *ep_event) {
                 if ((0 == ioctl(fd, FIONREAD, &avail)) && (avail > 0))
                     drained = false;
             }
+            /* Not told to whoever registered it (ov_io still takes it as
+             * registered): it closes the socket, or registers it again */
             if (drained)
                 release_fd_unsafe(loop, fd, 0);
         }
@@ -1724,9 +1741,10 @@ static bool loop_init(Loop *loop, ov_event_loop_config config) {
 
     size_t num_timers = loop->config.max.timers;
 
-    // (cached timers only, at most 1024 of them)
-    if (num_timers > 1024)
-        num_timers = 1024;
+    /* (idle timerfds kept for reuse only: each is an open file, so a burst
+     * of timers left up to 1024 of them open after it) */
+    if (num_timers > OV_EVENT_LOOP_LINUX_TIMER_CACHE_MAX)
+        num_timers = OV_EVENT_LOOP_LINUX_TIMER_CACHE_MAX;
 
     loop->timers_available.timers =
         calloc(num_timers, sizeof(struct timer_cache_entry));

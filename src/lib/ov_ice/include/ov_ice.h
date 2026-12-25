@@ -30,6 +30,10 @@
 #ifndef ov_ice_h
 #define ov_ice_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Opaque ICE engine handle. */
 typedef struct ov_ice ov_ice;
 
@@ -81,6 +85,8 @@ typedef struct ov_ice_callbacks {
 
     } candidates; /**< Trickle-ICE candidate callbacks. */
 
+    /** For later versions, MUST be NULL. */
+    void (*reserved[4])(void);
 } ov_ice_callbacks;
 
 /*----------------------------------------------------------------------------*/
@@ -99,8 +105,8 @@ typedef struct ov_ice_config {
 
         struct {
 
-            uint64_t connectivity_pace_usecs; /**< Pacing interval between STUN connectivity checks in microseconds. */
-            uint64_t session_timeout_usecs;   /**< ICE session timeout in microseconds. */
+            uint64_t connectivity_pace_usecs; /**< Pacing interval between STUN connectivity checks in microseconds, at least OV_ICE_CONNECTIVITY_PACE_MIN_USECS. */
+            uint64_t session_timeout_usecs;   /**< Time a session has to be completed (ICE and DTLS), in microseconds: it is dropped then. A session which is completed has no such limit. */
             uint64_t keepalive_usecs;         /**< STUN keepalive interval in microseconds. */
 
         } stun; /**< STUN timing limits. */
@@ -109,6 +115,8 @@ typedef struct ov_ice_config {
 
     ov_ice_callbacks callbacks; /**< Event callbacks invoked by the ICE engine. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 } ov_ice_config;
 
 /*
@@ -128,7 +136,18 @@ bool ov_ice_init_srtp(void);
 
 /** Cast a generic pointer to ov_ice after verifying magic bytes. */
 ov_ice *ov_ice_cast(const void *data);
-/** Free an ov_ice instance and all associated resources. */
+/**
+ * Free an ov_ice instance and all associated resources.
+ *
+ * MUST NOT be called from within a callback of this ICE (ov_ice_callbacks)
+ * or of the IO of one of its sockets: the code which called the callback
+ * uses the instance after it returned. Such a call is refused, logged, and
+ * returns self unchanged; free the instance after the callback returned
+ * (e.g. out of a timer). Sessions may be dropped within a callback
+ * (ov_ice_drop_session drops them once the callback returned).
+ *
+ * @returns NULL if freed, self if refused
+ */
 ov_ice *ov_ice_free(ov_ice *self);
 
 /*
@@ -208,7 +227,13 @@ bool ov_ice_set_debug_dtls(ov_ice *self, bool on);
  *      Create a session as offer, SDP parameters of ICE will be set during the
  *      process.
  *
- *      @returns new session uuid
+ *      The SDP is changed in place and persisted (ov_sdp_session_persist):
+ *      strings parsed of it before (pointers into its old buffer) are not
+ *      valid after the call. A call which fails leaves no reference to
+ *      memory of the session within the SDP.
+ *
+ *      @returns new session uuid, memory of the session: valid until the
+ *      session is dropped, copy it to keep it
  */
 const char *ov_ice_create_session_offer(ov_ice *self, ov_sdp_session *sdp);
 
@@ -216,7 +241,16 @@ const char *ov_ice_create_session_offer(ov_ice *self, ov_sdp_session *sdp);
  *      Create a session as answer, SDP parameters of ICE will be set during the
  *      process.
  *
- *      @returns new session uuid
+ *      The offer is changed into the answer in place and persisted
+ *      (ov_sdp_session_persist): its name (the session uuid), credentials and
+ *      candidates are copies within the buffer of the SDP, not borrowed of
+ *      the session, so the answer may outlive the session. Strings parsed of
+ *      the offer before (pointers into its old buffer) are not valid after
+ *      the call. A call which fails leaves no reference to memory of the
+ *      session within the SDP.
+ *
+ *      @returns new session uuid, memory of the session: valid until the
+ *      session is dropped, copy it to keep it
  */
 const char *ov_ice_create_session_answer(ov_ice *self, ov_sdp_session *sdp);
 
@@ -282,7 +316,13 @@ bool ov_ice_debug_dtls(const ov_ice *self);
 /** Remove a pending transaction by its transaction ID. */
 bool ov_ice_transaction_unset(ov_ice *self, const uint8_t *transaction_id);
 
-/** Generate and register a new STUN/TURN transaction ID mapped to userdata. */
+/** Generate and register a new STUN/TURN transaction ID mapped to userdata.
+ *
+ *  The oldest transaction goes if there is no room left (65536 of all, 128 of
+ *  one userdata): its answer is ignored then, as a late one is.
+ *
+ *  @returns false without memory or random numbers only (or for wrong
+ *  arguments) */
 bool ov_ice_transaction_create(ov_ice *self, uint8_t *buffer, size_t size,
                                void *userdata);
 
@@ -331,5 +371,10 @@ bool ov_ice_trickle_candidate(ov_ice *self, const char *session_uuid,
 /** Invoke the configured trickle-ICE end-of-candidates callback. */
 bool ov_ice_trickle_end_of_candidates(ov_ice *self, const char *session_uuid,
                                       int stream_id);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_ice_h */

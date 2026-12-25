@@ -22,7 +22,18 @@
         @file           fuzz_mfa.c
 
         Fuzzes the network-facing JSON event router and MFA session state
-        machine of src/service/ov_mfa/src/ov_mfa.c (event_handle).
+        machine of src/service/ov_mfa/src/ov_mfa.c (event_handle): the
+        events register, login, mfa_register and mfa_login.
+
+        The first byte of an input are flags, the rest is the message:
+
+            0x01    a session of the token "fuzz-session-token" is there
+                    (as session_create makes it: keyed by session_token_key)
+            0x02    of bob (with a credential) instead of alice
+            0x04    authenticated (both factors) instead of password only
+            0x08    the connection is closed afterwards
+            0x10    the session has the challenge "AAAA" (as event_register
+                    sets it), see the seeds mfa_register and mfa_login
 
         ------------------------------------------------------------------------
 */
@@ -34,6 +45,7 @@
 
 #undef DOMAIN
 #define FUZZ_MFA_DOMAIN "localhost"
+#define FUZZ_SESSION_TOKEN "fuzz-session-token"
 
 static ov_event_loop *g_loop = NULL;
 static ov_vocs_db *g_db = NULL;
@@ -97,27 +109,31 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
     const int sock = 7;
 
-    /* Optionally pre-seed a valid password-authenticated session so second-
-     * factor events (mfa_register_start, mfa_register, mfa_login_start,
-     * mfa_login, status, logout) are reached directly. */
+    /* Optionally a session as session_create_with_state makes it, so that
+     * the second-factor events (register, mfa_register, mfa_login) find
+     * it by session_of: keyed by the hash of its token, with token_hash,
+     * state, socket and expires_usecs. */
     if (flags & 0x01) {
         const char *user = (flags & 0x02) ? "bob" : "alice";
+        char key[SESSION_KEY_MAX] = {0};
         ov_value *sess = ov_value_object();
-        if (sess) {
+        if (sess && session_token_key(FUZZ_SESSION_TOKEN, key)) {
             ov_value_object_set(sess, "user", ov_value_string(user));
-            ov_value_object_set(sess, "domain",
-                                ov_value_string(FUZZ_MFA_DOMAIN));
-            ov_value_object_set(sess, "socket", ov_value_int(sock));
+            ov_value_object_set(sess, "token_hash", ov_value_string(key));
+            ov_value_object_set(sess, "socket", ov_value_number(sock));
             ov_value_object_set(sess, "state",
-                                ov_value_int((flags & 0x04)
-                                                 ? SESSION_AUTHENTICATED
-                                                 : SESSION_PASSWORD));
-            ov_value_object_set(sess, "expires",
-                                ov_value_number((double)(
-                                    ov_time_get_current_time_usecs() +
-                                    60000000ULL)));
-            ov_value_object_set(g_mfa.sessions, "fuzz-session-token", sess);
+                                ov_value_number((flags & 0x04)
+                                                    ? SESSION_AUTHENTICATED
+                                                    : SESSION_PASSWORD));
+            ov_value_object_set(
+                sess, "expires_usecs",
+                ov_value_number((double)(mfa_now_usecs() + 60000000ULL)));
+            if (flags & 0x10)
+                ov_value_object_set(sess, "challenge", ov_value_string("AAAA"));
+            ov_value_object_set(g_mfa.sessions, key, sess);
+            sess = NULL;
         }
+        ov_value_free(sess);
     }
 
     ov_value *resp = event_handle(&g_mfa, sock, FUZZ_MFA_DOMAIN, msg);

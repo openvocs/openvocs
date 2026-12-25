@@ -82,7 +82,8 @@ stream_create_proxy_data(const ov_ice_proxy_vocs_session_data *in) {
     ov_ice_proxy_vocs_stream_forward_data data =
         (ov_ice_proxy_vocs_stream_forward_data){
             .ssrc = in->ssrc,
-            (ov_socket_configuration){.type = UDP, .port = in->proxy.port}};
+            .socket =
+                (ov_socket_configuration){.type = UDP, .port = in->proxy.port}};
 
     memcpy(data.socket.host, in->proxy.host, OV_HOST_NAME_MAX);
 

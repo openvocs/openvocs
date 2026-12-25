@@ -37,16 +37,21 @@
 #include <ov_value/ov_value.h>
 
 #include <openssl/ssl.h>
-#include <openssl/conf.h>
 
 #include <ov_encryption/ov_pqc.h>
 #include <ov_http/ov_websocket_message.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 typedef struct ov_domain ov_domain;
 typedef struct ov_domain_config ov_domain_config;
 
-/** Max origins of csp.origins of a domain, and the max length of one */
+/** Max origins of csp.origin of a domain */
 #define OV_DOMAIN_CSP_ORIGINS_MAX 8
+
+/** Max length of one origin of csp.origin, its terminating 0 included */
 #define OV_DOMAIN_CSP_ORIGIN_MAX 256
 
 /** Magic byte identifying an initialized ov_domain instance. */
@@ -103,15 +108,33 @@ struct ov_domain_config {
      *  one a page of the other server sends. */
     struct {
 
+        /** the origins, unused ones empty */
         char origin[OV_DOMAIN_CSP_ORIGINS_MAX][OV_DOMAIN_CSP_ORIGIN_MAX];
 
-    } csp;
+    } csp; /**< Origins of other servers for the CSP and WebSocket Origin. */
+
+    /** Strict-Transport-Security: for the names below the one of the domain
+     *  too (includeSubDomains), unless this is set ("hsts": {"subdomains":
+     *  false}), e.g. for a domain whose other hosts serve no HTTPS. */
+    struct {
+
+        /** no includeSubDomains in Strict-Transport-Security */
+        bool no_subdomains;
+
+    } hsts; /**< Strict-Transport-Security of the domain. */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 };
 
 /*----------------------------------------------------------------------------*/
 
 /**
  * Runtime state and configuration for a configured TLS/HTTPS domain.
+ *
+ * The layout is frozen within version 4; reserved[] is for later versions
+ * (ov_domain_load() returns a contiguous array indexed by callers, and
+ * ov_domain_init() initializes caller-provided storage).
  */
 struct ov_domain {
 
@@ -140,6 +163,9 @@ struct ov_domain {
         ov_dict *uri; /**< Dictionary mapping URIs to event handler callbacks. */
 
     } event_handler; /**< Event handler routing state. */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 };
 
 /*
@@ -176,6 +202,16 @@ bool ov_domain_config_verify(const ov_domain_config *config);
 /**
     This function will read all JSON files at path and create the
     ov_domain array.
+
+    Who may add a file to path may add a domain: the directory is refused
+    (false) unless it may be trusted as a config (ov_config_fd_trusted: of
+    root or the effective user, not writable by others, by its group only
+    as a user private group). So is each file (ignored, logged), checked on
+    the descriptor it is read from (a link is followed, what it points to
+    is checked). Any regular file whose name does not start with "." is
+    read (no ending needed), but for backups of editors and package
+    managers: "x~", "#x#", "x.bak", "x.orig", "x.rej", "x.swp", "x.tmp",
+    "x.dpkg-*", "x.rpmnew", "x.rpmsave", "x.rpmorig".
 
     It will initialized the domains TLS context and load the certificates.
 
@@ -256,5 +292,10 @@ ov_domain_config ov_domain_config_from_value(const ov_value *value);
     Create the ov_value config of form @see ov_domain_config_from_value
 */
 ov_value *ov_domain_config_to_value(ov_domain_config config);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_domain_h */

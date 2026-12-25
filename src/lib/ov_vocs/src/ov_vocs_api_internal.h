@@ -48,6 +48,7 @@
 #include <ov_auth/ov_auth_throttle.h>
 #include <ov_value/ov_value_api.h>
 #include <ov_ice/ov_ice_string.h>
+#include <ov_net/ov_timer_keep.h>
 #include <ov_vocs_db/ov_vocs_db_api.h>
 
 #include <math.h>
@@ -88,6 +89,7 @@
 #define INTEREST_USER "user:"
 #define INTEREST_LOOP "loop:"
 #define INTEREST_SYSTEM "system"
+#define INTEREST_MERGES "merges"
 
 /* Returned by a function of an event which is answered later */
 #define LATER UINT64_MAX
@@ -106,6 +108,7 @@ struct ov_vocs_api {
     ov_vocs_frontend *frontend;
     ov_vocs_backend *backend;
     ov_vocs_vad *vad; // NULL: not configured
+    ov_vocs_merge *merge; // NULL: not configured
 
     ov_app_plugins *plugins; // used by the thread of the event loop only
     ov_license_store *license; // optional, gates plugin loading before dlopen
@@ -130,6 +133,15 @@ struct ov_vocs_api {
     ov_dict *sessions; // id of the media session -> Conn (of conns)
     ov_dict *requests; // id -> Request, whatever an answer is expected for
     ov_dict *closing;  // socket -> any, to be closed by ov_vocs_api_i_cb_check
+
+    ov_dict *voices; // names of the loops a voice is detected in
+    bool came;       // some Loop.came is set
+
+    // user -> BroadcastWindow, broadcasts of the admins, see ov_vocs_api_admin.c
+    ov_dict *broadcasts;
+
+    // user -> LogWindow, messages of the clients, see ov_vocs_api_log.c
+    ov_dict *logs;
 };
 
 /*----------------------------------------------------------------------------*/
@@ -185,6 +197,24 @@ typedef struct Conn {
 
 } Conn;
 
+/* The broadcasts of an admin (all of its connections), see
+ * ov_vocs_api_admin.c */
+typedef struct BroadcastWindow {
+
+    uint64_t start; // of the window count is of
+    size_t count;
+
+} BroadcastWindow;
+
+/* The log messages of all connections of a user, also after a reconnect */
+typedef struct LogWindow {
+
+    uint64_t start; // of the window count is of
+    size_t count;
+    size_t bytes;
+
+} LogWindow;
+
 /*----------------------------------------------------------------------------*/
 
 /* Loop of a connection */
@@ -193,6 +223,8 @@ typedef struct Loop {
     char *name;
     ov_vocs_permission state;
     bool talking; // told to the others by the client, see event_talking
+    bool ended;   // told for the client, which may tell it as well
+    bool came;    // to be told who talks there, see tell_activities
 
     /* As joined, for the proxy as well: the group may be changed within the
      * DB, or the loop deleted, while the client still talks there */
@@ -223,6 +255,7 @@ typedef struct Request {
     ov_vocs_permission state; // and finally
     uint8_t volume;
     bool rejoin; // once none is reached: back to start, see group_changed
+    bool rejoined; // none was reached, which the client was told
 
     Conn *left; // see REQUEST_LEFT
 
@@ -310,7 +343,21 @@ void ov_vocs_api_i_broadcast_unlocked(ov_vocs_api *self, const Conn *conn,
                                       const char *prefix, const char *id,
                                       ov_value *par);
 
+void ov_vocs_api_i_tell_unlocked(ov_vocs_api *self, const Conn *conn,
+                                 const char *event, ov_value *par);
+
+void ov_vocs_api_i_tell_talking_unlocked(ov_vocs_api *self, const Conn *conn,
+                                         const char *loop, bool on);
+
+void ov_vocs_api_i_tell_activity_unlocked(ov_vocs_api *self, const Conn *conn,
+                                          const char *loop);
+
 void ov_vocs_api_i_cb_vad(void *userdata, const char *loop, bool on);
+
+/* Tell the merges to all who asked for them */
+void ov_vocs_api_i_broadcast_merges_unlocked(ov_vocs_api *self);
+
+void ov_vocs_api_i_cb_merges(void *userdata);
 
 ov_value *ov_vocs_api_i_loop_to_value_unlocked(ov_vocs_api *self,
                                                const char *loop,
@@ -448,6 +495,9 @@ void ov_vocs_api_i_ice_servers_done_unlocked(ov_vocs_api *self, int socket,
  *
  *      ------------------------------------------------------------------------
  */
+
+/* Forgets the broadcast windows (of users) which are over at now */
+void ov_vocs_api_i_broadcasts_forget(ov_vocs_api *self, uint64_t now);
 
 uint64_t ov_vocs_api_i_event_broadcast(ov_vocs_api *self, Conn *conn,
                                        const ov_value *input, ov_value **out);

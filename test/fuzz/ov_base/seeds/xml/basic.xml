@@ -1,8 +1,0 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<root xmlns:ov="urn:openvocs" id="1">
-  <!-- comment -->
-  <?pi data?>
-  <ov:item attr="a&amp;b &quot;q&quot;">hello &lt;world&gt; &#x20AC;</ov:item>
-  <raw><![CDATA[literal <tag> & text]]></raw>
-  <empty/>
-</root>

@@ -1,0 +1,6 @@
+1{"event":"register","uuid":"1","response":{}}
+1{"event":"acquire","uuid":"2","parameter":{"socket":{"host":"127.0.0.1","port":12345,"type":"UDP"},"ssrc":4294967295,"payload_type":127,"name":"user1"}}
+1{"event":"acquire","uuid":"2","parameter":{"socket":{"host":"127.0.0.1","port":12345,"type":"UDP"},"ssrc":4294967295,"payload_type":127,"name":"user2"}}
+1{"event":"release","uuid":"4","parameter":{"name":"user2"}}
+1{"event":"release","uuid":"5","parameter":{"name":"user1"}}
+1{"event":"release","uuid":"6","parameter":{"name":"user1"}}

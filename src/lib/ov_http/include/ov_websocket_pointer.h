@@ -98,6 +98,10 @@
 #include "ov_http_pointer.h"
 #include <stdbool.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define OV_WEBSOCKET_MAGIC_BYTE 0xF0DF
 #define OV_WEBSOCKET_SECURE_KEY_SIZE 24
 
@@ -178,12 +182,17 @@ typedef struct ov_websocket_frame_config {
 
     } buffer; /**< Backing buffer sizing and payload limit settings. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 } ov_websocket_frame_config;
 
 /*----------------------------------------------------------------------------*/
 
 /**
  * Parsed WebSocket frame referencing semantic views into its backing buffer.
+ *
+ * Allocated by the library only: members are appended in later versions,
+ * sizeof is no contract.
  */
 typedef struct {
 
@@ -437,5 +446,10 @@ ov_websocket_frame *
 ov_websocket_frame_pop_at(const ov_buffer *input, size_t *offset,
                           const ov_websocket_frame_config *config,
                           ov_websocket_parser_state *state);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_websocket_pointer_h */

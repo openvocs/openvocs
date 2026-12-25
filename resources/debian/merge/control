@@ -1,0 +1,6 @@
+Package: openvocs-merge
+Version: @OV_VERSION@-@OV_BUILD_ID@
+Architecture: @OV_DEB_ARCH@
+Maintainer: Internal Pointers <info@openvocs.org>
+Description: ov_cc_merge of openvocs: merges of two loops.
+Depends: openvocs-common (= @OV_VERSION@-@OV_BUILD_ID@)

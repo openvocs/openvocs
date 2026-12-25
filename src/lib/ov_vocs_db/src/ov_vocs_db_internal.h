@@ -77,6 +77,15 @@ typedef struct db_index {
     ov_dict *loops;
     ov_dict *parents;
 
+    /* Ids found twice while the index was built */
+    size_t duplicates;
+
+    /* Domains ("<id>"), and projects of one domain ("<domain>/<id>"), whose
+     * ids differ from another one only in ASCII case, each of them: names of
+     * directories of the persistance, which a file system without case
+     * (APFS, NTFS) takes for one. NULL if there are none. */
+    ov_dict *case_collisions;
+
 } db_index;
 
 /*----------------------------------------------------------------------------*/
@@ -113,6 +122,19 @@ struct ov_vocs_db {
 
     /* Hashes replaced at a login, see ov_vocs_db_rehashed */
     atomic_uint_fast64_t rehashed;
+
+    /* Why the last change was refused, NULL: not known. See
+     * ov_vocs_db_refused. */
+    const char *refused;
+
+    /* Ids of other scopes found in use by changes and verifications, counted
+     * under the lock: whether an id is free tells whether another domain has
+     * it, ov_vocs_db_api charges them as db_check_id_exists. */
+    size_t id_collisions;
+
+    /* Names an LDAP import never takes (array of strings, NULL: none), see
+     * ov_vocs_db_set_ldap_reserved_users */
+    ov_value *ldap_reserved;
 };
 
 /*----------------------------------------------------------------------------*/
@@ -154,7 +176,10 @@ static inline void db_unlock(ov_vocs_db **self) {
 }
 
 /* Lock the DB until the function returns. To be the first statement of a
- * function: no goto may skip it. */
+ * function: no goto may skip it. self may be NULL (db_lock locks nothing
+ * then, db_unlock unlocks nothing): the check of the arguments follows the
+ * macro on purpose, it is no use of self before its check. The lock is
+ * recursive (ov_vocs_db_create): a function with it may call another one. */
 #define DB_LOCK(self)                                                          \
     ov_vocs_db *locked_db __attribute__((cleanup(db_unlock), unused)) =        \
         db_lock(self)
@@ -183,6 +208,24 @@ bool ov_vocs_db_txn_end(ov_vocs_db *self, txn *t, bool ok);
 bool ov_vocs_db_depth_valid(const ov_value *val, size_t level);
 
 bool ov_vocs_db_i_replace_auth(ov_vocs_db *self, ov_value *data);
+
+#define OV_VOCS_DB_REFUSED_CASE "id differs from another one only in case."
+#define OV_VOCS_DB_REFUSED_ID "id not valid."
+#define OV_VOCS_DB_REFUSED_EXISTS "id already in use."
+
+/* Whether id is in use by an entity of any type (exactly this one) */
+bool ov_vocs_db_i_id_in_use(ov_vocs_db *self, const char *id);
+
+/* Whether a domain has an id which differs from id only in ASCII case */
+bool ov_vocs_db_i_domain_differs_in_case(ov_vocs_db *self, const char *id);
+
+/* Whether domain with the projects given would be refused by
+ * ov_vocs_db_txn_end: the id of one of them differs from the one of another
+ * only in ASCII case, and they are not in the DB that way already.
+ * id: set to one of these, "" if there is none. */
+bool ov_vocs_db_i_projects_differ_in_case(ov_vocs_db *self, const char *domain,
+                                          const ov_value *projects, char *id,
+                                          size_t size);
 
 ov_dict *ov_vocs_db_get_index_dict(ov_vocs_db *self, ov_vocs_db_entity entity);
 
@@ -215,6 +258,31 @@ bool ov_vocs_db_i_update_entity_item(ov_vocs_db *self, ov_vocs_db_entity entity,
                                      const char *id, const ov_value *val,
                                      ov_value **errors);
 
+/* Copy of the entity without the members keys (NULL terminated) and without
+ * any password, NULL if there is no such entity */
+ov_value *ov_vocs_db_i_get_entity_without(ov_vocs_db *self,
+                                          ov_vocs_db_entity entity,
+                                          const char *id,
+                                          const char *const *keys);
+
+/*
+ *      ------------------------------------------------------------------------
+ *
+ *      INTERNAL HELPERS (ov_vocs_db_state.c)
+ *
+ *      ------------------------------------------------------------------------
+ */
+
+/* Copy of the object src without the members keys (NULL terminated) */
+ov_value *ov_vocs_db_copy_without(const ov_value *src,
+                                  const char *const *keys);
+
+/* ov_vocs_db_get_all_loops_incl_domain of the domains want returns true for.
+ * want is called once for each domain with loops, with the DB locked. */
+ov_value *ov_vocs_db_i_get_loops_of_domains(
+    ov_vocs_db *self, bool (*want)(const char *domain, void *data),
+    void *data);
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -223,6 +291,7 @@ bool ov_vocs_db_i_update_entity_item(ov_vocs_db *self, ov_vocs_db_entity entity,
  *      ------------------------------------------------------------------------
  */
 
+/* user is admin of some domain or project (takes the lock itself) */
 bool ov_vocs_db_is_admin(ov_vocs_db *self, const char *user);
 
 ov_vocs_permission ov_vocs_db_permission_of(const ov_value *roles,
@@ -256,6 +325,10 @@ bool ov_vocs_db_i_authenticate(ov_vocs_db *self, const char *user,
  *
  *      ------------------------------------------------------------------------
  */
+
+/* One of the names of ov_vocs_db_set_ldap_reserved_users (any ASCII case),
+ * with the DB locked */
+bool ov_vocs_db_i_is_ldap_reserved(const ov_vocs_db *self, const char *id);
 
 bool ov_vocs_db_i_ldap_filter_users(ov_vocs_db *self, const char *domain_id,
                                     ov_value *users);

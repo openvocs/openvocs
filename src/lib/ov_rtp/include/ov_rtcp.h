@@ -31,6 +31,10 @@
 
 #include <ov_base/ov_buffer.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /**
@@ -152,4 +156,9 @@ char const *ov_rtcp_message_sdes_cname(ov_rtcp_message const *self,
 void ov_rtcp_enable_caching(size_t capacity);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif

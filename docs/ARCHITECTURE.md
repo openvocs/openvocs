@@ -43,6 +43,7 @@ flowchart LR
     proxy["ov_cc_ice_proxy<br>WebRTC"]
     mixer["ov_cc_mixer<br>one for each user"]
     vad["ov_cc_vad<br>voice detection"]
+    merge["ov_cc_merge<br>merges two loops"]
     inter["ov_cc_interconnect"]
     loops(["Loops<br>multicast RTP"])
 
@@ -54,11 +55,13 @@ flowchart LR
     proxy --- vocs
     mixer --- vocs
     vad --- vocs
+    merge --- vocs
 
     proxy -->|"who talks"| loops
     loops -->|"joined loops"| mixer
     mixer -->|"the mix"| proxy
     loops --> vad
+    loops <--> merge
     loops <--> inter
 ```
 
@@ -73,8 +76,8 @@ Four ideas explain most of the code:
    others.
 2. **Signaling and audio have separate ways.** `ov_cc_vocs` decides who may hear
    and talk, and tells proxies and mixers what to do. It never sees audio.
-3. **Workers connect to their manager, not the other way round.** Proxies, mixers
-   and the voice detection connect to `ov_cc_vocs`, all services to `ov_cc`.
+3. **Workers connect to their manager, not the other way round.** Proxies, mixers,
+   the voice detection and the merge service connect to `ov_cc_vocs`, all services to `ov_cc`.
    More of them are added by starting them, also on other hosts.
 4. **Configuration is in one place, running does not need it.** `ov_cc` keeps
    configurations, users and loops. Once a service has its own, it goes on while
@@ -85,10 +88,11 @@ Four ideas explain most of the code:
 | Service | Its job | Library |
 |---|---|---|
 | `ov_cc` | Configurations, users, roles, loops, layouts and passwords, import from LDAP, log messages of all, web page for admins | `ov_core` |
-| `ov_cc_vocs` | Web server and API of the voice clients, manager of proxies, mixers and voice detection | `ov_vocs` |
+| `ov_cc_vocs` | Web server and API of the voice clients, manager of proxies, mixers, voice detection and merge service | `ov_vocs` |
 | `ov_cc_ice_proxy` | End of the WebRTC connections, passes the audio to the loops and the mix to the client | `ov_ice_proxy` |
 | `ov_cc_mixer` | Mixes the loops of one user. One process for each user at the same time | `ov_mixer` |
 | `ov_cc_vad` | Listens to all loops, tells in which ones somebody talks | `ov_vad` |
+| `ov_cc_merge` | Forwards the audio of two loops to each other, as long as users merge them | `ov_merge` |
 | `ov_cc_interconnect` | Connects loops with another instance | `ov_interconnect` |
 | `ov_mfa` | Example of a login with a second factor, not part of the packages | `ov_webauthn` |
 
@@ -109,6 +113,7 @@ These connections are made, with the ports `ov_config.sh` uses:
 | `ov_cc_ice_proxy` | `ov_cc_vocs` | 11601 | sessions, candidates, who talks |
 | `ov_cc_mixer` | `ov_cc_vocs` | 11602 | users, loops, volumes |
 | `ov_cc_vad` | `ov_cc_vocs` | 11603 | loops, voice on and off |
+| `ov_cc_merge` | `ov_cc_vocs` | 11614 | merges, active or not |
 
 The ports between the services are one range: 11600 is the one of `ov_cc`, each
 further use has the next one. Keep to it for new services.
@@ -127,6 +132,7 @@ further use has the next one. Keep to it for new services.
 | 11609 | `ov_cc_interconnect`, its mixers |
 | 11610–11612 | `ov_cc_interconnect`, media, loops and mixers of the second instance of the examples at one host |
 | 11613 | `ov_cc_vocs`, plugin of the ALSA gateway (repository alsa_gateway) |
+| 11614 | `ov_cc_vocs`, merge service |
 
 Not within it: the web pages (443, 1443 and 1445 for development, 1444 of `ov_mfa`),
 the audio of the clients and the loops, SIP and STUN.
@@ -160,7 +166,7 @@ sequenceDiagram
 ```
 
 - A configuration belongs to a **type** (`vocs`, `ice_proxy`, `mixer`, `vad`,
-  `interconnect`) and a **name**, the host name by default. All mixers of a host have
+  `merge`, `interconnect`) and a **name**, the host name by default. All mixers of a host have
   the same name and so the same configuration.
 - Without a configuration, or if it cannot start with it, the service asks again.
 - If the new one is the same nothing happens. Another one starts the service again,
@@ -205,11 +211,13 @@ flowchart TB
     api --> frontend["ov_vocs_frontend<br>manager of the ICE proxies"]
     api --> backend["ov_vocs_backend<br>manager of the mixers"]
     api --> voice["ov_vocs_vad<br>manager of the voice detection"]
+    api --> merges["ov_vocs_merge<br>manager of the merge service"]
     api --> db["ov_vocs_db<br>users, roles, loops"]
     api --> app["ov_app<br>connections, login, threads"]
     frontend -.->|"socket"| proxy["ov_ice_proxy_vocs_app"]
     backend -.->|"socket"| mixer["ov_mixer_app"]
     voice -.->|"socket"| vad["ov_vad_app"]
+    merges -.->|"socket"| merge["ov_merge_app"]
 ```
 
 `ov_vocs_api` is where everything comes together. It is split into several files:
@@ -298,13 +306,16 @@ flowchart TB
 - **Nobody hears themselves.** The mixer ignores packets with the SSRC it got with
   `acquire`, the one of its user (`cb_io_multicast` in `ov_mixer_core.c`).
 - **Who talks in several loops is mixed once**, as loud as in the loudest of them.
-  The mixer finds the copies by SSRC and sequence number.
+  The mixer finds the copies by SSRC and sequence number. Of a copy from another address
+  (a merge service at another host) only the volume of its loop is used, and only if it
+  is the same packet.
 - **A stream is the one of the address its first packet came from.** Packets of
   its SSRC from another address are dropped by the mixer and the voice detection
   (`stream_for_frame` in `ov_mixer_core.c`, `talker_find` in `ov_vad_core.c`),
-  with a warning at most once a minute. The port does not count. Once the
-  stream is unused for 5 s, the mixer gives it to the new address (a sender
-  which moved); the voice detection forgets a talker after 5 s as well.
+  with a warning at most once a minute. The port does not count. After 100 ms
+  (mixer) or 200 ms (voice detection) without a packet the new address takes over: a
+  sender which moved, or who talks in one of two merged loops and then in the other
+  one, where he was heard from the merge service before.
 - The mixer sends each 20 ms. Without anybody who talks this is comfort noise, if it
   is configured.
 - The socket of a session for the mix is a UDP socket of its own (`internal` of the
@@ -313,9 +324,13 @@ flowchart TB
 
 What the interface of a multicast group is, and which router passes it on, is a
 matter of the network: proxies, mixers and voice detection have to reach the same
-groups. No service binds a group to an interface: the routing table of the system
-selects it, for joining and for sending alike. On a host with several interfaces add
-a route for the groups, e.g. `ip route add 239.0.0.0/8 dev eth1`.
+groups. On a host with several interfaces set `multicast/interface` in
+`/etc/openvocs/config.yaml` to the address of this host in the network of the loops:
+mixers, voice detection, merge service, interconnect and ICE proxy use this interface
+to join the groups and to send to them. Without it the routing table of the system selects
+the interface, but the ICE proxy and the interconnect send on the one of
+`proxy/internal` and `socket/internal`, unless this is a loopback address. See
+[configuration.md](configuration.md).
 
 ## Voice detection
 
@@ -326,6 +341,46 @@ client with the loop (`vad`). The vocs uses one voice detection at a time.
 
 This is independent of the event `client_talking`, which a client sends if its user
 presses the button to talk.
+
+## Merging two loops
+
+Whoever may talk in two loops can merge them (`merge_loops`): `ov_cc_vocs` keeps the
+list of the merges, tells it to all clients (`loop_merges`), and to `ov_cc_merge`,
+which joins the groups of both loops and sends the packets of each one to the other
+one. Any user may end a merge (`unmerge_loops`).
+
+- The packets are not changed. As they keep their SSRC a mixer leaves out its own user
+  in the other loop as well, and mixes a talker once who is in both.
+- `ov_cc_merge` knows the packets it sent itself by their source address, and does not
+  forward them again. A loop is part of one merge only, so there are no longer circles.
+  A sequence number of a talker is forwarded once only, and the numbers may start again
+  once in a second at most (what continues the former ones is forwarded still), so two installations in one network which merge the same
+  loops do not send each other their copies for ever.
+- **Known limit:** who changes from talking in one of the loops to the other one without
+  a pause is missing for up to 200 ms (10 packets) for those who listen to the first loop
+  only: `ov_cc_merge` takes them for talking in both, and does not forward a copy. The
+  web client changes the loop without a pause. Nothing is lost if the user begins to
+  speak 200 ms after the change.
+- A merge changes neither permissions nor participants: who listens to one loop hears
+  who talks in the other one, but does not join it. This includes users whose role has
+  no permission for the other loop at all.
+- Whatever uses the group of a loop gets the audio of both: the mixers, the voice
+  detection (both loops show a voice), recorders, SIP gateways, and the interconnect with
+  whoever is connected there.
+- **With an interconnect:** if two instances share both loops by one connection of
+  `ov_cc_interconnect`, they may be merged at one of the instances or at both. The audio
+  of the other instance is never sent back to it, see
+  [Connecting two instances](#connecting-two-instances):
+  - Merged at both: everybody hears everybody, in both loops. Who talks arrives at the
+    other instance by both loops, and is mixed twice there: 3 to 6 dB louder, or with an
+    echo of about 20 ms.
+  - Merged at one of them, X: who talks at X is heard in both loops at both instances.
+    Who talks in one loop at the other instance Y is heard in both loops at X, but at Y
+    in his loop only. Everybody is heard once.
+  - While the instances connect, a frame or two (20 to 40 ms) may come back, until the
+    mixers of the interconnect know the SSRCs which they leave out.
+- The merges belong to the running vocs. They are not part of the DB, and end with it.
+  They also end if one of their loops is removed.
 
 ## Connecting two instances
 
@@ -354,6 +409,22 @@ Each loop has a mixer of its own, started by the interconnect (`ov_cc_mixer` wit
 `-h`, `-p` and `-l`). It puts all who talk into one stream. What comes from the
 other side is sent to the group with an SSRC of its own, and is left out of the mix
 which goes back.
+
+If loops are merged, what came from the other side for one loop is in the group of
+another one as well. So the interconnect tells each of its mixers the SSRCs of all loops
+of the same connection (`ignore`), and none of them is mixed for the way back. Mixers
+of a version before 4.8.0 do not know this message, they leave out the SSRC of their own
+loop only. One of two instances which has it is enough: the audio does not go round.
+
+The audio of **other** connections is mixed: a server with two clients sends the audio
+of each one to the other. So the connections must not form a circle, whether loops are
+merged or not:
+
+- Three instances A, B and C which share a loop are connected as A-B and B-C. With C-A
+  in addition the audio goes round between them for ever.
+- Two instances use one connection for all loops they share. With a second one, of
+  another `ov_cc_interconnect`, a loop which both of them have goes round, and so do two
+  loops which are merged at both instances, if each connection has one of them.
 
 ## Users, roles and loops
 
@@ -402,8 +473,8 @@ bottom to top:
 | Network | `ov_net`, `ov_os` (`ov_os_linux`, `ov_os_macOS`), `ov_encryption` | event loop, sockets, threads, TLS and DTLS |
 | Audio | `ov_pcm16s`, `ov_mp3`, `ov_amr_wb`, `ov_codec`, `ov_format`, `ov_pcm_gen`, `ov_media` | samples, codecs, files, frames |
 | Protocols | `ov_http`, `ov_io`, `ov_sip`, `ov_ice`, `ov_ldap` | web server and websockets, SIP, ICE, STUN and TURN, LDAP |
-| System | `ov_auth`, `ov_loop`, `ov_worm`, `ov_vocs_db`, `ov_webauthn`, `ov_app` | passwords, messages for mixers, audit log, users and loops, second factor, events |
-| Services | `ov_interconnect`, `ov_vad`, `ov_ice_proxy`, `ov_mixer`, `ov_vocs`, `ov_core` | one for each service |
+| System | `ov_auth`, `ov_loop`, `ov_worm`, `ov_vocs_db`, `ov_webauthn`, `ov_license`, `ov_app` | passwords, messages for mixers, audit log, users and loops, second factor, licensing, events |
+| Services | `ov_interconnect`, `ov_vad`, `ov_merge`, `ov_ice_proxy`, `ov_mixer`, `ov_vocs`, `ov_core` | one for each service |
 
 The most important ones for a new service:
 
@@ -444,7 +515,14 @@ A plugin gets the app, the DB and the event loop of the service. It may add even
 subscribe to existing ones, but not replace them. A plugin of `ov_cc` may read the log
 messages of all services as well (`subscribe_log`).
 
-Repositories outside of this one use both, with community as submodule:
+A plugin has the version of `ov_app_plugin.h` it was built with (`OV_APP_PLUGIN_VERSION`,
+5). A service loads the versions from `OV_APP_PLUGIN_VERSION_MIN` (4, the one before 4.8.0) to its
+own. One which is newer than the service is not loaded, the log tells both versions. This
+is about the interface of the plugins only: a plugin which links libraries of openvocs
+has to be built again for each minor release, as their names have it (`libov_*.so.4.8`).
+Only one which links none of them is loaded by later minor releases as it is.
+
+Repositories outside of this one, with community as submodule:
 
 | Repository | Service | Plugin |
 |---|---|---|
@@ -452,6 +530,10 @@ Repositories outside of this one use both, with community as submodule:
 | `recorder` | `ov_recorder`: records loops | `ov_recorder_plugin` of the vocs, `ov_recorder_request_plugin` of `ov_cc` |
 | `pro` | none | `ov_siem_plugin` and `ov_overview_plugin` of `ov_cc`, `ov_fail2ban_plugin` of `ov_cc` and `ov_cc_vocs` |
 | `pbx` | `ov_pbx`: telephone system with loops | none |
+| `alsa_gateway` | `ov_alsa_gateway`: audio interfaces of a host in loops | `ov_alsa_gateway_plugin` of the vocs |
+| `ed137` | `ov_ed137_service`: radios (ED-137) in loops | `ov_ed137_plugin` of the vocs |
+| `logbook` | `ov_logbook`: transcribes loops | `ov_logbook_plugin` of `ov_cc` |
+| `turn-server` | `ov_turn_server`: TURN server for the voice clients | none |
 
 They have a `docs/ARCHITECTURE.md` of their own.
 
@@ -464,6 +546,7 @@ They have a `docs/ARCHITECTURE.md` of their own.
 | An ICE proxy | Its sessions end, the connections of these clients are closed | The clients connect again, with another proxy if there is one |
 | A mixer | Its user is disconnected | The client connects again and gets another mixer |
 | `ov_cc_vad` | Loops are shown as inactive, audio is not affected | It is told the loops again |
+| `ov_cc_merge` | No audio between merged loops, the clients show it. The loops themselves are not affected | It is told the merges again, they go on |
 
 Once a user has no free mixer or proxy, `media` is answered with an error: start more
 of them. A user with too many media sessions (`limits.media_per_user`, 10) gets an error
@@ -500,11 +583,13 @@ within the repository, the default of a build of the source tree.
   Both `ov_cc` and the vocs check it, the vocs takes these events from its control
   only, and both bound their number and size (`ov_core_admin.h`).
 - **Admins of the control** see and change the configurations of all services, passwords
-  within included. These are the users of `control/admins` of `ov_cc`, without it the
-  admins of any domain. The admin of a project changes this project only.
-- **Services at the vocs**: proxies, mixers and voice detection log in with a password
-  from a file (`ov_peer_login`). These connections use TCP by default: keep them
-  within one host or a protected network, or use TLS.
+  within included. These are the users of `control/admins` of `ov_cc`, without it there
+  is none (up to 4.6.3: the admins of any domain). The admin of a project changes this project only.
+- **Services at the vocs**: proxies, mixers, voice detection and merge service log in
+  with a password from a file (`ov_peer_login`). These connections use TCP, in the
+  clear: keep them within one host. Between hosts they need a protected network or a
+  tunnel (e.g. WireGuard), and `plaintext` at both sides, see
+  [SECURITY.md](SECURITY.md), 2.7.
 - **Users**: password (or LDAP) and, if required, WebAuthn. Failed logins are slowed
   down (`ov_auth_throttle`). At `ov_cc` the second factor is always required, the password alone is enough for the
   first registration only. A lost one is removed by an admin, or by the file `reset_mfa` at

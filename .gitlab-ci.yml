@@ -21,12 +21,20 @@
 #       The steps are in scripts/ci.sh and run the same way by hand.
 #
 #       Each push: build and tests, plain and with the sanitizers, on Ubuntu,
-#       Debian and openSUSE Leap (job distro, without sanitizers), static
+#       Debian and openSUSE Leap (job distro, without sanitizers), the system
+#       tests (smoke, e2e, conformance) on each supported distribution, static
 #       analysis, the coverage of the tests, and parallel one-minute fuzzing
 #       shards for every parser.
-#       Scheduled pipelines: one hour of fuzzing for each parser.
-#       MRs, main, development and tags: build & verify .deb and .rpm packages,
-#       for each distribution.
+#       Scheduled pipeline (nightly, 0:00 Europe/Berlin, on development, see
+#       CONTRIBUTING.md): 20 minutes of fuzzing for each parser (fuzz-long),
+#       the fault injection (fault) and two hours of the soak test (soak).
+#       MRs, main, development, support/* and tags: build & verify .deb and .rpm
+#       packages, for each distribution (package), update from the last releases
+#       to them, and back (update). A branch support/<line> has the same jobs as
+#       development, and a schedule of its own, at another time: fuzz-long of
+#       both share their lanes.
+#       Tags: the packages are kept (package-release), and can be put to the
+#       package registry of the project by hand (publish).
 #
 #       The packages needed are the ones of scripts/ci_packages.sh.
 #
@@ -46,23 +54,45 @@ workflow:
     - if: $CI_COMMIT_BRANCH
     - if: $CI_COMMIT_TAG
 
+# A job of a later stage waits for the jobs of its needs: only, not for the
+# whole stage before: coverage and fault (hours) held up fuzz and package. The
+# pipeline is green if every job passed, which scripts/release_tag.sh create
+# checks before it tags. (allow_failure have the jobs started by hand only,
+# soak-release and publish: a pipeline waits for no one. It stays green if
+# soak-release fails: release_tag.sh asks for this job by its name.)
 stages:
   - test
   - fuzz
   - package
+  - publish
 
 # The images are pinned by their digest: a tag moves, and the compiler and
 # libraries of a pipeline changed without a change of the repository. To
 # update, take the digest of the tag (e.g. docker buildx imagetools inspect
 # ubuntu:24.04) here, in scripts/ci_docker.sh and resources/docker/Dockerfile.ci.
+#
+# (The runner checks out with umask 0: scripts/ci.sh and ci_package.sh take the
+# write bits of group and others from the files first, see checkout_rights.)
 variables:
   CI_IMAGE: "ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18"
   DEBIAN_FRONTEND: noninteractive
   CI_JOBS: "4"
   FUZZ_CC: clang
+  # A checkout of its own for each job. Several runner entries on one host
+  # (docker-runner-openvocs2, docker-runner-openvocs3, ...) share the token
+  # Xrs1lCzSm, all run as concurrent-0 and GitLab knows them as one runner
+  # (one description): no variable tells them apart. In one checkout the
+  # ci.sh cleanup of one job emptied build/ of another while it compiled,
+  # or replaced its objects (undefined references). The default
+  # before_script removes job checkouts older than 12 hours (a job which takes
+  # longer touches its own, see soak)
+  GIT_CLONE_PATH: $CI_BUILDS_DIR/$CI_RUNNER_SHORT_TOKEN/jobs/$CI_JOB_ID/$CI_PROJECT_PATH
 
 default:
   before_script:
+    - |
+      find "$CI_BUILDS_DIR/$CI_RUNNER_SHORT_TOKEN/jobs" -mindepth 1 -maxdepth 1 \
+        -type d -mmin +720 ! -name "$CI_JOB_ID" -exec rm -rf {} + 2> /dev/null || true
     - |
       if [ "${OV_CI_PREBAKED:-0}" != "1" ]; then
         scripts/ci_packages.sh all
@@ -72,11 +102,21 @@ plain:
   stage: test
   script:
     - scripts/ci.sh plain
+  artifacts:
+    when: on_failure
+    paths:
+      - build/ci/*.log
+    expire_in: 2 weeks
 
 asan:
   stage: test
   script:
     - scripts/ci.sh asan
+  artifacts:
+    when: on_failure
+    paths:
+      - build/ci/*.log
+    expire_in: 2 weeks
 
 # ThreadSanitizer needs to switch off the randomization of the address space
 # for some combinations of compiler and kernel (setarch -R), which a docker
@@ -85,11 +125,43 @@ tsan:
   stage: test
   script:
     - scripts/ci.sh tsan
+  artifacts:
+    when: on_failure
+    paths:
+      - build/ci/*.log
+    expire_in: 2 weeks
 
 lint:
   stage: test
   script:
     - scripts/ci.sh lint
+
+# symbol visibility hygiene (-fvisibility=hidden) and abidiff ABI gate
+# On support/<line> and for tags of such a line its baseline is required
+abi:
+  stage: test
+  script:
+    - scripts/ci.sh abi
+  # the baseline of a line with long term support which has none yet
+  artifacts:
+    when: always
+    paths:
+      - build/ci/abi/
+    expire_in: 4 weeks
+
+# signed SemVer release tag verification (SSH via .allowed_signers or OpenPGP)
+release-tag:
+  stage: test
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v/
+  before_script:
+    - |
+      if ! command -v git >/dev/null 2>&1 || ! command -v ssh-keygen >/dev/null 2>&1; then
+        apt-get update -qq
+        apt-get install -y -qq --no-install-recommends ca-certificates git openssh-client gnupg
+      fi
+  script:
+    - bash scripts/release_tag.sh verify "$CI_COMMIT_TAG"
 
 # the API documentation, warnings against scripts/ci_doc_known.txt
 doc:
@@ -103,13 +175,30 @@ doc:
       - build/doc/warnings.log
     expire_in: 2 weeks
 
+# The system tests run on the systems of SUPPORT.md ("Supported platforms"),
+# each with its own compiler and libraries. By hand: scripts/ci_docker.sh
+.supported:
+  debian: &supported_debian
+    - "ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18"
+    - "ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd"
+    - "debian:13@sha256:a6a49c76a9f57125e5351d1fabd20e68b6ee5a0d4a2346dc95e793f240f081c9"
+  suse: &supported_suse
+    - "opensuse/leap:16.0@sha256:4aabe81160354b70500ec91944ae99f8cbc6686a1846b58691e10995baeda9f8"
+
 # the TOML and YAML parsers against the official suites, ov_mp3 and ov_amr_wb
 # against other implementations (test/conformance). Here these are installed:
-# skipping the codecs fails.
+# skipping the codecs fails. Debian and Ubuntu only: Leap has no lame, mpg123
+# and AMR-WB libraries in its repositories
 conformance:
   stage: test
+  image: $DISTRO
+  parallel:
+    matrix:
+      - DISTRO: *supported_debian
   variables:
     CONFORM_REQUIRE_CODECS: "1"
+  before_script:
+    - bash scripts/ci_packages.sh conformance
   script:
     - scripts/ci.sh conformance
 
@@ -117,35 +206,114 @@ conformance:
 # configuration from ov_cc (smoke_test.py)
 smoke:
   stage: test
+  image: $DISTRO
+  parallel:
+    matrix:
+      - DISTRO: *supported_debian
+      - DISTRO: *supported_suse
+  before_script:
+    - bash scripts/ci_packages.sh build
   script:
     - scripts/ci.sh smoke
 
 # all services together, for voice clients without a browser: login, loops,
-# audio, services which are gone and back (e2e_test.py). What needs
-# multicast is skipped, with a line for each check, if the runner does not
-# deliver it.
+# audio, services which are gone and back (e2e_test.py). The runner delivers
+# multicast between the services: OV_E2E_MULTICAST=1 fails if it does not (any
+# more), else the checks of the audio were skipped and the job was green.
 e2e:
   stage: test
+  image: $DISTRO
+  variables:
+    OV_E2E_MULTICAST: "1"
+  parallel:
+    matrix:
+      - DISTRO: *supported_debian
+      - DISTRO: *supported_suse
+  before_script:
+    - bash scripts/ci_packages.sh build
   script:
     - scripts/ci.sh e2e
 
-# the same on the other distributions, with their compilers and libraries (the
-# jobs above run on Ubuntu). By hand: scripts/ci_docker.sh
+# the same with ov_cc of the last release and the other services of this commit,
+# and the other way round: an update does not stop all hosts at once
+mixed:
+  stage: test
+  variables:
+    OV_E2E_MULTICAST: "1"
+  before_script:
+    - bash scripts/ci_packages.sh build
+  script:
+    - scripts/ci.sh mixed
+  artifacts:
+    when: on_failure
+    paths:
+      - build/former/*.log
+    expire_in: 2 weeks
+
+# all services for hours, clients come and go: memory, threads, file descriptors
+# and logs may not grow (soak_test.py)
+soak:
+  stage: test
+  timeout: 3 hours
+  variables:
+    SOAK_MINUTES: "120"
+    OV_E2E_MULTICAST: "1"
+    # the runner has to have the capability SYS_PTRACE (RELEASE_POLICY.md, section 8)
+    OV_SOAK_FDS: "1"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+  before_script:
+    - bash scripts/ci_packages.sh build
+  script:
+    # the other jobs remove checkouts older than 12 hours (default: before_script),
+    # soak-release takes 72
+    - |
+      while kill -0 $$ && touch "$CI_BUILDS_DIR/$CI_RUNNER_SHORT_TOKEN/jobs/$CI_JOB_ID"; do
+        sleep 600
+      done > /dev/null 2>&1 &
+    - scripts/ci.sh soak "$SOAK_MINUTES"
+
+# the 72 hours of a release with long term support (SUPPORT.md), started by hand
+# in the pipeline of the tag of its release candidate (RELEASE_POLICY.md, section
+# 7). A failure does not make the pipeline red, but scripts/release_tag.sh create
+# refuses the release.
+soak-release:
+  extends: soak
+  timeout: 75 hours
+  # (those of soak as well: extends adds these to them)
+  variables:
+    SOAK_MINUTES: "4320"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    - if: $CI_COMMIT_TAG || $CI_COMMIT_BRANCH == "development" || $CI_COMMIT_BRANCH =~ /^support\//
+      when: manual
+      allow_failure: true
+
+# build and unit tests on the other distributions, with their compilers and
+# libraries (plain and the jobs above run on Ubuntu 24.04)
 distro:
   stage: test
   image: $DISTRO
   parallel:
     matrix:
       - DISTRO:
-          - "debian:12@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6"
+          - "ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd"
           - "debian:13@sha256:a6a49c76a9f57125e5351d1fabd20e68b6ee5a0d4a2346dc95e793f240f081c9"
-          - "opensuse/leap:15.6@sha256:79be7751205ea84559990fb76b1bec71e38d6fad41c70a4f6c921b803b58f421"
           - "opensuse/leap:16.0@sha256:4aabe81160354b70500ec91944ae99f8cbc6686a1846b58691e10995baeda9f8"
   before_script:
     - bash scripts/ci_packages.sh build
   script:
     - scripts/ci.sh plain
-    - scripts/ci.sh smoke
+
+# voice client JS unit tests (test/js/voice_client_test.mjs)
+js:
+  stage: test
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends nodejs
+  script:
+    - scripts/ci.sh js
 
 # each public function called with NULL and zero arguments: a crash fails
 # (scripts/null_args.py)
@@ -174,16 +342,33 @@ fault:
       - build/ci/fault/
     expire_in: 2 weeks
 
-# lines and branches the tests run, fails below scripts/ci_coverage_min.txt
+# lines and branches the tests run. In four parts, as one took more than the hour
+# a runner may allow at most (it is above the timeout set here): 1 is the tests,
+# 2 to 4 share the fault injection, about 17 minutes each
 coverage:
   stage: test
+  parallel: 4
   script:
-    - scripts/ci.sh coverage
+    - scripts/ci.sh coverage "$CI_NODE_INDEX/$CI_NODE_TOTAL"
+  artifacts:
+    paths:
+      - build/ci/coverage-shards/
+    expire_in: 1 week
+
+# the sum of the parts, fails below scripts/ci_coverage_min.txt
+coverage-report:
+  stage: test
+  needs: [coverage]
+  script:
+    - scripts/ci.sh coverage-report 4
   coverage: '/coverage: lines (\d+\.\d+)%/'
 
 # Parallelized push/MR fuzzing: 7 shards of 4-6 suites each (~6x faster than serial)
 fuzz:
   stage: fuzz
+  needs:
+    - job: plain
+      artifacts: false
   rules:
     - if: $CI_PIPELINE_SOURCE != "schedule"
   parallel:
@@ -197,7 +382,7 @@ fuzz:
       - FUZZ_SHARD: "media"
         FUZZ_SUITES: "ov_pcm16s ov_pcm_gen ov_codec ov_format ov_mixer ov_rtp"
       - FUZZ_SHARD: "media-ext"
-        FUZZ_SUITES: "ov_amr_wb ov_mp3 ov_media ov_source_file"
+        FUZZ_SUITES: "ov_amr_wb ov_mp3 ov_media ov_merge ov_source_file"
       - FUZZ_SHARD: "auth-db"
         FUZZ_SUITES: "ov_app ov_mfa ov_ldap ov_license ov_worm"
       - FUZZ_SHARD: "vocs-vad"
@@ -211,56 +396,81 @@ fuzz:
       - build/ci_fuzz_*.log
       - build/fuzz/*/libfuzzer/findings/
 
+# (needs nothing: it builds what it fuzzes, a test which fails at night, or
+# fault which runs for hours, does not keep it from running)
 fuzz-long:
   stage: fuzz
-  timeout: 4 hours
+  needs: []
+  # ov_base has the most targets, 9: 4 at a time (CI_JOBS) for 20 minutes are
+  # an hour, and the build and the replay of the corpus
+  timeout: 2 hours
+  # One job at a time for each lane, four in all: 35 at once took the
+  # processors from the tests of this pipeline, which have timers, on the same
+  # runners. The lanes are for the number of processes: a job of "many" runs
+  # 3 or more targets, 4 at a time, one of "few" 1 or 2. At most 12 fuzzers.
+  # (ov_merge has 2, and is with "many" as these end earlier.)
+  # How long it takes, with about 8 minutes for the packages, the build and the
+  # replay of each job: many-1 11 rounds of 20 minutes in 7 jobs 4:40 h, many-2
+  # 10 in 7 jobs 4:20 h, few-1 and few-2 11 in 11 jobs 5:10 h. Started at 0:00
+  # it ends before 6:00. (one lane for each half would take until 9:30.)
+  resource_group: fuzz-long-$FUZZ_LANE
   rules:
     - if: $CI_PIPELINE_SOURCE == "schedule"
   parallel:
     matrix:
-      - FUZZ_SUITE:
-          - ov_amr_wb
-          - ov_app
-          - ov_auth
+      - FUZZ_LANE: many-1
+        FUZZ_SUITE:
           - ov_base
           - ov_codec
-          - ov_core
-          - ov_encryption
           - ov_format
           - ov_http
-          - ov_ice
-          - ov_ice_proxy
           - ov_interconnect
           - ov_io
-          - ov_ldap
-          - ov_license
-          - ov_log
-          - ov_loop
-          - ov_media
-          - ov_mfa
+          - ov_merge
+      - FUZZ_LANE: many-2
+        FUZZ_SUITE:
+          - ov_ice
+          - ov_ice_proxy
           - ov_mixer
-          - ov_mp3
-          - ov_net
-          - ov_pcm16s
-          - ov_pcm_gen
           - ov_rtp
-          - ov_sdp
           - ov_sip
-          - ov_source_file
-          - ov_vad
           - ov_value
           - ov_vocs
+      - FUZZ_LANE: few-1
+        FUZZ_SUITE:
+          - ov_amr_wb
+          - ov_auth
+          - ov_encryption
+          - ov_license
+          - ov_loop
+          - ov_mfa
+          - ov_net
+          - ov_pcm_gen
+          - ov_source_file
           - ov_vocs_db
-          - ov_webauthn
           - ov_worm
+      - FUZZ_LANE: few-2
+        FUZZ_SUITE:
+          - ov_app
+          - ov_core
+          - ov_ldap
+          - ov_log
+          - ov_media
+          - ov_mp3
+          - ov_pcm16s
+          - ov_sdp
+          - ov_vad
+          - ov_webauthn
           - ov_xml
   cache:
-    # what the fuzzers found so far is where the next run starts
+    # what the fuzzers found so far is where the next run starts, kept also
+    # if the job fails: a finding does not lose the corpus of the night
+    when: always
     key: fuzz-corpus-$FUZZ_SUITE
     paths:
       - build/fuzz/$FUZZ_SUITE/corpus/
   script:
-    - scripts/ci.sh fuzz 3600 "$FUZZ_SUITE"
+    - scripts/ci.sh fuzz 1200 "$FUZZ_SUITE"
   artifacts:
     when: on_failure
     expire_in: 30 days
@@ -270,27 +480,167 @@ fuzz-long:
 
 # the package of each distribution: built, and installed without the development
 # packages (scripts/ci_package.sh). Its SBOM is kept as an artifact (make sbom)
+# Waits for the tests on each distribution and the services, those with the
+# sanitizers (what they find is in the packages as well), lint (which checks
+# the scripts of the packages) and the signature of a release tag. Not for
+# coverage and fuzz: they take long and say nothing about this build, the
+# pipeline is red if they fail.
+#
+# Signed if OV_GPG_PRIVATE_KEY is set: it is there for the job package-release
+# only (its environment, see RELEASE_POLICY.md). Else the log says UNSIGNED, and
+# the tag of a line with long term support fails.
 package:
   stage: package
+  needs:
+    - job: plain
+      artifacts: false
+    - job: asan
+      artifacts: false
+    - job: tsan
+      artifacts: false
+    - job: distro
+      artifacts: false
+    - job: smoke
+      artifacts: false
+    - job: e2e
+      artifacts: false
+    - job: lint
+      artifacts: false
+    - job: release-tag
+      artifacts: false
+      optional: true
   image: $DISTRO
   parallel:
     matrix:
       - DISTRO:
           - "ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18"
-          - "debian:12@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6"
+          - "ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd"
           - "debian:13@sha256:a6a49c76a9f57125e5351d1fabd20e68b6ee5a0d4a2346dc95e793f240f081c9"
-          - "opensuse/leap:15.6@sha256:79be7751205ea84559990fb76b1bec71e38d6fad41c70a4f6c921b803b58f421"
           - "opensuse/leap:16.0@sha256:4aabe81160354b70500ec91944ae99f8cbc6686a1846b58691e10995baeda9f8"
   rules:
     - if: $CI_PIPELINE_SOURCE == "schedule"
       when: never
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_TAG
-    - if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "development"
+      when: never
+    - &package_merge_request
+      if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - &package_branch
+      if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "development" || $CI_COMMIT_BRANCH =~ /^support\//
   before_script:
     - bash scripts/ci_packages.sh build
   script:
     - scripts/ci_package.sh
   artifacts:
     paths:
-      - build/*.cdx.json
+      - dist/
+    expire_in: 4 weeks
+
+# those of a release: kept for as long as it is in use
+package-release:
+  extends: package
+  # the scope of the key: no other job gets it. No deployment (access)
+  environment:
+    name: release-packages
+    action: access
+  rules:
+    - if: $CI_COMMIT_TAG
+  artifacts:
+    paths:
+      - dist/
+    expire_in: never
+
+# The packages of the last releases installed, updated to the ones just built,
+# and back, with the DB and the configuration of an operator
+# (scripts/ci_update_test.sh). The former ones are built here once and cached
+update:
+  stage: package
+  needs:
+    - job: package
+      optional: true
+    - job: package-release
+      optional: true
+  image: $DISTRO
+  parallel:
+    matrix:
+      - DISTRO: *supported_debian
+      - DISTRO: *supported_suse
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    - if: $CI_COMMIT_TAG
+    - *package_merge_request
+    - *package_branch
+  cache:
+    key:
+      files:
+        - scripts/ci_former_releases.txt
+      prefix: former-$CI_JOB_NAME_SLUG
+    paths:
+      - build/former/*/packages/
+      - build/former/*/.done.packages
+  before_script:
+    - bash scripts/ci_packages.sh build
+  script:
+    - . /etc/os-release && scripts/ci_update_test.sh "dist/${ID#opensuse-}$VERSION_ID"
+  artifacts:
+    when: on_failure
+    paths:
+      - build/former/*.log
+    expire_in: 2 weeks
+
+# The signed packages of a tag to the package registry of this project, by hand.
+# With the token of the job, no other one. Refuses what is not signed with the
+# key of OV_RELEASE_KEYRING, and to replace a file (scripts/publish_packages.sh)
+#
+# Waits for each job of the pipeline of a tag: what is published cannot be taken
+# back. "package" does not wait for those which take long, so they are named here
+# as well (scripts/test_ci.sh: none may be missing). GitLab allows 50 of them, each
+# job of a matrix counts: these are 40.
+publish:
+  stage: publish
+  needs:
+    - job: package-release
+    - job: update
+      artifacts: false
+    - job: plain
+      artifacts: false
+    - job: asan
+      artifacts: false
+    - job: tsan
+      artifacts: false
+    - job: lint
+      artifacts: false
+    - job: abi
+      artifacts: false
+    - job: release-tag
+      artifacts: false
+    - job: doc
+      artifacts: false
+    - job: conformance
+      artifacts: false
+    - job: smoke
+      artifacts: false
+    - job: e2e
+      artifacts: false
+    - job: mixed
+      artifacts: false
+    - job: distro
+      artifacts: false
+    - job: js
+      artifacts: false
+    - job: nullargs
+      artifacts: false
+    - job: coverage-report
+      artifacts: false
+    - job: fuzz
+      artifacts: false
+  rules:
+    # (not for a candidate)
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/
+      when: manual
+      allow_failure: true
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends ca-certificates curl gnupg
+  script:
+    - scripts/publish_packages.sh dist

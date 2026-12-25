@@ -347,7 +347,7 @@ bool ov_xml_buffer_append(ov_buffer *buf, const void *data, size_t len) {
             return false;
     }
 
-    return ov_buffer_push(buf, (void *)data, len);
+    return ov_buffer_push(buf, data, len);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -1193,9 +1193,11 @@ bool ov_xml_element_for_each_attribute(
 
     XmlAttrEntry *cur = elem->attr_head;
     while (cur) {
+        // before the callback, which may delete cur
+        XmlAttrEntry *next = ov_node_next(cur);
         if (!callback(cur->name, cur->value, userdata))
             return false;
-        cur = ov_node_next(cur);
+        cur = next;
     }
 
     return true;

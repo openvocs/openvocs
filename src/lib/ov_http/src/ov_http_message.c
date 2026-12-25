@@ -31,10 +31,11 @@
 */
 #include "ov_http_pointer_internal.h"
 #include <ov_base/ov_utils.h>
+#include <stdatomic.h>
 #include <stddef.h>
 
-static ov_registered_cache *g_cache = 0;
-
+// set by ov_http_message_enable_caching while other threads may use it
+static _Atomic(ov_registered_cache *) g_cache = NULL;
 
 void ov_http_message_enable_caching(size_t capacity) {
 
@@ -49,18 +50,20 @@ void ov_http_message_enable_caching(size_t capacity) {
     ov_registered_cache *cache =
         ov_registered_cache_extend("http_message", cfg);
     if (cache)
-        g_cache = cache;
+        atomic_store_explicit(&g_cache, cache, memory_order_release);
 }
 
 /*----------------------------------------------------------------------------*/
 
-
 static size_t http_json_to_size_t(const ov_value *v) {
-    if (!v || !ov_value_is_number(v))
+    if (!v || ov_value_is_null(v))
         return 0;
-    double d = ov_value_get_number(v);
-    if (!isfinite(d) || (d < 0.0) || (d >= (double)SIZE_MAX))
+    double d = ov_value_is_number(v) ? ov_value_get_number(v) : -1.0;
+    if (!isfinite(d) || (d < 0.0) || (d >= (double)SIZE_MAX)) {
+        ov_log_warning("http_message config: a limit is no valid number - the "
+                       "default is used");
         return 0;
+    }
     return (size_t)d;
 }
 
@@ -84,7 +87,8 @@ static ov_http_message *message_free(ov_http_message *msg) {
         return NULL;
 
     ov_http_message_clear(msg);
-    msg = ov_registered_cache_put(g_cache, msg);
+    msg = ov_registered_cache_put(
+        atomic_load_explicit(&g_cache, memory_order_acquire), msg);
 
     return message_free_uncached(msg);
 }
@@ -243,7 +247,8 @@ ov_http_message *ov_http_message_create(ov_http_message_config config) {
 
     config = ov_http_message_config_init(config);
 
-    ov_http_message *msg = message_create(g_cache, config);
+    ov_http_message *msg = message_create(
+        atomic_load_explicit(&g_cache, memory_order_acquire), config);
 
     if (!msg) {
         ov_log_error("Failed to create a HTTP message structure");
@@ -321,8 +326,6 @@ ov_http_message *ov_http_message_cast(void *data) {
     return NULL;
 }
 
-
-
 bool ov_http_message_shift_trailing_bytes(ov_http_message *source,
                                           uint8_t *next,
                                           ov_http_message **dest) {
@@ -354,7 +357,8 @@ bool ov_http_message_shift_trailing_bytes(ov_http_message *source,
     if (next == source->buffer->start + source->buffer->length)
         goto done;
 
-    size_t len = source->buffer->length - ((size_t)(next - source->buffer->start));
+    size_t len =
+        source->buffer->length - ((size_t)(next - source->buffer->start));
 
     if (!ov_buffer_set(new->buffer, next, len))
         goto error;
@@ -382,8 +386,7 @@ ov_http_message_config_from_value(const ov_value *value) {
         goto error;
 
     ov_value *val = NULL;
-    const ov_value *config =
-        ov_value_object_get(value, OV_KEY_HTTP_MESSAGE);
+    const ov_value *config = ov_value_object_get(value, OV_KEY_HTTP_MESSAGE);
     if (!config)
         config = value;
 
@@ -405,7 +408,8 @@ ov_http_message_config_from_value(const ov_value *value) {
         http_json_to_size_t(ov_value_object_get(val, OV_KEY_MAX));
 
     val = ov_value_object_get(config, OV_KEY_TRANSFER);
-    out.transfer.max = http_json_to_size_t(ov_value_object_get(val, OV_KEY_MAX));
+    out.transfer.max =
+        http_json_to_size_t(ov_value_object_get(val, OV_KEY_MAX));
 
     val = ov_value_object_get(config, OV_KEY_CHUNK);
     out.chunk.max_bytes =

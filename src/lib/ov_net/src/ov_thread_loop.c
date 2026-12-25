@@ -185,8 +185,16 @@ static bool msg_to_loop_handler(int fd, uint8_t events, void *userdata) {
         /* Queue has been disabled, use message pointer from
          * socket directly */
 
-        if (sizeof(ov_thread_message *) !=
-            read(tpp->to_loop.catch, &message, sizeof(ov_thread_message *))) {
+        ssize_t got = 0;
+        do {
+            got = read(tpp->to_loop.catch, &message,
+                       sizeof(ov_thread_message *));
+        } while ((-1 == got) && (EINTR == errno));
+
+        if ((ssize_t)sizeof(ov_thread_message *) != got) {
+
+            if ((-1 == got) && ((EAGAIN == errno) || (EWOULDBLOCK == errno)))
+                goto finish;
 
             /* Since the socket buffer has not been emptied,
              * we will be called again */
@@ -228,7 +236,9 @@ handle_message:
 
 finish:
 
-    return 0;
+    /* The trigger socket stays registered whatever happened here (false is
+     * the answer of a callback which is done with its socket, EOF). */
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -258,6 +268,11 @@ static bool setup_msg_to_loop_signalling(ov_thread_loop *self) {
         ov_log_error("Could not create socket pair: %s",
                      ov_arch_strerror(errno, errbuf, sizeof(errbuf)));
 
+        goto error;
+    }
+
+    if (!ov_socket_ensure_nonblocking(sp[1])) {
+        ov_log_error("Could not set catch socket non-blocking");
         goto error;
     }
 

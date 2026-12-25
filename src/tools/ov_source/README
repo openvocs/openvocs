@@ -64,7 +64,7 @@ OPTIONS        (GENERAL)
                -o,     --owner         define the target owner explizit as argument
                -u,     --author        define an author explizit as argument
                -x,     --note          define an copyright end note as argument
-               -w,     --web           define a webpage explizit as argument
+               -w,     --webpage       define a webpage explizit as argument
                -d,     --dir           set the project's top dir (e.g. ~/home/projects)
                -v      --version       print the file version
                -h      --help          print this text

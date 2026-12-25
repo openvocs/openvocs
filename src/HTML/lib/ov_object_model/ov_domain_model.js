@@ -28,9 +28,9 @@
     ---------------------------------------------------------------------------
 */
 
-import ov_Project_Map from "/lib/ov_data_structure/ov_domain_map.js";
-import ov_Parse_Exception from "/lib/ov_exception/ov_parse_exception.js";
-import create_uuid from "/lib/ov_utils/ov_uuid.js";
+import ov_Project_Map from "../ov_data_structure/ov_project_map.js";
+import ov_Parse_Exception from "../ov_exception/ov_parse_exception.js";
+import create_uuid from "../ov_utils/ov_uuid.js";
 
 export default class ov_Domain {
 

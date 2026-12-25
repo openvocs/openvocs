@@ -46,6 +46,10 @@
 #include <ov_base/ov_uri.h>
 #include <ov_base/ov_utf8.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** SDP send direction keyword. */
 #define OV_SDP_SEND "send"
 /** SDP receive direction keyword. */
@@ -250,5 +254,10 @@ bool ov_sdp_is_unicast_address(const char *buffer, uint64_t length);
         Test if a buffer is some bandwidth content
 */
 bool ov_sdp_is_bandwidth(const char *buffer, uint64_t length);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_sdp_grammar_h */

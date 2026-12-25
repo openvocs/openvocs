@@ -34,6 +34,10 @@
 #include <ov_net/ov_socket.h>
 #include <ov_io/ov_io.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Opaque VAD service application handle connecting ov_vad_core to the manager. */
 typedef struct ov_vad_app ov_vad_app;
 
@@ -64,6 +68,9 @@ typedef struct ov_vad_app_config {
 
     ov_vad_core_config core; /**< Underlying VAD core configuration. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
+
 } ov_vad_app_config;
 
 /*
@@ -89,5 +96,10 @@ ov_vad_app *ov_vad_app_cast(const void *data);
 
 /** Parse an ov_vad_app_config from a configuration ov_value object. */
 ov_vad_app_config ov_vad_app_config_from_value(const ov_value *v);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_vad_app_h */

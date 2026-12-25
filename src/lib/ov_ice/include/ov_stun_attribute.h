@@ -51,6 +51,10 @@
 
 #include <ov_base/ov_list.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -181,7 +185,10 @@ uint8_t *ov_stun_attributes_get_type(uint8_t *attr[], size_t attr_size,
 
 /**
         Copy an attribute frame from one buffer to another,
-        the length will be parsed form the orig frame.
+        the length will be parsed form the orig frame: it MUST be checked
+        before that the buffer of orig has all of it (as each attribute of
+        ov_stun_attributes_decode has). See ov_stun_attribute_frame_copy_from
+        for one which is not checked.
 
         @param orig             pointer to attr_frame
         @param dest             pointer to dest attr frame
@@ -191,5 +198,28 @@ uint8_t *ov_stun_attributes_get_type(uint8_t *attr[], size_t attr_size,
 */
 bool ov_stun_attribute_frame_copy(const uint8_t *orig, uint8_t *dest,
                                   size_t dest_size, uint8_t **next);
+
+/*----------------------------------------------------------------------------*/
+
+/**
+        ov_stun_attribute_frame_copy of an attribute which is not checked:
+        nothing behind orig_size is read.
+
+        @param orig             pointer to attr_frame
+        @param orig_size        size of the buffer from orig on
+        @param dest             pointer to dest attr frame
+        @param dest_size        size of open bytes at dest
+        @param next             pointer to next byte after write
+        @returns                true if the frame was copied, false if it
+                                does not fit orig_size or dest_size
+*/
+bool ov_stun_attribute_frame_copy_from(const uint8_t *orig, size_t orig_size,
+                                       uint8_t *dest, size_t dest_size,
+                                       uint8_t **next);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_stun_attribute_h */

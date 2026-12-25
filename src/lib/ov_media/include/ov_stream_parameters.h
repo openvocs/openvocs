@@ -29,7 +29,12 @@
 #ifndef OV_STREAM_PARAMETERS_H
 #define OV_STREAM_PARAMETERS_H
 
+#include <inttypes.h>
 #include <ov_value/ov_value.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 /*----------------------------------------------------------------------------*/
 
@@ -38,6 +43,7 @@ typedef struct {
 
     ov_value *codec_parameters; /**< Owned ov_value describing codec settings. */
 
+    uint64_t reserved[8]; /**< For later versions, MUST be 0. */
 } ov_stream_parameters;
 
 /*----------------------------------------------------------------------------*/
@@ -77,4 +83,9 @@ bool ov_stream_parameters_from_value(ov_value const *jv,
 bool ov_stream_parameters_clear(ov_stream_parameters *params);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif

@@ -1772,6 +1772,34 @@ int test_attributes(void) {
 
 /*----------------------------------------------------------------------------*/
 
+static bool delete_attribute(const char *name, const char *value,
+                             void *userdata) {
+
+    // b stays
+    return ('b' == value[0]) || ov_xml_element_del_attribute(userdata, name);
+}
+
+/* The next attribute was read from the one which the callback had deleted */
+int test_ov_xml_element_for_each_attribute_delete(void) {
+
+    ov_xml_node *elem = ov_xml_element_create("e");
+    testrun(ov_xml_element_set_attribute(elem, "k1", "a"));
+    testrun(ov_xml_element_set_attribute(elem, "k2", "b"));
+    testrun(ov_xml_element_set_attribute(elem, "k3", "c"));
+    testrun(ov_xml_element_set_attribute(elem, "k4", "d"));
+
+    testrun(ov_xml_element_for_each_attribute(elem, elem, delete_attribute));
+    testrun(1 == ov_xml_element_attribute_count(elem));
+    testrun(ov_xml_element_has_attribute(elem, "k2"));
+
+    elem = ov_xml_node_free(elem);
+    testrun(NULL == elem);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_ov_xml_element_for_each_attribute(void) {
 
     ov_xml_node *elem = ov_xml_element_create("e");
@@ -2802,6 +2830,7 @@ int all_tests(void) {
 
     testrun_test(test_attributes);
     testrun_test(test_ov_xml_element_for_each_attribute);
+    testrun_test(test_ov_xml_element_for_each_attribute_delete);
     testrun_test(test_attribute_index);
     testrun_test(test_ov_xml_element_set_attribute_raw);
 

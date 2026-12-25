@@ -28,6 +28,10 @@
         ------------------------------------------------------------------------
 */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE // of ov_arch_compile.c, before the first header
+#endif
+
 #include "../include/testrun.h"
 #include "ov_arch_compile.c"
 
@@ -272,6 +276,67 @@ int test_backtrace_to_string_refuses(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* A backtrace with depth calls below the caller */
+static __attribute__((noinline)) char *backtrace_below(int depth) {
+
+    char *volatile bt = (0 < depth) ? backtrace_below(depth - 1)
+                                    : ov_arch_compile_backtrace(100);
+    return bt;
+}
+
+/*----------------------------------------------------------------------------*/
+
+#if defined(__linux__) && defined(__aarch64__) && defined(__GLIBC__)
+
+/* Called by code without a frame pointer: x29 is whatever it is used for */
+static __attribute__((noinline)) char *backtrace_with_x29(uintptr_t value) {
+
+    register uintptr_t result __asm__("x0") = 100;
+
+    __asm__ volatile("mov x19, x29\n\t"
+                     "mov x29, %[value]\n\t"
+                     "bl ov_arch_compile_backtrace\n\t"
+                     "mov x29, x19\n\t"
+                     : "+r"(result)
+                     : [value] "r"(value)
+                     : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9",
+                       "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17",
+                       "x18", "x19", "x30", "v0", "v1", "v2", "v3", "v4", "v5",
+                       "v6", "v7", "v16", "v17", "v18", "v19", "v20", "v21",
+                       "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29",
+                       "v30", "v31", "cc", "memory");
+
+    return (char *)result;
+}
+
+static int check_backtrace_no_frame_pointer(void) {
+
+    uint64_t here = 0;
+    const uintptr_t sp = (uintptr_t)&here & ~(uintptr_t)15;
+    const uintptr_t values[] = {0, 7, 16, sp - 4096, sp + 32 * 1024 * 1024,
+                                UINTPTR_MAX - 15};
+
+    for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        char *bt = backtrace_with_x29(values[i]);
+        testrun(0 != bt);
+        testrun('\n' == bt[0]);
+        free(bt);
+    }
+
+    return testrun_log_success();
+}
+
+#else
+
+static int check_backtrace_no_frame_pointer(void) {
+
+    return testrun_log_success();
+}
+
+#endif
+
+/*----------------------------------------------------------------------------*/
+
 int test_ov_arch_compile_backtrace(void) {
 
 #if (defined(__GLIBC__) && defined(__GNUC__) && (__GNUC__ >= 4)) ||             \
@@ -341,6 +406,15 @@ int test_ov_arch_compile_backtrace(void) {
     }
     free(bt);
 
+    // the callers are found: 20 more calls are 20 more frames
+    char *less = backtrace_below(1);
+    char *more = backtrace_below(21);
+    testrun(less && more);
+    testrun(3 <= count_char(less, '\n'));
+    testrun(count_char(less, '\n') + 20 == count_char(more, '\n'));
+    free(less);
+    free(more);
+
     // The result is independent of earlier calls
     char *bt_1 = ov_arch_compile_backtrace(1);
     char *bt_2 = ov_arch_compile_backtrace(1);
@@ -376,11 +450,13 @@ int test_ov_arch_compile_backtrace(void) {
 
 RUN_TESTS("ov_arch_compile", test_macros, test_frame_to_string,
           test_backtrace_to_string, test_backtrace_to_string_refuses,
-          test_ov_arch_compile_backtrace);
+          test_ov_arch_compile_backtrace,
+          check_backtrace_no_frame_pointer);
 
 #else
 
-RUN_TESTS("ov_arch_compile", test_macros, test_ov_arch_compile_backtrace);
+RUN_TESTS("ov_arch_compile", test_macros, test_ov_arch_compile_backtrace,
+          check_backtrace_no_frame_pointer);
 
 #endif
 

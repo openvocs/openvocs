@@ -41,6 +41,10 @@
 #ifndef ov_stun_realm_h
 #define ov_stun_realm_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define STUN_REALM 0x0014 /**< STUN REALM attribute type (RFC 5389). */
 
 #include <ov_base/ov_utf8.h>
@@ -117,5 +121,10 @@ bool ov_stun_realm_encode(uint8_t *buffer, size_t length, uint8_t **next,
 */
 bool ov_stun_realm_decode(const uint8_t *buffer, size_t length, uint8_t **realm,
                           size_t *size);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_stun_realm_h */

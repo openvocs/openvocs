@@ -52,7 +52,12 @@
 #define ov_list_h
 
 #include "ov_data_function.h"
+#include <inttypes.h>
 #include <ov_log/ov_log.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 /** Magic byte identifying an ov_list instance. */
 #define OV_LIST_MAGIC_BYTE 0xabcd
@@ -66,6 +71,8 @@ typedef struct ov_list_config ov_list_config;
 struct ov_list_config {
 
     ov_data_function item; /**< Item lifecycle and debug callbacks. */
+
+    uint64_t reserved[8]; /**< For later versions, MUST be 0. */
 };
 
 /*---------------------------------------------------------------------------*/
@@ -151,6 +158,8 @@ struct ov_list {
      * @return updated iterator
      */
     void *(*next)(ov_list *self, void *iter, void **element);
+
+    void (*reserved[4])(void); /**< For later versions, MUST be 0. */
 };
 
 /*
@@ -248,6 +257,7 @@ typedef struct ov_list_default_implementations {
     /** Default list copy implementation. */
     ov_list *(*copy)(const ov_list *self, ov_list *destination);
 
+    void (*reserved[4])(void); /**< For later versions, MUST be 0. */
 } ov_list_default_implementations;
 
 /** Return the table of default ov_list method implementations. */
@@ -274,5 +284,10 @@ bool ov_list_remove_if_included(ov_list *list, const void *item);
 bool ov_list_queue_push(ov_list *list, void *item);
 /** Dequeue and return the oldest item from list in FIFO order. */
 void *ov_list_queue_pop(ov_list *list);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_list_h */

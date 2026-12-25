@@ -35,6 +35,10 @@
 #ifndef ov_turn_attr_even_port_h
 #define ov_turn_attr_even_port_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define TURN_EVEN_PORT 0x0018 /**< TURN EVEN-PORT attribute type (RFC 8656). */
 
 #include "ov_stun_attribute.h"
@@ -92,5 +96,10 @@ bool ov_turn_attr_even_port_encode(uint8_t *buffer, size_t length,
 */
 bool ov_turn_attr_even_port_decode(const uint8_t *buffer, size_t length,
                                    bool *set);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_turn_attr_even_port_h */

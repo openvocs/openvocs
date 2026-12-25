@@ -86,8 +86,9 @@ static bool scrypt_params_valid(uint64_t n, uint64_t r, uint64_t p) {
         (p > IMPL_SCRYPT_WORK_MAX / (n * r)))
         return false;
 
-    // Align memory bound with OpenSSL's EVP_PKEY_CTX_set_scrypt_maxmem_bytes
-    if (128ULL * r * (n + p) > IMPL_SCRYPT_MAXMEM_BYTES)
+    /* Align memory bound with OpenSSL's EVP_PKEY_CTX_set_scrypt_maxmem_bytes:
+     * it needs B (128 * r * p) and V (128 * r * (N + 2)) */
+    if (128ULL * r * (n + p + 2) > IMPL_SCRYPT_MAXMEM_BYTES)
         return false;
 
     return true;
@@ -335,6 +336,45 @@ params_of_new_hash(ov_password_hash_parameter params) {
 
 /*----------------------------------------------------------------------------*/
 
+bool ov_password_params_usable(ov_password_hash_parameter params,
+                               size_t length) {
+
+    if (length > IMPL_LENGTH_MAX)
+        return false;
+
+    params = params_of_new_hash(params);
+
+    if ((0 == params.blocksize) && (0 == params.parallel))
+        return params.workfactor <= IMPL_PBKDF2_ITERATIONS_MAX;
+
+    return scrypt_params_valid(
+        params.workfactor,
+        params.blocksize ? params.blocksize : IMPL_BLOCKSIZE_DEFAULT,
+        params.parallel ? params.parallel : IMPL_PARALLEL_DEFAULT);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Former versions used the salt up to its first zero byte, see is_valid */
+static bool salt_has_zero_byte(const ov_value *input) {
+
+    const char *salt =
+        ov_value_get_string(ov_value_object_get(input, OV_AUTH_KEY_SALT));
+
+    uint8_t *bytes = NULL;
+    size_t length = 0;
+
+    bool out = salt &&
+               ov_base64_decode((const uint8_t *)salt, strlen(salt), &bytes,
+                                &length) &&
+               bytes && (0 < length) && (NULL != memchr(bytes, 0, length));
+
+    ov_data_pointer_free(bytes);
+    return out;
+}
+
+/*----------------------------------------------------------------------------*/
+
 bool ov_password_needs_rehash(const ov_value *input,
                               ov_password_hash_parameter params,
                               size_t length) {
@@ -344,7 +384,8 @@ bool ov_password_needs_rehash(const ov_value *input,
     const char *hash =
         ov_value_get_string(ov_value_object_get(input, OV_AUTH_KEY_HASH));
 
-    if (!hash || !params_from_value(input, &record))
+    if (!hash || !ov_password_algorithm_known(input) ||
+        !params_from_value(input, &record))
         return false;
 
     if (0 == length)
@@ -383,6 +424,9 @@ bool ov_password_needs_rehash(const ov_value *input,
             return true;
     }
 
+    if (salt_has_zero_byte(input))
+        return true;
+
     /* 4 chars of base64 are 3 bytes, less the ones padded */
 
     size_t chars = strlen(hash);
@@ -396,7 +440,37 @@ bool ov_password_needs_rehash(const ov_value *input,
 
 /*----------------------------------------------------------------------------*/
 
-bool ov_password_is_valid(const char *password, const ov_value *input) {
+bool ov_password_algorithm_known(const ov_value *input) {
+
+    return NULL == ov_value_object_get(input, OV_AUTH_KEY_ALGORITHM);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* What a derivation costs, to be compared with others of the same function:
+ * iterations times blocks (of 64 bytes, SHA3-512) of PBKDF2, N * r * p of
+ * scrypt */
+struct work {
+
+    bool scrypt;
+    uint64_t done;
+};
+
+static uint64_t work_of(ov_password_hash_parameter params, size_t length) {
+
+    uint64_t n = params.workfactor ? params.workfactor : IMPL_WORKFACTOR_DEFAULT;
+
+    if ((0 == params.blocksize) && (0 == params.parallel))
+        return n * ((length + 63) / 64);
+
+    return n * (params.blocksize ? params.blocksize : IMPL_BLOCKSIZE_DEFAULT) *
+           (params.parallel ? params.parallel : IMPL_PARALLEL_DEFAULT);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool is_valid(const char *password, const ov_value *input,
+                     struct work *work) {
 
     uint8_t *hash_byte_string = NULL;
     size_t hash_byte_length = 0;
@@ -408,7 +482,7 @@ bool ov_password_is_valid(const char *password, const ov_value *input) {
 
     bool valid = false;
 
-    if (!password || !input)
+    if (!password || !input || !ov_password_algorithm_known(input))
         return false;
 
     /* parse the expected hash and salt to be used,
@@ -461,12 +535,17 @@ bool ov_password_is_valid(const char *password, const ov_value *input) {
     if (!hash_buffer)
         goto done;
 
-    /* The salt is used with all of its bytes */
+    /* The salt is used with all of its bytes. A derivation which fails is
+     * one of parameters refused, before anything is derived. */
 
-    if (hash_with_params(hash_buffer, hash_byte_length, password,
-                         salt_byte_string, salt_byte_length, params) &&
-        (0 ==
-         CRYPTO_memcmp(hash_byte_string, hash_buffer, hash_byte_length))) {
+    if (!hash_with_params(hash_buffer, hash_byte_length, password,
+                          salt_byte_string, salt_byte_length, params))
+        goto done;
+
+    work->scrypt = ((0 != params.blocksize) || (0 != params.parallel));
+    work->done = work_of(params, hash_byte_length);
+
+    if (0 == CRYPTO_memcmp(hash_byte_string, hash_buffer, hash_byte_length)) {
 
         valid = true;
         goto done;
@@ -480,6 +559,8 @@ bool ov_password_is_valid(const char *password, const ov_value *input) {
 
     if (legacy_length == salt_byte_length)
         goto done;
+
+    work->done *= 2;
 
     if (hash_with_params(hash_buffer, hash_byte_length, password,
                          salt_byte_string, legacy_length, params) &&
@@ -503,6 +584,98 @@ done:
         salt_byte_string = ov_data_pointer_free(salt_byte_string);
     }
     return valid;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_password_is_valid(const char *password, const ov_value *input) {
+
+    struct work work = {0};
+    return is_valid(password, input, &work);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Derives what a check of a record of params and length costs more than the
+ * work done, the result is of no use */
+static void derive_missing(const char *password, struct work work,
+                           ov_password_hash_parameter params, size_t length) {
+
+    static const uint8_t salt[IMPL_LENGTH_DEFAULT] = {1};
+    uint8_t out[IMPL_LENGTH_MAX] = {0};
+
+    if (0 == length)
+        length = IMPL_LENGTH_DEFAULT;
+
+    /* Nothing could be derived with them, which told the users again. Whoever
+     * configures them is told, see ov_vocs_db_create. */
+    if (!ov_password_params_usable(params, length)) {
+        params = (ov_password_hash_parameter){0};
+        length = IMPL_LENGTH_DEFAULT;
+    }
+
+    params = params_of_new_hash(params);
+
+    const bool scrypt = ((0 != params.blocksize) || (0 != params.parallel));
+    const uint64_t all = work_of(params, length);
+
+    // the work of one function is none of the other one
+    if (work.scrypt != scrypt)
+        work.done = 0;
+
+    if (work.done >= all)
+        return;
+
+    uint64_t missing = all - work.done;
+
+    /* N of scrypt is a power of 2: the biggest ones which fit, one after the
+     * other, down to 1/64. The iterations of PBKDF2 are any number. */
+
+    while (missing > all / 64) {
+
+        if (!scrypt) {
+
+            params.workfactor =
+                (uint32_t)((uint64_t)params.workfactor * missing / all);
+            missing = 0;
+
+            if (0 == params.workfactor)
+                break;
+
+        } else {
+
+            while ((params.workfactor > 2) &&
+                   (work_of(params, length) > missing))
+                params.workfactor >>= 1;
+
+            const uint64_t part = work_of(params, length);
+            missing -= (part < missing) ? part : missing;
+        }
+
+        if (!hash_with_params(out, length, password, salt, sizeof(salt),
+                              params))
+            break;
+    }
+
+    OPENSSL_cleanse(out, sizeof(out));
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_password_is_valid_padded(const char *password, const ov_value *input,
+                                 ov_password_hash_parameter params,
+                                 size_t length) {
+
+    if (!password)
+        return false;
+
+    struct work work = {0};
+
+    if (is_valid(password, input, &work))
+        return true;
+
+    derive_missing(password, work, params, length);
+    return false;
 }
 
 /*----------------------------------------------------------------------------*/

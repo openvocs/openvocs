@@ -33,6 +33,12 @@
 #include <ov_net/ov_event_loop.h>
 #include <ov_io/ov_io.h>
 
+#include <stdint.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Opaque command-and-control event logger handle. */
@@ -47,6 +53,9 @@ typedef struct ov_event_cc_config {
     ov_io *io;           /**< I/O manager used for the CC socket connection. */
 
     char name[PATH_MAX]; /**< Name identifying the reporting component. */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_event_cc_config;
 
@@ -95,5 +104,10 @@ bool ov_event_cc_log(ov_event_cc *self, int socket, const ov_value *msg);
     @returns the copy, NULL on error (e.g. msg nested deeper than 32 levels)
 */
 ov_value *ov_event_cc_redact(const ov_value *msg);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_event_cc_h */

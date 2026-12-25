@@ -42,9 +42,10 @@
 /*----------------------------------------------------------------------------*/
 
 /* Send a 4-byte unmasked RFC 6455 Close frame with status code.
- * If outbound data remains queued (socket buffer full), schedules
- * close_after_flush() and returns true so the Close frame can drain before
- * teardown; otherwise returns false so the caller closes immediately. */
+ * If outbound data remains queued (socket buffer full), or the peer is to have
+ * time to read it (conn->linger), schedules close_after_flush() and returns true
+ * so the Close frame arrives before teardown; otherwise returns false so the
+ * caller closes immediately. */
 static bool send_ws_close_frame(ov_io *self, Connection *conn,
                                 uint16_t code);
 
@@ -54,6 +55,10 @@ static bool send_ws_close_code(ov_io *self, Connection *conn, uint16_t code) {
 
     peer_reason(conn, (1009 == code) ? OV_IO_PEER_REASON_TOO_LARGE
                                      : OV_IO_PEER_REASON_PROTOCOL);
+
+    /* It is likely to be sending the rest: closed with input which is not read
+     * it would be reset, and the peer had 1006 instead of the code */
+    if (1009 == code) conn->linger = true;
     return send_ws_close_frame(self, conn, code);
 }
 
@@ -68,7 +73,7 @@ static bool send_ws_close_frame(ov_io *self, Connection *conn,
     bool sent = io_send(self, conn,
                         (ov_memory_pointer){.start = close_frame,
                                             .length = sizeof(close_frame)});
-    if (sent && out_pending(conn)) {
+    if (sent && (conn->linger || out_pending(conn))) {
         close_after_flush(self, conn);
         return true;
     }
@@ -276,7 +281,7 @@ static bool process_wss_control_frame(ov_io *self, Connection *conn,
                                (uint16_t)frame->content.start[1]);
                 bool code_valid =
                     ((peer_code >= 1000) && (peer_code <= 1003)) ||
-                    ((peer_code >= 1007) && (peer_code <= 1011)) ||
+                    ((peer_code >= 1007) && (peer_code <= 1014)) ||
                     ((peer_code >= 3000) && (peer_code <= 4999));
 
                 if (!code_valid) {
@@ -935,13 +940,11 @@ int ov_io_open_https(ov_io *self, ov_io_https_config config){
     conn->established = true;
     conn->https = config;
 
-    if (!open_listener_ctx(self, conn)){
-        ov_dict_del(self->connections, (void*)(intptr_t) socket);
-        goto error;
-    }
+    if (!open_listener_ctx(self, conn) || !set_events(self, conn, false)) {
 
-    if (!set_events(self, conn, false)){
-        ov_dict_del(self->connections, (void*)(intptr_t) socket);
+        // never open: the close callback is not called (within this call)
+        memset(&conn->https.callbacks, 0, sizeof(conn->https.callbacks));
+        ov_dict_del(self->connections, (void *)(intptr_t)socket);
         goto error;
     }
 

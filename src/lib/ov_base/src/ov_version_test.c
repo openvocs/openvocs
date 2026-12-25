@@ -23,7 +23,7 @@
 
         @date           2026-12-10
 
-        Unit tests of ov_version.c and the header-only part of ov_version.h
+        Unit tests of ov_version.c and the macros of ov_version.h
 
         ------------------------------------------------------------------------
 */

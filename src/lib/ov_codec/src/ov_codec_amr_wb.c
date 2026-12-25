@@ -386,6 +386,13 @@ static bool ensure_encoder(ov_codec_amr_wb *amr) {
 
 /*---------------------------------------------------------------------------*/
 
+bool ov_codec_amr_wb_is_builtin(ov_codec const *codec) {
+
+    return (0 != codec) && (MAGIC_NUMBER == codec->type);
+}
+
+/*---------------------------------------------------------------------------*/
+
 bool ov_codec_amr_wb_encode_size_ok(ov_codec const *codec, size_t length,
                                     size_t max_out_length) {
 

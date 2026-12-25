@@ -33,6 +33,10 @@
         ------------------------------------------------------------------------
 */
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE // unshare
+#endif
+
 #include "ov_file.c"
 #include <dirent.h>
 #include <limits.h>
@@ -42,6 +46,12 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+#if defined(__linux__)
+#include <sched.h>
+#include <sys/mount.h>
+#include <sys/wait.h>
+#endif
 
 /*
  *      ------------------------------------------------------------------------
@@ -1199,7 +1209,441 @@ static int test_ov_file_write_atomic(void) {
 
 /*----------------------------------------------------------------------------*/
 
-OV_TEST_RUN("ov_file", test_ov_file_read_partial, test_ov_file_exists,
+/* Entries of dir but "." and ".." */
+static size_t count_entries(const char *dir) {
+
+    DIR *d = opendir(dir);
+    if (!d)
+        return SIZE_MAX;
+
+    size_t entries = 0;
+    for (struct dirent *e = readdir(d); NULL != e; e = readdir(d))
+        if ((0 != strcmp(e->d_name, ".")) && (0 != strcmp(e->d_name, "..")))
+            ++entries;
+
+    closedir(d);
+    return entries;
+}
+
+/* The file next to it could not be created: with any error the file was
+ * truncated and written in place, and was lost if there was no space */
+static int check_write_atomic_keeps_old(void) {
+
+    char dir[] = "/tmp/ov_file_keeps_old_XXXXXX";
+    testrun(NULL != mkdtemp(dir));
+
+    char path[PATH_MAX] = {0};
+    snprintf(path, sizeof(path), "%s/file.json", dir);
+
+    const uint8_t *text = (const uint8_t *)"new";
+    testrun(OV_FILE_SUCCESS ==
+            ov_file_write_atomic(path, (const uint8_t *)"old", 3));
+
+    static const int fails[] = {ENOSPC, EDQUOT, EMFILE, ENFILE, ENOMEM, EIO};
+    for (size_t i = 0; i < sizeof(fails) / sizeof(fails[0]); i++) {
+        g_test_open_error = fails[i];
+        const ov_file_handle_state state = ov_file_write_atomic(path, text, 3);
+        const int error = errno;
+        g_test_open_error = 0;
+        testrun(OV_FILE_FAILURE == state);
+        testrun(fails[i] == error);
+        testrun(has_content(path, "old"));
+    }
+
+    // no permission, or no such name: in place, as documented
+    static const int falls_back[] = {EACCES, EPERM, EROFS, ENAMETOOLONG};
+    for (size_t i = 0; i < sizeof(falls_back) / sizeof(falls_back[0]); i++) {
+        testrun(OV_FILE_SUCCESS ==
+                ov_file_write(path, (const uint8_t *)"old", 3, "w"));
+        g_test_open_error = falls_back[i];
+        const ov_file_handle_state state = ov_file_write_atomic(path, text, 3);
+        g_test_open_error = 0;
+        testrun(OV_FILE_SUCCESS == state);
+        testrun(has_content(path, "new"));
+    }
+
+    testrun(1 == count_entries(dir));
+    testrun(0 == unlink(path));
+
+    // a name too long for the one next to it, not for itself
+    char name[NAME_MAX + 1] = {0};
+    memset(name, 'n', NAME_MAX);
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    testrun(OV_FILE_SUCCESS == ov_file_write_atomic(path, text, 3));
+    testrun(has_content(path, "new"));
+    testrun(0 == unlink(path));
+
+    testrun(0 == rmdir(dir));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static ssize_t write_nothing(int fd, const void *data, size_t size) {
+
+    UNUSED(fd);
+    UNUSED(data);
+    UNUSED(size);
+    return 0;
+}
+
+static size_t fsyncs = 0;
+static int fsync_error = 0;
+
+static int count_fsync(int fd) {
+
+    ++fsyncs;
+    if (0 == fsync_error)
+        return fsync(fd);
+    errno = fsync_error;
+    return -1;
+}
+
+/* A write of 0 octets was a failure with errno 0. The fallback in place was
+ * not synced. */
+static int check_write_atomic_errno_and_sync(void) {
+
+    char dir[] = "/tmp/ov_file_sync_XXXXXX";
+    testrun(NULL != mkdtemp(dir));
+
+    char path[PATH_MAX] = {0};
+    snprintf(path, sizeof(path), "%s/file.json", dir);
+    const uint8_t *text = (const uint8_t *)"new";
+
+    g_fsync = count_fsync;
+
+    testrun(OV_FILE_SUCCESS ==
+            ov_file_write_atomic(path, (const uint8_t *)"old", 3));
+    testrun(1 == fsyncs);
+
+    g_write = write_nothing;
+    errno = 0;
+    ov_file_handle_state state = ov_file_write_atomic(path, text, 3);
+    int error = errno;
+    g_write = write;
+    testrun(OV_FILE_FAILURE == state);
+    testrun(EIO == error);
+    testrun(has_content(path, "old"));
+
+    // in place
+    g_test_open_error = EACCES;
+    fsyncs = 0;
+    testrun(0 == chmod(path, 0200)); // (it need not be readable)
+    testrun(OV_FILE_SUCCESS == ov_file_write_atomic(path, text, 3));
+    testrun(0 == chmod(path, 0600));
+    testrun(1 == fsyncs);
+    testrun(has_content(path, "new"));
+
+    fsync_error = EIO;
+    errno = 0;
+    testrun(OV_FILE_FAILURE == ov_file_write_atomic(path, text, 3));
+    testrun(EIO == errno);
+
+    // a file system which has none
+    fsync_error = EINVAL;
+    testrun(OV_FILE_SUCCESS == ov_file_write_atomic(path, text, 3));
+    fsync_error = 0;
+
+    g_write = write_nothing;
+    errno = 0;
+    state = ov_file_write_atomic(path, text, 3);
+    error = errno;
+    g_write = write;
+    testrun(OV_FILE_FAILURE == state);
+    testrun(EIO == error);
+
+    // no regular file, no link
+    testrun(0 == unlink(path));
+    testrun(0 == symlink("/dev/null", path));
+    testrun(OV_FILE_FAILURE == ov_file_write_atomic(path, text, 3));
+    testrun(OV_FILE_FAILURE == write_in_place(path, text, 3, "test"));
+    testrun(0 == unlink(path));
+
+    g_test_open_error = 0;
+    g_fsync = fsync;
+    testrun(0 == rmdir(dir));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A file system without a free inode: a small tmpfs, which takes root */
+static int check_write_atomic_no_inodes(void) {
+
+#if defined(__linux__)
+
+    char dir[] = "/tmp/ov_file_no_inodes_XXXXXX";
+    testrun(NULL != mkdtemp(dir));
+
+    /* In a child with mounts of its own: nothing is left of it, whatever
+     * happens */
+    fflush(0);
+    pid_t pid = fork();
+    testrun(0 <= pid);
+
+    if (0 == pid) {
+
+        if ((0 != unshare(CLONE_NEWNS)) ||
+            (0 != mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL)) ||
+            (0 != mount("tmpfs", dir, "tmpfs", 0, "size=1m,nr_inodes=2")))
+            _exit(77);
+
+        char path[PATH_MAX] = {0};
+        snprintf(path, sizeof(path), "%s/file.json", dir);
+
+        // the root of it and the file: there is no third one
+        if (OV_FILE_SUCCESS != ov_file_write(path, (const uint8_t *)"old", 3,
+                                             "w"))
+            _exit(1);
+
+        if (OV_FILE_FAILURE !=
+            ov_file_write_atomic(path, (const uint8_t *)"new", 3))
+            _exit(2);
+
+        if (ENOSPC != errno)
+            _exit(3);
+
+        _exit(has_content(path, "old") ? 0 : 4);
+    }
+
+    int status = 0;
+    testrun(pid == waitpid(pid, &status, 0));
+    testrun(0 == rmdir(dir));
+    testrun(WIFEXITED(status));
+
+    if (77 == WEXITSTATUS(status))
+        return testrun_log_skipped("no mount of a tmpfs, not root?");
+
+    testrun(0 == WEXITSTATUS(status));
+    return testrun_log_success();
+
+#else
+
+    return testrun_log_skipped("a tmpfs of Linux is needed");
+
+#endif
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int no_fsync(int fd) {
+
+    (void)fd;
+    errno = EINVAL;
+    return -1;
+}
+
+static ino_t inode_of(const char *path) {
+
+    struct stat st = {0};
+    return (0 == stat(path, &st)) ? st.st_ino : 0;
+}
+
+#if defined(__linux__)
+
+/* user::rw- user:4711:rw- group::r-- mask::rw- other::---, as the kernel has
+ * it: a version, then tag, rights and id of each entry (little endian) */
+static const uint8_t test_acl[] = {
+    2, 0, 0, 0,                                 // version
+    1, 0, 6, 0, 0xff, 0xff, 0xff, 0xff,         // user::rw-
+    2, 0, 6, 0, 0x67, 0x12, 0,    0,            // user:4711:rw-
+    4, 0, 4, 0, 0xff, 0xff, 0xff, 0xff,         // group::r--
+    16, 0, 6, 0, 0xff, 0xff, 0xff, 0xff,        // mask::rw-
+    32, 0, 0, 0, 0xff, 0xff, 0xff, 0xff};       // other::---
+
+static bool acl_set(const char *path, const char *name) {
+
+    return 0 == setxattr(path, name, test_acl, sizeof(test_acl), 0);
+}
+
+static bool acl_is_there(const char *path) {
+
+    uint8_t acl[sizeof(test_acl) + 1] = {0};
+    return ((ssize_t)sizeof(test_acl) ==
+            getxattr(path, "system.posix_acl_access", acl, sizeof(acl))) &&
+           (0 == memcmp(acl, test_acl, sizeof(test_acl)));
+}
+
+static bool acl_is_none(const char *path) {
+
+    return (0 > getxattr(path, "system.posix_acl_access", NULL, 0)) &&
+           (ENODATA == errno);
+}
+
+static bool acl_set_access(const char *path) {
+
+    return acl_set(path, "system.posix_acl_access");
+}
+
+static bool acl_set_inherited(const char *dir) {
+
+    return acl_set(dir, "system.posix_acl_default");
+}
+
+static bool acl_clear(const char *path) {
+
+    return (0 == removexattr(path, "system.posix_acl_access")) &&
+           (0 == chmod(path, 0640));
+}
+
+#elif defined(__APPLE__)
+
+static bool chmod_by_command(const char *how, const char *path) {
+
+    char command[PATH_MAX + 200] = {0};
+    snprintf(command, sizeof(command), "/bin/chmod %s '%s'", how, path);
+    return 0 == system(command);
+}
+
+static bool acl_is_none(const char *path) {
+
+    acl_t acl = acl_get_link_np(path, ACL_TYPE_EXTENDED);
+    if (acl) acl_free(acl);
+    return NULL == acl;
+}
+
+static bool acl_is_there(const char *path) {
+
+    acl_t acl = acl_get_link_np(path, ACL_TYPE_EXTENDED);
+    if (!acl) return false;
+    char *text = acl_to_text(acl, NULL);
+    bool ok = text && strstr(text, "nobody") && strstr(text, "allow:read");
+    acl_free(text);
+    acl_free(acl);
+    return ok;
+}
+
+static bool acl_set_access(const char *path) {
+
+    return chmod_by_command("+a 'user:nobody allow read'", path);
+}
+
+static bool acl_set_inherited(const char *dir) {
+
+    return chmod_by_command("+a 'user:nobody allow read,file_inherit'", dir);
+}
+
+static bool acl_clear(const char *path) {
+
+    return chmod_by_command("-N", path) && (0 == chmod(path, 0640));
+}
+
+#endif
+
+/* The file which replaced another one had not its ACL: its users were lost, and
+ * its group got what the mask of the ACL allowed */
+static int check_write_atomic_acl(void) {
+
+#if defined(__linux__) || defined(__APPLE__)
+
+    const uint8_t *text = (const uint8_t *)"new";
+
+    char dir[] = "/tmp/ov_file_acl_XXXXXX";
+    testrun(mkdtemp(dir));
+    char path[PATH_MAX] = {0};
+    snprintf(path, sizeof(path), "%s/file", dir);
+
+    testrun(OV_FILE_SUCCESS ==
+            ov_file_write_atomic(path, (const uint8_t *)"old", 3));
+
+    if (!acl_set_access(path)) {
+        const bool none = (ENOTSUP == errno);
+        unlink(path);
+        rmdir(dir);
+        testrun(none);
+        return testrun_log_skipped("no ACLs below /tmp");
+    }
+
+    struct stat before = {0};
+    struct stat after = {0};
+    testrun(0 == stat(path, &before));
+
+    testrun(OV_FILE_SUCCESS == ov_file_write_atomic(path, text, 3));
+    testrun(0 == stat(path, &after));
+    testrun(before.st_ino != after.st_ino);
+    testrun(before.st_mode == after.st_mode);
+    testrun(acl_is_there(path));
+    testrun(has_content(path, "new"));
+
+    // not to be copied: the file itself is written, and keeps it
+
+    ino_t inode = inode_of(path);
+    g_test_acl_error = ENOTSUP;
+    ov_file_handle_state state =
+        ov_file_write_atomic(path, (const uint8_t *)"in place", 8);
+    g_test_acl_error = 0;
+    testrun(OV_FILE_SUCCESS == state);
+    testrun(inode == inode_of(path));
+    testrun(acl_is_there(path));
+    testrun(has_content(path, "in place"));
+
+    // no space for it: the file is left as it is
+
+    g_test_acl_error = ENOSPC;
+    state = ov_file_write_atomic(path, text, 3);
+    g_test_acl_error = 0;
+    testrun(OV_FILE_FAILURE == state);
+    testrun(inode == inode_of(path));
+    testrun(has_content(path, "in place"));
+
+    // a file without one gets none by the directory
+
+    testrun(acl_clear(path));
+    testrun(acl_is_none(path));
+    testrun(acl_set_inherited(dir));
+    testrun(OV_FILE_SUCCESS == ov_file_write_atomic(path, text, 3));
+    testrun(inode != inode_of(path));
+    testrun(acl_is_none(path));
+    testrun(0 == stat(path, &after));
+    testrun(0640 == (after.st_mode & 07777));
+
+    testrun(0 == unlink(path));
+    testrun(0 == rmdir(dir));
+
+    return testrun_log_success();
+
+#else
+
+    return testrun_log_skipped("no ACLs known here");
+
+#endif
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A file system without fsync: a file could only be written in place */
+static int check_write_atomic_no_fsync(void) {
+
+    char dir[] = "/tmp/ov_file_nosync_XXXXXX";
+    testrun(mkdtemp(dir));
+    char path[PATH_MAX] = {0};
+    snprintf(path, sizeof(path), "%s/file", dir);
+
+    g_fsync = no_fsync;
+    ov_file_handle_state first =
+        ov_file_write_atomic(path, (const uint8_t *)"old", 3);
+    ino_t inode = inode_of(path);
+    ov_file_handle_state second =
+        ov_file_write_atomic(path, (const uint8_t *)"new", 3);
+    g_fsync = fsync;
+
+    testrun(OV_FILE_SUCCESS == first);
+    testrun(OV_FILE_SUCCESS == second);
+    testrun(inode != inode_of(path));
+    testrun(has_content(path, "new"));
+
+    testrun(0 == unlink(path));
+    testrun(0 == rmdir(dir));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+OV_TEST_RUN("ov_file", check_write_atomic_keeps_old,
+            check_write_atomic_errno_and_sync, check_write_atomic_acl,
+            check_write_atomic_no_fsync,
+            check_write_atomic_no_inodes, test_ov_file_read_partial, test_ov_file_exists,
             test_ov_file_write, test_ov_file_write_atomic,
             test_ov_file_read, test_ov_file_read_max,
             test_ov_file_read_check_bytes,

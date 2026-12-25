@@ -48,7 +48,7 @@ This file is part of the openvocs project. http://openvocs.org
 
 static const uint32_t MAGIC_BYTES = 0x4d425472;
 
-static const size_t MAX_NUM_THREADS = 10;
+static const size_t MAX_NUM_THREADS = OV_THREAD_POOL_MAX_THREADS;
 
 /******************************************************************************
  *
@@ -186,6 +186,13 @@ ov_thread_pool *ov_thread_pool_create(ov_thread_queue incoming,
         config.num_threads = MAX_NUM_THREADS;
     }
 
+    if (!incoming.lock) {
+        ov_log_error("thread pool: incoming.lock required for %zu worker "
+                     "thread(s) (ov_ringbuffer is not thread-safe)",
+                     config.num_threads);
+        goto error;
+    }
+
     internal_pool *pool = calloc(1, sizeof(internal_pool));
     if (!pool) {
         ov_log_error("Could not allocate thread pool");
@@ -300,7 +307,7 @@ static bool thread_start(ov_thread_pool *self) {
 
     int expected = STOPPED;
     if (!atomic_compare_exchange_strong(&pool->pool_state, &expected,
-                                        RUNNING)) {
+                                        STARTING)) {
 
         ov_log_error("Thread already running - not going to "
                      "start");
@@ -314,11 +321,15 @@ static bool thread_start(ov_thread_pool *self) {
         goto error;
     }
 
+    atomic_store(&pool->pool_state, RUNNING);
     return true;
 
 error:
 
     if (started_here && (0 != pool)) {
+        /* Transition STARTING -> TO_STOP so thread_stop() joins every
+         * thread spawned before the failure and resets state to STOPPED. */
+        atomic_store(&pool->pool_state, TO_STOP);
         self->stop(self);
     }
 
@@ -345,6 +356,16 @@ static bool thread_stop(ov_thread_pool *self) {
     if (!atomic_compare_exchange_strong(&internal->stop_in_progress, &busy,
                                         true))
         goto error;
+
+    /* If thread_start() is currently spawning threads (STARTING), wait for
+     * it to finish publishing threads[i] and reach RUNNING/TO_STOP/STOPPED. */
+    static const struct timespec wait_start = {
+        .tv_sec = 0,
+        .tv_nsec = 1000 * 1000,
+    };
+    while (STARTING == atomic_load(&internal->pool_state)) {
+        nanosleep(&wait_start, NULL);
+    }
 
     /* A stop which could not join all threads leaves the pool in TO_STOP
      * (e.g. called by one of the workers, which cannot join itself). Such
@@ -492,7 +513,8 @@ static void *thread_run(void *arg) {
      * MAIN LOOP
      *-----------------------------------------------------------------------*/
 
-    while (RUNNING == atomic_load(&pool->pool_state)) {
+    while ((RUNNING == atomic_load(&pool->pool_state)) ||
+           (STARTING == atomic_load(&pool->pool_state))) {
 
         /* in_lock:locked */
         /* element == 0 */
@@ -507,7 +529,8 @@ static void *thread_run(void *arg) {
 
             ov_thread_lock_wait(in_lock);
 
-            if (RUNNING != atomic_load(&pool->pool_state)) {
+            int cur_state = atomic_load(&pool->pool_state);
+            if ((RUNNING != cur_state) && (STARTING != cur_state)) {
 
                 ov_thread_lock_unlock(in_lock);
 
@@ -593,7 +616,8 @@ static int try_lock_until_stop(ov_thread_lock *restrict lock,
             if (blocked_counter)
                 INC_COUNTER(*blocked_counter);
 
-            if (RUNNING != atomic_load(state)) {
+            int cur_state = atomic_load(state);
+            if ((RUNNING != cur_state) && (STARTING != cur_state)) {
                 return false;
             }
 

@@ -8,8 +8,8 @@ implementations (`run.sh mp3 amr_wb`): see [README_codecs.md](README_codecs.md).
 
 | suite | version / standard | cases | passed | lenient-invalid |
 |---|---|---:|---:|---:|
-| [toml-test](https://github.com/toml-lang/toml-test) | v1.6.0, TOML 1.0.0 | 556 | 555 (99.8%) | 0 |
-| [yaml-test-suite](https://github.com/yaml/yaml-test-suite) | data-2022-01-17, YAML 1.2 | 402 | 337 (83.8%) | 0 |
+| [toml-test](https://github.com/toml-lang/toml-test) | v1.6.0, TOML 1.0.0 | 556 | 553 (99.5%) | 0 |
+| [yaml-test-suite](https://github.com/yaml/yaml-test-suite) | data-2022-01-17, YAML 1.2 | 402 | 335 (83.3%) | 0 |
 | Built-in JSON (`check_builtin.py`) | RFC 8259 | 89 | 89 (100%) | 0 |
 | Built-in CBOR (`check_builtin.py`) | RFC 8949 Appendix A | 90 | 90 (100%) | 0 |
 | Built-in XML (`check_builtin.py`) | W3C XML 1.0 + XXE | 73 | 73 (100%) | 0 |
@@ -25,9 +25,9 @@ listed failure that starts passing.
 
 TOML:
 
-- U+0000 in a key (`"\u0000" = 1`): keys are C strings of the API
-  (`ov_value_object_for_each`), so `"a\u0000b"` would truncate to `"a"`.
-  In string values U+0000 is preserved.
+- U+0000 in a key or a string value (`"\u0000"`): refused, as by the JSON and
+  YAML parsers. Strings are C strings of the API, `"a\u0000b"` would be cut to
+  `"a"`.
 - Dates and times are normalized strings (`ov_value` has no native datetime type).
 
 YAML (1.2, core schema):
@@ -37,7 +37,7 @@ YAML (1.2, core schema):
 - Tags and anchors on keys of flow mappings.
 - Certain multi-line flow collection and tab-indentation edge cases.
 
-All 65 known YAML failures are clean refusals (`refused:`) on valid YAML 1.2
+All 67 known YAML failures are clean refusals (`refused:`) on valid YAML 1.2
 features not implemented by `ov_value`. **0/94** invalid YAML 1.2 inputs are
 accepted (`0` lenient-invalid cases).
 

@@ -36,7 +36,7 @@ OV_LIB_NAMES            := $(addprefix ov_, $(OV_LIBS_TO_PACKAGE))
 OV_LIB_NAME_EDITION     := $(addsuffix $(OV_EDITION), $(OV_LIB_NAMES))
 
 OV_LIB_FILES_0          := $(addsuffix $(OV_EDITION).so, $(OV_LIB_NAMES))
-OV_LIB_FILES_1          := $(addsuffix $(OV_EDITION).so.$(OV_VERSION_MAJOR), $(OV_LIB_NAMES))
+OV_LIB_FILES_1          := $(addsuffix $(OV_EDITION).so.$(OV_VERSION_MAJOR).$(OV_VERSION_MINOR), $(OV_LIB_NAMES))
 OV_LIB_FILES_2          := $(addsuffix $(OV_EDITION).so.$(OV_VERSION_MAJOR).$(OV_VERSION_MINOR).$(OV_VERSION_PATCH), $(OV_LIB_NAMES))
 OV_LIB_FILES_ABSPATH    := $(addprefix $(OV_LIBDIR)/lib, $(OV_LIB_FILES_0) $(OV_LIB_FILES_1) $(OV_LIB_FILES_2))
 
@@ -57,7 +57,7 @@ target_install_lib_header :
 target_install_lib_sources : $(OV_LIB_FILES_ABSPATH)
 	$(OV_QUIET) echo "Creating $?"
 	$(OV_QUIET) sudo $(OV_MKDIR) $(OV_LIB_INSTALL_DIR)/lib/openvocs
-	$(OV_QUIET)for f in $?; do sudo $(OV_COPY) $$f $(OV_LIB_INSTALL_DIR)/lib/openvocs; done
+	$(OV_QUIET)for f in $?; do sudo cp -Pf $$f $(OV_LIB_INSTALL_DIR)/lib/openvocs; done
 
 target_install_lib_pkg_config :
 	$(OV_QUIET) sudo $(OV_MKDIR) $(OV_LIB_INSTALL_DIR)/lib/pkgconfig

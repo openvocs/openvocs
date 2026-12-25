@@ -118,6 +118,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         .loop = loop,
         .io = (ov_io *)loop, // not used without connections
         .db = db,
+        // the admin of the control (without "admins" there is none)
+        .admins = {"user1"},
         .socket = {.host = "127.0.0.1", .port = 1, .type = TCP},
         .path = "/dev/null/none"});
     FUZZ_CHECK(self);

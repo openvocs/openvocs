@@ -35,8 +35,10 @@
 #include "ov_license.c"
 
 #include <ov_base/ov_dir.h>
+#include <ov_log/ov_log_forward.h>
 #include <ov_test/testrun.h>
 
+#include <dirent.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -88,6 +90,7 @@ static int test_classification(void) {
     testrun(ov_license_daemon_is_core("mixer"));
     testrun(ov_license_daemon_is_core("ice_proxy"));
     testrun(ov_license_daemon_is_core("vad"));
+    testrun(ov_license_daemon_is_core("merge"));
     testrun(ov_license_daemon_is_core("interconnect"));
     testrun(NULL == ov_license_feature_for_daemon("vocs"));
     testrun(NULL == ov_license_feature_for_daemon("mixer"));
@@ -510,12 +513,14 @@ typedef struct {
     ov_license_status status;
     bool ok;
     char reason[256];
+    _Atomic bool started;
 } busy_call;
 
 /* One call to the store by another thread, while the test holds its lock */
 static void *busy_thread(void *arg) {
 
     busy_call *call = arg;
+    call->started = true;
 
     switch (call->op) {
     case BUSY_CHECK:
@@ -559,6 +564,7 @@ static bool busy_run(busy_call *call, busy_op op) {
     call->status = OV_LICENSE_MISSING;
     call->ok = false;
     call->reason[0] = 0;
+    call->started = false;
 
     if (!ov_thread_lock_try_lock(&call->store->lock)) return false;
 
@@ -567,6 +573,8 @@ static bool busy_run(busy_call *call, busy_op op) {
         return false;
     }
 
+    // (a busy host may start it late: it would find the lock free)
+    while (!call->started) usleep(1000);
     usleep(4 * 50 * 1000);
 
     bool ok = ov_thread_lock_unlock(&call->store->lock);
@@ -704,6 +712,31 @@ static int test_store_clock_jump(void) {
     g_mono += 8000;
     testrun(before + 15200 == store_now_locked(store, 0));
     testrun(before + 8000 + 1000 + SEEN_SLACK_SECS == store->state.last_seen);
+
+    /* Cannot be saved (its directory would be a file): tried again each
+     * minute, not with each check */
+    char blocked[PATH_MAX] = {0};
+    snprintf(blocked, sizeof(blocked), "%s/blocked", dir);
+    testrun(put(blocked, "x"));
+    char state_path[sizeof(store->state_path)] = {0};
+    memcpy(state_path, store->state_path, sizeof(state_path));
+    snprintf(store->state_path, sizeof(store->state_path), "%s/blocked/s", dir);
+    store->state.saved_seen = 0;
+    testrun(0 < store_now_locked(store, 0));
+    testrun(store->state.save_failed);
+    testrun(0 == store->state.saved_seen);
+
+    // possible again: not before the minute is over
+    memcpy(store->state_path, state_path, sizeof(state_path));
+    g_wall += STATE_SAVE_RETRY_SECS - 1;
+    g_mono += STATE_SAVE_RETRY_SECS - 1;
+    testrun(0 < store_now_locked(store, 0));
+    testrun(0 == store->state.saved_seen);
+    g_wall += 1;
+    g_mono += 1;
+    testrun(0 < store_now_locked(store, 0));
+    testrun(store->state.last_seen == store->state.saved_seen);
+    testrun(!store->state.save_failed);
 
     license_wall_clock = clock_wall;
     license_monotonic_clock = clock_monotonic;
@@ -893,6 +926,158 @@ static int test_store_keeps(void) {
     return testrun_log_success();
 }
 
+static size_t damaged_count(const char *dir) {
+
+    size_t count = 0;
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    const struct dirent *entry = NULL;
+    while (NULL != (entry = readdir(d)))
+        if (0 == strncmp(entry->d_name, "rejected.json.damaged-", 22)) count++;
+    closedir(d);
+    return count;
+}
+
+/* A damaged rejected.json was ignored, and replaced by the next ID rejected */
+static int test_rejected_damaged(void) {
+
+    char dir[] = "/tmp/ov_license_test_XXXXXX";
+    testrun(NULL != mkdtemp(dir));
+
+    ov_license_store_config cfg = {0};
+    snprintf(cfg.dir, sizeof(cfg.dir), "%s", dir);
+    snprintf(cfg.public_key, sizeof(cfg.public_key), "%s/public.pem", dir);
+
+    ov_license_store *store = ov_license_store_create(cfg);
+    testrun(store);
+    testrun(0 == damaged_count(dir));
+    testrun(ov_license_store_reject_id(store, "LIC-1", "one"));
+
+    // while in use: they stay, also with the next start
+    testrun(put(store->rejected_path, "{\"revo"));
+    testrun(ov_license_store_reload(store));
+    testrun(1 == damaged_count(dir));
+    testrun(ov_license_crl_find(store->local_rejected, "LIC-1"));
+    testrun(!ov_license_store_free(store));
+
+    store = ov_license_store_create(cfg);
+    testrun(store);
+    testrun(1 == damaged_count(dir));
+    testrun(ov_license_crl_find(store->local_rejected, "LIC-1"));
+
+    char path[PATH_MAX] = {0};
+    snprintf(path, sizeof(path), "%s", store->rejected_path);
+    testrun(!ov_license_store_free(store));
+
+    // at the start: kept, and not replaced by the next one
+    testrun(ov_dir_tree_remove(dir));
+    testrun(0 == mkdir(dir, 0700));
+    testrun(put(path, "{\"revo"));
+    store = ov_license_store_create(cfg);
+    testrun(store);
+    testrun(1 == damaged_count(dir));
+    testrun(0 != access(path, F_OK));
+    testrun(ov_license_store_reject_id(store, "LIC-2", "two"));
+    testrun(1 == damaged_count(dir));
+    testrun(!ov_license_store_free(store));
+
+    // too large
+    testrun(ov_dir_tree_remove(dir));
+    testrun(0 == mkdir(dir, 0700));
+    testrun(put(path, "{}"));
+    testrun(0 == truncate(path, OV_LICENSE_FILE_MAX + 1));
+    store = ov_license_store_create(cfg);
+    testrun(store);
+    testrun(1 == damaged_count(dir));
+    testrun(!ov_license_store_free(store));
+
+    // no file, but something which cannot be read: left there
+    testrun(ov_dir_tree_remove(dir));
+    testrun(0 == mkdir(dir, 0700));
+    testrun(0 == mkdir(path, 0700));
+    store = ov_license_store_create(cfg);
+    testrun(store);
+    testrun(0 == damaged_count(dir));
+    testrun(0 == access(path, F_OK));
+
+    // and not replaced: the IDs within were lost. Until it can be read again
+    testrun(!ov_license_store_reject_id(store, "LIC-3", "three"));
+    testrun(!ov_license_store_unreject_id(store, "LIC-3"));
+    testrun(0 == rmdir(path));
+    testrun(put(path, "{\"version\":1,\"updated_at\":\"2026-01-01T00:00:00Z\",\"revoked\":["
+                      "{\"id\":\"LIC-1\",\"revoked_at\":\"2026-01-01T00:00:00Z\",\"reason\":\"one\"}]}"));
+    testrun(ov_license_store_reject_id(store, "LIC-3", "three"));
+    testrun(ov_license_crl_find(store->local_rejected, "LIC-1"));
+    testrun(!ov_license_store_free(store));
+    store = ov_license_store_create(cfg);
+    testrun(store);
+    testrun(ov_license_crl_find(store->local_rejected, "LIC-1"));
+    testrun(ov_license_crl_find(store->local_rejected, "LIC-3"));
+
+    // the directory cannot be reached: nobody knows whether there is a file
+    testrun(!ov_license_store_free(store));
+    char real[PATH_MAX + 8] = {0};
+    snprintf(real, sizeof(real), "%s.real", dir);
+    testrun(0 == rename(dir, real));
+    testrun(0 == symlink(dir, dir));
+    store = ov_license_store_create(cfg);
+    testrun(store);
+    testrun(!ov_license_store_reject_id(store, "LIC-5", "five"));
+    testrun(!store_save_state_locked(store));
+    testrun(0 == unlink(dir));
+    testrun(0 == rename(real, dir));
+    testrun(ov_license_store_reject_id(store, "LIC-5", "five"));
+    testrun(ov_license_crl_find(store->local_rejected, "LIC-1"));
+
+    // the same without a state: there is none, once the directory is back
+    testrun(!ov_license_store_free(store));
+    char state[PATH_MAX + 16] = {0};
+    snprintf(state, sizeof(state), "%s/state.json", dir);
+    unlink(state);
+    testrun(0 == rename(dir, real));
+    testrun(0 == symlink(dir, dir));
+    store = ov_license_store_create(cfg);
+    testrun(store);
+    testrun(!store_save_state_locked(store));
+    testrun(0 == unlink(dir));
+    testrun(0 == rename(real, dir));
+    testrun(store_save_state_locked(store));
+    testrun(0 == access(state, F_OK));
+    testrun(ov_license_store_reload(store));
+
+    // read once: the list in use is written
+    testrun(0 == unlink(path));
+    testrun(0 == mkdir(path, 0700));
+    testrun(ov_license_store_reload(store));
+    testrun(0 == rmdir(path));
+    testrun(ov_license_store_reject_id(store, "LIC-4", "four"));
+    testrun(ov_license_crl_find(store->local_rejected, "LIC-1"));
+    testrun(!ov_license_store_free(store));
+
+    // the state as well: what it has may be newer
+    testrun(ov_dir_tree_remove(dir));
+    testrun(0 == mkdir(dir, 0700));
+    snprintf(path, sizeof(path), "%s/state.json", dir);
+    testrun(put(path, "{\"crl_updated_at\":9,\"crl_seen\":true,"
+                      "\"last_seen\":5}"));
+    char aside[PATH_MAX + 8] = {0};
+    snprintf(aside, sizeof(aside), "%s.aside", path);
+    testrun(0 == rename(path, aside));
+    testrun(0 == mkdir(path, 0700));
+    store = ov_license_store_create(cfg);
+    testrun(store);
+    testrun(0 == strcmp(path, store->state_path));
+    testrun(!store_save_state_locked(store));
+    testrun(0 == rmdir(path));
+    testrun(0 == rename(aside, path));
+    testrun(store_save_state_locked(store));
+    testrun(9 == store->state.crl_updated_at);
+    testrun(!ov_license_store_free(store));
+
+    testrun(ov_dir_tree_remove(dir));
+    return testrun_log_success();
+}
+
 /* Neither a key is replaced, nor something signed which is refused later */
 static int test_issuer(void) {
 
@@ -1000,6 +1185,25 @@ static int test_hardening(void) {
     testrun(NULL == license_from_value(hybrid));
     testrun(NULL == crl_from_value(hybrid));
     ov_value_free(hybrid);
+
+    // an entry without a date has none, and is written without
+    ov_value *undated = ov_value_json_decode(
+        "{\"version\":1,\"revoked\":[{\"id\":\"LIC-1\"},"
+        "{\"id\":\"LIC-2\",\"revoked_at\":\"1970-01-01T00:01:40Z\"}]}");
+    testrun(undated);
+    crl = crl_from_value(undated);
+    testrun(crl);
+    ov_value_free(undated);
+    testrun(0 == ov_license_crl_find(crl, "LIC-1")->revoked_at);
+    testrun(100 == ov_license_crl_find(crl, "LIC-2")->revoked_at);
+    undated = ov_license_crl_to_value(crl);
+    testrun(!ov_value_pointer_get(undated, "/revoked/0/revoked_at"));
+    testrun(ov_value_pointer_get(undated, "/revoked/1/revoked_at"));
+    ov_value_free(undated);
+    // added without one: now
+    testrun(ov_license_crl_add(crl, "LIC-1", 0, NULL));
+    testrun(100 < ov_license_crl_find(crl, "LIC-1")->revoked_at);
+    crl = ov_license_crl_free(crl);
 
     /* 4. CRL cap enforced in ov_license_crl_add and crl_from_value */
     crl = ov_license_crl_create();
@@ -1109,6 +1313,22 @@ static int test_hardening(void) {
                                 ov_value_int(15)));
     (void)ov_license_store_config_from_value(cfg_val, &configured, &reload_usec);
     testrun(15000000ULL == reload_usec);
+
+    // a path which is too long: the default, and told
+    char too_long[PATH_MAX + 1] = {0};
+    memset(too_long, 'x', PATH_MAX);
+    testrun(ov_value_object_set(lic_obj, "path", ov_value_string(too_long)));
+    testrun(ov_value_object_set(lic_obj, "crl", ov_value_string("/crl")));
+    testrun(ov_log_forward_start("test"));
+    ov_license_store_config paths =
+        ov_license_store_config_from_value(cfg_val, &configured, &reload_usec);
+    ov_log_entry *told = ov_log_forward_take(10, SIZE_MAX);
+    ov_log_forward_stop();
+    testrun(configured);
+    testrun(0 == paths.dir[0]);
+    testrun(0 == strcmp("/crl", paths.crl_file));
+    testrun(told && strstr(told->message, "license/path") && !told->next);
+    ov_log_entry_free(told);
     ov_value_free(cfg_val);
 
     /* 8. verify_candidate, remove, explicit target parent dirs, and
@@ -1292,6 +1512,7 @@ int all_tests(void) {
     testrun_test(test_sign_verify_and_tamper);
     testrun_test(test_store_lifecycle_and_embedded_key);
     testrun_test(test_store_keeps);
+    testrun_test(test_rejected_damaged);
     testrun_test(test_store_restart);
     testrun_test(test_store_busy);
     testrun_test(test_store_clock_jump);

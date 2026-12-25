@@ -32,6 +32,10 @@
 #include <stdint.h>
 #include <sys/types.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /**
@@ -119,4 +123,9 @@ ssize_t ov_pcm_16_resample_uncached(ov_pcm_16_resampler const *self,
                                     const size_t out_samples_capacity);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif

@@ -4262,6 +4262,122 @@ static int test_ov_sip_auth_replay_evicted(void) {
 
 /*----------------------------------------------------------------------------*/
 
+static ov_memory_pointer issued_nonce(char *out, size_t size, uint64_t now) {
+
+    if (!ov_sip_auth_nonce_create(test_secret, TEST_SECRET_LEN, now, out, size))
+        return (ov_memory_pointer){0};
+
+    return (ov_memory_pointer){.start = (uint8_t *)out, .length = strlen(out)};
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_replay_clock_set_back(void) {
+
+    const uint64_t start = 1000000;
+    const uint64_t back = 3600;
+
+    ov_sip_auth_replay *r = ov_sip_auth_replay_create(
+        (ov_sip_auth_replay_config){.capacity = 4, .max_age_sec = 60});
+    testrun(r);
+
+    char bytes[OV_SIP_AUTH_NONCE_SIZE] = {0};
+
+    /* one which left its window long ago, and ones which are within */
+
+    char b1[OV_SIP_AUTH_NONCE_SIZE] = {0};
+    char b2[OV_SIP_AUTH_NONCE_SIZE] = {0};
+    char b3[OV_SIP_AUTH_NONCE_SIZE] = {0};
+
+    ov_memory_pointer old = issued_nonce(b1, sizeof(b1), start - 1000);
+    testrun(old.start);
+    testrun(OV_SIP_AUTH_REPLAY_ACCEPTED ==
+            ov_sip_auth_replay_check_nonce(r, old, 1, start - 1000));
+
+    for (uint64_t t = start - 900; t < start; t += 10) {
+        testrun(OV_SIP_AUTH_REPLAY_ACCEPTED ==
+                ov_sip_auth_replay_check_nonce(
+                    r, issued_nonce(bytes, sizeof(bytes), t), 1, t));
+    }
+
+    ov_memory_pointer used = issued_nonce(b2, sizeof(b2), start);
+    ov_memory_pointer unused = issued_nonce(b3, sizeof(b3), start);
+    testrun(OV_SIP_AUTH_REPLAY_ACCEPTED ==
+            ov_sip_auth_replay_check_nonce(r, used, 1, start));
+
+    /* a few seconds are none: the caller got its time before another one */
+
+    testrun(OV_SIP_AUTH_REPLAY_REFUSED ==
+            ov_sip_auth_replay_check_nonce(r, used, 1, start - 5));
+    testrun(OV_SIP_AUTH_REPLAY_ACCEPTED ==
+            ov_sip_auth_replay_check_nonce(r, used, 2, start - 5));
+
+    /* The first request after it notices that the clock was set back: its nonce
+     * was created before that, so there is one more challenge */
+
+    testrun(OV_SIP_AUTH_REPLAY_STALE ==
+            ov_sip_auth_replay_check_nonce(
+                r, issued_nonce(bytes, sizeof(bytes), start - back), 1,
+                start - back));
+
+    /* Until the clock is where it was, and for a while after it: each new nonce
+     * is accepted once, none of the former ones ever */
+
+    for (uint64_t t = start - back; t < start + 200; t += 10) {
+
+        ov_memory_pointer nonce = issued_nonce(bytes, sizeof(bytes), t);
+
+        testrun(OV_SIP_AUTH_REPLAY_ACCEPTED ==
+                ov_sip_auth_replay_check_nonce(r, nonce, 1, t));
+        testrun(OV_SIP_AUTH_REPLAY_REFUSED ==
+                ov_sip_auth_replay_check_nonce(r, nonce, 1, t));
+
+        testrun(OV_SIP_AUTH_REPLAY_STALE ==
+                ov_sip_auth_replay_check_nonce(r, old, 1, t));
+        testrun(OV_SIP_AUTH_REPLAY_STALE ==
+                ov_sip_auth_replay_check_nonce(r, used, 3, t));
+        testrun(OV_SIP_AUTH_REPLAY_STALE ==
+                ov_sip_auth_replay_check_nonce(r, unused, 1, t));
+    }
+
+    r = ov_sip_auth_replay_free(r);
+
+    /* Nonces of another process, and of another form: there is their time, or
+     * nothing at all */
+
+    r = ov_sip_auth_replay_create(
+        (ov_sip_auth_replay_config){.capacity = 4, .max_age_sec = 60});
+    testrun(r);
+
+    ov_memory_pointer foreign = replay_test_nonce(b1, sizeof(b1), start, 1);
+
+    testrun(OV_SIP_AUTH_REPLAY_ACCEPTED ==
+            ov_sip_auth_replay_check_nonce(r, foreign, 1, start));
+    testrun(OV_SIP_AUTH_REPLAY_ACCEPTED ==
+            ov_sip_auth_replay_check_nonce(r, P("any"), 1, start));
+
+    testrun(OV_SIP_AUTH_REPLAY_STALE ==
+            ov_sip_auth_replay_check_nonce(r, foreign, 1, start - back));
+    testrun(OV_SIP_AUTH_REPLAY_STALE ==
+            ov_sip_auth_replay_check_nonce(r, foreign, 1, start));
+    testrun(OV_SIP_AUTH_REPLAY_ACCEPTED ==
+            ov_sip_auth_replay_check_nonce(
+                r, replay_test_nonce(b2, sizeof(b2), start + 31, 2), 1,
+                start + 31));
+
+    testrun(OV_SIP_AUTH_REPLAY_STALE ==
+            ov_sip_auth_replay_check_nonce(r, P("any"), 1, start - back));
+    testrun(OV_SIP_AUTH_REPLAY_STALE ==
+            ov_sip_auth_replay_check_nonce(r, P("any"), 1, start - back + 60));
+    testrun(OV_SIP_AUTH_REPLAY_ACCEPTED ==
+            ov_sip_auth_replay_check_nonce(r, P("any"), 1, start - back + 61));
+
+    testrun(NULL == ov_sip_auth_replay_free(r));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 static int test_ov_sip_auth_credentials_verify_offered(void) {
 
     ov_sip_auth_credentials c = {0};
@@ -4364,6 +4480,160 @@ static int test_ov_sip_auth_credentials_verify_offered(void) {
  * quoted-string: the name of the user is the name itself, the one within
  * the header is unescaped. The response and the userhash are those of the
  * names without escapes (RFC 7616 3.4.1, 3.4.4). */
+/* Credentials of alice for a challenge with that nonce, parsed (they point
+ * into *value, to be freed) */
+static bool verify_credentials(const char *nonce, ov_sip_auth_algorithm alg,
+                               bool qop, const char *password,
+                               const char *uri, uint32_t nc, char **value,
+                               ov_sip_auth_credentials *out) {
+
+    ov_sip_auth_challenge challenge = {.realm = P("example.test"),
+                                       .nonce = P(nonce),
+                                       .algorithm = alg,
+                                       .qop_auth = qop};
+
+    *value = ov_sip_auth_credentials_create(&challenge, "alice", password,
+                                            "INVITE", uri,
+                                            (ov_memory_pointer){0}, nc);
+    if (!*value)
+        return false;
+
+    *out = (ov_sip_auth_credentials){0};
+    return ov_sip_auth_credentials_parse(P(*value), out);
+}
+
+static int test_ov_sip_auth_verify_request(void) {
+
+    const uint8_t secret[] = "0123456789abcdef0123456789abcdef";
+    const uint64_t now = 1700000000;
+
+    char nonce[OV_SIP_AUTH_NONCE_SIZE] = {0};
+    testrun(ov_sip_auth_nonce_create(secret, 32, now, nonce, sizeof(nonce)));
+
+    ov_sip_auth_replay *replay =
+        ov_sip_auth_replay_create((ov_sip_auth_replay_config){0});
+    testrun(replay);
+
+    const char *uri = "sip:bob@example.test";
+
+    ov_sip_auth_verify_config config = {
+        .realm = "example.test",
+        .secret = secret,
+        .secret_len = 32,
+        .max_age_sec = 300,
+        .now_sec = now,
+        .weakest_offered = OV_SIP_AUTH_SHA256,
+        .require_qop = true,
+        .replay = replay,
+        .method = "INVITE",
+        .request_uri = P(uri),
+        .username = "alice",
+        .password = "secret"};
+
+    char *value = NULL;
+    ov_sip_auth_credentials c = {0};
+
+    testrun(OV_SIP_AUTH_VERIFY_REFUSED == ov_sip_auth_verify_request(NULL, &c));
+    testrun(OV_SIP_AUTH_VERIFY_REFUSED ==
+            ov_sip_auth_verify_request(&config, NULL));
+
+    /* right, once */
+
+    testrun(verify_credentials(nonce, OV_SIP_AUTH_SHA256, true, "secret", uri,
+                               1, &value, &c));
+    testrun(OV_SIP_AUTH_VERIFY_ACCEPTED ==
+            ov_sip_auth_verify_request(&config, &c));
+    testrun(OV_SIP_AUTH_VERIFY_REFUSED ==
+            ov_sip_auth_verify_request(&config, &c));
+    free(value);
+
+    /* wrong credentials do not take the count: the right ones with it are
+     * accepted afterwards (the replay table was written before the
+     * response was checked) */
+
+    testrun(verify_credentials(nonce, OV_SIP_AUTH_SHA256, true, "wrong", uri,
+                               2, &value, &c));
+    testrun(OV_SIP_AUTH_VERIFY_REFUSED ==
+            ov_sip_auth_verify_request(&config, &c));
+    free(value);
+
+    testrun(verify_credentials(nonce, OV_SIP_AUTH_SHA256, true, "secret", uri,
+                               2, &value, &c));
+    testrun(OV_SIP_AUTH_VERIFY_ACCEPTED ==
+            ov_sip_auth_verify_request(&config, &c));
+    free(value);
+
+    /* credentials of another request: its uri is not the Request-URI */
+
+    testrun(verify_credentials(nonce, OV_SIP_AUTH_SHA256, true, "secret",
+                               "sip:carol@example.test", 3, &value, &c));
+    testrun(OV_SIP_AUTH_VERIFY_REFUSED ==
+            ov_sip_auth_verify_request(&config, &c));
+
+    // nor of another realm
+    config.request_uri = P("sip:carol@example.test");
+    testrun(OV_SIP_AUTH_VERIFY_ACCEPTED ==
+            ov_sip_auth_verify_request(&config, &c));
+    config.realm = "other.test";
+    testrun(OV_SIP_AUTH_VERIFY_REFUSED ==
+            ov_sip_auth_verify_request(&config, &c));
+    config.realm = "example.test";
+    config.request_uri = P(uri);
+    free(value);
+
+    /* a nonce of somebody else, an old one of this server */
+
+    testrun(verify_credentials("1700000000.abcdefgh.ijklmnop",
+                               OV_SIP_AUTH_SHA256, true, "secret", uri, 1,
+                               &value, &c));
+    testrun(OV_SIP_AUTH_VERIFY_REFUSED ==
+            ov_sip_auth_verify_request(&config, &c));
+    free(value);
+
+    char old[OV_SIP_AUTH_NONCE_SIZE] = {0};
+    testrun(ov_sip_auth_nonce_create(secret, 32, now - 1000, old,
+                                     sizeof(old)));
+    testrun(verify_credentials(old, OV_SIP_AUTH_SHA256, true, "secret", uri, 1,
+                               &value, &c));
+    testrun(OV_SIP_AUTH_VERIFY_STALE ==
+            ov_sip_auth_verify_request(&config, &c));
+    free(value);
+
+    /* a downgrade to MD5 */
+
+    testrun(verify_credentials(nonce, OV_SIP_AUTH_MD5, true, "secret", uri, 9,
+                               &value, &c));
+    testrun(OV_SIP_AUTH_VERIFY_REFUSED ==
+            ov_sip_auth_verify_request(&config, &c));
+    config.weakest_offered = OV_SIP_AUTH_MD5;
+    testrun(OV_SIP_AUTH_VERIFY_ACCEPTED ==
+            ov_sip_auth_verify_request(&config, &c));
+    free(value);
+
+    /* without qop (RFC 2069): refused with require_qop */
+
+    testrun(verify_credentials(nonce, OV_SIP_AUTH_MD5, false, "secret", uri, 1,
+                               &value, &c));
+    testrun(OV_SIP_AUTH_QOP_NONE == c.qop);
+    testrun(OV_SIP_AUTH_VERIFY_REFUSED ==
+            ov_sip_auth_verify_request(&config, &c));
+    config.require_qop = false;
+    testrun(OV_SIP_AUTH_VERIFY_ACCEPTED ==
+            ov_sip_auth_verify_request(&config, &c));
+
+    // nothing to check without a replay table
+    config.replay = NULL;
+    testrun(OV_SIP_AUTH_VERIFY_REFUSED ==
+            ov_sip_auth_verify_request(&config, &c));
+    free(value);
+
+    ov_sip_auth_replay_free(replay);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_auth_user_with_backslash(void) {
 
     const ov_memory_pointer none = {0};
@@ -4481,7 +4751,9 @@ int all_tests(void) {
     testrun_test(test_auth_nonce_edges);
     testrun_test(test_ov_sip_auth_replay);
     testrun_test(test_ov_sip_auth_replay_evicted);
+    testrun_test(check_replay_clock_set_back);
     testrun_test(test_ov_sip_auth_credentials_verify_offered);
+    testrun_test(test_ov_sip_auth_verify_request);
     testrun_test(test_auth_user_with_backslash);
 
     return testrun_counter;

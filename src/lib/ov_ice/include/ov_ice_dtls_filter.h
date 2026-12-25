@@ -35,6 +35,10 @@
 
 #include <openssl/bio.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -52,5 +56,10 @@ void ov_ice_dtls_filter_deinit(void);
         Create a write bio for ov_ice_dtls_connection.
 */
 BIO *ov_ice_dtls_filter_pair_bio_create(ov_ice_pair *pair);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_ice_core_dtls_filter_h */

@@ -728,6 +728,41 @@ int check_attribute_bounds(void) {
 
 /*----------------------------------------------------------------------------*/
 
+int test_ov_stun_attribute_frame_copy_from(void) {
+
+    uint8_t dest[20] = {0};
+    uint8_t *next = NULL;
+
+    // exactly what is there: a read behind it is reported by ASan
+    uint8_t *orig = calloc(1, 9);
+    testrun(orig);
+    testrun(ov_stun_attribute_set_type(orig, 9, 1));
+    testrun(ov_stun_attribute_set_length(orig, 9, 5));
+    memcpy(orig + 4, "12345", 5);
+
+    testrun(!ov_stun_attribute_frame_copy_from(NULL, 9, dest, 20, &next));
+    testrun(!ov_stun_attribute_frame_copy_from(orig, 9, NULL, 20, &next));
+    testrun(!ov_stun_attribute_frame_copy_from(orig, 9, dest, 8, &next));
+
+    for (size_t size = 0; size < 9; size++)
+        testrun(
+            !ov_stun_attribute_frame_copy_from(orig, size, dest, 20, &next));
+
+    testrun(NULL == next);
+    testrun(ov_stun_attribute_frame_copy_from(orig, 9, dest, 20, &next));
+    testrun(0 == memcmp(orig, dest, 9));
+    testrun(next > dest);
+
+    // a length which is more than there is
+    testrun(ov_stun_attribute_set_length(orig, 9, 0xFFFF));
+    testrun(!ov_stun_attribute_frame_copy_from(orig, 9, dest, 20, &next));
+    free(orig);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -753,6 +788,7 @@ int all_tests(void) {
 
     testrun_test(test_ov_stun_attributes_get_type);
     testrun_test(test_ov_stun_attribute_frame_copy);
+    testrun_test(test_ov_stun_attribute_frame_copy_from);
 
     testrun_test(check_attribute_bounds);
 

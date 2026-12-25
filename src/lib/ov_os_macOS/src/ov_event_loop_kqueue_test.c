@@ -924,8 +924,6 @@ static int test_kqueue_rejects_foreign_loop_and_bad_arguments(void) {
 
     testrun(OV_TIMER_INVALID ==
             loop->timer.set(loop, 1000, &fired, NULL));
-    testrun(OV_TIMER_INVALID ==
-            loop->timer.set(loop, UINT64_MAX, &fired, inc_timer_cb));
 
     /* Not a socket, and a closed one */
     int pfd[2] = {-1, -1};
@@ -958,6 +956,11 @@ static int test_kqueue_rejects_foreign_loop_and_bad_arguments(void) {
     testrun(0 == kq->timer_index.size);
     testrun(loop->timer.unset(loop, 5, &ud));
     testrun(NULL == ud);
+
+    // one at the end of time is set (practically never)
+    uint32_t never = loop->timer.set(loop, UINT64_MAX, &fired, inc_timer_cb);
+    testrun(OV_TIMER_INVALID != never);
+    testrun(loop->timer.unset(loop, never, NULL));
 
     close(sv[0]);
     close(sv[1]);
@@ -3000,6 +3003,7 @@ int all_tests(void) {
     testrun_test(test_kqueue_modify_failure_preserves_registration);
 
     OV_EVENT_LOOP_PERFORM_INTERFACE_TESTS(ov_event_loop_kqueue);
+    testrun_test(test_impl_event_loop_half_close);
 
     return testrun_counter;
 }

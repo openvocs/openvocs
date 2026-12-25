@@ -35,6 +35,7 @@
 #include <ov_net/ov_config.h>
 #include <ov_net/ov_mc_socket.h>
 #include <ov_net/ov_event_loop.h>
+#include <ov_os/ov_os.h>
 #include <ov_os/ov_os_event_loop.h>
 #include <ov_value/ov_config_log.h>
 #include <ov_value/ov_value.h>
@@ -81,6 +82,10 @@ int main(int argc, char **argv) {
 
     // all log messages are sent to ov_cc
     ov_log_forward_start(argv[0]);
+
+    // no other process of openvocs (the same user) looks into this one
+
+    ov_os_protect_process();
 
     json_config = ov_config_load(path);
     if (!json_config) {
@@ -151,13 +156,15 @@ int main(int argc, char **argv) {
     }
 
     /*  Run event loop */
+    ov_os_systemd_ready(loop);
     loop->run(loop, OV_RUN_MAX);
+    ov_os_systemd_stopping(loop);
 
     retval = EXIT_SUCCESS;
 
 error:
-    json_config = ov_value_free(json_config);
     daemon = ov_interconnect_daemon_free(daemon);
+    json_config = ov_value_free(json_config);
     io = ov_io_free(io);
     loop = ov_event_loop_free(loop);
     return retval;

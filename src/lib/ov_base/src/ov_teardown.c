@@ -44,6 +44,25 @@ static DestructorEntry *g_destructors = 0;
 
 /* The list is shared by all threads which register, and the teardown. */
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t g_lock_once = PTHREAD_ONCE_INIT;
+
+/* A fork while another thread registers must not leave the list locked in the
+ * child. Nothing else is locked, nor logged, with it held: the order of the
+ * fork handlers of others does not matter. */
+static void lock_list(void) { pthread_mutex_lock(&g_lock); }
+
+static void unlock_list(void) { pthread_mutex_unlock(&g_lock); }
+
+static void lock_init(void) {
+
+    pthread_atfork(lock_list, unlock_list, unlock_list);
+}
+
+static void lock(void) {
+
+    pthread_once(&g_lock_once, lock_init);
+    lock_list();
+}
 
 /*----------------------------------------------------------------------------*/
 
@@ -86,7 +105,7 @@ static bool register_destructor(void (*destructor)(void), char const *name,
 
     bool registered = true;
 
-    pthread_mutex_lock(&g_lock);
+    lock();
 
     if ((!once) || (0 == find(g_destructors, destructor))) {
 
@@ -100,7 +119,7 @@ static bool register_destructor(void (*destructor)(void), char const *name,
         }
     }
 
-    pthread_mutex_unlock(&g_lock);
+    unlock_list();
 
     return registered;
 }
@@ -129,14 +148,14 @@ bool ov_teardown(void) {
 
     while (true) {
 
-        pthread_mutex_lock(&g_lock);
+        lock();
 
         DestructorEntry *entry = g_destructors;
 
         if (0 != entry)
             g_destructors = entry->next;
 
-        pthread_mutex_unlock(&g_lock);
+        unlock_list();
 
         if (0 == entry)
             break;

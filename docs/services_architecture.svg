@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1340 760" width="1340" height="760" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1500 760" width="1500" height="760" role="img" aria-labelledby="title desc">
   <title id="title">OPENVOCS Community Service Architecture</title>
   <desc id="desc">High-level interaction diagram of OPENVOCS community services across control, signaling, and multicast RTP media planes.</desc>
 
@@ -40,20 +40,20 @@
   </defs>
 
   <!-- Canvas Background -->
-  <rect x="0" y="0" width="1340" height="760" rx="14" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
+  <rect x="0" y="0" width="1500" height="760" rx="14" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
 
   <!-- Header -->
   <text x="32" y="38" class="font title">OPENVOCS&#174; Community &#8212; Service Architecture</text>
   <text x="32" y="58" class="font subtitle">Centralized control &amp; configuration, separated signaling, and decoupled multicast RTP voice loops</text>
 
   <!-- Main Instance Boundary -->
-  <rect x="308" y="76" width="774" height="618" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <rect x="308" y="76" width="934" height="618" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
   <text x="326" y="96" class="font zone-label">OPENVOCS&#174; Instance (Single Host or Distributed)</text>
 
   <!-- Subtle Plane Band Backgrounds inside Instance -->
-  <rect x="322" y="106" width="746" height="82" rx="10" fill="#eef2ff" fill-opacity="0.55"/>
-  <rect x="322" y="226" width="538" height="104" rx="10" fill="#f0f9ff" fill-opacity="0.75"/>
-  <rect x="322" y="438" width="746" height="244" rx="10" fill="#ecfdf5" fill-opacity="0.6"/>
+  <rect x="322" y="106" width="906" height="82" rx="10" fill="#eef2ff" fill-opacity="0.55"/>
+  <rect x="322" y="226" width="698" height="104" rx="10" fill="#f0f9ff" fill-opacity="0.75"/>
+  <rect x="322" y="438" width="906" height="244" rx="10" fill="#ecfdf5" fill-opacity="0.6"/>
 
   <!-- ==================== LEFT COLUMN: CLIENTS ==================== -->
   <!-- Admin Browser -->
@@ -78,24 +78,24 @@
   <!-- ==================== RIGHT COLUMN: EXTERNAL / OPTIONAL ==================== -->
   <!-- Remote OPENVOCS Instance -->
   <g filter="url(#shadow)">
-    <rect x="1166" y="452" width="150" height="96" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="1.8" stroke-dasharray="6,4"/>
-    <text x="1241" y="481" text-anchor="middle" class="font box-title">Remote</text>
-    <text x="1241" y="499" text-anchor="middle" class="font box-title">OPENVOCS&#174;</text>
-    <text x="1241" y="519" text-anchor="middle" class="font box-sub">Peer instance</text>
-    <text x="1241" y="535" text-anchor="middle" class="font box-port">(optional bridge)</text>
+    <rect x="1326" y="452" width="150" height="96" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="1.8" stroke-dasharray="6,4"/>
+    <text x="1401" y="481" text-anchor="middle" class="font box-title">Remote</text>
+    <text x="1401" y="499" text-anchor="middle" class="font box-title">OPENVOCS&#174;</text>
+    <text x="1401" y="519" text-anchor="middle" class="font box-sub">Peer instance</text>
+    <text x="1401" y="535" text-anchor="middle" class="font box-port">(optional bridge)</text>
   </g>
 
   <!-- External Extensions Note Box (bottom-right) -->
   <g>
-    <rect x="1166" y="608" width="150" height="68" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="5,4"/>
-    <text x="1241" y="631" text-anchor="middle" class="font box-sub" font-weight="700">External Add-ons</text>
-    <text x="1241" y="648" text-anchor="middle" class="font box-sub">Recorder · SIP · PBX</text>
-    <text x="1241" y="664" text-anchor="middle" class="font box-port">(join multicast loops)</text>
+    <rect x="1326" y="608" width="150" height="68" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="5,4"/>
+    <text x="1401" y="631" text-anchor="middle" class="font box-sub" font-weight="700">External Add-ons</text>
+    <text x="1401" y="648" text-anchor="middle" class="font box-sub">Recorder · SIP · PBX</text>
+    <text x="1401" y="664" text-anchor="middle" class="font box-port">(join multicast loops)</text>
   </g>
 
   <!-- ==================== ROW 1: CONTROL PLANE (ov_cc) ==================== -->
   <g filter="url(#shadow)">
-    <rect x="366" y="113" width="664" height="68" rx="10" fill="#ffffff" stroke="#4f46e5" stroke-width="2"/>
+    <rect x="366" y="113" width="824" height="68" rx="10" fill="#ffffff" stroke="#4f46e5" stroke-width="2"/>
     <rect x="366" y="113" width="8" height="68" rx="4" fill="#4f46e5"/>
     <text x="390" y="137" class="font box-title">ov_cc</text>
     <text x="444" y="137" class="font box-sub">&#8212; Central Control &amp; Configuration Server</text>
@@ -105,13 +105,13 @@
 
   <!-- ==================== ROW 2: SIGNALING (ov_cc_vocs) ==================== -->
   <g filter="url(#shadow)">
-    <rect x="366" y="236" width="474" height="84" rx="10" fill="#ffffff" stroke="#0284c7" stroke-width="2"/>
+    <rect x="366" y="236" width="634" height="84" rx="10" fill="#ffffff" stroke="#0284c7" stroke-width="2"/>
     <rect x="366" y="236" width="8" height="84" rx="4" fill="#0284c7"/>
     <text x="390" y="261" class="font box-title">ov_cc_vocs</text>
     <text x="486" y="261" class="font box-sub">&#8212; Web Server, Client API &amp; Session Manager</text>
-    <text x="390" y="280" class="font box-sub">Authenticates users, enforces loop permissions, orchestrates proxies, mixers &amp; VAD</text>
+    <text x="390" y="280" class="font box-sub">Authenticates users, enforces loop permissions, orchestrates proxies, mixers, VAD &amp; merging of loops</text>
     <text x="390" y="297" class="font box-sub">(Signaling only &#8212; never processes or routes audio media)</text>
-    <text x="390" y="313" class="font box-port">Web/API: :443 (/api)  |  Workers: :11601 / :11602 / :11603</text>
+    <text x="390" y="313" class="font box-port">Web/API: :443 (/api)  |  Workers: :11601 / :11602 / :11603 / :11614</text>
   </g>
 
   <!-- ==================== ROW 3: MEDIA & WORKER SERVICES ==================== -->
@@ -146,21 +146,31 @@
     <text x="803" y="546" text-anchor="middle" class="font box-port">speech on / off</text>
   </g>
 
-  <!-- 4. ov_cc_interconnect (optional) -->
+  <!-- 4. ov_cc_merge -->
   <g filter="url(#shadow)">
-    <rect x="892" y="452" width="164" height="102" rx="10" fill="#ffffff" stroke="#d97706" stroke-width="1.8" stroke-dasharray="6,4"/>
-    <text x="974" y="476" text-anchor="middle" class="font box-title">ov_cc_interconnect</text>
-    <text x="974" y="495" text-anchor="middle" class="font box-sub">Instance Bridge</text>
-    <text x="974" y="512" text-anchor="middle" class="font box-sub">Spawns per-loop</text>
-    <text x="974" y="529" text-anchor="middle" class="font box-sub">ov_cc_mixer procs</text>
-    <text x="974" y="546" text-anchor="middle" class="font box-port">(optional target)</text>
+    <rect x="892" y="452" width="144" height="102" rx="10" fill="#ffffff" stroke="#059669" stroke-width="2"/>
+    <text x="964" y="476" text-anchor="middle" class="font box-title">ov_cc_merge</text>
+    <text x="964" y="495" text-anchor="middle" class="font box-sub">Loop Merge</text>
+    <text x="964" y="512" text-anchor="middle" class="font box-sub">Forwards two merged</text>
+    <text x="964" y="529" text-anchor="middle" class="font box-sub">loops to each other</text>
+    <text x="964" y="546" text-anchor="middle" class="font box-port">on request of users</text>
+  </g>
+
+  <!-- 5. ov_cc_interconnect (optional) -->
+  <g filter="url(#shadow)">
+    <rect x="1052" y="452" width="164" height="102" rx="10" fill="#ffffff" stroke="#d97706" stroke-width="1.8" stroke-dasharray="6,4"/>
+    <text x="1134" y="476" text-anchor="middle" class="font box-title">ov_cc_interconnect</text>
+    <text x="1134" y="495" text-anchor="middle" class="font box-sub">Instance Bridge</text>
+    <text x="1134" y="512" text-anchor="middle" class="font box-sub">Spawns per-loop</text>
+    <text x="1134" y="529" text-anchor="middle" class="font box-sub">ov_cc_mixer procs</text>
+    <text x="1134" y="546" text-anchor="middle" class="font box-port">(optional target)</text>
   </g>
 
   <!-- ==================== ROW 4: MULTICAST RTP BUS ==================== -->
   <g filter="url(#shadow)">
-    <rect x="334" y="610" width="722" height="62" rx="12" fill="#d1fae5" stroke="#059669" stroke-width="2"/>
-    <text x="695" y="636" text-anchor="middle" class="font bus-title">Voice Loops &#8212; Multicast RTP Bus</text>
-    <text x="695" y="655" text-anchor="middle" class="font bus-sub">Decoupled audio backbone &#183; One multicast group per loop &#183; Plain RTP carrying Opus (48 kHz, 20 ms frames)</text>
+    <rect x="334" y="610" width="882" height="62" rx="12" fill="#d1fae5" stroke="#059669" stroke-width="2"/>
+    <text x="775" y="636" text-anchor="middle" class="font bus-title">Voice Loops &#8212; Multicast RTP Bus</text>
+    <text x="775" y="655" text-anchor="middle" class="font bus-sub">Decoupled audio backbone &#183; One multicast group per loop &#183; Plain RTP carrying Opus (48 kHz, 20 ms frames)</text>
   </g>
 
   <!-- ==================== CONNECTORS & ARROWS ==================== -->
@@ -186,17 +196,18 @@
   <text x="602" y="205" class="font ctrl-label">mTLS :11600 &#183; config, users, roles, loops &amp; logs</text>
 
   <!-- 5. Control Plane: ov_cc -> worker services (right conduit + horizontal rail at y=412) -->
-  <path d="M 973 181 L 973 448" fill="none" stroke="#6366f1" stroke-width="1.8" stroke-dasharray="5,4" marker-start="url(#arr-ctrl)" marker-end="url(#arr-ctrl)"/>
-  <rect x="862" y="266" width="186" height="32" rx="6" fill="#ffffff" stroke="#e0e7ff" stroke-width="1"/>
-  <text x="955" y="280" text-anchor="middle" class="font ctrl-label">mTLS :11600 (Control Bus)</text>
-  <text x="955" y="293" text-anchor="middle" class="font edge-sub">configs &amp; logs for all services</text>
+  <path d="M 1133 181 L 1133 448" fill="none" stroke="#6366f1" stroke-width="1.8" stroke-dasharray="5,4" marker-start="url(#arr-ctrl)" marker-end="url(#arr-ctrl)"/>
+  <rect x="1022" y="266" width="186" height="32" rx="6" fill="#ffffff" stroke="#e0e7ff" stroke-width="1"/>
+  <text x="1115" y="280" text-anchor="middle" class="font ctrl-label">mTLS :11600 (Control Bus)</text>
+  <text x="1115" y="293" text-anchor="middle" class="font edge-sub">configs &amp; logs for all services</text>
 
-  <!-- Horizontal dashed control rail to ice_proxy, mixer, vad -->
-  <path d="M 973 414 L 444 414 L 444 448" fill="none" stroke="#6366f1" stroke-width="1.6" stroke-dasharray="5,4" marker-end="url(#arr-ctrl)"/>
+  <!-- Horizontal dashed control rail to ice_proxy, mixer, vad, merge -->
+  <path d="M 1133 414 L 444 414 L 444 448" fill="none" stroke="#6366f1" stroke-width="1.6" stroke-dasharray="5,4" marker-end="url(#arr-ctrl)"/>
   <line x1="676" y1="414" x2="676" y2="448" stroke="#6366f1" stroke-width="1.6" stroke-dasharray="5,4" marker-end="url(#arr-ctrl)"/>
   <line x1="838" y1="414" x2="838" y2="448" stroke="#6366f1" stroke-width="1.6" stroke-dasharray="5,4" marker-end="url(#arr-ctrl)"/>
+  <line x1="1000" y1="414" x2="1000" y2="448" stroke="#6366f1" stroke-width="1.6" stroke-dasharray="5,4" marker-end="url(#arr-ctrl)"/>
 
-  <!-- 6. Signaling Plane: ov_cc_vocs <-> ice_proxy, mixer, vad (with white halo over dashed rail) -->
+  <!-- 6. Signaling Plane: ov_cc_vocs <-> ice_proxy, mixer, vad, merge (with white halo over dashed rail) -->
   <!-- to ice_proxy -->
   <line x1="400" y1="320" x2="400" y2="448" stroke="#ffffff" stroke-width="6"/>
   <line x1="400" y1="320" x2="400" y2="448" stroke="#0284c7" stroke-width="2" marker-start="url(#arr-sig)" marker-end="url(#arr-sig)"/>
@@ -217,6 +228,13 @@
   <rect x="724" y="346" width="124" height="32" rx="5" fill="#ffffff" fill-opacity="0.92"/>
   <text x="786" y="360" text-anchor="middle" class="font sig-label">JSON :11603</text>
   <text x="786" y="373" text-anchor="middle" class="font edge-sub">loops, VAD on/off</text>
+
+  <!-- to merge -->
+  <line x1="948" y1="320" x2="948" y2="448" stroke="#ffffff" stroke-width="6"/>
+  <line x1="948" y1="320" x2="948" y2="448" stroke="#0284c7" stroke-width="2" marker-start="url(#arr-sig)" marker-end="url(#arr-sig)"/>
+  <rect x="886" y="346" width="124" height="32" rx="5" fill="#ffffff" fill-opacity="0.92"/>
+  <text x="948" y="360" text-anchor="middle" class="font sig-label">JSON :11614</text>
+  <text x="948" y="373" text-anchor="middle" class="font edge-sub">merges, active or not</text>
 
   <!-- 7. Media Plane: ov_cc_mixer -> ov_cc_ice_proxy (personal mix unicast RTP) -->
   <line x1="564" y1="500" x2="486" y2="500" stroke="#059669" stroke-width="2.2" marker-end="url(#arr-media)"/>
@@ -239,31 +257,36 @@
   <text x="813" y="580" class="font media-label">all loops</text>
   <text x="813" y="594" class="font edge-sub">(multicast RTP)</text>
 
+  <!-- merge <-> loops -->
+  <line x1="964" y1="558" x2="964" y2="606" stroke="#059669" stroke-width="2.2" marker-start="url(#arr-media)" marker-end="url(#arr-media)"/>
+  <text x="974" y="580" class="font media-label">merged loops</text>
+  <text x="974" y="594" class="font edge-sub">(multicast RTP)</text>
+
   <!-- interconnect <-> loops -->
-  <line x1="973" y1="558" x2="973" y2="606" stroke="#d97706" stroke-width="2" marker-start="url(#arr-ext)" marker-end="url(#arr-ext)"/>
-  <text x="983" y="580" class="font edge-label" fill="#b45309">bridged</text>
-  <text x="983" y="594" class="font edge-sub">loops</text>
+  <line x1="1133" y1="558" x2="1133" y2="606" stroke="#d97706" stroke-width="2" marker-start="url(#arr-ext)" marker-end="url(#arr-ext)"/>
+  <text x="1143" y="580" class="font edge-label" fill="#b45309">bridged</text>
+  <text x="1143" y="594" class="font edge-sub">loops</text>
 
   <!-- 9. Interconnect <-> Remote Instance -->
-  <line x1="1060" y1="500" x2="1162" y2="500" stroke="#d97706" stroke-width="2" marker-start="url(#arr-ext)" marker-end="url(#arr-ext)"/>
-  <text x="1111" y="489" text-anchor="middle" class="font edge-label" fill="#b45309">TLS :11606</text>
-  <text x="1111" y="515" text-anchor="middle" class="font edge-sub">DTLS-SRTP :11607</text>
+  <line x1="1220" y1="500" x2="1322" y2="500" stroke="#d97706" stroke-width="2" marker-start="url(#arr-ext)" marker-end="url(#arr-ext)"/>
+  <text x="1271" y="489" text-anchor="middle" class="font edge-label" fill="#b45309">TLS :11606</text>
+  <text x="1271" y="515" text-anchor="middle" class="font edge-sub">DTLS-SRTP :11607</text>
 
   <!-- 10. External Add-ons <-> Multicast RTP Bus -->
-  <line x1="1060" y1="642" x2="1162" y2="642" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="5,4"/>
-  <text x="1111" y="634" text-anchor="middle" class="font edge-sub">multicast RTP</text>
+  <line x1="1220" y1="642" x2="1322" y2="642" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="5,4"/>
+  <text x="1271" y="634" text-anchor="middle" class="font edge-sub">multicast RTP</text>
 
   <!-- ==================== LEGEND ==================== -->
   <g transform="translate(24, 712)">
-    <rect x="0" y="0" width="1292" height="34" rx="8" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
+    <rect x="0" y="0" width="1452" height="34" rx="8" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
 
     <line x1="20" y1="17" x2="54" y2="17" stroke="#6366f1" stroke-width="2" stroke-dasharray="5,4"/>
     <text x="64" y="21" class="font legend-text"><tspan font-weight="700" fill="#4338ca">Control &amp; Config Plane</tspan> (mTLS :11600, Admin HTTPS :1445)</text>
 
     <line x1="420" y1="17" x2="454" y2="17" stroke="#0284c7" stroke-width="2"/>
-    <text x="464" y="21" class="font legend-text"><tspan font-weight="700" fill="#0369a1">Signaling &amp; API Plane</tspan> (Client WSS :443, Worker JSON :11601&#8211;:11603)</text>
+    <text x="464" y="21" class="font legend-text"><tspan font-weight="700" fill="#0369a1">Signaling &amp; API Plane</tspan> (Client WSS :443, Worker JSON :11601&#8211;:11603, :11614)</text>
 
-    <line x1="870" y1="17" x2="904" y2="17" stroke="#059669" stroke-width="2.2"/>
-    <text x="914" y="21" class="font legend-text"><tspan font-weight="700" fill="#047857">Audio / Media Plane</tspan> (WebRTC DTLS-SRTP, Unicast/Multicast RTP)</text>
+    <line x1="940" y1="17" x2="974" y2="17" stroke="#059669" stroke-width="2.2"/>
+    <text x="984" y="21" class="font legend-text"><tspan font-weight="700" fill="#047857">Audio / Media Plane</tspan> (WebRTC DTLS-SRTP, Unicast/Multicast RTP)</text>
   </g>
 </svg>

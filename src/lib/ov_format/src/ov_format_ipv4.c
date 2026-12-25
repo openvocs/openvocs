@@ -51,8 +51,8 @@ typedef struct {
     uint32_t magic_bytes;
     ov_format_ipv4_header header;
 
-    /* The header as read, for its checksum */
-    uint8_t const *raw_header;
+    /* Whether the checksum of the header was right when it was read */
+    bool checksum_valid;
 
     /* The last read gave a packet - all above belongs to it */
     bool valid;
@@ -195,6 +195,25 @@ error:
     return false;
 }
 
+/*----------------------------------------------------------------------------*/
+
+/* RFC 791 / RFC 1071: the one's complement sum over the header, its checksum
+ * included, is 0xffff */
+static bool header_checksum_is_valid(uint8_t const *header, size_t length) {
+
+    uint32_t sum = 0;
+
+    for (size_t i = 0; i + 1 < length; i += 2) {
+        sum += rd16(header + i);
+    }
+
+    while (sum > 0xffff) {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+
+    return 0xffff == sum;
+}
+
 /*****************************************************************************
                                    Interface
  ****************************************************************************/
@@ -218,7 +237,7 @@ static ov_buffer impl_next_chunk(ov_format *f, size_t requested_bytes,
      * out after a packet which could not be read */
 
     rdata->header = (ov_format_ipv4_header){0};
-    rdata->raw_header = 0;
+    rdata->checksum_valid = false;
     rdata->valid = false;
 
     ov_buffer buf = ov_format_payload_read_chunk_nocopy(f, 0);
@@ -260,7 +279,8 @@ static ov_buffer impl_next_chunk(ov_format *f, size_t requested_bytes,
     buf.length = payload_octets;
 
     rdata->header = header;
-    rdata->raw_header = raw_header;
+    rdata->checksum_valid =
+        header_checksum_is_valid(raw_header, header.header_length_octets);
     rdata->valid = true;
 
     payload = buf;
@@ -379,24 +399,8 @@ bool ov_format_ipv4_checksum_valid(ov_format const *f) {
         goto error;
     }
 
-    if ((!rdata->valid) || (0 == rdata->raw_header)) {
-        goto error;
-    }
-
-    /* RFC 791 / RFC 1071: the one's complement sum over the header, its
-     * checksum included, is 0xffff */
-
-    uint32_t sum = 0;
-
-    for (size_t i = 0; i + 1 < rdata->header.header_length_octets; i += 2) {
-        sum += rd16(rdata->raw_header + i);
-    }
-
-    while (sum > 0xffff) {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-
-    return 0xffff == sum;
+    // (of the octets as they were read: the buffer may be gone by now)
+    return rdata->valid && rdata->checksum_valid;
 
 error:
 

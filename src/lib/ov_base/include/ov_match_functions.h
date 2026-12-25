@@ -38,6 +38,10 @@
 #include <inttypes.h>
 #include <stdbool.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*---------------------------------------------------------------------------*/
 
 /**
@@ -77,5 +81,10 @@ bool ov_match_intptr(const void *ptr1, const void *ptr2);
         Uint64_t match
 */
 bool ov_match_uint64(const void *ptr1, const void *ptr2);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_match_functions_h */

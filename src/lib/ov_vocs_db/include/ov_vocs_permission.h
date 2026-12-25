@@ -33,6 +33,10 @@
 #include <ov_value/ov_value.h>
 #include <stdbool.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Audio loop access permission level. */
@@ -70,5 +74,10 @@ bool ov_vocs_permission_granted(ov_vocs_permission reference,
 
 /** Parse an ov_vocs_permission from a string ov_value (returns OV_VOCS_NONE otherwise). */
 ov_vocs_permission ov_vocs_permission_from_value(const ov_value *val);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_vocs_permission_h */

@@ -30,6 +30,10 @@
 #ifndef ov_mc_test_common_h
 #define ov_mc_test_common_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -46,5 +50,10 @@
  *  @returns new socket which is not localhost
  */
 int ov_mc_test_common_open_socket(int net);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_mc_test_common_h */

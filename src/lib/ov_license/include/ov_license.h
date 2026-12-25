@@ -27,7 +27,7 @@
         management, and persistent thread-safe license store for OPENVOCS.
 
         All core community services managed by ov_core (vocs, mixer, ice_proxy,
-        vad, interconnect) are always free and never require a
+        vad, merge, interconnect) are always free and never require a
         license. Add-on / external services and all loadable .so plugins are
         gated by default-deny against the active license when licensing is
         enabled (via a compile-time embedded Ed25519 public key or runtime
@@ -76,6 +76,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Version of the envelope and of the payload. */
 #define OV_LICENSE_FORMAT_VERSION 1
 /** Directory of the store. */
@@ -119,7 +123,7 @@ bool ov_license_is_key_embedded(void);
 /*----------------------------------------------------------------------------*/
 
 /** Return true if daemon type is a free community core module of ov_core
- *  (vocs, mixer, ice_proxy, vad, interconnect, control). */
+ *  (vocs, mixer, ice_proxy, vad, merge, interconnect, control). */
 bool ov_license_daemon_is_core(const char *type);
 
 /** Return the required license feature name for a daemon type, or NULL if the
@@ -158,7 +162,7 @@ const char *ov_license_status_to_string(ov_license_status status);
 
 /*----------------------------------------------------------------------------*/
 
-/** Decoded license payload. */
+/** Decoded license payload. The layout is frozen for 4.8: no member is added. */
 typedef struct ov_license {
 
     uint32_t version;                       /**< OV_LICENSE_FORMAT_VERSION. */
@@ -186,16 +190,18 @@ ov_value *ov_license_to_value(const ov_license *self);
 
 /*----------------------------------------------------------------------------*/
 
-/** Single entry in a revocation list or local rejection table. */
+/** Single entry in a revocation list or local rejection table. The layout is
+ * frozen for 4.8: no member is added. */
 typedef struct ov_license_revocation {
 
     char id[OV_LICENSE_ID_MAX];         /**< ID of the revoked license. */
-    int64_t revoked_at;                 /**< UTC epoch seconds. */
+    int64_t revoked_at;                 /**< UTC epoch seconds (0 if unset). */
     char reason[OV_LICENSE_REASON_MAX]; /**< Shown to the admin. */
 
 } ov_license_revocation;
 
-/** Decoded revocation list (CRL). */
+/** Decoded revocation list (CRL). The layout is frozen for 4.8: no member is
+ * added. */
 typedef struct ov_license_crl {
 
     uint32_t version;   /**< OV_LICENSE_FORMAT_VERSION. */
@@ -213,7 +219,8 @@ ov_license_crl *ov_license_crl_create(void);
 /** Free a revocation list. Returns NULL. */
 ov_license_crl *ov_license_crl_free(ov_license_crl *self);
 
-/** Add or update a revoked license ID entry. */
+/** Add or update a revoked license ID entry. revoked_at 0 is the current
+ * time. */
 bool ov_license_crl_add(ov_license_crl *self, const char *id,
                         int64_t revoked_at, const char *reason);
 
@@ -304,6 +311,9 @@ typedef struct ov_license_store_config {
      *  key is compiled in; useful for tests or programmatic embedding). */
     const char *public_key_pem;
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
+
 } ov_license_store_config;
 
 /**
@@ -356,7 +366,9 @@ bool ov_license_store_remove(ov_license_store *self);
 bool ov_license_store_apply_crl(ov_license_store *self,
                                 const char *signed_crl_json);
 
-/** Admin-reject (revoke) a license ID locally and persist rejected.json. */
+/** Admin-reject (revoke) a license ID locally and persist rejected.json.
+ *  The file is written from the list of this store: one store only, of one
+ *  process, may change it. */
 bool ov_license_store_reject_id(ov_license_store *self, const char *id,
                                 const char *reason);
 
@@ -407,5 +419,10 @@ ov_license_status ov_license_store_check_feature(ov_license_store *self,
  *  or "file" (public_key_path). NULL on error. */
 ov_value *ov_license_store_status_to_value(ov_license_store *self,
                                            int64_t now_utc);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_license_h */

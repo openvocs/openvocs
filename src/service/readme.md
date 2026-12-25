@@ -7,10 +7,11 @@ them by the [README of the repository](../../README.md).
 | Service | Its job | More |
 |---|---|---|
 | `ov_cc` | control: configurations, users, roles, loops and log messages of all services, web page for admins | [config/README](config/README), [MODULES.md](ov_cc/MODULES.md) |
-| `ov_cc_vocs` | web server and API of the voice clients, manager of the three below | [config/README](config/README) |
+| `ov_cc_vocs` | web server and API of the voice clients, manager of the four below | [config/README](config/README) |
 | `ov_cc_ice_proxy` | WebRTC connections of the clients | [README](ov_cc_ice_proxy/README) |
 | `ov_cc_mixer` | mixes the loops of one user, one process for each user at the same time | [README](ov_cc_mixer/README) |
 | `ov_cc_vad` | tells in which loops somebody talks | [README](ov_cc_vad/README) |
+| `ov_cc_merge` | merges two loops, what is said in one of them is heard in the other one | [README](ov_cc_merge/README) |
 | `ov_cc_interconnect` | connects loops with another instance | [README](ov_cc_interconnect/README) |
 | `ov_mfa` | login with a second factor, not part of the packages | [README](ov_mfa/README) |
 
@@ -68,6 +69,7 @@ source env.sh
    ./build/bin/ov_cc_ice_proxy
    ./build/bin/ov_cc_mixer
    ./build/bin/ov_cc_vad
+   ./build/bin/ov_cc_merge
    ```
 
    Start `ov_cc_mixer` once more for each further user.

@@ -36,6 +36,10 @@
 #include <ov_net/ov_event_loop.h>
 #include <ov_loop/ov_mc_loop_data.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** A multicast loop joined. */
@@ -51,12 +55,19 @@ typedef struct ov_mixer_loop_config {
 
     struct {
 
-        void *userdata;
+        void *userdata; /**< Passed to io. */
+        /** A datagram received at the multicast socket of the loop data. */
         void (*io)(void *userdata, const ov_mc_loop_data *data,
                    const uint8_t *buffer, size_t bytes,
                    const ov_socket_data *remote);
 
+        /** For later versions, MUST be 0. */
+        void (*reserved[4])(void);
+
     } callback; /**< Receiver of the datagrams. */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_mixer_loop_config;
 
@@ -71,7 +82,8 @@ typedef struct ov_mixer_loop_config {
 /**
     Join the multicast group of config.data.socket. callback.io gets whatever is
     received there, on the event loop thread. If the socket fails, the group is
-    joined again, as often as it takes.
+    joined again, as often as it takes. See ov_mixer_loop_check for what the
+    socket does not tell.
 
     @returns NULL on error
 */
@@ -92,7 +104,20 @@ bool ov_mixer_loop_set_volume(ov_mixer_loop *self, uint8_t volume);
 /** The volume of the loop. */
 uint8_t ov_mixer_loop_get_volume(ov_mixer_loop *self);
 
+/** To be called every few seconds: joins the group again if its interface was
+ * deleted and created again (the socket tells nothing of it), or if it is
+ * not joined and there was no timer to try it again. ov_mixer_core does it
+ * for its loops.
+ *
+ * @returns true if the group is joined */
+bool ov_mixer_loop_check(ov_mixer_loop *self);
+
 /** { "data" : see ov_mc_loop_data_to_value, "socket" : file descriptor } */
 ov_value *ov_mixer_loop_to_value(ov_mixer_loop *self);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_mixer_loop_h */

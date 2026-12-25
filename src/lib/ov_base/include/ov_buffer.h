@@ -51,6 +51,10 @@
 #include "ov_data_function.h"
 #include "ov_utils.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Magic byte identifying an ov_buffer instance. */
@@ -68,6 +72,7 @@ typedef struct {
     size_t capacity; /**< Allocated capacity in bytes (if 0, start is non-owning pointer). */
 
 } ov_buffer;
+/* The layout is frozen: no member is added to it. */
 
 /** Return the length of the buffer in bytes, or negative on error. */
 ssize_t ov_buffer_len(ov_buffer const *self);
@@ -158,7 +163,7 @@ bool ov_buffer_set(ov_buffer *buffer, const void *data, size_t length);
         @param data     data to write behind buffer->length
         @param size     required size
 */
-bool ov_buffer_push(ov_buffer *buffer, void *data, size_t size);
+bool ov_buffer_push(ov_buffer *buffer, const void *data, size_t size);
 
 /*----------------------------------------------------------------------------*/
 
@@ -243,5 +248,10 @@ void ov_buffer_enable_caching(size_t capacity);
 
 /** Internal helper backing ov_buffer_from_strlist(). */
 ov_buffer *ov_buffer_from_strlist_internal(char const **strlist);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_buffer_h */

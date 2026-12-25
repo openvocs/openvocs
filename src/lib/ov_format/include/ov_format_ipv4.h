@@ -45,6 +45,10 @@
 #include "ov_format.h"
 #include "ov_format_registry.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -70,6 +74,7 @@ typedef struct {
     uint16_t header_checksum; /**< Header checksum field from the packet. */
 
 } ov_format_ipv4_header;
+/* The layout is frozen: no member is added to it. */
 
 /*****************************************************************************
                     INSTALL function for the format registry
@@ -90,7 +95,9 @@ bool ov_format_ipv4_get_header(ov_format const *f, ov_format_ipv4_header *ext);
 /*----------------------------------------------------------------------------*/
 
 /**
- * Checks the header checksum of the packet read last.
+ * Checks the header checksum of the packet read last: the octets as they were
+ * when the packet was read, its buffer is not used here (it may be freed,
+ * changed, or replaced by ov_format_buffered_update by now).
  * @return true if it is right, false if not or no packet was read
  */
 bool ov_format_ipv4_checksum_valid(ov_format const *f);
@@ -109,6 +116,11 @@ char *ov_format_ipv4_ip_to_string(uint8_t *ip, char *out_buf,
 /*----------------------------------------------------------------------------*/
 #ifdef __cplusplus
 }
+#endif
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
 #endif
 
 #endif

@@ -38,6 +38,10 @@
 #ifndef ov_stun_attr_password_algorithm_h
 #define ov_stun_attr_password_algorithm_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** STUN PASSWORD-ALGORITHM attribute type (RFC 8489). */
 #define STUN_ATTR_PASSWORD_ALGORITHM 0x001D
 
@@ -111,5 +115,10 @@ bool ov_stun_attr_password_algorithm_decode(const uint8_t *buffer,
                                             size_t length, uint16_t *algorithm,
                                             uint16_t *len,
                                             const uint8_t **params);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_stun_attr_password_algorithm_h */

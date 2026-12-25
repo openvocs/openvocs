@@ -40,11 +40,16 @@
 
 #include "ov_rtp_frame.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 struct ov_rtp_stream_buffer;
 /**
- * Opaque per-stream RTP sliding-window reorder buffer.
+ * Opaque per-stream RTP sliding-window reorder buffer, for one SSRC at a
+ * time (see ov_rtp_stream_buffer_accept).
  *
  * Thread safety: each buffer has its own lock, taken by every function
  * below. Several threads may put, get, look ahead and configure the same
@@ -70,7 +75,17 @@ ov_rtp_stream_buffer *ov_rtp_stream_buffer_free(ov_rtp_stream_buffer *self);
 /*----------------------------------------------------------------------------*/
 
 /**
- * Configure the inclusive SSRC range [bottom_ssid, top_ssid] accepted by the buffer.
+ * Configure the inclusive SSRC range [bottom_ssid, top_ssid] accepted by the
+ * buffer.
+ *
+ * One active SSRC at a time: the buffer is ONE stream. Its slots are keyed
+ * by the sequence number only, the SSRC of a frame is not part of the key.
+ * Frames of several SSRCs of the range put at the same time are mixed into
+ * one sequence (a frame of one SSRC is taken for a duplicate of, or is
+ * handed out in place of, the frame of another one with the same sequence
+ * number). The range is meant for a stream whose SSRC may change (e.g. a
+ * sender which restarts): use one buffer per SSRC for several senders at
+ * once.
  */
 bool ov_rtp_stream_buffer_accept(ov_rtp_stream_buffer *self,
                                  uint32_t bottom_ssid, uint32_t top_ssid);
@@ -115,6 +130,8 @@ bool ov_rtp_stream_buffer_put(ov_rtp_stream_buffer *self, ov_rtp_frame *frame);
 
 /**
  * Summary of contiguous RTP frames ready to be read from the stream buffer.
+ *
+ * The layout is frozen: no member is added within version 4.
  */
 typedef struct {
     size_t number_of_frames_ready; /**< Number of ready frames currently available. */
@@ -142,4 +159,9 @@ ssize_t ov_rtp_stream_buffer_get(ov_rtp_stream_buffer *self,
 void ov_rtp_stream_buffer_print(ov_rtp_stream_buffer const *self, FILE *out);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif

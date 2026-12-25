@@ -74,6 +74,50 @@ static void close_connections(ov_vocs_api *self) {
 
 /*----------------------------------------------------------------------------*/
 
+struct came {
+
+    ov_vocs_api *self;
+    const Conn *conn;
+};
+
+static bool tell_activity(const void *key, void *value, void *data) {
+
+    if (!key) return true;
+
+    Loop *loop = value;
+    const struct came *came = data;
+
+    if (loop->came && (OV_VOCS_NONE != loop->state))
+        ov_vocs_api_i_tell_activity_unlocked(came->self, came->conn,
+                                             loop->name);
+
+    loop->came = false;
+    return true;
+}
+
+static bool tell_activities_of(const void *key, void *value, void *data) {
+
+    if (!key) return true;
+
+    struct came came = {.self = data, .conn = value};
+    return ov_dict_for_each(came.conn->loops, &came, tell_activity);
+}
+
+/* Who talks, for those who came to a loop since the last time */
+static void tell_activities(ov_vocs_api *self) {
+
+    if (!ov_vocs_api_i_lock(self)) return;
+
+    if (self->came) {
+        self->came = false;
+        ov_dict_for_each(self->conns, self, tell_activities_of);
+    }
+
+    ov_vocs_api_i_unlock(self);
+}
+
+/*----------------------------------------------------------------------------*/
+
 bool ov_vocs_api_i_cb_check(uint32_t id, void *userdata) {
 
     UNUSED(id);
@@ -84,6 +128,8 @@ bool ov_vocs_api_i_cb_check(uint32_t id, void *userdata) {
     self->timer = OV_TIMER_INVALID;
 
     close_connections(self);
+    tell_activities(self);
+    ov_vocs_merge_send(self->merge);
 
     ov_vocs_api_i_timer_set(self, CHECK_USEC);
     return true;
@@ -124,6 +170,8 @@ static ov_app *create_app(ov_vocs_api *self) {
                             .db = self->config.db,
                             .name = "vocs",
                             .mfa = self->config.mfa,
+                            .webauthn.require_user_verification =
+                                self->config.webauthn.require_user_verification,
                             .ldap.enabled = self->config.ldap.enabled,
                             .ldap.config = self->config.ldap.config,
                             .callbacks.userdata = self,
@@ -169,8 +217,12 @@ ov_vocs_api *ov_vocs_api_create(ov_vocs_api_config config) {
     self->sessions = ov_vocs_api_i_dict_by_string(NULL);
     self->requests = ov_vocs_api_i_dict_by_string(ov_vocs_api_i_request_free);
     self->closing = ov_vocs_api_i_dict_by_socket(NULL);
+    self->voices = ov_vocs_api_i_dict_by_string(NULL);
+    self->broadcasts = ov_vocs_api_i_dict_by_string(ov_data_pointer_free);
+    self->logs = ov_vocs_api_i_dict_by_string(ov_data_pointer_free);
 
-    if (!self->conns || !self->sessions || !self->requests || !self->closing)
+    if (!self->conns || !self->sessions || !self->requests ||
+        !self->closing || !self->voices || !self->broadcasts || !self->logs)
         goto error;
 
     config.frontend.loop = config.loop;
@@ -199,6 +251,12 @@ ov_vocs_api *ov_vocs_api_create(ov_vocs_api_config config) {
     config.vad.callback.userdata = self;
     config.vad.callback.active = ov_vocs_api_i_cb_vad;
 
+    config.merge.loop = config.loop;
+    config.merge.io = config.io;
+    config.merge.db = config.db;
+    config.merge.callback.userdata = self;
+    config.merge.callback.changed = ov_vocs_api_i_cb_merges;
+
     self->frontend = ov_vocs_frontend_create(config.frontend);
     self->backend = ov_vocs_backend_create(config.backend);
     self->app = create_app(self);
@@ -216,6 +274,11 @@ ov_vocs_api *ov_vocs_api_create(ov_vocs_api_config config) {
     if (0 != config.vad.listener.socket.host[0]) {
         self->vad = ov_vocs_vad_create(config.vad);
         if (!self->vad) goto error;
+    }
+
+    if (0 != config.merge.listener.socket.host[0]) {
+        self->merge = ov_vocs_merge_create(config.merge);
+        if (!self->merge) goto error;
     }
 
     // last of all: they get an API which is complete
@@ -261,9 +324,8 @@ ov_vocs_api *ov_vocs_api_free(ov_vocs_api *self) {
         self->stopped = true;
     }
 
-    if (OV_TIMER_INVALID != self->timer)
-        self->config.loop->timer.unset(self->config.loop, self->timer, NULL);
-
+    ov_timer_keep_unset(self->config.loop, self->timer, self,
+                        ov_vocs_api_i_cb_check);
     self->timer = OV_TIMER_INVALID;
 
     ov_app_plugins_stop(self->plugins);
@@ -279,6 +341,9 @@ ov_vocs_api *ov_vocs_api_free(ov_vocs_api *self) {
     self->vad = ov_vocs_vad_free(self->vad);
     if (self->vad) return self;
 
+    self->merge = ov_vocs_merge_free(self->merge);
+    if (self->merge) return self;
+
     self->frontend = ov_vocs_frontend_free(self->frontend);
     if (self->frontend) return self;
 
@@ -289,6 +354,9 @@ ov_vocs_api *ov_vocs_api_free(ov_vocs_api *self) {
     self->sessions = ov_dict_free(self->sessions);
     self->conns = ov_dict_free(self->conns);
     self->closing = ov_dict_free(self->closing);
+    self->voices = ov_dict_free(self->voices);
+    self->broadcasts = ov_dict_free(self->broadcasts);
+    self->logs = ov_dict_free(self->logs);
 
     ov_thread_lock_clear(&self->lock);
 
@@ -297,6 +365,15 @@ ov_vocs_api *ov_vocs_api_free(ov_vocs_api *self) {
     self->magic_bytes = 0;
     free(self);
     return NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_vocs_api_set_webauthn_relying_party(ov_vocs_api *self,
+                                            const ov_value *config) {
+
+    if (!ov_vocs_api_cast(self)) return false;
+    return ov_app_set_webauthn_relying_party(self->app, config);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -322,6 +399,9 @@ ov_vocs_api_config ov_vocs_api_config_from_value(const ov_value *input) {
     out.vad =
         ov_vocs_vad_config_from_value(ov_value_object_get(input, OV_KEY_VAD));
 
+    out.merge = ov_vocs_merge_config_from_value(
+        ov_value_object_get(input, OV_KEY_MERGE));
+
     const char *path = ov_value_get_string(ov_value_pointer_get(
         input, "/" OV_KEY_SESSION "/" OV_KEY_PATH));
 
@@ -340,6 +420,8 @@ ov_vocs_api_config ov_vocs_api_config_from_value(const ov_value *input) {
     }
 
     out.mfa = ov_value_is_true(ov_value_object_get(input, KEY_MFA));
+    out.webauthn.require_user_verification = ov_value_is_true(
+        ov_value_pointer_get(input, "/webauthn/require_user_verification"));
 
     out.turn =
         ov_vocs_turn_config_from_value(ov_value_object_get(input, OV_KEY_TURN));
@@ -436,7 +518,9 @@ void ov_vocs_api_drop_user(ov_vocs_api *self, const char *user) {
     ov_vocs_api_i_unlock(self);
 
     // the ones logged in without any event since
-    ov_app_drop_user(self->app, user);
+    if (!ov_app_drop_user(self->app, user))
+        ov_log_error("user %s may be logged in still: not all sessions and "
+                     "connections could be closed", ov_string_sanitize(user));
 }
 
 /*----------------------------------------------------------------------------*/
@@ -535,6 +619,7 @@ void ov_vocs_api_update_rights(ov_vocs_api *self) {
     if (!ov_vocs_api_cast(self)) return;
 
     ov_vocs_vad_update_loops(self->vad);
+    ov_vocs_merge_update_loops(self->merge);
 
     struct check_rights check = {.self = self};
 

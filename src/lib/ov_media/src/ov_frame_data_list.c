@@ -266,6 +266,14 @@ ov_frame_data *ov_frame_data_list_push_data(ov_frame_data_list *list,
 
     OV_ASSERT(0 != list->frames);
 
+    /* The very frame is in the list already: nothing changes. Handing it
+     * back would make the caller free a frame the list still holds. */
+    for (size_t i = 0; i < list->capacity; ++i) {
+        if (data == list->frames[i]) {
+            return 0;
+        }
+    }
+
     ssize_t index_to_insert = -1;
 
     for (size_t i = 0; i < list->capacity; ++i) {

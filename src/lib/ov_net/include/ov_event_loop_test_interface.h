@@ -40,6 +40,10 @@
 #include <ov_test/testrun.h>
 #include <unistd.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Factory function pointer used by interface tests to create the event loop under test. */
 extern ov_event_loop *(*event_loop_creator)(ov_event_loop_config config);
 
@@ -89,6 +93,11 @@ int test_impl_event_loop_callback_unset(void);
 /** Interface test: a callback which reads all there is gets the input a
  *  peer sent before its end, then the end, with each loop. */
 int test_impl_event_loop_input_before_close(void);
+/** Test of the epoll, kqueue and poll loops (not in the interface tests:
+ *  the poll of some system may report a half close as IN only): a peer done
+ *  sending is reported as CLOSE and the socket released once no input is
+ *  left. */
+int test_impl_event_loop_half_close(void);
 
 /** Interface test verifying ov_event_loop::timer.set behavior. */
 int test_impl_event_loop_timer_set(void);
@@ -107,5 +116,10 @@ typedef uint32_t (*ov_event_loop_timer_set_at)(
  *  max_timers / max_timers + 1. */
 int ov_event_loop_test_timer_model(ov_event_loop *loop, uint32_t max_timers,
                                    ov_event_loop_timer_set_at set_at);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_event_loop_test_interface_h */

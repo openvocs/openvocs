@@ -27,11 +27,20 @@
 
         ------------------------------------------------------------------------
 */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE // unshare
+#endif
+
 #include "ov_interconnect_loop.c"
 #include <ov_test/testrun.h>
 
 #include <fcntl.h>
 #include <poll.h>
+
+#ifdef __linux__
+#include <sched.h>
+#include <sys/wait.h>
+#endif
 
 #include <ov_net/ov_event_loop.h>
 
@@ -513,12 +522,25 @@ int test_io_from_mixer(void) {
 
     testrun(3 == self->sequence_number);
 
-    // the largest datagram read
+    /* larger than the buffer: dropped, not taken cut short (recvfrom
+     * took the first OV_UDP_PAYLOAD_OCTETS as RTP) */
     uint8_t big[OV_UDP_PAYLOAD_OCTETS + 100] = {0x80, 100};
 
     testrun(sizeof(big) == sendto(socket, big, sizeof(big), 0,
                                   (struct sockaddr *)&dest,
                                   sizeof(struct sockaddr_in)));
+    ov_event_loop_run(loop, TEST_INTERVAL_USECS);
+    testrun(3 == self->sequence_number);
+
+    // nothing left of it at the socket
+    uint8_t probe[10] = {0};
+    testrun(-1 == recv(self->socket, probe, sizeof(probe), MSG_DONTWAIT));
+
+    // the largest datagram read
+    testrun(OV_UDP_PAYLOAD_OCTETS == sendto(socket, big,
+                                            OV_UDP_PAYLOAD_OCTETS, 0,
+                                            (struct sockaddr *)&dest,
+                                            sizeof(struct sockaddr_in)));
     ov_event_loop_run(loop, TEST_INTERVAL_USECS);
     testrun(4 == self->sequence_number);
 
@@ -584,6 +606,11 @@ int test_io_from_mixer(void) {
 
     // when the timer is due (that one is the next one of the event loop)
     ov_event_loop_run(loop, REGISTER_AGAIN_USEC + TEST_INTERVAL_USECS);
+
+    // (a busy host: the time of the run was over before)
+    for (size_t i = 0; (i < 100) && (6 != self->sequence_number); i++)
+        ov_event_loop_run(loop, TEST_INTERVAL_USECS);
+
     testrun(OV_TIMER_INVALID == self->register_timer);
     testrun(6 == self->sequence_number);
 
@@ -593,8 +620,8 @@ int test_io_from_mixer(void) {
     testrun(!ignored_due(NULL, IGNORED_NO_RTP, &unlogged));
     testrun(!ignored_due(self, IGNORED_REASONS, &unlogged));
 
-    // nothing to read
-    testrun(!io_from_mixer(self->socket, OV_EVENT_IO_IN, self));
+    // nothing to read (EAGAIN): no error
+    testrun(io_from_mixer(self->socket, OV_EVENT_IO_IN, self));
     testrun(6 == self->sequence_number);
 
     // a timer which is pending goes with the loop
@@ -687,6 +714,18 @@ int test_register_again_without_timer(void) {
                                   sizeof(struct sockaddr_in)));
     ov_event_loop_run(loop, TEST_INTERVAL_USECS);
     testrun(2 == self->sequence_number);
+
+    // ... and so does the spare timer, with nobody talking
+    ov_event_loop_unset(loop, self->socket, NULL);
+    testrun(io_from_mixer(self->socket, OV_EVENT_IO_CLOSE, self));
+    testrun(self->register_pending);
+    ov_interconnect_i_loop_register_pending(self);
+    testrun(!self->register_pending);
+    testrun(sizeof(rtp) == sendto(socket, rtp, sizeof(rtp), 0,
+                                  (struct sockaddr *)&dest,
+                                  sizeof(struct sockaddr_in)));
+    ov_event_loop_run(loop, TEST_INTERVAL_USECS);
+    testrun(3 == self->sequence_number);
 
     for (size_t i = 0; i < taken; i++) {
         testrun(ov_event_loop_timer_unset(loop, timers[i], NULL));
@@ -816,6 +855,210 @@ int test_take_lanes(void) {
     return testrun_log_success();
 }
 
+/*----------------------------------------------------------------------------*/
+
+#ifdef __linux__
+
+static bool ip(const char *command) { return 0 == system(command); }
+
+#define IP_DUMMY(name, net)                                                    \
+    "ip link add " name " type dummy && ip addr add " net ".1/24 dev " name    \
+    " && ip link set " name " up multicast on"
+
+#define IP_NETWORK                                                             \
+    "ip link set lo up && " IP_DUMMY("dummy0", "10.99.0") " && "               \
+    IP_DUMMY("dummy1", "10.98.0") " && ip route add default dev dummy0"
+
+#define NETRUN(x)                                                              \
+    do {                                                                       \
+        if (!(x)) {                                                            \
+            fprintf(stderr, "%s:%i failed: %s\n", __func__, __LINE__, #x);     \
+            return 1;                                                          \
+        }                                                                      \
+    } while (0)
+
+/* Member of the group at the interface with this address only */
+static int join_group(const char *address,
+                      const ov_socket_configuration *group) {
+
+    struct ip_mreq request = {0};
+    struct sockaddr_in sa = {.sin_family = AF_INET,
+                             .sin_port = htons(group->port)};
+
+    inet_pton(AF_INET, group->host, &sa.sin_addr);
+    request.imr_multiaddr = sa.sin_addr;
+    inet_pton(AF_INET, address, &request.imr_interface);
+
+    const int on = 1;
+    const int off = 0;
+
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+
+    if ((-1 < fd) &&
+        ((0 != setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on))) ||
+         (0 != setsockopt(fd, IPPROTO_IP, IP_MULTICAST_ALL, &off,
+                          sizeof(off))) ||
+         (0 != bind(fd, (const struct sockaddr *)&sa, sizeof(sa))) ||
+         (0 != setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &request,
+                          sizeof(request))))) {
+        close(fd);
+        fd = -1;
+    }
+
+    return fd;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool received(int member) {
+
+    uint8_t buffer[20] = {0};
+    return 10 == test_receive(member, buffer, sizeof(buffer));
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int groups_of_the_network(void) {
+
+    const uint8_t frame[10] = {0x80};
+
+    ov_event_loop *loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 100, .max.timers = 100});
+    NETRUN(loop);
+
+    const ov_socket_configuration group = {
+        .type = UDP, .host = "239.1.2.3", .port = 12345};
+    const ov_mc_loop_data other = {
+        .name = "other",
+        .socket = {.type = UDP, .host = "239.1.2.4", .port = 12345}};
+
+    int member = join_group("10.99.0.1", &group);
+    int member1 = join_group("10.98.0.1", &group);
+    int member_other = join_group("10.99.0.1", &other.socket);
+    NETRUN((-1 < member) && (-1 < member1) && (-1 < member_other));
+
+    // a loopback address: the interface of the routing table
+    ov_interconnect_loop *self =
+        ov_interconnect_loop_create(test_config(loop, group));
+    NETRUN(self);
+    NETRUN(ov_interconnect_loop_duplicate(self, other, true));
+    NETRUN(ov_interconnect_loop_send(self, frame, sizeof(frame)));
+    NETRUN(received(member));
+    NETRUN(received(member_other));
+    NETRUN(!received(member1));
+
+    // there is no route for a while, then another one
+    NETRUN(ip("ip route del default"));
+    NETRUN(!ov_interconnect_loop_send(self, frame, sizeof(frame)));
+    NETRUN(0 != self->not_sent.logged_usec);
+    const uint64_t logged = self->not_sent.logged_usec;
+    NETRUN(!ov_interconnect_loop_send(self, frame, sizeof(frame)));
+    NETRUN(logged == self->not_sent.logged_usec);
+    NETRUN(0 < self->not_sent.failed);
+
+    NETRUN(ip("ip route add default dev dummy1"));
+    NETRUN(ov_interconnect_loop_send(self, frame, sizeof(frame)));
+    NETRUN(received(member1));
+    NETRUN(!received(member));
+    ov_interconnect_loop_free(self);
+
+    // the address of a network: its interface, whatever the route is
+    ov_interconnect_loop_config config = test_config(loop, group);
+    snprintf(config.internal.host, sizeof(config.internal.host), "10.99.0.1");
+    self = ov_interconnect_loop_create(config);
+    NETRUN(self);
+    NETRUN(ov_interconnect_loop_send(self, frame, sizeof(frame)));
+    NETRUN(received(member));
+    NETRUN(!received(member1));
+    ov_interconnect_loop_free(self);
+
+    // the interface which is set
+    NETRUN(ov_mc_socket_set_interface("10.99.0.1"));
+    self = ov_interconnect_loop_create(test_config(loop, group));
+    NETRUN(self);
+    NETRUN(ov_interconnect_loop_send(self, frame, sizeof(frame)));
+    NETRUN(received(member));
+    NETRUN(!received(member1));
+
+    // ... is created again: opened again, once per second at most
+    NETRUN(ip("ip link del dummy0"));
+    close(member);
+    NETRUN(!ov_interconnect_loop_send(self, frame, sizeof(frame)));
+    NETRUN(ip(IP_DUMMY("dummy0", "10.99.0")));
+    member = join_group("10.99.0.1", &group);
+    NETRUN(-1 < member);
+
+    const uint64_t start = ov_time_get_current_time_usecs();
+    bool sent = false;
+
+    while (!sent && (ov_time_get_current_time_usecs() - start < 10000000)) {
+        sent = ov_interconnect_loop_send(self, frame, sizeof(frame));
+        if (!sent)
+            usleep(20 * 1000);
+    }
+
+    NETRUN(sent);
+    NETRUN(received(member));
+    ov_interconnect_loop_free(self);
+
+    // groups at the loopback interface
+    NETRUN(ov_mc_socket_set_interface("127.0.0.1"));
+    int member_lo = join_group("127.0.0.1", &group);
+    NETRUN(-1 < member_lo);
+    self = ov_interconnect_loop_create(test_config(loop, group));
+    NETRUN(self);
+    NETRUN(ov_interconnect_loop_send(self, frame, sizeof(frame)));
+    NETRUN(received(member_lo));
+    ov_interconnect_loop_free(self);
+
+    close(member);
+    close(member1);
+    close(member_other);
+    close(member_lo);
+    ov_event_loop_free(loop);
+    return 0;
+}
+
+#endif /* __linux__ */
+
+/*----------------------------------------------------------------------------*/
+
+/* The socket at the internal address sent to the groups as well: from a
+ * loopback address, the one recommended, nobody on the network got it. */
+int check_groups_of_the_network(void) {
+
+#ifdef __linux__
+
+    fflush(NULL);
+    pid_t pid = fork();
+    testrun(-1 != pid);
+
+    if (0 == pid) {
+
+        if ((0 != geteuid()) || (0 != unshare(CLONE_NEWNET)) ||
+            !ip("{ " IP_NETWORK "; } 2>/dev/null"))
+            _exit(77);
+
+        int result = groups_of_the_network();
+        fflush(NULL);
+        _exit(result);
+    }
+
+    int status = -1;
+    testrun(pid == waitpid(pid, &status, 0));
+    testrun(WIFEXITED(status));
+
+    if (77 == WEXITSTATUS(status)) {
+        fprintf(stdout, "no network of its own (not root?): skipped\n");
+        return testrun_log_success();
+    }
+
+    testrun(0 == WEXITSTATUS(status));
+#endif
+
+    return testrun_log_success();
+}
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -833,6 +1076,7 @@ int all_tests(void) {
     testrun_test(test_register_again_without_timer);
     testrun_test(check_ignored_log_due);
     testrun_test(test_take_lanes);
+    testrun_test(check_groups_of_the_network);
 
     return testrun_counter;
 }

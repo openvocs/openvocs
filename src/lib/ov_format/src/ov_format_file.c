@@ -83,7 +83,7 @@ static uint8_t *read_file_unsafe(char const *path, size_t *file_size) {
 
     /* The whole file is read into memory: 512 MiB at most (documented in
      * ov_format.h) */
-    const uintmax_t max_file_octets = 512ULL * 1024ULL * 1024ULL;
+    const uintmax_t max_file_octets = OV_FORMAT_FILE_READ_MAX_OCTETS;
     if ((0 > statbuf.st_size) || ((uintmax_t)statbuf.st_size > max_file_octets)) {
 
         ov_log_error("%s too large", path);
@@ -429,6 +429,33 @@ static void *file_free_data(void *data) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The file is closed here, not with its data: the file system may tell only now
+ * that something written before is lost (NFS, a quota). The descriptor is gone
+ * in any case, also with an error. */
+static bool file_close_data(void *data) {
+
+    file_data *file = as_file_data(data);
+
+    if ((0 == file) || (0 > file->filedescriptor)) {
+        return true;
+    }
+
+    int const fd = file->filedescriptor;
+    file->filedescriptor = -1;
+
+    if (0 == close(fd)) {
+        return true;
+    }
+
+    char errbuf[128] = {0};
+    ov_log_error("Could not close a file, what was written may be lost: %s",
+                 ov_arch_strerror(errno, errbuf, sizeof(errbuf)));
+
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool file_has_more_data(ov_format const *f) {
 
     file_data *file = as_file_data(ov_format_get_custom_data(f));
@@ -579,6 +606,7 @@ static ov_format *open_file_write(char const *path) {
     f->read_next_payload_chunk = 0;
     f->write_payload_chunk = file_write_payload_chunk;
     f->overwrite = file_overwrite;
+    f->close_data = file_close_data;
     f->has_more_data = 0;
 
     f->lower_layer = &f->public;

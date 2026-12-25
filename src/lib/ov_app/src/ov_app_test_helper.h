@@ -40,6 +40,11 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <ov_base/ov_time.h>
+
+/* What only has to happen gets 10 s, counted by the clock: the turns of a loop
+ * are no time, there are many of them while a thread waits for a processor */
+#define WAIT_USEC (10ULL * 1000 * 1000)
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
@@ -192,7 +197,17 @@ typedef struct {
 
     capture cap;
 
+    bool set_up; // to be torn down
+
 } fixture;
+
+/* The fixture of a test. It is torn down whenever the test returns, also by a
+ * failed check: the threads of the app used the capture on the stack of a
+ * test which was gone, and the use after return hid the check. */
+#define FIXTURE(name)                                                          \
+    __attribute__((cleanup(fixture_teardown))) fixture name = {0}
+
+static inline void fixture_teardown(fixture *f);
 
 /*----------------------------------------------------------------------------*/
 
@@ -266,7 +281,8 @@ static inline void cb_close_capture(void *userdata, int socket) {
 
 static inline bool wait_calls(fixture *f, int calls) {
 
-    for (size_t i = 0; i < 300; ++i) {
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);) {
 
         if (capture_calls(&f->cap) >= calls) return true;
         ov_event_loop_run(f->loop, 10000);
@@ -286,15 +302,19 @@ static inline bool client_send(fixture *f, const char *str) {
 /*----------------------------------------------------------------------------*/
 
 /**
-    Receive the next JSON message on the raw client, NULL on timeout.
+    Receive the next JSON message on the raw client, NULL on timeout (~30s).
     Only one message is expected to be in flight.
+
+    The time is the one of a slow check: the password of a user unknown to
+    the DB is checked against a hash made first (two key derivations), which
+    under ASan, next to other tests, took more than the 3s waited before.
 */
 static inline ov_value *client_recv(fixture *f) {
 
     char buf[16000] = {0};
     size_t len = 0;
 
-    for (size_t i = 0; i < 300; ++i) {
+    for (size_t i = 0; i < 3000; ++i) {
 
         ov_event_loop_run(f->loop, 10000);
 
@@ -368,6 +388,7 @@ static inline bool fixture_setup(fixture *f, ov_vocs_db *db,
     memset(f, 0, sizeof(*f));
     f->listener = -1;
     f->client = -1;
+    f->set_up = true;
     capture_init(&f->cap);
 
     snprintf(f->dir, sizeof(f->dir), "%s", "/tmp/ov_app_test_XXXXXX");
@@ -432,6 +453,9 @@ static inline bool fixture_setup(fixture *f, ov_vocs_db *db,
 /*----------------------------------------------------------------------------*/
 
 static inline void fixture_teardown(fixture *f) {
+
+    if (!f->set_up) return;
+    f->set_up = false;
 
     if (-1 != f->client) close(f->client);
 
@@ -507,22 +531,72 @@ error:
 }
 
 
-/* Marks user of domain as one imported from LDAP ("ldap" : true), which
- * the API of the DB does not set */
-static inline bool app_test_mark_ldap(ov_vocs_db *db, const char *domain,
-                                      const char *user) {
+/* Marks user of domain as one imported from LDAP ("ldap" : true) or not
+ * (ldap false: a local user), which the API of the DB does not set */
+static inline bool app_test_set_ldap(ov_vocs_db *db, const char *domain,
+                                     const char *user, bool ldap) {
 
     ov_value *all = ov_vocs_db_eject(db, OV_VOCS_DB_TYPE_AUTH);
     ov_value *entry = ov_value_object_get(
         ov_value_object_get(ov_value_object_get(all, domain), "users"), user);
 
-    if (!entry || !ov_value_object_set(entry, "ldap", ov_value_true()) ||
+    if (!entry ||
+        !ov_value_object_set(entry, "ldap",
+                             ldap ? ov_value_true() : ov_value_false()) ||
         !ov_vocs_db_inject(db, OV_VOCS_DB_TYPE_AUTH, all)) {
         ov_value_free(all);
         return false;
     }
 
-    return ov_vocs_db_user_is_ldap(db, user);
+    return ldap == ov_vocs_db_user_is_ldap(db, user);
+}
+
+static inline bool app_test_mark_ldap(ov_vocs_db *db, const char *domain,
+                                      const char *user) {
+
+    return app_test_set_ldap(db, domain, user, true);
+}
+
+/* A directory for the auth of a fixture (see ov_auth_i_swap_ldap): it
+ * checks the passwords of the DB given to app_test_fake_ldap, at once within
+ * the calling thread, as LDAP within the loop */
+
+static inline ov_vocs_db **app_test_fake_ldap_db(void) {
+    static ov_vocs_db *db = NULL;
+    return &db;
+}
+
+static inline bool app_test_fake_ldap_password(ov_ldap *self,
+                                               const char *user,
+                                               const char *password,
+                                               const char *uuid,
+                                               ov_ldap_auth_callback cb) {
+
+    ov_vocs_db *db = *app_test_fake_ldap_db();
+    if (!self || !db || !user || !password || !uuid) return false;
+
+    ov_ldap_auth_result result = ov_vocs_db_authenticate(db, user, password)
+                                     ? OV_LDAP_AUTH_GRANTED
+                                     : OV_LDAP_AUTH_REJECTED;
+
+    if (cb.callback) cb.callback(cb.userdata, uuid, result);
+    return true;
+}
+
+static inline ov_ldap *app_test_fake_ldap_free(ov_ldap *self) {
+    (void)self;
+    return NULL;
+}
+
+static inline ov_ldap *app_test_fake_ldap(ov_vocs_db *db) {
+
+    static ov_ldap fake = {.magic_byte = OV_LDAP_MAGIC_BYTE,
+                           .free = app_test_fake_ldap_free,
+                           .authenticate.password =
+                               app_test_fake_ldap_password};
+
+    *app_test_fake_ldap_db() = db;
+    return &fake;
 }
 
 static inline bool run_until_closed(fixture *f) {

@@ -29,6 +29,7 @@
 #include "ov_log_value.c"
 #include <ov_test/testrun.h>
 
+#include <math.h>
 #include <unistd.h>
 
 /*----------------------------------------------------------------------------*/
@@ -174,6 +175,26 @@ int test_ov_log_value_forward(void) {
 
     ov_value_free(again);
     ov_value_free(out);
+    ov_log_entry_free(list);
+
+    // numbers which are none of an integer, if nobody checked the message
+    const double wrong[] = {NAN, INFINITY, -INFINITY, -1.0, 1e300};
+    for (size_t i = 0; i < sizeof(wrong) / sizeof(wrong[0]); i++) {
+
+        ov_value *number = ov_value_number(wrong[i]);
+        if (!number) continue; // (no value at all)
+        testrun(ov_value_object_set(message, "pid", number));
+        testrun(ov_value_object_set(message, "line",
+                                    ov_value_number(wrong[i])));
+        testrun(ov_log_value_forward(message, "user1"));
+        list = ov_log_forward_take(10, 100000);
+        testrun(list);
+        testrun(0 == list->pid);
+        testrun(0 == list->line);
+        ov_log_entry_free(list);
+    }
+    list = NULL;
+
     ov_value_free(message);
     ov_value_free(in);
     ov_log_entry_free(list);

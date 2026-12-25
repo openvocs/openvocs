@@ -57,6 +57,21 @@ bool check_hostname_localhost(const char *name) {
 /*---------------------------------------------------------------------------*/
 
 
+/* A path for a local socket in a directory of its own: one left behind by a
+ * run of another user failed the test */
+static bool local_socket_path(char *dir, size_t dir_size, char *path,
+                              size_t path_size) {
+
+    snprintf(dir, dir_size, "/tmp/ov_socket_test_XXXXXX");
+    if (!mkdtemp(dir))
+        return false;
+
+    int n = snprintf(path, path_size, "%s/socket", dir);
+    return (0 < n) && ((size_t)n < path_size);
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_ov_socket_config_from_sockaddr_storage(void) {
 
     ov_socket_configuration cfg;
@@ -93,13 +108,15 @@ int test_ov_socket_config_from_sockaddr_storage(void) {
     // start a local socket
     cfg = (ov_socket_configuration){
 
-        .type = LOCAL, .host = "/tmp/socket"
+        .type = LOCAL};
 
-    };
+    char dir[64] = {0};
+    testrun(local_socket_path(dir, sizeof(dir), cfg.host, sizeof(cfg.host)));
 
     socket = ov_socket_create(cfg, false, NULL);
     testrun(socket >= 0);
-    // parse sa
+    // parse sa (the length is the one of the address before)
+    len_sa = sizeof(sa);
     testrun(0 == getsockname(socket, (struct sockaddr *)&sa, &len_sa));
     testrun(ov_socket_config_from_sockaddr_storage(&sa, &res, NULL));
     testrun(res.type == LOCAL);
@@ -108,6 +125,8 @@ int test_ov_socket_config_from_sockaddr_storage(void) {
     testrun(res.port == 0);
 
     close(socket);
+    testrun(0 == unlink(cfg.host));
+    testrun(0 == rmdir(dir));
     return testrun_log_success();
 }
 
@@ -152,7 +171,10 @@ int test_ov_socket_get_config(void) {
     // start a socket at localhost
     cfg = (ov_socket_configuration){
 
-        .type = LOCAL, .host = "/tmp/some_unix_socket"};
+        .type = LOCAL};
+
+    char dir[64] = {0};
+    testrun(local_socket_path(dir, sizeof(dir), cfg.host, sizeof(cfg.host)));
 
     socket = ov_socket_create(cfg, false, &err);
     testrun(socket);
@@ -165,6 +187,8 @@ int test_ov_socket_get_config(void) {
     testrun(rem.port == 0);
 
     close(socket);
+    testrun(0 == unlink(cfg.host));
+    testrun(0 == rmdir(dir));
 
     // start a socket at localhost
     cfg = (ov_socket_configuration){

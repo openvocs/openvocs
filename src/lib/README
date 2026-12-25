@@ -1,33 +1,14 @@
-openvocs os dependent code library
+openvocs libraries
 
-Default structure:
+Each directory is one library: include (public headers), src (with its tests,
+*_test.c) and a makefile. src/lib/makefile lists all of them, in the order in
+which they are built.
 
-~~~~
-<pre>
-.
-├── README.MD
-│
-├── ov_os             	// generic functions using ov_arch
-│   └── ...
-│
-├── ov_os_linux			// linux specific implementations
-│   └── ...
-│
-├── ov_os_macOS			// macOS specific implementations
-│   └── ...
-│
-├──
-│   └── ...
-│
-├──
-│   └── ...
-│
-├──
-│   └── ...
-│
-.
-</pre>
-~~~~
+Code which depends on the operating system:
+
+    ov_os           generic functions using ov_arch
+    ov_os_linux     linux specific implementations
+    ov_os_macOS     macOS specific implementations
 
 Copyright 2018 German Aerospace Center DLR e.V. (GSOC)
 

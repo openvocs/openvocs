@@ -38,6 +38,7 @@
 #include "../include/ov_stun_binding.h"
 #include "../include/ov_stun_frame.h"
 #include "../include/ov_turn_allocate.h"
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <ov_sdp/ov_sdp.h>
 
@@ -46,6 +47,35 @@
 void *memmem(const void *haystack, size_t haystack_length, const void *needle,
              size_t needle_length);
 #endif
+
+/* An address of the documentation (RFC 5737) no interface of this host has,
+ * NULL if there is none (or any address may be bound, ip_nonlocal_bind) */
+static const char *foreign_address(void) {
+
+    static const char *addresses[] = {"192.0.2.1", "198.51.100.1",
+                                      "203.0.113.1"};
+
+    for (size_t i = 0; i < sizeof(addresses) / sizeof(addresses[0]); i++) {
+
+        struct sockaddr_in sa = {.sin_family = AF_INET};
+        if (1 != inet_pton(AF_INET, addresses[i], &sa.sin_addr))
+            continue;
+
+        int fd = socket(AF_INET, SOCK_DGRAM, 0);
+        if (fd < 0)
+            return NULL;
+
+        bool local = (0 == bind(fd, (struct sockaddr *)&sa, sizeof(sa)));
+        close(fd);
+
+        if (!local)
+            return addresses[i];
+    }
+
+    return NULL;
+}
+
+/*----------------------------------------------------------------------------*/
 
 static const char *OFFER = "v=0\r\n"
                            "o=- 1 1 IN IP4 0.0.0.0\r\n"
@@ -397,11 +427,39 @@ int test_socket_create_range(void) {
     // not the socket of a client, and with nothing registered for it
     testrun(ov_socket_get_data(fd, &data, NULL));
     testrun(used == data.port);
+
+    /* The search starts behind the port taken last: the next socket gets
+     * the other port, though the first one is free again */
+
+    testrun((uint32_t)used + 1 == f.ice->ports.next);
     close(fd);
+
+    int second = socket_create_range(f.ice, config);
+
+    if (-1 < second) {
+
+        // (the port next to it may be in use by some other process)
+        testrun(used + 1 == socket_port(second));
+        testrun((uint32_t)used == f.ice->ports.next);
+
+        // wrapped around to min
+        int third = socket_create_range(f.ice, config);
+        testrun(-1 < third);
+        testrun(used == socket_port(third));
+        testrun((uint32_t)used + 1 == f.ice->ports.next);
+        close(third);
+        close(second);
+    }
 
     /* An interface which is none: no socket, range or not */
 
-    strcpy(config.host, "192.0.2.1");
+    const char *foreign = foreign_address();
+    if (!foreign) {
+        testrun(fixture_clear(&f));
+        return testrun_log_skipped("any address can be bound on this host");
+    }
+
+    strcpy(config.host, foreign);
     testrun(-1 == socket_create_range(f.ice, config));
     testrun(ov_ice_set_port_range(f.ice, 0, 0));
     testrun(-1 == socket_create_range(f.ice, config));
@@ -442,7 +500,13 @@ int test_gather_interface(void) {
 
     /* An interface without socket: no base, and the walk goes on */
 
-    testrun(gather_interface("192.0.2.1", NULL, &container));
+    const char *foreign = foreign_address();
+    if (!foreign) {
+        testrun(fixture_clear(&f));
+        return testrun_log_skipped("any address can be bound on this host");
+    }
+
+    testrun(gather_interface(foreign, NULL, &container));
     testrun(2 == ov_node_count(stream->bases));
     testrun(2 == ov_node_count(stream->candidates.local));
 
@@ -547,7 +611,13 @@ int test_ov_ice_gather_candidates(void) {
 
     /* One base for each interface there is a socket for */
 
-    testrun(ov_ice_add_interface(f.ice, "192.0.2.1"));
+    const char *foreign = foreign_address();
+    if (!foreign) {
+        testrun(fixture_clear(&f));
+        return testrun_log_skipped("any address can be bound on this host");
+    }
+
+    testrun(ov_ice_add_interface(f.ice, foreign));
     testrun(2 == ov_ice_get_interfaces(f.ice));
 
     testrun(ov_ice_gather_candidates(f.ice, stream));
@@ -581,7 +651,7 @@ int test_ov_ice_gather_candidates(void) {
     /* An interface without socket only: no base. Gathering failed, and
      * so there is no session without any candidate */
 
-    testrun(fixture_init(&f, "192.0.2.1"));
+    testrun(fixture_init(&f, foreign));
     testrun(1 == ov_ice_get_interfaces(f.ice));
 
     testrun(!fixture_session(&f));
@@ -689,6 +759,15 @@ int test_ov_ice_gather_candidates_autodiscovery(void) {
     int permitted = interfaces_count(f.ice);
     testrun(0 <= permitted);
     testrun(permitted == ov_ice_get_interfaces(f.ice));
+
+    if (0 == permitted) {
+
+        // no interface: nothing gathered, and that is a failure
+        testrun(!ov_ice_gather_candidates(f.ice, stream));
+        testrun(NULL == stream->bases);
+        testrun(fixture_clear(&f));
+        return testrun_log_skipped("no interface but loopback on this host");
+    }
 
     testrun(ov_ice_gather_candidates(f.ice, stream));
 

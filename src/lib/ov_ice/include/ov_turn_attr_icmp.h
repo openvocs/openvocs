@@ -30,6 +30,10 @@
 #ifndef ov_turn_attr_icmp_h
 #define ov_turn_attr_icmp_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define TURN_ICMP 0x8004 /**< TURN ICMP attribute type (RFC 8656). */
 
 #include "ov_stun_attribute.h"
@@ -90,5 +94,10 @@ bool ov_turn_attr_icmp_encode(uint8_t *buffer, size_t length, uint8_t **next,
 */
 bool ov_turn_attr_icmp_decode(const uint8_t *buffer, size_t length,
                               uint8_t *type, uint8_t *code, uint32_t *error);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_turn_attr_icmp_h */

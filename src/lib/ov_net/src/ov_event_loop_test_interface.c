@@ -62,6 +62,7 @@ struct container1 {
 
     ov_event_loop *loop;
     uint64_t timemax_usec;
+    int done; /* set by run_the_loop_with_timeout when it returns */
 };
 
 /*---------------------------------------------------------------------------*/
@@ -120,6 +121,7 @@ static void *run_the_loop_with_timeout(void *arg) {
 
     // DONE exit anyway
 error:
+    __atomic_store_n(&container->done, 1, __ATOMIC_RELEASE);
     pthread_exit(NULL);
 }
 
@@ -327,6 +329,23 @@ int test_impl_event_loop_free(void) {
 
 /*---------------------------------------------------------------------------*/
 
+/* Waits for the runner thread to have started the loop, at most 10 s (a
+ * fixed sleep of 10 ms failed on a loaded host). */
+static bool wait_until_running(ov_event_loop *loop) {
+
+    for (size_t i = 0; i < 10000; i++) {
+
+        if (loop->is_running(loop))
+            return true;
+
+        usleep(1000);
+    }
+
+    return loop->is_running(loop);
+}
+
+/*---------------------------------------------------------------------------*/
+
 int test_impl_event_loop_is_running(void) {
 
     pthread_t thread;
@@ -340,20 +359,7 @@ int test_impl_event_loop_is_running(void) {
     testrun(loop->is_running(loop) == false);
     testrun(0 == pthread_create(&thread, NULL, run_the_loop, loop));
 
-    int wait = 10;
-    size_t i = 0;
-
-    // allow some dynamic setup time for the runner
-    for (i = 0; i < 1000; i++) {
-
-        usleep(wait);
-        if (loop->is_running(loop))
-            break;
-    }
-
-    testrun_log("Run time setup < %zu nano seconds", (i + 1) * wait);
-
-    testrun(loop->is_running(loop) == true);
+    testrun(wait_until_running(loop));
     testrun(loop->stop(loop));
     testrun(loop->is_running(loop) == false);
     testrun(0 == pthread_join(thread, NULL));
@@ -414,18 +420,7 @@ int test_impl_event_loop_stop(void) {
     testrun(loop->is_running(loop) == false);
     testrun(0 == pthread_create(&thread, NULL, run_the_loop, loop));
 
-    int wait = 10;
-    size_t i = 0;
-
-    // allow some dynamic setup time for the runner
-    for (i = 0; i < 1000; i++) {
-
-        usleep(wait);
-        if (loop->is_running(loop))
-            break;
-    }
-
-    testrun(loop->is_running(loop) == true);
+    testrun(wait_until_running(loop));
     testrun(loop->stop(loop));
     testrun(loop->is_running(loop) == false);
 
@@ -441,6 +436,34 @@ int test_impl_event_loop_stop(void) {
 
     return testrun_log_success();
 }
+
+/*---------------------------------------------------------------------------*/
+
+/* Stops the loop of the runner thread and joins it: before a test returns
+ * (its container is on the stack of the test). A stop before the runner
+ * started its loop is repeated until the runner returned. */
+static bool stop_and_join(struct container1 *container, pthread_t thread) {
+
+    for (size_t i = 0; i < 10000; i++) {
+
+        if (__atomic_load_n(&container->done, __ATOMIC_ACQUIRE))
+            break;
+
+        container->loop->stop(container->loop);
+        usleep(1000);
+    }
+
+    return 0 == pthread_join(thread, NULL);
+}
+
+/* testrun with a runner thread: stopped and joined before the test fails */
+#define testrun_joined(test)                                                   \
+    do {                                                                       \
+        if (!(test)) {                                                         \
+            stop_and_join(&container, thread);                                 \
+            testrun(test);                                                     \
+        }                                                                      \
+    } while (0)
 
 /*---------------------------------------------------------------------------*/
 
@@ -473,21 +496,11 @@ int test_impl_event_loop_run(void) {
     testrun(0 == pthread_create(&thread, NULL, run_the_loop_with_timeout,
                                 &container));
 
-    int wait = 10;
-    size_t i = 0;
-
     // allow some dynamic setup time for the runner
-    for (i = 0; i < 1000; i++) {
-
-        usleep(wait);
-        if (loop->is_running(loop))
-            break;
-    }
-
-    testrun(loop->is_running(loop) == true);
+    testrun_joined(wait_until_running(loop));
     testrun_log("testloop is running in thread");
 
-    usleep(container.timemax_usec);
+    // it stops after its runtime itself
     testrun(0 == pthread_join(thread, NULL));
     testrun(loop->is_running(loop) == false);
 
@@ -505,28 +518,32 @@ int test_impl_event_loop_run(void) {
 
     // run max
     container.timemax_usec = OV_RUN_MAX;
+    container.done = 0;
     testrun(0 == pthread_create(&thread, NULL, run_the_loop_with_timeout,
                                 &container));
 
-    usleep(10000);
-    testrun(loop->is_running(loop) == true);
+    // polled with a deadline (a fixed sleep of 10 ms failed now and then)
+    testrun_joined(wait_until_running(loop));
 
     // open a timer
     int id = loop->timer.set(loop, 10000, &tcount, counting_timer_cb);
 
-    testrun(id > 0);
+    testrun_joined(id > 0);
 
     // open a socket
     int socket = ov_socket_create(socket_config, false, NULL);
-    testrun(socket > 0);
+    testrun_joined(socket > 0);
 
     // open a socket callback
-    testrun(loop->callback.set(loop, socket, OV_EVENT_IO_IN, &scount,
-                               counting_called_callback));
+    bool set = loop->callback.set(loop, socket, OV_EVENT_IO_IN, &scount,
+                                  counting_called_callback);
+    if (!set)
+        close(socket);
+    testrun_joined(set);
 
     // stop running
-    loop->stop(loop);
-    testrun(0 == pthread_join(thread, NULL));
+    testrun(stop_and_join(&container, thread));
+    // (the loop closes the socket of its callback)
     testrun(NULL == ov_event_loop_free(loop));
 
     return testrun_log_success();
@@ -722,6 +739,17 @@ int test_impl_event_loop_callback_unset(void) {
 
     testrun(loop->callback.unset(loop, 0, NULL));
     testrun(loop->callback.unset(loop, socket, NULL));
+
+    /* never registered, also beyond max.sockets: true, no userdata (each
+     * loop alike) */
+    void *userdata = &counter;
+    testrun(loop->callback.unset(loop, socket, &userdata));
+    testrun(NULL == userdata);
+    userdata = &counter;
+    testrun(loop->callback.unset(loop, 100000, &userdata));
+    testrun(NULL == userdata);
+    userdata = &counter;
+    testrun(!loop->callback.unset(loop, -1, &userdata));
 
     // create client
     testrun(ov_socket_get_config(socket, &socket_config, NULL, NULL));
@@ -1221,6 +1249,74 @@ int test_impl_event_loop_input_before_close(void) {
             if (0 != how)
                 close(sp[1]);
         }
+    }
+
+    testrun(NULL == ov_event_loop_free(loop));
+
+    return testrun_log_success();
+}
+
+/*---------------------------------------------------------------------------*/
+
+struct half_close_calls {
+    size_t calls;
+    uint8_t events;
+};
+
+static bool ignoring_callback(int socket, uint8_t events, void *userdata) {
+
+    (void)socket;
+    struct half_close_calls *c = userdata;
+    c->calls++;
+    c->events |= events;
+    // neither reads nor unsets
+    return true;
+}
+
+/*---------------------------------------------------------------------------*/
+
+int test_impl_event_loop_half_close(void) {
+
+    /* A peer which is done sending (half close) is reported as CLOSE by
+     * the epoll, kqueue and poll loops alike, for a socket registered for IN or
+     * for neither IN nor OUT, and the loop releases the socket once no
+     * input is left: a callback which neither reads the end nor unsets is
+     * not called again and again (epoll reported IN only, with each pass). */
+
+    const uint8_t registered[] = {
+        OV_EVENT_IO_IN | OV_EVENT_IO_CLOSE | OV_EVENT_IO_ERR,
+        OV_EVENT_IO_IN, OV_EVENT_IO_CLOSE | OV_EVENT_IO_ERR};
+
+    ov_event_loop *loop = event_loop_creator(
+        (ov_event_loop_config){.max.sockets = 100, .max.timers = 100});
+    testrun(loop);
+
+    for (size_t k = 0; k < sizeof(registered); k++) {
+
+        int sp[2] = {-1, -1};
+        testrun(0 == socketpair(AF_UNIX, SOCK_STREAM, 0, sp));
+        testrun(ov_socket_ensure_nonblocking(sp[0]));
+        testrun(ov_socket_ensure_nonblocking(sp[1]));
+
+        struct half_close_calls c = {0};
+        testrun(loop->callback.set(loop, sp[0], registered[k], &c,
+                                   ignoring_callback));
+
+        testrun(0 == shutdown(sp[1], SHUT_WR));
+
+        for (size_t i = 0; i < 10; i++)
+            loop->run(loop, 10 * 1000);
+
+        testrun(c.calls > 0);
+        testrun(c.calls <= 2);
+        testrun(c.events & OV_EVENT_IO_CLOSE);
+
+        // released by the loop: the peer can still be written to
+        testrun(1 == send(sp[0], "x", 1, 0));
+
+        (void)loop->callback.unset(loop, sp[0], NULL);
+        close(sp[0]);
+        close(sp[1]);
     }
 
     testrun(NULL == ov_event_loop_free(loop));

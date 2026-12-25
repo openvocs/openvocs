@@ -88,10 +88,10 @@ static ov_sip_message *message_create(ov_registered_cache *cache, ov_sip_message
          * ov_sip_message_free() preserves it for smaller-capacity callers
          * (contract tested by ov_sip_message_test.c). */
 
-        if (msg->config.header.capacity < config.header.capacity) {
+        if (msg->header_allocated < config.header.capacity) {
             msg = ov_sip_message_free(msg);
         } else {
-            allocated_header_capacity = msg->config.header.capacity;
+            allocated_header_capacity = msg->header_allocated;
         }
     }
 
@@ -141,9 +141,9 @@ static ov_sip_message *message_create(ov_registered_cache *cache, ov_sip_message
     msg->status = (ov_sip_status){0};
     msg->body = (ov_memory_pointer){0};
 
+    /* the limit is the one asked for, whatever a message of the cache has */
     msg->config = config;
-    if (allocated_header_capacity > msg->config.header.capacity)
-        msg->config.header.capacity = allocated_header_capacity;
+    msg->header_allocated = allocated_header_capacity;
 
     return msg;
 error:

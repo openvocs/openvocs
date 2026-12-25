@@ -1,0 +1,1 @@
+{"event":"configure","uuid":"c3","agc":{"enabled":true,"target_level_dbfs":-18,"min_gain_db":-12,"max_gain_db":24,"noise_gate_dbfs":-60,"attack_ms":5,"release_ms":200,"soft_limiter":true},"streams_per_sender":1}

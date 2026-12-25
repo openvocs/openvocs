@@ -36,6 +36,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define OV_MIXER_DAEMON_MAGIC_BYTES 0x3104
 
@@ -108,36 +109,32 @@ static ov_value *create_config(const ov_mixer_daemon *self,
 
 /*----------------------------------------------------------------------------*/
 
-/* Only a regular file below DIR without symlinks or ".." */
-static bool password_path_allowed(const char *path) {
-
-    return ov_peer_login_path_allowed(path, OV_MIXER_DAEMON_PASSWORD_DIR);
-}
-
-/*----------------------------------------------------------------------------*/
-
-/* login_of_control: the password file is the one the control named, not
- * the one of whoever started the daemon with its manager */
-static bool mixer_config_valid(const ov_mixer_app_config *config,
-                               bool login_of_control) {
+static bool mixer_config_valid(const ov_mixer_app_config *config) {
 
     if (!config || !config->loop || !config->io) return false;
     if (0 == config->manager.host[0]) return false;
     // the manager accepts a mixer which logged in only
     if (0 == config->login.path[0]) {
         ov_log_error("mixer config without password of the manager "
-                     "(login/path)");
-        return false;
-    }
-    if (login_of_control && !password_path_allowed(config->login.path)) {
-        ov_log_error("mixer: password file %s is not below %s",
-                     ov_string_sanitize(config->login.path),
-                     OV_MIXER_DAEMON_PASSWORD_DIR);
+                     "(control/service/login/path of the local config)");
         return false;
     }
     if (config->mixer.agc.enabled &&
         !ov_pcm_agc_config_valid(config->mixer.agc))
         return false;
+    // as ov_mixer_app_create: the mixer which runs is stopped before that
+    if (!ov_peer_login_socket_allowed(&config->manager, config->plaintext,
+                                      "mixer manager"))
+        return false;
+    if (0 < config->mixer.comfort_noise_max_amplitude) {
+        ov_log_error("mixer config with a noise above 0 dB");
+        return false;
+    }
+    if (0 != access(config->login.path, R_OK)) {
+        ov_log_error("mixer cannot read the password at %s",
+                     config->login.path);
+        return false;
+    }
     return true;
 }
 
@@ -163,7 +160,18 @@ static bool start(ov_mixer_daemon *self, const ov_value *input) {
     config.loop = self->config.loop;
     config.io = self->config.io;
 
-    if (!mixer_config_valid(&config, 0 == self->config.manager.host[0])) {
+    /* The password and whether it may be sent in the clear are the ones of
+     * the local config, whoever assigned the manager: the control must not
+     * send the password to a host of its choice. */
+    ov_peer_login_local local = {.plaintext = self->config.plaintext};
+    memcpy(local.path, self->config.login.path, sizeof(local.path));
+
+    if (!ov_peer_login_local_apply(&local, config.login.path,
+                                   sizeof(config.login.path), &config.plaintext,
+                                   "mixer"))
+        config.login.path[0] = 0;
+
+    if (!mixer_config_valid(&config)) {
         ov_log_error("invalid config of the mixer assigned");
         if (!self->mixer) {
             ov_value_free(self->mixer_config);
@@ -254,6 +262,13 @@ ov_mixer_daemon_create(ov_mixer_daemon_config config) {
     self->magic_bytes = OV_MIXER_DAEMON_MAGIC_BYTES;
     self->timer = OV_TIMER_INVALID;
 
+    // the password file of the services, if none is configured
+    if (0 == config.login.path[0]) {
+        ov_peer_login_local local =
+            ov_peer_login_local_from_value(NULL, OV_MIXER_DAEMON_PASSWORD_DIR);
+        memcpy(config.login.path, local.path, sizeof(config.login.path));
+    }
+
     config.control.loop = config.loop;
     config.control.io = config.io;
     config.control.callback.userdata = self;
@@ -321,6 +336,15 @@ ov_mixer_daemon_config_from_value(const ov_value *input) {
     const ov_value *config = ov_value_object_get(input, "control");
     if (!config) config = input;
 
-    return (ov_mixer_daemon_config){
+    ov_mixer_daemon_config out = {
         .control = ov_core_client_config_from_value(config)};
+
+    // the login at the manager is never the one of the control
+    ov_peer_login_local local =
+        ov_peer_login_local_from_value(config, OV_MIXER_DAEMON_PASSWORD_DIR);
+
+    out.plaintext = local.plaintext;
+    memcpy(out.login.path, local.path, sizeof(out.login.path));
+
+    return out;
 }

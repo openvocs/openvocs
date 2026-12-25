@@ -314,6 +314,8 @@ static Connection *web_connection(ov_io *io, int *peer) {
     conn->type = OV_IO_WEB_CONNECTION;
     conn->listener = 999;
     snprintf(conn->domain, sizeof(conn->domain), "%s", TEST_DOMAIN);
+    // (a client without Origin, as the tests send most upgrades)
+    conn->https.allow_missing_origin = true;
 
     *peer = sp[1];
     return conn;
@@ -1234,7 +1236,7 @@ int test_websocket_origin_allowed(void) {
 
         conn.tls.ssl = cases[i].tls ? ssl : NULL;
         conn.tls.sni_present = cases[i].sni;
-        conn.https.require_origin = cases[i].require;
+        conn.https.allow_missing_origin = !cases[i].require;
 
         testrun(cases[i].allowed == websocket_origin_allowed(&conn, msg, host));
 
@@ -1270,7 +1272,7 @@ int test_websocket_origin_allowed(void) {
 
         conn.tls.ssl = ssl;
         conn.tls.sni_present = true;
-        conn.https.require_origin = true;
+        conn.https.allow_missing_origin = false;
 
         for (size_t i = 0; i < sizeof(other) / sizeof(other[0]); i++) {
 
@@ -1298,7 +1300,7 @@ int test_websocket_origin_allowed(void) {
     conn.domain[0] = 0;
     conn.tls.ssl = NULL;
     conn.tls.sni_present = false;
-    conn.https.require_origin = false;
+    conn.https.allow_missing_origin = true;
 
     ov_buffer *buffer = NULL;
     ov_http_message *msg = parse_request(
@@ -1333,7 +1335,7 @@ int test_websocket_origin_allowed(void) {
         conn.socket = sock;
         conn.tls.ssl = ssl;
         conn.tls.sni_present = false;
-        conn.https.require_origin = true;
+        conn.https.allow_missing_origin = false;
         snprintf(conn.domain, sizeof(conn.domain), "%s", TEST_DOMAIN);
 
         char req_ok[256] = {0};
@@ -1973,11 +1975,11 @@ int test_mime_types(void) {
         {"/file.txt", "text/plain", "text/plain"},
         {"/two.dots.txt", "text/plain", "text/plain"},
 
-        // unknown, and none: a part of it is not text
-        {"/archive.zzz", "text/plain", "application/octet-stream"},
-        {"/noext", "text/plain", "application/octet-stream"},
-        {"/dir.d/plain", "text/plain", "application/octet-stream"},
-        {"/plainfile", "text/plain", "application/octet-stream"},
+        // unknown, and none: no text, whole or a part of it
+        {"/archive.zzz", "application/octet-stream", "application/octet-stream"},
+        {"/noext", "application/octet-stream", "application/octet-stream"},
+        {"/dir.d/plain", "application/octet-stream", "application/octet-stream"},
+        {"/plainfile", "application/octet-stream", "application/octet-stream"},
     };
 
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -2527,7 +2529,7 @@ int test_process_https_input(void) {
 
     for (size_t i = 0; i < 5; i++) {
 
-        const size_t length = PATH_MAX + 10;
+        const size_t length = OV_HTTP_MAX_URI_BYTES + 10;
         char *request = calloc(1, length + 500);
         testrun(request);
 
@@ -3017,6 +3019,8 @@ int test_answer_status_empty(void) {
     const char *text = (const char *)response->buffer->start;
     testrun(strstr(text, "Strict-Transport-Security"));
     testrun(strstr(text, "max-age=63072000; includeSubDomains"));
+    testrun(strstr(text, "style-src 'self';"));
+    testrun(NULL == strstr(text, "unsafe-inline"));
     testrun(strstr(text, "X-Content-Type-Options"));
     testrun(strstr(text, "X-Frame-Options"));
     testrun(strstr(text, "Referrer-Policy"));
@@ -3854,11 +3858,12 @@ int test_http_security_hardening(void) {
         testrun(200 == fetch(io, "GET", "/file.txt", NULL));
         const char *csp = answer_header("Content-Security-Policy");
         testrun(csp);
+        // (https:// with its wss://: CSP3 does not match one by the other)
         testrun(NULL != strstr(csp, "connect-src 'self' wss://" TEST_DOMAIN
                                     " wss://backup.test:8443 "
-                                    "https://backup.test;"));
+                                    "https://backup.test wss://backup.test;"));
         testrun(NULL != strstr(csp, "media-src 'self' wss://backup.test:8443 "
-                                    "https://backup.test;"));
+                                    "https://backup.test wss://backup.test;"));
 
         memset(&domain->config.csp, 0, sizeof(domain->config.csp));
     }

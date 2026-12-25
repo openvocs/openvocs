@@ -43,6 +43,21 @@
 #endif
 
 
+/* A path for a local socket in a directory of its own: one left behind by a
+ * run of another user failed the test */
+static bool local_socket_path(char *dir, size_t dir_size, char *path,
+                              size_t path_size) {
+
+    snprintf(dir, dir_size, "/tmp/ov_socket_test_XXXXXX");
+    if (!mkdtemp(dir))
+        return false;
+
+    int n = snprintf(path, path_size, "%s/socket", dir);
+    return (0 < n) && ((size_t)n < path_size);
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_ov_socket_configuration_from_value(void) {
 
     ov_value *value = ov_value_object();
@@ -380,8 +395,10 @@ int test_ov_socket_log(void) {
     close(client);
     close(server);
 
-    config = (ov_socket_configuration){.type = LOCAL,
-                                       .host = "/tmp/some_unix_socket"};
+    config = (ov_socket_configuration){.type = LOCAL};
+    char dir[64] = {0};
+    testrun(
+        local_socket_path(dir, sizeof(dir), config.host, sizeof(config.host)));
 
     server = ov_socket_create(config, false, NULL);
 
@@ -401,6 +418,8 @@ int test_ov_socket_log(void) {
 
     close(client);
     close(server);
+    testrun(0 == unlink(config.host));
+    testrun(0 == rmdir(dir));
 
     unlink("localhost");
     return testrun_log_success();

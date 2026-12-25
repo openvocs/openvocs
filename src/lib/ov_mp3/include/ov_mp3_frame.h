@@ -37,6 +37,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Octets of the header of a frame */
@@ -67,6 +71,7 @@ typedef struct {
     size_t octets;
 
 } ov_mp3_frame;
+/* The layout is frozen: no member is added to it. */
 
 /*----------------------------------------------------------------------------*/
 
@@ -95,4 +100,9 @@ size_t ov_mp3_frame_samples(uint32_t sample_rate_hertz);
 size_t ov_mp3_frame_octets(uint32_t sample_rate_hertz, uint16_t bitrate_kbps);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif /* ov_mp3_frame_h */

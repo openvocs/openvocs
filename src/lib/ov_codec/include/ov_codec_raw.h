@@ -26,11 +26,17 @@ Copyright   2017        German Aerospace Center DLR e.V.,
      @ingroup        ov_codec
      @brief          Implements a raw dummy codec.
 
+     `sample_rate_hz` is not looked at (a warning is logged): never resampled.
+
  **/
 
 #ifndef ov_codec_raw_h
 #define ov_codec_raw_h
 #include "ov_codec_factory.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 /******************************************************************************
  *  FUNCTIONS
@@ -44,5 +50,10 @@ const char *ov_codec_raw_id(void);
  * factory if NULL) and return any previously installed generator under that ID.
  */
 ov_codec_generator ov_codec_raw_install(ov_codec_factory *factory);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_codec_raw_h */

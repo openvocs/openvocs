@@ -32,7 +32,10 @@ FUZZ_SECONDS ?= 60
 FUZZ_JOBS    ?= 1
 FUZZ_MAX_LEN ?= 4096
 
-TARGETS      := rtp
+TARGETS      := rtp frame_buffer stream_buffer
+
+# the source included by the fuzzer (internals checked), not linked again
+INCLUDED_frame_buffer := ov_rtp/src/ov_rtp_frame_buffer.c
 
 OUT          := $(ROOT)/build/fuzz/ov_rtp/$(FUZZ_ENGINE)
 OBJ          := $(OUT)/obj
@@ -52,7 +55,7 @@ endif
 LIBS         := ov_arch ov_log ov_base ov_value ov_net ov_rtp
 
 LIB_SOURCES  := $(foreach lib,$(LIBS),\
-                $(filter-out %_test.c %_test_fixture.c %_test_interface.c %/ov_mc_test_common.c %/ov_test_event_loop.c %/ov_test_net.c,$(shell find $(ROOT)/src/lib/$(lib) -name '*.c')))
+                $(filter-out %_test.c %_test_fixture.c %_test_interface.c %/ov_mc_test_common.c %/ov_test_event_loop.c %/ov_test_net.c,$(shell find $(ROOT)/src/lib/$(lib) -name '*.c' ! -path '*/test_plugin/*')))
 LIB_OBJECTS  := $(patsubst $(ROOT)/src/lib/%.c,$(OBJ)/lib/%.o,$(LIB_SOURCES))
 
 DEFINITIONS  := -D _DEFAULT_SOURCE -D _POSIX_C_SOURCE=200809 -D _XOPEN_SOURCE=500 \
@@ -97,7 +100,8 @@ $(OBJ)/%.o: $(HERE)/%.c $(SHARED)/fuzz.h
 
 $(BIN)/fuzz_%: $(OBJ)/fuzz_%.o $(DRIVER) $(LIB_OBJECTS)
 	@mkdir -p $(dir $@)
-	@$(FUZZ_CC) $(SAN_LINK) -o $@ $^ $(LINK_LIBS)
+	@$(FUZZ_CC) $(SAN_LINK) -o $@ \
+		$(filter-out $(addprefix $(OBJ)/lib/,$(INCLUDED_$*:.c=.o)),$^) $(LINK_LIBS)
 	@echo "[FUZZER ] $(notdir $@) created"
 
 run: $(addprefix run-,$(TARGETS))

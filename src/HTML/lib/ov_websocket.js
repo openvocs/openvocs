@@ -29,6 +29,14 @@
     ---------------------------------------------------------------------------
 */
 import create_uuid from "./ov_utils/ov_uuid.js";
+import * as ov_Log from "./ov_log.js";
+import { config } from "./ov_config.js";
+
+import * as ov_Web_Storage from "./ov_utils/ov_web_storage.js";
+import ov_User from "./ov_object_model/ov_user_model.js";
+import ov_Role_List from "./ov_data_structure/ov_role_list.js";
+import ov_Project_Map from "./ov_data_structure/ov_project_map.js";
+import ov_Domain_Map from "./ov_data_structure/ov_domain_map.js";
 
 /* WebAuthn: the server sends and takes binary data as base64url */
 function base64url_to_buffer(text) {
@@ -43,13 +51,6 @@ function buffer_to_base64url(buffer) {
         binary += String.fromCharCode(byte);
     return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
-import * as ov_Log from "./ov_log.js";
-
-import * as ov_Web_Storage from "./ov_utils/ov_web_storage.js";
-import ov_User from "./ov_object_model/ov_user_model.js";
-import ov_Role_List from "./ov_data_structure/ov_role_list.js";
-import ov_Project_Map from "./ov_data_structure/ov_project_map.js";
-import ov_Domain_Map from "./ov_data_structure/ov_domain_map.js";
 
 export default class ov_Websocket {
     static EVENT = {
@@ -69,7 +70,6 @@ export default class ov_Websocket {
         REGISTER: "register",
         BROADCAST: "broadcast",
         LDAP_CHECK: "is_ldap_enabled",
-        SIP: "sip_is_enabled",
 
         //DB events (changes are up to ov_cc)
         CHECK_ID: "db_check_id_exists",
@@ -107,6 +107,14 @@ export default class ov_Websocket {
         USER_BROADCAST: "user_broadcast"
     };
 
+    /* periods of SIGNALING_REQUEST_TIMEOUT a request waits for its answer,
+     * then it fails */
+    static REQUEST_ATTEMPTS_MAX = 6;
+
+    /* A server which is not there does not answer the close: browsers wait up
+     * to a minute for it, as if there was a connection. Not longer than this. */
+    static CLOSE_TIMEOUT_MS = 1000;
+
     static WEBSOCKET_STATE = {
         DISCONNECTED: 0,
         CONNECTING: 1,
@@ -129,6 +137,8 @@ export default class ov_Websocket {
     #error;
 
     #websocket = null;
+    #close_timer;
+    #reject_connect;
     #ws_state;
     #session;
 
@@ -142,13 +152,9 @@ export default class ov_Websocket {
     #log_incoming_events;
     #log_outgoing_events;
 
-    #pending_requests;
-
     #event_target;
 
-    #record;
-
-    constructor(name, url, session, record) {
+    constructor(name, url, session) {
         this.#name = name;
         this.#url = url;
         this.#session = session;
@@ -157,8 +163,6 @@ export default class ov_Websocket {
         this.log_incoming_events = false;
         this.log_outgoing_events = false;
         this.#ws_state = ov_Websocket.WEBSOCKET_STATE.DISCONNECTED;
-        this.#pending_requests = new Set();
-        this.#record = record;
 
         this.#event_target = new EventTarget();
         this.#event_target.websocket = this;
@@ -196,7 +200,10 @@ export default class ov_Websocket {
     }
 
     get server_url() {
-        return "https://" + this.#url.slice(6, this.#url.lastIndexOf("/") + 1); // remove wss:// and /vocs from websocket url
+        if (!this.#url)
+            return "";
+        const base = this.#url.slice(0, this.#url.lastIndexOf("/") + 1);
+        return base.replace(/^ws(s?):\/\//i, "http$1://");
     }
 
     get websocket_url() {
@@ -231,10 +238,6 @@ export default class ov_Websocket {
         return this.#user;
     }
 
-    get record() {
-        return this.#record;
-    }
-
     get session() {
         if (this.#session) {
             let current_time = new Date().getTime();
@@ -247,70 +250,127 @@ export default class ov_Websocket {
     //-----------------------------------------------------------------------------
     // websocket
     //-----------------------------------------------------------------------------
+    #connect_promise;
     connect() {
-        return new Promise((resolve, reject) => {
-            if (!this.connecting && !this.connected) {
-                console.log(this.#log_prefix() + "client id: " + this.#client_id);
-                console.log(this.#log_prefix() + "connect to websocket " + this.#url);
-                this.#pending_requests = new Set();
+        if (this.connected)
+            return Promise.resolve(true);
+        if (this.connecting && this.#connect_promise)
+            return this.#connect_promise;
 
-                let error;
-                this.#ws_state = ov_Websocket.WEBSOCKET_STATE.CONNECTING;
-                this.#websocket = new WebSocket(this.#url);
+        this.#connect_promise = new Promise((resolve, reject) => {
+            console.log(this.#log_prefix() + "client id: " + this.#client_id);
+            console.log(this.#log_prefix() + "connect to websocket " + this.#url);
 
-                this.#websocket.onclose = (event) => {
-                    this.#handel_close_websocket(event, error);
-                    reject(false);
-                };
+            let error;
+            this.#ws_state = ov_Websocket.WEBSOCKET_STATE.CONNECTING;
+            this.#clear_close_timer(); // (of the former one)
+            let ws;
+            try {
+                ws = new WebSocket(this.#url);
+            } catch (err) {
+                console.error(this.#log_prefix() + "failed to construct websocket", err);
+                this.#ws_state = ov_Websocket.WEBSOCKET_STATE.DISCONNECTED;
+                this.#connect_promise = undefined;
+                reject(false);
+                return;
+            }
+            this.#websocket = ws;
+            this.#reject_connect = reject;
 
-                this.#websocket.onmessage = (response) => {
-                    this.#handle_websocket_event(JSON.parse(response.data));
-                };
+            ws.onclose = (event) => {
+                if (this.#websocket !== ws)
+                    return;
+                this.#clear_close_timer();
+                this.#connect_promise = undefined;
+                this.#handle_close_websocket(event, error);
+                reject(false);
+            };
 
-                this.#websocket.onopen = async () => {
-                    console.log(this.#log_prefix() + "connected");
-                    this.#ws_state = ov_Websocket.WEBSOCKET_STATE.CONNECTED;
-                    this.#event_target.dispatchEvent(new CustomEvent("connected"));
-                    this.#error = undefined;
-                    if (BROADCAST_REGISTRATION)
-                        this.send_event(ov_Websocket.EVENT.REGISTER);
-                    resolve(true);
-                };
+            ws.onmessage = (response) => {
+                if (this.#websocket !== ws)
+                    return;
+                let event;
+                try {
+                    event = JSON.parse(response.data);
+                } catch (e) {
+                    console.error(this.#log_prefix() + "message is no JSON, ignored");
+                    return;
+                }
+                if (event && typeof event === "object")
+                    this.#handle_websocket_event(event);
+            };
 
-                this.#websocket.onerror = (error) => {
-                    console.error(this.#log_prefix() + "websocket error");
-                    this.#ws_state = ov_Websocket.WEBSOCKET_STATE.DISCONNECTED;
-                    error = { description: "Websocket Error" };
-                    reject(false);
-                };
-            } else
-                resolve(this.connected);
+            ws.onopen = async () => {
+                if (this.#websocket !== ws)
+                    return;
+                console.log(this.#log_prefix() + "connected");
+                this.#ws_state = ov_Websocket.WEBSOCKET_STATE.CONNECTED;
+                this.#connect_promise = undefined;
+                this.#event_target.dispatchEvent(new CustomEvent("connected"));
+                this.#error = undefined;
+                resolve(true);
+            };
+
+            ws.onerror = () => {
+                if (this.#websocket !== ws)
+                    return;
+                console.error(this.#log_prefix() + "websocket error");
+                this.#ws_state = ov_Websocket.WEBSOCKET_STATE.DISCONNECTED;
+                this.#connect_promise = undefined;
+                error = { description: "Websocket Error" };
+                reject(false);
+            };
         });
+        return this.#connect_promise;
+    }
+
+    clear_session() {
+        this.#session = null;
+        ov_Web_Storage.clear(config.APP, this.#url);
     }
 
     disconnect() {
         console.log(this.#log_prefix() + "disconnect websocket");
-        this.#websocket.close();
+        const ws = this.#websocket;
+        if (!ws)
+            return;
+        ws.close();
+        if (this.disconnected || this.#close_timer !== undefined)
+            return; // (closed, or told soon)
+        this.#close_timer = setTimeout(() => {
+            this.#close_timer = undefined;
+            if (this.#websocket !== ws)
+                return;
+            console.warn(this.#log_prefix() + "no answer to the close, connection given up");
+            this.#websocket = null; // whatever it tells later is of no interest
+            this.#connect_promise = undefined;
+            const reject = this.#reject_connect; // (whoever is told may connect again)
+            this.#handle_close_websocket();
+            reject(false);
+        }, ov_Websocket.CLOSE_TIMEOUT_MS);
     }
 
-    #handel_close_websocket(event, error) {
+    #clear_close_timer() {
+        clearTimeout(this.#close_timer);
+        this.#close_timer = undefined;
+    }
+
+    #handle_close_websocket(event, error) {
         if (event)
             console.warn(this.#log_prefix() + "Websocket closed. Code: " + event.code +
-                ", reason: " + event.reason, + ", clean: " + event.wasClean);
+                ", reason: " + event.reason + ", clean: " + event.wasClean);
         else
             console.warn(this.#log_prefix() + "Websocket closing. Triggered by client.");
         this.#ws_state = ov_Websocket.WEBSOCKET_STATE.DISCONNECTED;
+        this.#mfa = undefined;
 
+        // (no password: it is never kept, a new login asks for it)
         if (this.#user) {
-            let password = this.#user.password;
             let id = this.#user.id;
             let role = this.#user.role;
             this.#user = new ov_User(id);
-            if (password)
-                this.#user.password = password;
             this.#user.role = role;
         }
-        this.#pending_requests = new Set();
 
         clearInterval(this.#extend_session_interval_id);
 
@@ -323,10 +383,11 @@ export default class ov_Websocket {
     //-----------------------------------------------------------------------------
     async #handle_websocket_event(event) {
         // (log messages are not logged: each one would cause the next one)
-        if (this.#log_incoming_events && event.event !== ov_Log.EVENT)
+        if (this.#log_incoming_events && event?.event !== ov_Log.EVENT)
             console.log(this.#log_prefix() + "incoming event", ov_Log.mask(JSON.stringify(event)));
 
-        if (!event.hasOwnProperty("event")) {
+        // (JSON of null, a number or an array is no event either)
+        if (!event || typeof event !== "object" || !Object.hasOwn(event, "event")) {
             console.error(this.#log_prefix() + "No event ID in incoming event.");
             return;
         }
@@ -345,17 +406,17 @@ export default class ov_Websocket {
 
         let error;
         this.#error = undefined;
-        if (event.hasOwnProperty("error")) {
+        if (Object.hasOwn(event, "error") && event.error != null) {
             this.#error = event.error;
             error = event.error;
             if (event.event !== ov_Log.EVENT)
-                console.error(this.#log_prefix() + "Error " + this.#error.code + ": " + this.#error.description);
+                console.error(this.#log_prefix() + "Error " + error.code + ": " + error.description);
 
             if (error.code === 5000) { // Auth error
                 console.log("(" + this.#url + ") clear session");
-                ov_Web_Storage.clear(APP, this.#url);
+                this.clear_session();
             }
-        } else if (!event.hasOwnProperty("response") && !event.hasOwnProperty("parameter")) {
+        } else if (!Object.hasOwn(event, "response") && !Object.hasOwn(event, "parameter")) {
             console.error(this.#log_prefix() + "received no response or parameter in " + event.event);
             if (this.#client_id === event.client) {// answer to request
                 if (!error)
@@ -376,7 +437,7 @@ export default class ov_Websocket {
     // request handling
     //-----------------------------------------------------------------------------
     #send_event(event) {
-        if (this.#websocket.readyState === WebSocket.OPEN) {
+        if (this.#websocket && this.#websocket.readyState === WebSocket.OPEN) {
             let message = JSON.stringify(event);
             if (this.#log_outgoing_events && event.event !== ov_Log.EVENT)
                 console.log(this.#log_prefix() + "outgoing event", ov_Log.mask(message));
@@ -384,11 +445,12 @@ export default class ov_Websocket {
                 this.#ws_state = ov_Websocket.WEBSOCKET_STATE.AUTHENTICATING;
             if (event.event === ov_Websocket.EVENT.AUTHORIZE_ROLE)
                 this.#ws_state = ov_Websocket.WEBSOCKET_STATE.AUTHORIZING;
-            this.#pending_requests.add(event.uuid);
             this.#websocket.send(message);
-        } else
-            console.error(this.#log_prefix() + "WebSocket is not open - WebSocket readyState is " +
-                this.#websocket.readyState);
+            return true;
+        }
+        console.error(this.#log_prefix() + "WebSocket is not open - WebSocket readyState is " +
+            (this.#websocket ? this.#websocket.readyState : "null"));
+        return false;
     }
 
     #create_event(event_name, parameter) {
@@ -407,17 +469,26 @@ export default class ov_Websocket {
     #request(event) {
         return new Promise((resolve, reject) => {
             let timeout;
+            let waited = 0;
             let timeout_handler = () => {
+                // not forever: a request without an answer fails at last
+                waited++;
+                if (waited >= ov_Websocket.REQUEST_ATTEMPTS_MAX) {
+                    console.error(this.#log_prefix() + "No response, given up", event.event, event.uuid);
+                    this.removeEventListener(event.event, event_handler);
+                    this.removeEventListener("disconnected", disconnect_handler);
+                    reject({ error: "no response of the server" });
+                    return;
+                }
                 if (this.#resend_events) {
                     console.warn(this.#log_prefix() + "Still waiting for response. Resending event...",
                         event.event, event.uuid);
                     this.#send_event(event);
-                    if (!!SIGNALING_REQUEST_TIMEOUT)
-                        timeout = setTimeout(timeout_handler, SIGNALING_REQUEST_TIMEOUT);
                 } else if (event.event !== ov_Websocket.EVENT.LOGOUT) {
                     console.warn(this.#log_prefix() + "Still waiting for response...", event.event, event.uuid);
                 }
-            }
+                timeout = setTimeout(timeout_handler, config.SIGNALING_REQUEST_TIMEOUT);
+            };
 
             let event_handler = (ev) => {
                 // the answer to this request only: a message without a type is a unicast as well
@@ -428,19 +499,22 @@ export default class ov_Websocket {
                         clearTimeout(timeout);
                     this.removeEventListener(event.event, event_handler);
                     this.removeEventListener("disconnected", disconnect_handler);
-                    this.#pending_requests.delete(event.uuid);
                     if (!ev.detail.error) {//error from server
                         resolve(ev.detail.message);
                     } else
                         reject({ error: ev.detail.error, response: ev.detail.message });
                 }
-            }
+            };
 
             let disconnect_handler = () => {
+                if (timeout) {
+                    clearTimeout(timeout);
+                    timeout = undefined;
+                }
                 this.removeEventListener(event.event, event_handler);
                 this.removeEventListener("disconnected", disconnect_handler);
                 reject({ error: "server disconnected" });
-            }
+            };
 
             if (!this.connected) {
                 reject({ error: "not connected to server" });
@@ -449,10 +523,15 @@ export default class ov_Websocket {
 
             this.addEventListener(event.event, event_handler);
             this.addEventListener("disconnected", disconnect_handler);
-            this.#send_event(event);
+            if (!this.#send_event(event)) {
+                this.removeEventListener(event.event, event_handler);
+                this.removeEventListener("disconnected", disconnect_handler);
+                reject({ error: "websocket is not open" });
+                return;
+            }
 
-            if (!!SIGNALING_REQUEST_TIMEOUT)
-                timeout = setTimeout(timeout_handler, SIGNALING_REQUEST_TIMEOUT);
+            if (!!config.SIGNALING_REQUEST_TIMEOUT)
+                timeout = setTimeout(timeout_handler, config.SIGNALING_REQUEST_TIMEOUT);
         });
     }
 
@@ -463,67 +542,96 @@ export default class ov_Websocket {
         let message = !!event.response || event.response === false ? event.response : event.parameter;
 
         if (event.type !== ov_Websocket.MESSAGE_TYPE.LOOP_BROADCAST) {
-            if (typeof message !== "object")
+            if (!message || typeof message !== "object")
                 message = { response: message };
             message["client"] = event.client;
         }
 
         switch (event.event) {
             case ov_Websocket.EVENT.LOGIN:
-                if (!error && !message.session) {
+                if (!error && message.mfa_required) {
                     // the password only: the second factor is to follow
                     this.#ws_state = ov_Websocket.WEBSOCKET_STATE.CONNECTED;
                     this.#mfa = message.mfa || null;
+                } else if (!error && !message.session) {
+                    // neither a session nor MFA: nothing to go on with
+                    console.error(this.#log_prefix() + "login without a session");
+                    this.#mfa = undefined;
+                    this.#ws_state = ov_Websocket.WEBSOCKET_STATE.CONNECTED;
                 } else if (!error) {
                     this.#mfa = undefined;
                     this.#authenticated(message.session);
-                } else
+                } else {
+                    this.#mfa = undefined;
                     this.#ws_state = ov_Websocket.WEBSOCKET_STATE.CONNECTED;
+                }
                 break;
             case ov_Websocket.EVENT.MFA_LOGIN:
-                if (!error) {
+                if (!error && !message.session) {
+                    console.error(this.#log_prefix() + "MFA login without a session");
+                    this.#mfa = undefined;
+                    this.#ws_state = ov_Websocket.WEBSOCKET_STATE.CONNECTED;
+                } else if (!error) {
                     this.#mfa = undefined;
                     this.#authenticated(message.session);
+                } else {
+                    this.#mfa = undefined;
                 }
                 break;
             case ov_Websocket.EVENT.AUTHORIZE_ROLE:
-                if (!error) {
+                if (!error && this.#user) {
                     this.#ws_state = ov_Websocket.WEBSOCKET_STATE.AUTHORIZED;
                     this.#user.role = message.id;
-                    if (!this.#user.roles)
-                        await this.send_event(ov_Websocket.EVENT.USER_ROLES);
+                    if (!this.#user.roles) {
+                        try {
+                            await this.send_event(ov_Websocket.EVENT.USER_ROLES);
+                        } catch (e) {
+                            console.warn(this.#log_prefix() + "failed to load user roles after authorization", e);
+                        }
+                    }
                     if (this.#user.roles) {
                         let role = this.#user.roles.find(this.#user.role);
                         if (role && role.project)
                             this.#user.project = role.project;
                     }
-                    this.#session = ov_Web_Storage.add_role_to_session(APP, this.#url, this.#user.role);
+                    const stored_session = ov_Web_Storage.add_role_to_session(config.APP, this.#url, this.#user.role);
+                    if (stored_session)
+                        this.#session = stored_session;
+                    else if (this.#session)
+                        this.#session.role = this.#user.role;
                 } else
                     this.#ws_state = ov_Websocket.WEBSOCKET_STATE.AUTHENTICATED;
                 break;
-            case ov_Websocket.EVENT.LOGOUT:
+            case ov_Websocket.EVENT.LOGOUT: {
                 this.#ws_state = ov_Websocket.WEBSOCKET_STATE.DISCONNECTED;
+                clearInterval(this.#extend_session_interval_id);
+                const old_ws = this.#websocket;
+                this.#websocket = undefined;
+                if (old_ws)
+                    old_ws.close();
                 break;
+            }
 
             case ov_Websocket.EVENT.GET:
-                if (message.type === ov_Websocket.REQUEST_SCOPE.USER && message.data.id === this.#user.id) {
+                if (!error && this.#user && message && message.data &&
+                    message.type === ov_Websocket.REQUEST_SCOPE.USER &&
+                    message.data.id === this.#user.id) {
                     this.#user.parse_values(message.data);
-                    // if (message.data.domain) {
-                    //     this.#user.domain = message.data.domain.domain;
-                    //     if (!this.#user.project)
-                    //         this.#user.project = message.data.domain.project;
-                    // }
                 }
                 break;
             case ov_Websocket.EVENT.ADMIN_DOMAINS:
-                this.#user.domains = ov_Domain_Map.parse(message.domains);
+                if (!error && this.#user && message && message.domains)
+                    this.#user.domains = ov_Domain_Map.parse(message.domains);
                 break;
             case ov_Websocket.EVENT.ADMIN_PROJECTS:
-                this.#user.projects = ov_Project_Map.parse(message.projects);
+                if (!error && this.#user && message && message.projects)
+                    this.#user.projects = ov_Project_Map.parse(message.projects);
                 break;
             case ov_Websocket.EVENT.USER_ROLES:
-                this.#user.roles = ov_Role_List.parse(message.roles);
-                message = this.#user.roles;
+                if (!error && this.#user && message && message.roles) {
+                    this.#user.roles = ov_Role_List.parse(message.roles);
+                    message = this.#user.roles;
+                }
                 break;
         }
         return message;
@@ -531,7 +639,14 @@ export default class ov_Websocket {
 
     #authenticated(session) {
         this.#ws_state = ov_Websocket.WEBSOCKET_STATE.AUTHENTICATED;
-        this.#session = ov_Web_Storage.extend_session(APP, this.#url, this.#client_id, this.#user.id, session);
+        this.#session = ov_Web_Storage.extend_session(config.APP, this.#url, this.#client_id, this.#user.id, session);
+        // the messages of the admins: refused before the login, and with it the
+        // stored session was cleared
+        if (config.BROADCAST_REGISTRATION) {
+            this.send_event(ov_Websocket.EVENT.REGISTER).catch((err) => {
+                console.warn(this.#log_prefix() + "broadcast registration failed", err);
+            });
+        }
         clearInterval(this.#extend_session_interval_id);
         this.#extend_session_interval_id = setInterval(async () => {
             if (this.session === null) {
@@ -539,9 +654,21 @@ export default class ov_Websocket {
             } else {
                 try {
                     console.log("(" + this.server_name + ") extend session...");
-                    let result = await this.send_event(ov_Websocket.EVENT.EXTEND_SESSION, { session: this.#session.session, user: this.#user.id });
-                    this.#session = ov_Web_Storage.extend_session(APP, this.#url, this.#client_id, this.#user.id, result.session);
-                    console.log("(" + this.server_name + ") extended session");
+                    const current_session = this.#session.session;
+                    const current_user = this.#user.id;
+                    let result = await this.send_event(ov_Websocket.EVENT.EXTEND_SESSION, { session: current_session, user: current_user });
+                    if (this.authenticated && this.#session && result && result.session) {
+                        const prev_role = this.#session.role;
+                        const extended = ov_Web_Storage.extend_session(config.APP, this.#url, this.#client_id, current_user, result.session);
+                        if (extended) {
+                            if (prev_role && !extended.role)
+                                extended.role = prev_role;
+                            this.#session = extended;
+                        } else if (this.#session) {
+                            this.#session.session = result.session;
+                        }
+                        console.log("(" + this.server_name + ") extended session");
+                    }
                 } catch (error) {
                     console.warn("(" + this.server_name + ") extend session failed.", error);
                 }
@@ -555,7 +682,7 @@ export default class ov_Websocket {
         return this.#request(this.#create_event(event_name, parameter));
     }
 
-    login(user_id, password) {
+    async login(user_id, password) {
         let parameter = {
             user: user_id,
             password: password
@@ -563,7 +690,11 @@ export default class ov_Websocket {
 
         this.#user = new ov_User(user_id);
 
-        return this.#request(this.#create_event(ov_Websocket.EVENT.LOGIN, parameter));
+        const result = await this.#request(this.#create_event(ov_Websocket.EVENT.LOGIN, parameter));
+        // a session, or the second factor said to follow: nothing else
+        if (!result || (!result.session && !result.mfa_required))
+            throw { error: "login without a session", response: result };
+        return result;
     }
 
     /* The password was right, the second factor is to follow (MFA of the
@@ -618,7 +749,7 @@ export default class ov_Websocket {
         const credential = await navigator.credentials.get({ publicKey: options });
         const handle = credential.response.userHandle;
 
-        return await this.send_event(ov_Websocket.EVENT.MFA_LOGIN, {
+        const result = await this.send_event(ov_Websocket.EVENT.MFA_LOGIN, {
             id: credential.id,
             rawId: buffer_to_base64url(credential.rawId),
             type: credential.type,
@@ -629,11 +760,17 @@ export default class ov_Websocket {
                 userHandle: handle ? buffer_to_base64url(handle) : null
             }
         });
+        if (!result || !result.session || !this.authenticated)
+            throw { error: "MFA login without a session", response: result };
+        return result;
     }
 
     logout() {
-        ov_Web_Storage.clear(APP, this.websocket_url);
+        ov_Web_Storage.clear(config.APP, this.websocket_url);
         this.#session = null;
+        this.#mfa = undefined;
+        // (no session to extend any more)
+        clearInterval(this.#extend_session_interval_id);
         if (this.connected || this.authenticated)
             return this.#request(this.#create_event(ov_Websocket.EVENT.LOGOUT));
         return true;
@@ -650,15 +787,6 @@ export default class ov_Websocket {
 //-----------------------------------------------------------------------------
 // Error handling
 //-----------------------------------------------------------------------------
-export class Support_Error extends Error {
-    constructor(message) {
-        message = message ? message :
-            "Event not supported. Client can't process event.";
-        super(message);
-        this.name = "Support_Error";
-    }
-}
-
 export class Format_Error extends Error {
     constructor(message) {
         message = message ? message : "Event format is wrong.";

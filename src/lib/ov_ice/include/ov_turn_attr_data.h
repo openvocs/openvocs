@@ -30,6 +30,10 @@
 #ifndef ov_turn_attr_data_h
 #define ov_turn_attr_data_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define TURN_ATTR_DATA 0x0013 /**< TURN DATA attribute type (RFC 8656). */
 
 #include "ov_stun_attribute.h"
@@ -88,5 +92,10 @@ bool ov_turn_attr_data_encode(uint8_t *buffer, size_t length, uint8_t **next,
 */
 bool ov_turn_attr_data_decode(const uint8_t *buffer, size_t length,
                               const uint8_t **data, size_t *len);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_turn_attr_data_h */

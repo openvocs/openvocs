@@ -1008,6 +1008,16 @@ error:
 /*----------------------------------------------------------------------------*/
 
 /* A request whose line is no valid one: is it the URI which is too long? */
+/* Length of a complete status line without its CRLF, next as returned by
+ * ov_http_pointer_parse_status_line (after the CRLF) */
+static size_t status_line_length(const uint8_t *start, const uint8_t *next) {
+
+    size_t len = (size_t)(next - start);
+    return (len >= 2) ? (len - 2) : 0;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool is_uri_too_long(const ov_buffer *buffer, size_t max_method) {
 
     const uint8_t *end = buffer->start + buffer->length;
@@ -1024,7 +1034,7 @@ static bool is_uri_too_long(const ov_buffer *buffer, size_t max_method) {
     while ((ptr < end) && (' ' != *ptr) && ('\r' != *ptr) && ('\n' != *ptr))
         ptr++;
 
-    return (ptr - uri) > PATH_MAX;
+    return (ptr - uri) > OV_HTTP_MAX_URI_BYTES;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -1108,6 +1118,8 @@ static ov_http_parser_state parse_message(ov_http_message *msg, uint8_t **next,
         msg->buffer->start, msg->buffer->length, &msg->status, &msg->version,
         &nxt);
 
+    bool request_line = false;
+
     switch (state) {
 
     case OV_HTTP_PARSER_PROGRESS:
@@ -1118,6 +1130,7 @@ static ov_http_parser_state parse_message(ov_http_message *msg, uint8_t **next,
 
     default:
 
+        request_line = true;
         state = ov_http_pointer_parse_request_line(
             msg->buffer->start, msg->buffer->length, &msg->request,
             &msg->version, (uint32_t)msg->config.header.max_bytes_method_name, &nxt);
@@ -1131,7 +1144,13 @@ static ov_http_parser_state parse_message(ov_http_message *msg, uint8_t **next,
     switch (state) {
 
     case OV_HTTP_PARSER_PROGRESS:
-        if ((msg->config.header.max_bytes_line > 0) &&
+        /* An incomplete request line is bounded by the parser itself (the
+         * method by max_bytes_method_name, the URI by OV_HTTP_MAX_URI_BYTES,
+         * answered with 414, then the version): the line limit is not applied
+         * to it, as it is not to a complete one. Otherwise a URI close to
+         * the limit was accepted or refused (431) depending on how the line
+         * was split by TCP. */
+        if (!request_line && (msg->config.header.max_bytes_line > 0) &&
             (msg->buffer->length >
              msg->config.header.max_bytes_line +
                  (('\r' == msg->buffer->start[msg->buffer->length - 1]) ? 1
@@ -1140,6 +1159,13 @@ static ov_http_parser_state parse_message(ov_http_message *msg, uint8_t **next,
         return OV_HTTP_PARSER_PROGRESS;
 
     case OV_HTTP_PARSER_SUCCESS:
+        /* A complete status line has the same limit as an incomplete one
+         * (above): else a line beyond it was accepted or refused depending
+         * on how it was split by TCP. */
+        if (!request_line && (msg->config.header.max_bytes_line > 0) && nxt &&
+            (status_line_length(msg->buffer->start, nxt) >
+             msg->config.header.max_bytes_line))
+            goto error;
         break;
 
     default:
@@ -1497,12 +1523,18 @@ ov_http_message *ov_http_message_pop_at(const ov_buffer *input, size_t *offset,
                     if ('\n' != input->start[i]) continue;
 
                     end = (i == start) ||
-                          ((i == start + 1) && ('\r' == input->start[start]));
+                          ((i == start + 1) && ('\r' == input->start[start])) ||
+                          ((0 != max_line) && ((i - start + 1) > max_line));
                     start = i + 1;
                     lines++;
                 }
 
-                // (more lines than headers may be: parsed, which refuses it)
+                // (more lines than headers may be, or trailing incomplete line
+                // exceeds max_line: parsed, which refuses it)
+                if (!end && (0 != max_line) &&
+                    ((input->length - start) > max_line))
+                    end = true;
+
                 if (!end && (0 != cfg.header.capacity) &&
                     (lines >= cfg.header.capacity))
                     end = true;

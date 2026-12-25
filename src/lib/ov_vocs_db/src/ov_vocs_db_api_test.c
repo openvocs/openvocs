@@ -138,6 +138,7 @@ static bool out_is(const char *path, const char *expect) {
 
 #define PARAMETER OV_ERROR_CODE_PARAMETER_ERROR
 #define AUTH OV_ERROR_CODE_AUTH
+#define PROCESSING OV_ERROR_CODE_PROCESSING_ERROR
 
 /*
  *      ------------------------------------------------------------------------
@@ -254,6 +255,20 @@ int test_get(void) {
                      "{'type':'domain','id':'localhost'}"));
     testrun(0 == RUN("user3", "db_get",
                      "{'type':'project','id':'project@localhost'}"));
+    testrun(!out("/data/users"));
+    testrun(!out("/data/roles"));
+    testrun(!out("/data/loops"));
+    testrun(AUTH == RUN("user3", "db_get_key",
+                        "{'type':'project','id':'project@localhost','key':'users'}"));
+    testrun(AUTH == RUN("user3", "db_get_key",
+                        "{'type':'project','id':'project@localhost','key':'roles'}"));
+    testrun(AUTH == RUN("user3", "db_get_key",
+                        "{'type':'project','id':'project@localhost','key':'loops'}"));
+    testrun(0 == RUN("user1", "db_get",
+                     "{'type':'project','id':'project@localhost'}"));
+    testrun(out("/data/users"));
+    testrun(out("/data/roles"));
+    testrun(out("/data/loops"));
 
     testrun(AUTH == RUN("user1", "db_get_key",
                         "{'type':'user','id':'user3','key':'password'}"));
@@ -764,6 +779,34 @@ int test_apply_changes(void) {
             ov_vocs_db_api_apply_changes(db, false, "user1", input, NULL));
     ov_value_free(input);
 
+    // nor set, change or clear the members LDAP gave a role
+    input = ov_value_json_decode(
+        "[{\"path\":[\"localhost\",\"projects\",\"project@localhost\","
+        "\"roles\",\"role1\",\"ldap_users\"],\"value\":{\"user9\":null}}]");
+    testrun(input);
+    testrun(AUTH ==
+            ov_vocs_db_api_apply_changes(db, false, "user1", input, NULL));
+    testrun(0 == ov_vocs_db_api_apply_changes(db, true, NULL, input, NULL));
+    ov_value_free(input);
+
+    input = ov_value_json_decode(
+        "[{\"path\":[\"localhost\",\"projects\",\"project@localhost\","
+        "\"roles\",\"role1\",\"ldap_users\"]}]");
+    testrun(input);
+    testrun(AUTH ==
+            ov_vocs_db_api_apply_changes(db, false, "user1", input, NULL));
+    testrun(0 == ov_vocs_db_api_apply_changes(db, true, NULL, input, NULL));
+    ov_value_free(input);
+
+    input = ov_value_json_decode(
+        "[{\"path\":[\"localhost\",\"projects\",\"project@localhost\","
+        "\"roles\",\"new_role\"],\"value\":{\"id\":\"new_role\","
+        "\"ldap_users\":{\"user9\":null}}}]");
+    testrun(input);
+    testrun(AUTH ==
+            ov_vocs_db_api_apply_changes(db, false, "user1", input, NULL));
+    ov_value_free(input);
+
     clear();
     testrun(!ov_vocs_db_free(db));
     return testrun_log_success();
@@ -1017,6 +1060,66 @@ int test_update_password(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* A change the DB refuses is answered with the reason, not with an error of
+ * the processing only */
+static int check_refused_reason(void) {
+
+    ov_vocs_db *db = ov_vocs_test_db_create();
+    testrun(db);
+
+    const char *text = OV_VOCS_DB_REFUSED_CASE;
+
+    testrun(PROCESSING ==
+            RUN("user1", "db_create",
+                "{'type':'project','id':'Project@localhost',"
+                "'scope':{'type':'domain','id':'localhost'}}"));
+    testrun(out_is("/errors/Project@localhost", text));
+
+    testrun(PROCESSING ==
+            RUN("user1", "db_create",
+                "{'type':'domain','id':'LOCALHOST',"
+                "'scope':{'type':'domain','id':'localhost'}}"));
+    testrun(out_is("/errors/LOCALHOST", text));
+
+    testrun(PROCESSING == RUN("user1", "db_create",
+                              "{'type':'domain','id':'localhost',"
+                              "'scope':{'type':'domain','id':'localhost'}}"));
+    testrun(out_is("/errors/localhost", OV_VOCS_DB_REFUSED_EXISTS));
+
+    testrun(PROCESSING == RUN("user1", "db_create",
+                              "{'type':'user','id':'.a',"
+                              "'scope':{'type':'domain','id':'localhost'}}"));
+    testrun(out_is("/errors/.a", OV_VOCS_DB_REFUSED_ID));
+    testrun(PROCESSING ==
+            RUN("user1", "db_update",
+                "{'type':'project','id':'project@localhost',"
+                "'data':{'id':'project@localhost','users':{'a/b':{'id':'a/b'}}}}"));
+    testrun(out_is("/errors/a~1b", OV_VOCS_DB_REFUSED_ID));
+
+    // no reason known (in use elsewhere): none told, not the one before either
+    testrun(PROCESSING ==
+            RUN("user1", "db_create",
+                "{'type':'user','id':'user1',"
+                "'scope':{'type':'domain','id':'localhost'}}"));
+    testrun(!out("/errors"));
+
+    // it is told by the check before
+    testrun(0 == RUN("user1", "db_check_id_exists",
+                     "{'id':'LOCALHOST','scope':'domain'}"));
+    testrun(ov_value_is_true(g_out));
+
+    // the changes of a vocs
+    testrun(PARAMETER == apply(db, "user1", "[{'path':['LOCALHOST'],"
+                                            "'value':{'id':'LOCALHOST'}}]"));
+    testrun(0 == strcmp(text, ov_vocs_db_refused(db)));
+
+    clear();
+    testrun(!ov_vocs_db_free(db));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool drop_password(const char *key, ov_value *user, void *data) {
 
     UNUSED(key);
@@ -1087,6 +1190,128 @@ int test_id_exists_rate(void) {
     // of this user only
     testrun(0 == RUN("user1", "db_check_id_exists", check));
 
+    // not of another one of the same slot of the hash either
+    uint64_t hash = 0xcbf29ce484222325ULL;
+    for (const char *c = "user2"; *c; c++) {
+        hash ^= (unsigned char)*c;
+        hash *= 0x100000001b3ULL;
+    }
+    char other[32] = {0};
+    for (size_t i = 0; i < 100000; i++) {
+        snprintf(other, sizeof(other), "admin%zu", i);
+        uint64_t h = 0xcbf29ce484222325ULL;
+        for (const char *c = other; *c; c++) {
+            h ^= (unsigned char)*c;
+            h *= 0x100000001b3ULL;
+        }
+        if ((h % ID_EXISTS_SLOTS == hash % ID_EXISTS_SLOTS) ||
+            (h % ID_EXISTS_SLOTS == (hash >> 32) % ID_EXISTS_SLOTS))
+            break;
+        other[0] = 0;
+    }
+    testrun(other[0]);
+    testrun(!id_exists_allowed("user2"));
+    for (size_t i = 0; i < ID_EXISTS_BURST; i++) {
+        testrun(id_exists_allowed(other));
+    }
+    testrun(!id_exists_allowed(other));
+
+    // (the buckets are of the process, the next tests start with full ones)
+    memset(g_id_exists.slot, 0, sizeof(g_id_exists.slot));
+
+    clear();
+    testrun(!ov_vocs_db_free(db));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Verifications, creations and updates tell whether an id of another domain
+ * is in use as db_check_id_exists does: they share its bucket. Ids of the own
+ * scope and free ones cost nothing. */
+int test_id_collisions_rate(void) {
+
+    ov_vocs_db *db = ov_vocs_test_db_create();
+    testrun(db);
+
+    testrun(ov_vocs_db_create_entity(db, OV_VOCS_DB_DOMAIN, "other",
+                                     OV_VOCS_DB_SCOPE_DOMAIN, NULL));
+    testrun(ov_vocs_db_create_entity(db, OV_VOCS_DB_USER, "spy",
+                                     OV_VOCS_DB_SCOPE_DOMAIN, "other"));
+    testrun(ov_vocs_db_add_domain_admin(db, "other", "spy"));
+
+    // own data and free ids, as often as wanted
+    const char *own = "{'type':'domain','id':'other','data':{'users':"
+                      "{'spy':{},'free_one':{}}}}";
+    for (size_t i = 0; i < 3 * ID_EXISTS_BURST; i++) {
+        testrun(0 == RUN("spy", "db_verify", own));
+    }
+
+    // an id of another domain costs a token
+    const char *taken = "{'type':'domain','id':'other','data':{'users':"
+                        "{'user1':{}}}}";
+    uint64_t code = 0;
+    size_t told = 0;
+    for (size_t i = 0; (i < 2 * ID_EXISTS_BURST) && (0 == code ||
+                       OV_ERROR_CODE_PROCESSING_ERROR == code); i++) {
+        code = RUN("spy", "db_verify", taken);
+        if (OV_ERROR_CODE_PROCESSING_ERROR == code) {
+            testrun(out("/errors/user1"));
+            told++;
+        }
+    }
+    testrun(OV_ERROR_CODE_AUTH_RATE == code);
+    testrun(told >= ID_EXISTS_BURST - 1);
+    testrun(told <= ID_EXISTS_BURST + 1);
+
+    // refused whatever it would find, the response tells nothing
+    testrun(OV_ERROR_CODE_AUTH_RATE == RUN("spy", "db_verify", taken));
+    testrun(!out("/errors"));
+    testrun(OV_ERROR_CODE_AUTH_RATE == RUN("spy", "db_verify", own));
+    testrun(OV_ERROR_CODE_AUTH_RATE == RUN("spy", "db_update", taken));
+    testrun(OV_ERROR_CODE_AUTH_RATE ==
+            RUN("spy", "db_update_key",
+                "{'type':'domain','id':'other','key':'users','data':"
+                "{'user1':{}}}"));
+    testrun(OV_ERROR_CODE_AUTH_RATE ==
+            RUN("spy", "db_create",
+                "{'type':'user','id':'user1','scope':"
+                "{'type':'domain','id':'other'}}"));
+    testrun(OV_ERROR_CODE_AUTH_RATE == RUN("spy", "db_check_id_exists",
+                                           "{'id':'user1'}"));
+    testrun(!ov_vocs_db_check_entity_id_exists(db, OV_VOCS_DB_USER,
+                                               "free_one"));
+
+    // another user is not affected
+    testrun(0 == RUN("user1", "db_verify",
+                     "{'type':'domain','id':'localhost','data':{}}"));
+
+    // creations and updates which find an id in use cost a token as well
+    memset(g_id_exists.slot, 0, sizeof(g_id_exists.slot));
+
+    const char *create = "{'type':'user','id':'user1','scope':"
+                         "{'type':'domain','id':'other'}}";
+    const char *key = "{'type':'domain','id':'other','key':'users','data':"
+                      "{'spy':{},'user2':{}}}";
+
+    code = 0;
+    told = 0;
+    for (size_t i = 0; (i < 2 * ID_EXISTS_BURST) &&
+                       (OV_ERROR_CODE_AUTH_RATE != code); i++) {
+        code = RUN("spy", (i % 2) ? "db_create" : "db_update_key",
+                   (i % 2) ? create : key);
+        if (OV_ERROR_CODE_AUTH_RATE != code) {
+            testrun(OV_ERROR_CODE_PROCESSING_ERROR == code);
+            told++;
+        }
+    }
+    testrun(OV_ERROR_CODE_AUTH_RATE == code);
+    testrun(told >= ID_EXISTS_BURST - 1);
+    testrun(told <= ID_EXISTS_BURST + 1);
+    testrun(ov_vocs_db_check_entity_id_exists(db, OV_VOCS_DB_USER, "spy"));
+
+    memset(g_id_exists.slot, 0, sizeof(g_id_exists.slot));
+
     clear();
     testrun(!ov_vocs_db_free(db));
     return testrun_log_success();
@@ -1123,11 +1348,123 @@ int test_mfa_enrol(void) {
     testrun(ov_value_is_true(enrol));
     enrol = ov_value_free(enrol);
 
+    // nor with the users of the project (their keys are copied onto them)
+    testrun(0 == RUN("user1", "db_update_key",
+                     "{'type':'user','id':'user1','key':'mfa_enrol',"
+                     "'data':false}"));
+    testrun(AUTH == RUN("user2", "db_update",
+                        "{'type':'project','id':'project@localhost','data':{"
+                        "'users':{'user1':{'mfa_enrol':true},'user2':{},"
+                        "'user3':{}}}}"));
+    testrun(AUTH == RUN("user2", "db_update_key",
+                        "{'type':'project','id':'project@localhost',"
+                        "'key':'users','data':{'user1':{'mfa_enrol':true},"
+                        "'user2':{},'user3':{}}}"));
+    enrol = ov_vocs_db_get_entity_key(db, OV_VOCS_DB_USER, "user1",
+                                      OV_VOCS_DB_KEY_MFA_ENROL);
+    testrun(!ov_value_is_true(enrol));
+    enrol = ov_value_free(enrol);
+
     // of a user of the project only: the admin of the project does
     testrun(0 == RUN("user2", "db_update_key",
                      "{'type':'user','id':'user3','key':'mfa_enrol',"
                      "'data':true}"));
 
+    clear();
+    testrun(!ov_vocs_db_free(db));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The projects of a domain replace the ones stored, their users as well: a
+ * user without mfa_enrol there loses it (not merged as the users of a
+ * scope), which is up to whoever may set it at the user */
+int test_mfa_enrol_with_projects_of_domain(void) {
+
+    ov_vocs_db *db = ov_vocs_test_db_create();
+    testrun(db);
+
+    // user3 is the admin of another domain: user1 is none of all its scopes
+    testrun(ov_vocs_db_create_entity(db, OV_VOCS_DB_DOMAIN, "other",
+                                     OV_VOCS_DB_SCOPE_DOMAIN, NULL));
+    testrun(ov_vocs_db_add_domain_admin(db, "other", "user3"));
+
+    ov_value *yes = ov_value_true();
+    testrun(ov_vocs_db_update_entity_key(db, OV_VOCS_DB_USER, "user3",
+                                         OV_VOCS_DB_KEY_MFA_ENROL, yes));
+    yes = ov_value_free(yes);
+
+    ov_value *projects = ov_vocs_db_get_entity_key(
+        db, OV_VOCS_DB_DOMAIN, "localhost", OV_KEY_PROJECTS);
+    testrun(projects);
+
+    ov_value *user3 =
+        ov_value_pointer_get(projects, "/project@localhost/users/user3");
+    testrun(ov_value_is_object(user3));
+    testrun(
+        ov_value_is_true(ov_value_object_get(user3, OV_VOCS_DB_KEY_MFA_ENROL)));
+
+    // the same projects, user3 without mfa_enrol
+    testrun(ov_value_object_del(user3, OV_VOCS_DB_KEY_MFA_ENROL));
+
+    ov_value *input = ov_value_object();
+    testrun(ov_value_object_set(input, OV_KEY_TYPE, ov_value_string("domain")));
+    testrun(
+        ov_value_object_set(input, OV_KEY_ID, ov_value_string("localhost")));
+    testrun(ov_value_object_set(input, OV_KEY_KEY,
+                                ov_value_string(OV_KEY_PROJECTS)));
+    ov_value *copy = NULL;
+    testrun(ov_value_copy((void **)&copy, projects));
+    testrun(ov_value_object_set(input, OV_KEY_DATA, copy));
+
+    // refused: user1 is no admin of all the scopes of user3
+    testrun(AUTH == run_input(db, NULL, "user1", "db_update_key", input));
+
+    ov_value *enrol = ov_vocs_db_get_entity_key(db, OV_VOCS_DB_USER, "user3",
+                                                OV_VOCS_DB_KEY_MFA_ENROL);
+    testrun(ov_value_is_true(enrol));
+    enrol = ov_value_free(enrol);
+
+    // kept with mfa_enrol as it is: done
+    testrun(
+        ov_value_object_set(user3, OV_VOCS_DB_KEY_MFA_ENROL, ov_value_true()));
+    input = ov_value_object();
+    testrun(ov_value_object_set(input, OV_KEY_TYPE, ov_value_string("domain")));
+    testrun(
+        ov_value_object_set(input, OV_KEY_ID, ov_value_string("localhost")));
+    testrun(ov_value_object_set(input, OV_KEY_KEY,
+                                ov_value_string(OV_KEY_PROJECTS)));
+    copy = NULL;
+    testrun(ov_value_copy((void **)&copy, projects));
+    testrun(ov_value_object_set(input, OV_KEY_DATA, copy));
+    testrun(0 == run_input(db, NULL, "user1", "db_update_key", input));
+
+    enrol = ov_vocs_db_get_entity_key(db, OV_VOCS_DB_USER, "user3",
+                                      OV_VOCS_DB_KEY_MFA_ENROL);
+    testrun(ov_value_is_true(enrol));
+    enrol = ov_value_free(enrol);
+
+    // user1 the admin of the other domain as well: removed with the projects
+    testrun(ov_vocs_db_add_domain_admin(db, "other", "user1"));
+    testrun(ov_value_object_del(user3, OV_VOCS_DB_KEY_MFA_ENROL));
+    input = ov_value_object();
+    testrun(ov_value_object_set(input, OV_KEY_TYPE, ov_value_string("domain")));
+    testrun(
+        ov_value_object_set(input, OV_KEY_ID, ov_value_string("localhost")));
+    testrun(ov_value_object_set(input, OV_KEY_KEY,
+                                ov_value_string(OV_KEY_PROJECTS)));
+    copy = NULL;
+    testrun(ov_value_copy((void **)&copy, projects));
+    testrun(ov_value_object_set(input, OV_KEY_DATA, copy));
+    testrun(0 == run_input(db, NULL, "user1", "db_update_key", input));
+
+    enrol = ov_vocs_db_get_entity_key(db, OV_VOCS_DB_USER, "user3",
+                                      OV_VOCS_DB_KEY_MFA_ENROL);
+    testrun(!ov_value_is_true(enrol));
+    enrol = ov_value_free(enrol);
+
+    projects = ov_value_free(projects);
     clear();
     testrun(!ov_vocs_db_free(db));
     return testrun_log_success();
@@ -1503,6 +1840,22 @@ int test_create_saved(void) {
                      "{'type':'loop','id':'new','scope':"
                      "{'type':'project','id':'project@localhost'}}"));
     testrun(0 == access(path, F_OK));
+    testrun(!out("/errors"));
+
+    // it is told if it cannot be written, but it is done
+    char aside[PATH_MAX] = {0};
+    snprintf(aside, sizeof(aside), "%s.aside", root);
+    testrun(0 == rename(root, aside));
+    FILE *file = fopen(root, "w");
+    testrun(file);
+    testrun(0 == fclose(file));
+    testrun(0 == RUN("user2", "db_create",
+                     "{'type':'loop','id':'new2','scope':"
+                     "{'type':'project','id':'project@localhost'}}"));
+    testrun(out("/errors/db"));
+    testrun(ov_vocs_db_check_id_exists(db, "new2"));
+    testrun(0 == unlink(root));
+    testrun(0 == rename(aside, root));
 
     // what was saved has it
     ov_vocs_db *copy = ov_vocs_db_create((ov_vocs_db_config){0});
@@ -1525,9 +1878,164 @@ int test_create_saved(void) {
 
 /*----------------------------------------------------------------------------*/
 
+static bool admin_of_domain(ov_vocs_db *db, const char *user,
+                            const char *domain) {
+
+    ov_value *domains = ov_vocs_db_get_admin_domains(db, user);
+    bool found = false;
+    for (size_t i = 0; i < ov_value_array_count(domains); i++) {
+        const char *id = ov_value_get_string(ov_value_array_get(domains, i));
+        if (id && (0 == strcmp(id, domain))) found = true;
+    }
+    ov_value_free(domains);
+    return found;
+}
+
+/* Admins of new scopes created with them in one batch of db_changes: the
+ * users of the batch within the scope (for a domain: also of its projects),
+ * no user which exists elsewhere already */
+int test_batch_scope_admins(void) {
+
+    ov_vocs_db *db = ov_vocs_test_db_create();
+    testrun(db);
+
+    // a new domain with a new user as its admin
+    testrun(0 == apply(db, "user1",
+                       "[{'path':['third'],'value':{'id':'third',"
+                       "'users':{'nu':{'id':'nu'}},"
+                       "'roles':{'admin':{'id':'admin','users':{'nu':null}}}}}]"));
+    testrun(admin_of_domain(db, "nu", "third"));
+
+    // refused: a user of another domain, not of the batch
+    testrun(AUTH == apply(db, "user1",
+                          "[{'path':['fourth'],'value':{'id':'fourth',"
+                          "'roles':{'admin':{'id':'admin',"
+                          "'users':{'user3':null}}}}}]"));
+    testrun(!ov_vocs_db_check_id_exists(db, "fourth"));
+
+    // refused: an existing user of another domain listed again in the batch
+    testrun(AUTH == apply(db, "user1",
+                          "[{'path':['fifth'],'value':{'id':'fifth',"
+                          "'users':{'user2':{'id':'user2'}},"
+                          "'roles':{'admin':{'id':'admin',"
+                          "'users':{'user2':null}}}}}]"));
+    testrun(!ov_vocs_db_check_id_exists(db, "fifth"));
+    testrun(!admin_of_domain(db, "user2", "fifth"));
+
+    // a new user of the project, its admin, allowed to enrol, by the admin
+    // of the project
+    testrun(0 == apply(db, "user2",
+                       "[{'path':[" PROJECT ",'users','np'],"
+                       "'value':{'id':'np','mfa_enrol':true}},"
+                       "{'path':[" PROJECT ",'roles','admin'],"
+                       "'value':{'id':'admin','users':{'np':null}}}]"));
+    ov_value *enrol = ov_vocs_db_get_entity_key(db, OV_VOCS_DB_USER, "np",
+                                                OV_VOCS_DB_KEY_MFA_ENROL);
+    testrun(ov_value_is_true(enrol));
+    enrol = ov_value_free(enrol);
+
+    // a new user of a new domain as admin of a new project of it
+    testrun(0 == apply(db, "user1",
+                       "[{'path':['sixth'],'value':{'id':'sixth',"
+                       "'users':{'n6':{'id':'n6','mfa_enrol':true}},"
+                       "'projects':{'p6':{'id':'p6','roles':{'admin':{"
+                       "'id':'admin','users':{'n6':null}}}}}}}]"));
+    testrun(ov_vocs_db_authorize_project_admin(db, "n6", "p6"));
+
+    // a new user of a new project of a new domain as admin of both
+    testrun(0 == apply(db, "user1",
+                       "[{'path':['seventh'],'value':{'id':'seventh',"
+                       "'projects':{'p7':{'id':'p7',"
+                       "'users':{'n7':{'id':'n7'}},"
+                       "'roles':{'admin':{'id':'admin','users':{'n7':null}}}}},"
+                       "'roles':{'admin':{'id':'admin','users':{'n7':null}}}}}]"));
+    testrun(admin_of_domain(db, "n7", "seventh"));
+    testrun(ov_vocs_db_authorize_project_admin(db, "n7", "p7"));
+
+    // not as admin of the domain of a project of another domain
+    testrun(AUTH == apply(db, "user1",
+                          "[{'path':['eighth'],'value':{'id':'eighth',"
+                          "'projects':{'p8':{'id':'p8',"
+                          "'users':{'user3':{'id':'user3'}}}},"
+                          "'roles':{'admin':{'id':'admin',"
+                          "'users':{'user3':null}}}}}]"));
+    testrun(!ov_vocs_db_check_id_exists(db, "eighth"));
+
+    // a new user of an existing domain
+    testrun(0 == apply(db, "user1",
+                       "[{'path':['localhost','users','n8'],"
+                       "'value':{'id':'n8'}},"
+                       "{'path':['localhost','roles','admin','users','n8'],"
+                       "'value':null}]"));
+    testrun(admin_of_domain(db, "n8", "localhost"));
+
+    clear();
+    testrun(NULL == ov_vocs_db_free(db));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* db_delete_key of mfa_enrol of a user is up to an admin of all the scopes
+ * of the user, as db_update_key */
+int test_delete_key_mfa_enrol(void) {
+
+    ov_vocs_db *db = ov_vocs_test_db_create();
+    testrun(db);
+
+    // pu: a user of the project of user2, admin of another project
+    testrun(ov_vocs_db_create_entity(db, OV_VOCS_DB_PROJECT, "p2",
+                                     OV_VOCS_DB_SCOPE_DOMAIN, "localhost"));
+    testrun(ov_vocs_db_create_entity(db, OV_VOCS_DB_USER, "pu",
+                                     OV_VOCS_DB_SCOPE_PROJECT,
+                                     "project@localhost"));
+    testrun(ov_vocs_db_add_project_admin(db, "p2", "pu"));
+
+    testrun(0 == RUN("user1", "db_update_key",
+                     "{'type':'user','id':'pu','key':'mfa_enrol',"
+                     "'data':true}"));
+
+    const char *del = "{'type':'user','id':'pu','key':'mfa_enrol'}";
+
+    // the admin of the project of pu is not the one of p2
+    testrun(AUTH == RUN("user2", "db_delete_key", del));
+    testrun(AUTH == RUN("user3", "db_delete_key", del));
+    ov_value *enrol = ov_vocs_db_get_entity_key(db, OV_VOCS_DB_USER, "pu",
+                                                OV_VOCS_DB_KEY_MFA_ENROL);
+    testrun(ov_value_is_true(enrol));
+    enrol = ov_value_free(enrol);
+
+    // other keys of pu as before
+    testrun(0 == RUN("user2", "db_update_key",
+                     "{'type':'user','id':'pu','key':'name','data':'pu'}"));
+    testrun(0 == RUN("user2", "db_delete_key",
+                     "{'type':'user','id':'pu','key':'name'}"));
+
+    // the admin of the domain does
+    testrun(0 == RUN("user1", "db_delete_key", del));
+    enrol = ov_vocs_db_get_entity_key(db, OV_VOCS_DB_USER, "pu",
+                                      OV_VOCS_DB_KEY_MFA_ENROL);
+    testrun(!ov_value_is_true(enrol));
+    enrol = ov_value_free(enrol);
+
+    // of a user of the project only: the admin of the project does
+    testrun(0 == RUN("user1", "db_update_key",
+                     "{'type':'user','id':'user3','key':'mfa_enrol',"
+                     "'data':true}"));
+    testrun(0 == RUN("user2", "db_delete_key",
+                     "{'type':'user','id':'user3','key':'mfa_enrol'}"));
+
+    clear();
+    testrun(NULL == ov_vocs_db_free(db));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int all_tests(void) {
 
     testrun_init();
+    testrun_test(check_refused_reason);
     testrun_test(test_parameter);
     testrun_test(test_kind);
     testrun_test(test_get);
@@ -1538,12 +2046,16 @@ int all_tests(void) {
     testrun_test(test_ldap);
     testrun_test(test_update_password);
     testrun_test(test_id_exists_rate);
+    testrun_test(test_id_collisions_rate);
     testrun_test(test_mfa_enrol);
+    testrun_test(test_mfa_enrol_with_projects_of_domain);
     testrun_test(test_may_create_domain);
     testrun_test(test_may_change_user);
     testrun_test(test_check_password);
     testrun_test(test_want_users);
     testrun_test(test_create_saved);
+    testrun_test(test_batch_scope_admins);
+    testrun_test(test_delete_key_mfa_enrol);
 
     return testrun_counter;
 }

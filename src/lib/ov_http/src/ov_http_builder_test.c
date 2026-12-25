@@ -1191,34 +1191,34 @@ static int check_builder_injection_and_limits(void) {
 
     /* request line */
 
-    char long_uri[PATH_MAX + 10] = {0};
-    memset(long_uri, 'a', PATH_MAX + 1);
+    static char long_uri[OV_HTTP_MAX_URI_BYTES + 10] = {0};
+    memset(long_uri, 'a', OV_HTTP_MAX_URI_BYTES + 1);
     long_uri[0] = '/';
 
     testrun(!ov_http_create_request(
-        (ov_http_message_config){.buffer.default_size = PATH_MAX + 100}, v11,
+        (ov_http_message_config){.buffer.default_size = OV_HTTP_MAX_URI_BYTES + 100}, v11,
         (ov_http_request){.method = MP("GET"),
                           .uri = {.start = (uint8_t *)long_uri,
-                                  .length = PATH_MAX + 1}}));
+                                  .length = OV_HTTP_MAX_URI_BYTES + 1}}));
     testrun(!ov_http_create_request_string(
-        (ov_http_message_config){.buffer.default_size = PATH_MAX + 100}, v11,
+        (ov_http_message_config){.buffer.default_size = OV_HTTP_MAX_URI_BYTES + 100}, v11,
         "GET", long_uri));
 
-    long_uri[PATH_MAX] = 0;
+    long_uri[OV_HTTP_MAX_URI_BYTES] = 0;
     msg = ov_http_create_request_string(
-        (ov_http_message_config){.buffer.default_size = PATH_MAX + 100}, v11,
+        (ov_http_message_config){.buffer.default_size = OV_HTTP_MAX_URI_BYTES + 100}, v11,
         "GET", long_uri);
     testrun(msg);
-    testrun(PATH_MAX + 15 == msg->buffer->length);
+    testrun(OV_HTTP_MAX_URI_BYTES + 15 == msg->buffer->length);
     msg = ov_http_message_free(msg);
 
     msg = ov_http_create_request(
-        (ov_http_message_config){.buffer.default_size = PATH_MAX + 100}, v11,
+        (ov_http_message_config){.buffer.default_size = OV_HTTP_MAX_URI_BYTES + 100}, v11,
         (ov_http_request){.method = MP("GET"),
                           .uri = {.start = (uint8_t *)long_uri,
-                                  .length = PATH_MAX}});
+                                  .length = OV_HTTP_MAX_URI_BYTES}});
     testrun(msg);
-    testrun(PATH_MAX + 15 == msg->buffer->length);
+    testrun(OV_HTTP_MAX_URI_BYTES + 15 == msg->buffer->length);
     msg = ov_http_message_free(msg);
 
     testrun(!ov_http_create_request(

@@ -88,6 +88,14 @@
 #include <string.h>
 #include <unistd.h>
 
+/* backtrace() of glibc ends with SIGILL on processors which check signed return
+ * addresses (PAC): the unwinder of gcc takes the state of the signature from the
+ * wrong frame. The calling convention has a chain of the frames there. */
+#if defined(__linux__) && defined(__aarch64__)
+#define FRAME_CHAIN 1
+#include <ucontext.h>
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 #define MAX_DEPTH 8
@@ -326,12 +334,125 @@ static const char *name_of(const void *address, const Dl_info *info) {
 
 /*----------------------------------------------------------------------------*/
 
+#ifdef FRAME_CHAIN
+
+/* Up to max return addresses, from the frame record on */
+static int frames_from(const uintptr_t *record, void **frames, int max) {
+
+    int count = 0;
+
+    while ((count < max) && record && (0 == ((uintptr_t)record % 16))) {
+
+        // without the signature (xpaclri, no operation where there is none)
+        register uintptr_t address __asm__("x30") = record[1];
+        __asm__("hint #7" : "+r"(address));
+
+        if (0 == address)
+            break;
+
+        frames[count++] = (void *)address;
+
+        // the callers are above, within a stack
+        const uintptr_t next = record[0];
+        if ((next <= (uintptr_t)record) ||
+            (next - (uintptr_t)record > 64 * 1024 * 1024))
+            break;
+
+        record = (const uintptr_t *)next;
+    }
+
+    return count;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* As backtrace(): the first is the address within the caller */
+static NOINLINE int stack_frames(void **frames, int max) {
+
+    return frames_from(__builtin_frame_address(0), frames, max);
+}
+
+#else
+
+#define stack_frames backtrace
+
+#endif
+
+/*----------------------------------------------------------------------------*/
+
+#ifdef FRAME_CHAIN
+
+/* strcmp and its like have no frame: their caller is in the link register
+ * only. @returns its address, or NULL if the register is a former one of the
+ * function itself, or the chain has it. */
+static void *caller_without_frame(const ucontext_t *at_crash,
+                                  const void *next) {
+
+    register uintptr_t address __asm__("x30") = at_crash->uc_mcontext.regs[30];
+    __asm__("hint #7" : "+r"(address));
+
+    const char *caller = (const char *)address;
+    const void *crashed = (const void *)(uintptr_t)at_crash->uc_mcontext.pc;
+
+    Dl_info of_crash = {0};
+    Dl_info of_caller = {0};
+
+    if ((caller == next) || (0 == dladdr(caller - 1, &of_caller)))
+        return NULL;
+
+    // nowhere: a function pointer which is NULL, or none, was called
+    if (0 == dladdr(crashed, &of_crash))
+        return (void *)address;
+
+    if (of_crash.dli_fbase == of_caller.dli_fbase) {
+
+        const char *a = name_of(crashed, &of_crash);
+        const char *b = name_of(caller - 1, &of_caller);
+        if (!a || !b || (0 == strcmp(a, b)))
+            return NULL;
+    }
+
+    return (void *)address;
+}
+
+#endif
+
+/*----------------------------------------------------------------------------*/
+
 /* One line for each frame, as backtrace_symbols_fd of macOS writes them:
  * "<index> <image> <address> <function> + <offset>" */
-static void write_backtrace(void) {
+static void write_backtrace(void *context) {
 
     void *frames[32];
-    int count = backtrace(frames, 32);
+#ifdef FRAME_CHAIN
+    /* From the instruction which crashed on: the frames of the handler are
+     * of no interest */
+    const ucontext_t *at_crash = context;
+    frames[0] = (void *)(uintptr_t)at_crash->uc_mcontext.pc;
+    int count = 1 + frames_from((const uintptr_t *)(uintptr_t)
+                                    at_crash->uc_mcontext.regs[29],
+                                frames + 1, 30);
+
+    void *caller = caller_without_frame(at_crash, (1 < count) ? frames[1] : NULL);
+    if (caller) {
+        memmove(frames + 2, frames + 1, (size_t)(count - 1) * sizeof(void *));
+        frames[1] = caller;
+        ++count;
+    }
+#else
+    (void)context;
+    int count = stack_frames(frames, 32);
+#endif
+
+    /* The frames are return addresses, but the one below the frame the signal
+     * was delivered with: the instruction which crashed. A return address may
+     * be behind the end of its function, if the call does not return (abort),
+     * the name is the one of the byte before. */
+#ifdef FRAME_CHAIN
+    int crashed = 0;
+#else
+    int crashed = -1;
+#endif
 
     for (int i = 0; i < count; i++) {
 
@@ -342,7 +463,17 @@ static void write_backtrace(void) {
         if ((0 != dladdr(frames[i], &info)) && info.dli_fname) {
             const char *base = strrchr(info.dli_fname, '/');
             image = base ? base + 1 : info.dli_fname;
-            name = name_of(frames[i], &info);
+
+            if ((0 > crashed) && !strstr(image, "ov_fault_alloc"))
+                crashed = i + 1;
+
+            const char *at = frames[i];
+            if (i != crashed)
+                at--;
+
+            Dl_info named = {0};
+            if (0 != dladdr(at, &named))
+                name = name_of(at, &named);
         }
 
         char line[512] = {0};
@@ -354,7 +485,9 @@ static void write_backtrace(void) {
 
 /*----------------------------------------------------------------------------*/
 
-static void on_crash(int sig) {
+static void on_crash(int sig, siginfo_t *info, void *context) {
+
+    (void)info;
 
     static atomic_bool crashed = false;
 
@@ -367,7 +500,7 @@ static void on_crash(int sig) {
     snprintf(line, sizeof(line), "\n[ov_fault] CRASH signal %i\n", sig);
     write_all(g_log_fd, line);
 
-    write_backtrace();
+    write_backtrace(context);
 
     /* exit, not _exit: the counters of the coverage are written by
      * handlers of exit. Whatever happens there, the second signal ends
@@ -524,9 +657,9 @@ static void init(void) {
     atexit(off_at_exit);
 
     struct sigaction action = {0};
-    action.sa_handler = on_crash;
+    action.sa_sigaction = on_crash;
     sigemptyset(&action.sa_mask);
-    action.sa_flags = (int)SA_RESETHAND;
+    action.sa_flags = (int)(SA_RESETHAND | SA_SIGINFO);
 
     sigaction(SIGSEGV, &action, NULL);
     sigaction(SIGBUS, &action, NULL);
@@ -544,12 +677,21 @@ static bool name_starts_with(const char *name, const char *prefix) {
 
 /*----------------------------------------------------------------------------*/
 
-static bool is_skipped(const char *name) {
+/* gcc calls its variants of a function name.constprop.0, name.isra.0,
+ * name.part.0 or name.cold */
+static bool is_skipped(const char *symbol) {
 
-    if (!name || !name[0] || !g_skip[0])
+    if (!symbol || !symbol[0] || !g_skip[0])
         return false;
 
-    size_t length = strlen(name);
+    char name[256] = {0};
+    size_t length = strcspn(symbol, ".");
+
+    if ((0 == length) || (sizeof(name) <= length))
+        return false;
+
+    memcpy(name, symbol, length);
+
     const char *found = g_skip;
 
     while (NULL != (found = strstr(found, name))) {
@@ -571,7 +713,7 @@ NOINLINE static bool site_is_new(void) {
 
     void *frames[MAX_DEPTH + SKIP_FRAMES + 1];
 
-    int count = backtrace(frames, g_depth + SKIP_FRAMES + 1);
+    int count = stack_frames(frames, g_depth + SKIP_FRAMES + 1);
 
     if (count <= SKIP_FRAMES)
         return false;

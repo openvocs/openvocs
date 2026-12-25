@@ -35,6 +35,10 @@
 
 #include "ov_mp3_frame.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /**
@@ -84,4 +88,9 @@ size_t ov_mp3_decoder_conceal(ov_mp3_decoder *self, int16_t *pcm,
                               size_t capacity);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif /* ov_mp3_decoder_h */

@@ -30,6 +30,7 @@
 #       ------------------------------------------------------------------------
 
 -include makefiles/makefile_const.mk
+-include makefiles/makefile_dist.mk
 
 ifeq (, $(shell which dpkg))
 
@@ -46,12 +47,25 @@ OV_DEB_SHLIBDEPS=$(DEB_BUILD_DIR)/shlibdeps
 
 .PHONY: deb
 deb: $(OV_DEB_SHLIBDEPS)
-	$(OV_QUIET)echo "Building the packages $(OV_VERSION)-$(OV_VERSION_BUILD_ID)"
+	$(OV_QUIET)echo "Building the packages $(OV_VERSION)-$(OV_PACKAGE_RELEASE)"
+	$(OV_QUIET)bash $(OPENVOCS_ROOT)/scripts/copyright.sh > $(DEB_BUILD_DIR)/copyright
 	$(OV_QUIET)OV_DEB_LIBRARIES="$$(cat $(OV_DEB_SHLIBDEPS)/depends)" \
+	    OV_DEB_COPYRIGHT=$(DEB_BUILD_DIR)/copyright \
 	    bash $(OPENVOCS_ROOT)/scripts/package_deb.sh $(OV_LOCAL_DIST_DIR) \
 	    $(OPENVOCS_ROOT)/resources/debian $(DEB_BUILD_DIR)/packages $(OV_BUILDDIR) \
 	    bash $(OPENVOCS_ROOT)/scripts/fill_placeholders.sh \
-	    $(OV_VERSION) $(OV_DEB_ARCH) $(OV_VERSION_BUILD_ID)
+	    $(OV_VERSION) $(OV_DEB_ARCH) "$(OV_PACKAGE_RELEASE)"
+
+.PHONY: sign-deb apt-repo
+sign-deb:
+	$(OV_QUIET)bash $(OPENVOCS_ROOT)/scripts/sign_packages.sh sign \
+	    --export-key $(OV_BUILDDIR) $(OV_BUILDDIR)/*.deb
+
+apt-repo:
+	$(OV_QUIET)bash $(OPENVOCS_ROOT)/scripts/build_repo.sh apt \
+	    --in $(OV_BUILDDIR) --out $(OV_BUILDDIR)/repo/apt \
+	    --codename $(or $(OV_APT_CODENAME),stable) \
+	    --suite $(or $(OV_APT_SUITE),stable) $(if $(OV_REPO_URL),--url $(OV_REPO_URL))
 
 # The libraries needed, with the names and the least versions of the distribution
 # the package is built on. (The ones of openvocs are part of the package, there

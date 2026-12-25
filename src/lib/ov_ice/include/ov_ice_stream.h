@@ -30,6 +30,10 @@
 #ifndef ov_ice_stream_h
 #define ov_ice_stream_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Forward declaration of an ICE media stream. */
 typedef struct ov_ice_stream ov_ice_stream;
 
@@ -44,7 +48,91 @@ typedef struct ov_ice_stream ov_ice_stream;
 
 #include <srtp2/srtp.h>
 
-/** ICE media stream holding candidates, pairs, bases, and DTLS/SRTP state. */
+/** Forward jump of the sequence number taken as is (packets lost). */
+#define OV_ICE_RTP_SENDER_MAX_FORWARD 1000
+/** Backward jump of the sequence number taken as reordering (less than;
+ *  the internal senders send over local UDP, which hardly reorders). */
+#define OV_ICE_RTP_SENDER_MAX_REORDER 8
+/** Timestamp gap allowed beyond 4 steps per packet of a forward jump of the
+ *  sequence (a pause of the sender), 60 s at 48 kHz. */
+#define OV_ICE_RTP_SENDER_MAX_TS_GAP 2880000
+/** Timestamp step used after a rebase before any step was seen
+ *  (20 ms at 48 kHz). */
+#define OV_ICE_RTP_SENDER_DEFAULT_TS_STEP 960
+/** At most one SRTP protect error is logged per stream in this time. */
+#define OV_ICE_RTP_SENDER_ERROR_LOG_USECS 1000000
+
+/**
+ * Outbound state of an SRTP stream.
+ *
+ * libsrtp refuses (srtp_err_status_replay_old) to protect a packet whose
+ * sequence number lies behind the window of the ones protected before. The
+ * RTP sent comes from internal senders whose sequence may jump (a mixer
+ * restarts, a second sender, one packet far ahead): every packet after the
+ * jump would be refused. ov_ice_rtp_sender_rebase keeps the sequence sent
+ * to libsrtp continuous: the sequence numbers and timestamps are written
+ * with an offset, which is rebased so that the packet after a jump follows
+ * the last one sent (sequence + 1, timestamp + one step, the RTP marker bit
+ * set).
+ *
+ * The jump of the sequence (delta) and the one of the timestamp (dts) of a
+ * packet against the newest one given are judged together, step being the
+ * timestamp step seen of consecutive packets (or
+ * OV_ICE_RTP_SENDER_DEFAULT_TS_STEP):
+ *
+ * - 0 < delta <= OV_ICE_RTP_SENDER_MAX_FORWARD and
+ *   0 <= dts <= delta * step * 4 + OV_ICE_RTP_SENDER_MAX_TS_GAP:
+ *   packets lost, taken as is
+ * - -OV_ICE_RTP_SENDER_MAX_REORDER < delta <= 0 and
+ *   -delta * step * 4 <= -dts: reordered or duplicate, taken as is, the
+ *   state stays at the newest packet
+ * - anything else (a sender restarted with a new random sequence and
+ *   timestamp, even close behind or ahead of the old sequence): rebased
+ *
+ * A rebase after a real forward gap of more than
+ * OV_ICE_RTP_SENDER_MAX_FORWARD packets continues the timestamp at one step
+ * after the last one sent too: the time of the gap is not kept. The
+ * libsrtp stream is never added again (with the same key).
+ *
+ * One sender at a time is supported: the state is that of one sequence, the
+ * SSRC of the packets given is not looked at. A second sender takes over
+ * with a rebase of its first packet. Two senders whose packets interleave
+ * (unsupported) rebase almost each packet: each is sent, continuous for
+ * libsrtp, but marked as the start of a talkspurt and with the timing of
+ * neither sender.
+ *
+ * Zero initialized: the first packet is sent unchanged.
+ */
+typedef struct {
+
+    bool started; ///< a packet was sent already
+
+    uint16_t last_in_seq;  ///< sequence number of the last packet given
+    uint16_t last_out_seq; ///< sequence number of the last packet sent
+    uint16_t seq_offset;   ///< added to the sequence numbers given
+
+    uint32_t last_in_ts;  ///< timestamp of the last packet given
+    uint32_t last_out_ts; ///< timestamp of the last packet sent
+    uint32_t ts_offset;   ///< added to the timestamps given
+    uint32_t ts_step;     ///< step of consecutive packets, 0: not seen yet
+
+    uint64_t rebased; ///< count of rebases
+
+    uint64_t error_logged_usecs; ///< time of the last error logged
+    uint64_t errors_suppressed;  ///< errors not logged since then
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
+} ov_ice_rtp_sender;
+
+/**
+ * ICE media stream holding candidates, pairs, bases, and DTLS/SRTP state.
+ *
+ * Allocated by the library only: members are appended in later versions,
+ * sizeof is no contract. Internal fields embed distribution libsrtp2 types;
+ * external modules MUST use the opaque ov_ice API rather than accessing
+ * struct members directly.
+ */
 struct ov_ice_stream {
 
     ov_node node; /**< Intrusive list node for linking streams in a session. */
@@ -128,11 +216,22 @@ struct ov_ice_stream {
 
     ov_ice_base *bases; /**< Linked list of local base sockets for this stream. */
 
-    /** Rate limit for peer-reflexive candidate creation per second. */
+    /** Rate limit for peer-reflexive candidate creation per second. A host
+     * the peer was seen at (a pair answered, or the one selected) has a
+     * bound of its own: requests replayed from (spoofed) other addresses do
+     * not use up the one of a new port of the NAT of the peer. */
     struct {
         uint64_t second; /**< Timestamp (seconds) of the current PRFLX window. */
-        uint32_t count;  /**< Number of PRFLX pairs created in this second. */
-    } prflx;
+        uint32_t count;  /**< PRFLX pairs of hosts the peer was not seen at,
+                              created in this second. */
+        uint32_t known;  /**< PRFLX pairs of hosts the peer was seen at,
+                              created in this second. */
+    } prflx; /**< PRFLX rate limit, see above. */
+
+    /** Outbound sequence and timestamp of the SRTP sent, see
+     *  ov_ice_rtp_sender (appended, the stream is allocated by
+     *  ov_ice_stream_create only). */
+    ov_ice_rtp_sender rtp_out;
 };
 
 /*
@@ -340,5 +439,42 @@ void ov_ice_srtp_probe_free(srtp_t *probe);
  */
 bool ov_ice_srtp_learn(srtp_t session, srtp_t *probe,
                        const srtp_policy_t *policy, uint8_t *buffer, int *size);
+
+/*
+ *      ------------------------------------------------------------------------
+ *
+ *      OUTBOUND RTP
+ *
+ *      ------------------------------------------------------------------------
+ */
+
+/**
+ * Rewrites sequence number and timestamp of an RTP packet in place, see
+ * ov_ice_rtp_sender.
+ *
+ * @param sender  state of the stream
+ * @param packet  RTP packet
+ * @param size    size of the packet, at least 12
+ * @returns false for invalid arguments only
+ */
+bool ov_ice_rtp_sender_rebase(ov_ice_rtp_sender *sender, uint8_t *packet,
+                              size_t size);
+
+/**
+ * Rate limit of the log of SRTP protect errors of a stream: true at most
+ * once in OV_ICE_RTP_SENDER_ERROR_LOG_USECS.
+ *
+ * @param sender      state of the stream
+ * @param now_usecs   current time
+ * @param suppressed  set to the count of errors not logged since the last
+ *                    one logged, if not NULL
+ * @returns true if the error is to be logged
+ */
+bool ov_ice_rtp_sender_error_log_due(ov_ice_rtp_sender *sender,
+                                     uint64_t now_usecs, uint64_t *suppressed);
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_ice_stream_h */

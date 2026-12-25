@@ -81,6 +81,10 @@
 
 #include "ov_buffer.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 struct ov_chunker_struct;
@@ -131,5 +135,10 @@ ov_buffer *ov_chunker_remainder(ov_chunker *self);
 void ov_chunker_enable_caching(void);
 
 /*----------------------------------------------------------------------------*/
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif

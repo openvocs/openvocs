@@ -1,0 +1,1 @@
+{"event":"acquire","uuid":"a1","parameter":{"socket":{"host":"127.0.0.1","port":12345,"type":"UDP"},"ssrc":4294967295,"payload_type":127,"name":"user1"}}

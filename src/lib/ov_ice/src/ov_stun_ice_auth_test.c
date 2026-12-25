@@ -1009,6 +1009,25 @@ static int test_encode_binding_request_input(void) {
                                                     ufrag, ufrag, "pass", 1,
                                                     true, 42, false));
 
+    /* two ufrags of the most of 256 characters: 513 bytes, which a
+     * USERNAME may have (the buffer had no room for the zero) */
+
+    char max_ufrag[257] = {0};
+    memset(max_ufrag, 'm', 256);
+    uint8_t large[1024] = {0};
+    size_t max_len = ov_stun_ice_encode_binding_request(
+        large, sizeof(large), txid, max_ufrag, max_ufrag, "pass", 1, true, 42,
+        false);
+    testrun(0 < max_len);
+    testrun(ov_stun_frame_is_valid(large, max_len));
+
+    // one more is refused
+    char over[258] = {0};
+    memset(over, 'o', 257);
+    testrun(0 == ov_stun_ice_encode_binding_request(large, sizeof(large), txid,
+                                                    over, max_ufrag, "pass", 1,
+                                                    true, 42, false));
+
     /* controlled, without USE-CANDIDATE:
      * header 20, ICE-CONTROLLED 12, PRIORITY 8, USERNAME 4 + 7 + 1,
      * MESSAGE-INTEGRITY 24, FINGERPRINT 8 */

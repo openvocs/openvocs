@@ -37,6 +37,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Samples in a second */
@@ -72,4 +76,9 @@
 size_t ov_amr_wb_frame_octets(uint8_t type);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif /* ov_amr_wb_frame_h */

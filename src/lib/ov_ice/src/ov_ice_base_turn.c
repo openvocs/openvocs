@@ -191,7 +191,12 @@ static bool turn_refresh_schedule(ov_ice_candidate *candidate) {
     candidate->turn.timer_refresh =
         loop->timer.set(loop, seconds * 1000 * 1000, candidate, turn_refresh);
 
-    return (OV_TIMER_INVALID != candidate->turn.timer_refresh);
+    if (OV_TIMER_INVALID != candidate->turn.timer_refresh)
+        return true;
+
+    ov_log_error("ICE could not set the timer for the refresh of a TURN "
+                 "allocation, tried again with the next answer of the server");
+    return false;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -581,9 +586,10 @@ bool ov_ice_base_i_turn_process_refresh(ov_ice_base *base,
         candidate->turn.lifetime = lifetime;
         turn_refresh_schedule(candidate);
 
-    } else if (retrying) {
+    } else if (retrying ||
+               (OV_TIMER_INVALID == candidate->turn.timer_refresh)) {
 
-        // the timer is the one to send it again
+        // the timer is the one to send it again, or it could not be set
         turn_refresh_schedule(candidate);
     }
 

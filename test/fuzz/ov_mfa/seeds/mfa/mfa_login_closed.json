@@ -1,0 +1,1 @@
+{"event":"mfa_login","uuid":"5","parameter":{"session":"fuzz-session-token","response":{"clientDataJSON":"eyJ0eXBlIjogIndlYmF1dGhuLmdldCIsICJjaGFsbGVuZ2UiOiAiQUFBQSIsICJvcmlnaW4iOiAiaHR0cHM6Ly9sb2NhbGhvc3QiLCAiY3Jvc3NPcmlnaW4iOiBmYWxzZX0"}}}

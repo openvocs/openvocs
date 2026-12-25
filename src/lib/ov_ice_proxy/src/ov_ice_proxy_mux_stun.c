@@ -300,12 +300,149 @@ OV_ICE_MUX_INTERNAL bool invalidate_transactions(uint32_t timer, void *self) {
 
     list = ov_list_free(list);
 
-    proxy->timer.transactions_invalidate = ov_event_loop_timer_set(
-        proxy->public.config.loop,
-        proxy->public.config.config.limits.transaction_lifetime_usecs, proxy,
+    transactions_timer_set(proxy);
+    sessions_timers_retry(proxy);
+    return result;
+}
+
+/*----------------------------------------------------------------------------*/
+
+OV_ICE_MUX_INTERNAL bool transactions_timer_set(ov_ice_proxy *self) {
+
+    if (!self)
+        return false;
+
+    if (OV_TIMER_INVALID != self->timer.transactions_invalidate)
+        return true;
+
+    self->timer.transactions_invalidate = ov_event_loop_timer_set(
+        self->public.config.loop,
+        self->public.config.config.limits.transaction_lifetime_usecs, self,
         invalidate_transactions);
 
-    return result;
+    if (OV_TIMER_INVALID != self->timer.transactions_invalidate) {
+        self->timer.transactions_lost_usec = 0;
+        return true;
+    }
+
+    // told once, not with each try
+    if (0 == self->timer.transactions_lost_usec)
+        ov_log_error("ICE proxy could not set the timer to expire "
+                     "transactions, tried again with the next checks");
+
+    self->timer.transactions_lost_usec = ov_time_get_current_time_usecs();
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* No transaction expired any more once the timer was lost */
+static void transactions_timer_retry(ov_ice_proxy *self) {
+
+    if (0 == self->timer.transactions_lost_usec)
+        return;
+
+    const uint64_t now = ov_time_get_current_time_usecs();
+
+    if ((now < self->timer.transactions_lost_usec) ||
+        (now - self->timer.transactions_lost_usec >=
+         OV_ICE_PROXY_TIMER_RETRY_USECS))
+        transactions_timer_set(self);
+
+    sessions_timers_retry(self);
+}
+
+/*----------------------------------------------------------------------------*/
+
+OV_ICE_MUX_INTERNAL void session_timer_lost(Session *session) {
+
+    if (!session || !session->proxy)
+        return;
+
+    ov_ice_proxy *self = session->proxy;
+
+    // told once, and the time of the next try is not put off by one more
+    if (0 != self->timer.sessions_lost_usec)
+        return;
+
+    ov_log_error("ICE proxy could not set a timer of session %s, tried again "
+                 "later",
+                 session->uuid);
+
+    self->timer.sessions_lost_usec = ov_time_get_current_time_usecs();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool consent_set_timer(Stream *stream);
+
+/* (only timers are set, no session is changed or dropped) */
+static bool session_timers_ensure(const void *key, void *value, void *data) {
+
+    UNUSED(key);
+
+    Session *session = (Session *)value;
+    bool *ok = (bool *)data;
+
+    if (!session)
+        return true;
+
+    if ((session->reported != session->state) &&
+        (OV_TIMER_INVALID == session->timer.report) &&
+        (OV_ICE_PROXY_GENERIC_RUNNING != session->state) &&
+        (OV_ICE_PROXY_GENERIC_INIT != session->state)) {
+
+        session->timer.report =
+            ov_event_loop_timer_set(session->proxy->public.config.loop, 1,
+                                    session, session_report_state);
+
+        if (OV_TIMER_INVALID == session->timer.report)
+            *ok = false;
+    }
+
+    if (OV_ICE_PROXY_GENERIC_FAILED == session->state)
+        return true;
+
+    for (Stream *stream = session->streams; stream;
+         stream = ov_node_next(stream)) {
+
+        if (!stream->selected ||
+            (OV_ICE_PROXY_GENERIC_COMPLETED != stream->state_protocol.stun) ||
+            (OV_TIMER_INVALID != stream->consent.timer))
+            continue;
+
+        /* The peer was not asked meanwhile, its consent is not lost: it has
+         * half of the timeout to answer the checks which are sent again */
+        const uint64_t half = session->proxy->consent.timeout_usecs / 2;
+        const uint64_t now = ov_time_get_current_time_usecs();
+
+        if ((now > half) && (stream->selected->consent_last < now - half))
+            stream->selected->consent_last = now - half;
+
+        if (!consent_set_timer(stream))
+            *ok = false;
+    }
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+OV_ICE_MUX_INTERNAL void sessions_timers_retry(ov_ice_proxy *self) {
+
+    if (!self || (0 == self->timer.sessions_lost_usec))
+        return;
+
+    const uint64_t now = ov_time_get_current_time_usecs();
+
+    if ((now >= self->timer.sessions_lost_usec) &&
+        (now - self->timer.sessions_lost_usec < OV_ICE_PROXY_TIMER_RETRY_USECS))
+        return;
+
+    bool ok = true;
+    ov_dict_for_each(self->sessions, &ok, session_timers_ensure);
+
+    self->timer.sessions_lost_usec = ok ? 0 : now;
 }
 
 /*
@@ -341,8 +478,12 @@ OV_ICE_MUX_INTERNAL bool send_stun_binding_request(ov_ice_proxy *self, Pair *pai
         return true;
     }
 
+    transactions_timer_retry(self);
+
+    /* No memory for it right now: a check which got lost, as one which cannot
+     * be sent (below). The pair failed at once. */
     if (!transaction_create(self, pair))
-        goto error;
+        goto sent;
 
     bool usecandidate = session->controlling ? pair->nominated : false;
 
@@ -368,6 +509,7 @@ OV_ICE_MUX_INTERNAL bool send_stun_binding_request(ov_ice_proxy *self, Pair *pai
     if (pair_send(pair, buffer, encoded) <= 0)
         transaction_unset(self, pair->transaction_id);
 
+sent:;
     uint64_t now = ov_time_get_current_time_usecs();
 
     // the first one without answer: of a pair which succeeded before, too
@@ -633,6 +775,8 @@ error:
             session->timer.report = ov_event_loop_timer_set(
                 session->proxy->public.config.loop, 1, session,
                 session_report_state);
+            if (OV_TIMER_INVALID == session->timer.report)
+                session_timer_lost(session);
         }
     }
     return false;
@@ -1019,10 +1163,9 @@ static bool consent_check(uint32_t timer, void *data) {
      * its timeout, not by one datagram */
     send_stun_binding_request(proxy, pair);
 
-    if (!consent_set_timer(stream)) {
-        stream->state_protocol.stun = OV_ICE_PROXY_GENERIC_FAILED;
-        stream_state_change(stream);
-    }
+    // (set again later, the session goes on)
+    if (!consent_set_timer(stream))
+        session_timer_lost(session);
 
     return true;
 }
@@ -1040,7 +1183,11 @@ OV_ICE_MUX_INTERNAL bool stream_consent_start(Stream *stream) {
     if (OV_TIMER_INVALID != stream->consent.timer)
         return true;
 
-    return consent_set_timer(stream);
+    if (consent_set_timer(stream))
+        return true;
+
+    session_timer_lost(stream->session);
+    return false;
 }
 
 /*
@@ -1480,6 +1627,27 @@ static size_t stun_unauth_source_slot(ov_ice_proxy *self,
 
 /*----------------------------------------------------------------------------*/
 
+/* A response to remote within the limit of its source address: taken if
+ * there is one left. */
+static bool stun_source_allow(ov_ice_proxy *self, const ov_socket_data *remote,
+                              uint64_t now) {
+
+    size_t i = stun_unauth_source_slot(self, remote);
+
+    bucket_refill(&self->stun_unauth_source.slot[i].last_refill_usec,
+                  &self->stun_unauth_source.slot[i].tokens,
+                  STUN_UNAUTH_SOURCE_BURST, STUN_UNAUTH_SOURCE_REFILL_USEC,
+                  now);
+
+    if (0 == self->stun_unauth_source.slot[i].tokens)
+        return false;
+
+    self->stun_unauth_source.slot[i].tokens--;
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
 /* An unauthenticated response to remote: within the limit of all, and of
  * the source address. Nothing is taken from the source if there is nothing
  * left for all. */
@@ -1498,17 +1666,8 @@ static bool stun_unauth_allow_from(ov_ice_proxy *self,
     if (0 == self->stun_unauth.tokens)
         return false;
 
-    size_t i = stun_unauth_source_slot(self, remote);
-
-    bucket_refill(&self->stun_unauth_source.slot[i].last_refill_usec,
-                  &self->stun_unauth_source.slot[i].tokens,
-                  STUN_UNAUTH_SOURCE_BURST, STUN_UNAUTH_SOURCE_REFILL_USEC,
-                  now);
-
-    if (0 == self->stun_unauth_source.slot[i].tokens)
+    if (!stun_source_allow(self, remote, now))
         return false;
-
-    self->stun_unauth_source.slot[i].tokens--;
 
     // there is one left: refilled right now
     return stun_unauth_allow(self);
@@ -1525,6 +1684,9 @@ static bool io_stun_request(ov_ice_proxy *self, uint8_t *buffer, size_t size,
     if (!ov_stun_attributes_get_type(attr, attr_size, ICE_PRIORITY)) {
 
         if (self->public.config.config.limits.allow_plain_stun &&
+            ov_ice_candidate_ip_is_allowed(
+                remote->host,
+                self->public.config.config.limits.deny_private_candidates) &&
             stun_unauth_allow_from(self, remote))
             plain_stun_response(self, buffer, size, remote);
         goto ignore;
@@ -1541,7 +1703,20 @@ static bool io_stun_request(ov_ice_proxy *self, uint8_t *buffer, size_t size,
             (OV_STUN_ICE_AUTH_ROLE_CONFLICT == status) &&
             (NULL != auth.local_pass) && (0 != auth.local_pass[0]);
 
-        if (!is_authenticated_err && !stun_unauth_allow_from(self, remote))
+        /* No response at all to a source deny_private_candidates refuses
+         * (the source of a request may be spoofed), and authenticated
+         * errors (a captured request may be sent again with the address of
+         * a victim) within the limit of the source as well. Not within the
+         * one of all: a flood of others does not keep a 487 from the peer. */
+        if (!ov_ice_candidate_ip_is_allowed(
+                remote->host,
+                self->public.config.config.limits.deny_private_candidates))
+            goto ignore;
+
+        if (is_authenticated_err
+                ? !stun_source_allow(self, remote,
+                                     ov_time_get_current_time_usecs())
+                : !stun_unauth_allow_from(self, remote))
             goto ignore;
 
         size_t err_len = ov_stun_ice_encode_error_response(
@@ -1621,7 +1796,15 @@ static bool io_stun_request(ov_ice_proxy *self, uint8_t *buffer, size_t size,
         if (OV_ICE_PAIR_SUCCESS == pair->state)
             stream->selected = pair;
 
-        send_stun_binding_request(self, pair);
+        /* At most one immediate check of the pair per Ta: each request
+         * with the credentials (the source may be spoofed) sent one at
+         * once. A pair not checked now is checked by the trigger queue
+         * below, paced. */
+        uint64_t now = ov_time_get_current_time_usecs();
+        if ((0 == pair->progress.last) ||
+            (now - pair->progress.last >=
+             self->public.config.config.timeouts.stun.connectivity_pace_usecs))
+            send_stun_binding_request(self, pair);
     }
 
     switch (pair->state) {
@@ -1905,6 +2088,9 @@ OV_ICE_MUX_INTERNAL bool io_external_stun(ov_ice_proxy *self, uint8_t *buffer, s
 
     if (!self || !buffer || !size || !remote)
         goto error;
+
+    // the peers go on with their checks if we do not
+    sessions_timers_retry(self);
 
     uint16_t method = ov_stun_frame_get_method(buffer, size);
 

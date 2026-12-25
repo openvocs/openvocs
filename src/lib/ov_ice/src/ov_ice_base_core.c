@@ -34,6 +34,8 @@
 #include <inttypes.h>
 #include <ov_base/ov_time.h>
 #include <ov_encryption/ov_dtls.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
 
 /* At most one log message for packets of unknown addresses each second */
 #define FOREIGN_LOG_USECS 1000000
@@ -560,6 +562,10 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+/* (Tests: calls of srtp_unprotect_rtcp, an RTCP packet dropped before it is
+ * not counted) */
+static size_t g_rtcp_unprotect_calls = 0;
+
 static bool io_external_rtcp(ov_ice_base *base, uint8_t *buffer, size_t size,
                              const ov_socket_data *remote) {
 
@@ -578,12 +584,31 @@ static bool io_external_rtcp(ov_ice_base *base, uint8_t *buffer, size_t size,
     if (!sender_is_checked(base, remote))
         goto ignore;
 
-    srtp_t srtp_session = base->stream->session->srtp.session;
+    ov_ice_stream *stream = base->stream;
+    if (!stream || (OV_ICE_COMPLETED != stream->srtp))
+        goto ignore;
+
+    /* Verify RTCP sender SSRC ownership before invoking libsrtp on the
+     * session-wide srtp_t shared across streams. */
+    uint32_t ssrc = 0;
+    memcpy(&ssrc, buffer + 4, 4);
+    ssrc = ntohl(ssrc);
+
+    if (0 != stream->remote.ssrc) {
+        if (ssrc != stream->remote.ssrc)
+            goto ignore;
+    } else if (!stream->remote.ssrc_is_seen ||
+               (ssrc != stream->remote.ssrc_seen)) {
+        goto ignore;
+    }
+
+    srtp_t srtp_session = stream->session->srtp.session;
     if (!srtp_session)
         goto ignore;
 
     int l = (int)size;
 
+    ++g_rtcp_unprotect_calls;
     if (srtp_err_status_ok != srtp_unprotect_rtcp(srtp_session, buffer, &l))
         goto ignore;
 
@@ -647,16 +672,33 @@ static bool io_external(int socket, uint8_t events, void *userdata) {
 
     OV_ASSERT(events & OV_EVENT_IO_IN);
 
-    /* PEEK read to check for content */
+    /* recvmsg: a datagram larger than the buffer is cut, which recvfrom
+     * does not tell (MSG_TRUNC of its flags is Linux only). A cut one is
+     * dropped: DTLS records or SRTP of it failed anyway, a STUN message
+     * cut at an attribute border would be parsed without its rest. */
+
+    struct iovec iov = {.iov_base = buffer, .iov_len = OV_UDP_PAYLOAD_OCTETS};
+
+    struct msghdr msg = {.msg_name = &remote.sa,
+                         .msg_namelen = src_addr_len,
+                         .msg_iov = &iov,
+                         .msg_iovlen = 1};
 
     ssize_t bytes = 0;
     do {
-        bytes = recvfrom(socket, (char *)buffer, OV_UDP_PAYLOAD_OCTETS, 0,
-                         (struct sockaddr *)&remote.sa, &src_addr_len);
+        msg.msg_namelen = src_addr_len;
+        msg.msg_flags = 0;
+        bytes = recvmsg(socket, &msg, 0);
     } while ((bytes < 0) && (EINTR == errno));
 
     if (bytes < 1)
         goto error;
+
+    if (msg.msg_flags & MSG_TRUNC) {
+        ov_log_debug("ICE BASE %i - dropped datagram larger than %i bytes",
+                     socket, OV_UDP_PAYLOAD_OCTETS);
+        return true;
+    }
 
     if (!ov_socket_parse_sockaddr_storage(&remote.sa, remote.host,
                                           OV_HOST_NAME_MAX, &remote.port))

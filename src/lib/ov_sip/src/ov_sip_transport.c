@@ -54,6 +54,8 @@
 #include <ov_base/ov_utils.h>
 #include <ov_net/ov_socket_async.h>
 
+#include "ov_sip_timer_internal.h"
+
 #define OV_SIP_TRANSPORT_MAGIC_BYTE 0x5354
 
 /* Biggest datagram which is received, and biggest payload UDP over IPv4 is
@@ -107,9 +109,8 @@
  *   IMPL_LOOKUP_NEGATIVE_USEC (negative cache of IMPL_LOOKUP_NEGATIVE_MAX
  *   names): it does not take a worker again.
  *
- * Freeing the resolver still waits for the lookups its workers are doing
- * at the same time (each worker has one at most, none is queued): one
- * stall. */
+ * Freeing the resolver waits 50 ms at most for the lookups its workers are
+ * doing, a worker still busy then is detached (ov_socket_async_free). */
 #define IMPL_LOOKUP_PEER_MAX (IMPL_PENDING_MAX / 2)
 #define IMPL_LOOKUP_TIMEOUT_USEC (10ULL * 1000 * 1000)
 #define IMPL_LOOKUP_TICK_USEC (100ULL * 1000)
@@ -279,6 +280,7 @@ struct ov_sip_transport {
         size_t busy_peer;
 
         uint32_t timer;
+        bool timer_failed;
         uint64_t timeout_usec;
         uint64_t tick_usec;
         uint64_t slow_usec;
@@ -302,6 +304,8 @@ struct ov_sip_transport {
     } reject[IMPL_REJECT_SOURCES];
 
     struct rx *rx;
+
+    ov_sip_timer timer;
 };
 
 /*
@@ -425,8 +429,12 @@ static bool host_normalize(const char *host, char *out, size_t size) {
 
 /*----------------------------------------------------------------------------*/
 
+static bool address_is_multicast(const struct sockaddr_storage *sa);
+static bool address_is_unspecified(const struct sockaddr_storage *sa);
+
 /* The address of a host: a numeric one as it is, a name is looked up
- * (blocking) and its first address taken.
+ * (blocking) and its first allowed address taken. Multicast and unspecified
+ * addresses are rejected for both numeric hosts and DNS results.
  *
  * @param family    AF_INET or AF_INET6: the first address of that family
  *                  if there is one (the family a socket is able to send
@@ -437,8 +445,12 @@ static bool host_resolve(const char *host, ov_sip_transport_type type,
     if (!host || (0 == host[0]) || !out)
         return false;
 
-    if (host_normalize(host, out, size))
-        return true;
+    struct sockaddr_storage numeric = {0};
+    if (address_parse(host, 0, &numeric)) {
+        if (address_is_multicast(&numeric) || address_is_unspecified(&numeric))
+            return false;
+        return address_to_string(&numeric, out, size, NULL);
+    }
 
     struct addrinfo hints = {0};
     struct addrinfo *result = NULL;
@@ -450,20 +462,36 @@ static bool host_resolve(const char *host, ov_sip_transport_type type,
     if ((0 != getaddrinfo(host, NULL, &hints, &result)) || !result)
         return false;
 
-    const struct addrinfo *use = result;
+    const struct addrinfo *first_allowed = NULL;
+    const struct addrinfo *use = NULL;
 
-    for (const struct addrinfo *item = result;
-         item && (AF_UNSPEC != family); item = item->ai_next) {
+    for (const struct addrinfo *item = result; item; item = item->ai_next) {
 
-        if (item->ai_family == family) {
+        if (!item->ai_addr ||
+            (item->ai_addrlen > sizeof(struct sockaddr_storage)))
+            continue;
+
+        struct sockaddr_storage sa = {0};
+        memcpy(&sa, item->ai_addr, item->ai_addrlen);
+
+        if (address_is_multicast(&sa) || address_is_unspecified(&sa))
+            continue;
+
+        if (!first_allowed)
+            first_allowed = item;
+
+        if ((AF_UNSPEC == family) || (item->ai_family == family)) {
             use = item;
             break;
         }
     }
 
+    if (!use)
+        use = first_allowed;
+
     bool ok = false;
 
-    if (use->ai_addr &&
+    if (use && use->ai_addr &&
         (use->ai_addrlen <= sizeof(struct sockaddr_storage))) {
 
         struct sockaddr_storage sa = {0};
@@ -621,8 +649,18 @@ static void release(ov_sip_transport *self) {
 
 /*----------------------------------------------------------------------------*/
 
+static void lookup_timer(ov_sip_transport *self);
+
 /* To be called by whatever called enter, self MUST NOT be used afterwards */
 static void leave(ov_sip_transport *self) {
+
+    if (!self->freed) {
+
+        ov_sip_timer_restore(&self->timer);
+
+        if (self->lookup.timer_failed)
+            lookup_timer(self);
+    }
 
     if (self->depth > 0)
         self->depth--;
@@ -1091,9 +1129,8 @@ static Stream *stream_open(ov_sip_transport *self, ov_sip_transport_type type,
     /* The io tries once more in the background, and does not tell if that
      * fails. */
 
-    stream->timer = ov_event_loop_timer_set(
-        self->config.loop, self->connect_timeout_usec, stream,
-        stream_connect_timeout);
+    stream->timer = ov_sip_timer_set(&self->timer, self->connect_timeout_usec,
+                                     stream, stream_connect_timeout);
 
     if (OV_TIMER_INVALID == stream->timer)
         goto error;
@@ -1748,31 +1785,36 @@ static void cb_stream_message(void *userdata, int socket,
         goto drop;
 
     /* RFC 3261 §18.3: Content-Length is mandatory on stream transports */
-    if (!ov_sip_message_header(msg, OV_SIP_CONTENT_LENGTH)) {
-        rx->error = true;
-        goto drop;
-    }
+    if (!ov_sip_message_header(msg, OV_SIP_CONTENT_LENGTH))
+        goto error;
 
     /* Where the message ends within the input is where the bytes between
      * the messages start. */
 
     int64_t end = rx->start + (int64_t)msg->buffer->length;
 
-    if ((end <= 0) || (end > (int64_t)rx->length)) {
-        rx->error = true;
-        goto drop;
-    }
+    if ((end <= 0) || (end > (int64_t)rx->length))
+        goto error;
 
     rx->offset = (size_t)end;
 
-    if (!rx_boundary(self, stream, rx))
+    if (!rx_boundary(self, stream, rx)) {
         rx->error = true;
+        // the rest of the input is not parsed (the connection is closed)
+        ov_sip_io_buffer_drop(self->io_buffer, socket);
+    }
 
     ov_sip_peer source = stream_peer(stream);
 
     // stream may be gone from here on
     process_message(self, msg, &source);
     return;
+
+error:
+    /* The framing of the stream is lost: the connection is closed, the rest
+     * of the input is not parsed */
+    rx->error = true;
+    ov_sip_io_buffer_drop(self->io_buffer, socket);
 
 drop:
     ov_sip_message_free(msg);
@@ -2100,6 +2142,8 @@ static void teardown(ov_sip_transport *self) {
 
     self->freed = true;
 
+    ov_sip_timer_clear(&self->timer);
+
     if (self->udp.socket >= 0) {
 
         ov_event_loop_unset(self->config.loop, self->udp.socket, NULL);
@@ -2155,6 +2199,18 @@ ov_sip_transport *ov_sip_transport_free(ov_sip_transport *self) {
 
 /*----------------------------------------------------------------------------*/
 
+static void timer_wake(void *owner) {
+
+    ov_sip_transport *self = ov_sip_transport_cast(owner);
+    if (!self)
+        return;
+
+    enter(self);
+    leave(self);
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool open_listener(ov_sip_transport *self, ov_sip_transport_type type,
                           ov_socket_configuration socket, Local *local) {
 
@@ -2204,11 +2260,14 @@ ov_sip_transport *ov_sip_transport_create(ov_sip_transport_config config) {
                 (0 == config.ssl.certificate.key[0])))
         goto error;
 
-    /* (the io opens no TLS listener without CAs to verify with) */
+    /* (the io opens no TLS listener without CAs, unless it is told that no
+     * client certificates are used, see ov_io_ssl_config) */
 
-    if (tls && (0 == config.ssl.ca.file[0]) && (0 == config.ssl.ca.path[0])) {
+    if (tls && !config.ssl.no_client_cert && (0 == config.ssl.ca.file[0]) &&
+        (0 == config.ssl.ca.path[0]) && (0 == config.ssl.ca.client_ca[0])) {
 
-        ov_log_error("SIP transport: TLS without CA file or path");
+        ov_log_error("SIP transport: TLS without CA file or path, nor "
+                     "no_client_cert");
         goto error;
     }
 
@@ -2231,6 +2290,8 @@ ov_sip_transport *ov_sip_transport_create(ov_sip_transport_config config) {
         goto error;
     }
 
+    ov_sip_timer_init(&self->timer, config.loop, self, timer_wake);
+
     self->lookup.timer = OV_TIMER_INVALID;
     self->lookup.timeout_usec = IMPL_LOOKUP_TIMEOUT_USEC;
     self->lookup.tick_usec = IMPL_LOOKUP_TICK_USEC;
@@ -2250,10 +2311,16 @@ ov_sip_transport *ov_sip_transport_create(ov_sip_transport_config config) {
     if (!tcp && !tls)
         self->config.io = NULL;
 
+    /* A stream buffers a message for each connection until it is
+     * complete: unless asked for, not the 1 MiB of the parser default */
+    ov_sip_message_config stream_message = self->message;
+    if (0 == config.message.buffer.max_size)
+        stream_message.buffer.max_size = OV_SIP_TRANSPORT_STREAM_MAX_MESSAGE;
+
     self->io_buffer = ov_sip_io_buffer_create((ov_sip_io_buffer_config){
         .callback.userdata = self,
         .callback.success = cb_stream_message,
-        .message = self->message,
+        .message = stream_message,
     });
 
     if (!self->io_buffer)
@@ -2413,6 +2480,7 @@ bool ov_sip_transport_sent_by(const ov_sip_transport *self,
 /*----------------------------------------------------------------------------*/
 
 static bool address_is_multicast(const struct sockaddr_storage *sa);
+static bool address_is_unspecified(const struct sockaddr_storage *sa);
 
 /*----------------------------------------------------------------------------*/
 
@@ -2459,9 +2527,12 @@ static bool resolve_extract(const ov_sip_transport *self, const ov_sip_uri *uri,
 
     ov_memory_pointer name = uri->host;
 
-    /* Security: only honor URI;maddr when it is a numeric multicast address
-     * (RFC 3261 §19.1.1 / anti-SSRF; arbitrary unicast or DNS maddr could
-     * redirect in-dialog requests to internal hosts or trigger DNS lookups). */
+    /* Security: URI;maddr is never honored (RFC 3261 19.1.1 would send
+     * there). A Contact or Record-Route of anybody would redirect requests
+     * to internal hosts, trigger DNS lookups, or, with a multicast group,
+     * make each of its members a target of in-dialog requests and their
+     * retransmissions. A multicast or unspecified maddr refuses the URI,
+     * any other one is ignored (the host of the URI is used). */
     if (maddr && maddr->value.start && (maddr->value.length > 0)) {
 
         ov_memory_pointer maddr_val = maddr->value;
@@ -2478,9 +2549,9 @@ static bool resolve_extract(const ov_sip_transport *self, const ov_sip_uri *uri,
         struct sockaddr_storage maddr_sa = {0};
         if (pointer_to_string(maddr_val, maddr_str, sizeof(maddr_str)) &&
             address_parse(maddr_str, 0, &maddr_sa) &&
-            address_is_multicast(&maddr_sa)) {
-            name = maddr_val;
-        }
+            (address_is_multicast(&maddr_sa) ||
+             address_is_unspecified(&maddr_sa)))
+            return false;
     }
 
     if (!pointer_to_string(name, host, host_size))
@@ -2494,6 +2565,12 @@ static bool resolve_extract(const ov_sip_transport *self, const ov_sip_uri *uri,
 
     struct sockaddr_storage sa = {0};
     *is_numeric = address_parse(host, 0, &sa);
+
+    /* No request to a group or to "any" address (0.0.0.0 reaches this
+     * host on some systems) */
+    if (*is_numeric &&
+        (address_is_multicast(&sa) || address_is_unspecified(&sa)))
+        return false;
 
     return !*is_numeric || address_to_string(&sa, host, host_size, NULL);
 }
@@ -2901,6 +2978,17 @@ static void lookup_done(void *userdata, bool ok,
      * while */
 
     bool resolved = ok && ip && ip[0];
+    if (resolved) {
+        struct sockaddr_storage sa = {0};
+        if (addr && (addrlen > 0)) {
+            if (address_is_multicast(addr) || address_is_unspecified(addr))
+                resolved = false;
+        } else if (address_parse(ip, 0, &sa) &&
+                   (address_is_multicast(&sa) ||
+                    address_is_unspecified(&sa))) {
+            resolved = false;
+        }
+    }
 
     if (lookup->peer_driven) {
 
@@ -3067,6 +3155,44 @@ static void lookups_answer(ov_sip_transport *self) {
 
 /*----------------------------------------------------------------------------*/
 
+static bool lookup_tick(uint32_t timer, void *data);
+
+/* The next tick, if a lookup waits for its answer. Without a timer it is set
+ * with the next event of the transport (leave): a lookup which was given up
+ * was never answered otherwise. */
+static void lookup_timer(ov_sip_transport *self) {
+
+    bool waiting = false;
+
+    pthread_mutex_lock(&self->lookup.lock);
+
+    for (Lookup *lookup = self->lookup.list; lookup && !waiting;
+         lookup = lookup->next)
+        waiting = !lookup->answered;
+
+    pthread_mutex_unlock(&self->lookup.lock);
+
+    const bool failed = self->lookup.timer_failed;
+    self->lookup.timer_failed = false;
+
+    if (!waiting || (OV_TIMER_INVALID != self->lookup.timer))
+        return;
+
+    self->lookup.timer = ov_sip_timer_set(
+        &self->timer, self->lookup.tick_usec, self, lookup_tick);
+
+    if (OV_TIMER_INVALID != self->lookup.timer)
+        return;
+
+    self->lookup.timer_failed = true;
+
+    if (!failed)
+        ov_log_error("SIP transport: no timer for the lookup of names, they "
+                     "are given up with the next event only");
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool lookup_tick(uint32_t timer, void *data) {
 
     ov_sip_transport *self = data;
@@ -3103,27 +3229,8 @@ static bool lookup_tick(uint32_t timer, void *data) {
     lookup_dispatch(self, false, NULL);
     lookup_dispatch(self, true, NULL);
 
-    if (!self->freed) {
-
-        bool waiting = false;
-
-        pthread_mutex_lock(&self->lookup.lock);
-
-        for (Lookup *lookup = self->lookup.list; lookup;
-             lookup = lookup->next) {
-
-            if (!lookup->answered) {
-                waiting = true;
-                break;
-            }
-        }
-
-        pthread_mutex_unlock(&self->lookup.lock);
-
-        if (waiting && (OV_TIMER_INVALID == self->lookup.timer))
-            self->lookup.timer = ov_event_loop_timer_set(
-                self->config.loop, self->lookup.tick_usec, self, lookup_tick);
-    }
+    if (!self->freed)
+        lookup_timer(self);
 
     leave(self);
     return true;
@@ -3276,9 +3383,7 @@ static bool lookup_start(ov_sip_transport *self, ov_sip_transport_type type,
     if (!lookup_dispatch(self, peer_driven, lookup))
         return false;
 
-    if (OV_TIMER_INVALID == self->lookup.timer)
-        self->lookup.timer = ov_event_loop_timer_set(
-            self->config.loop, self->lookup.tick_usec, self, lookup_tick);
+    lookup_timer(self);
 
     return true;
 }
@@ -3369,6 +3474,17 @@ bool ov_sip_transport_send(ov_sip_transport *self, const ov_sip_message *msg,
 
 /*----------------------------------------------------------------------------*/
 
+/* The IPv4 address of ::ffff:a.b.c.d, which is sent to as this one */
+static bool ipv4_of_mapped(const struct in6_addr *v6, struct in_addr *v4) {
+
+    if (!IN6_IS_ADDR_V4MAPPED(v6)) return false;
+
+    memcpy(v4, &v6->s6_addr[12], sizeof(*v4));
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool address_is_multicast(const struct sockaddr_storage *sa) {
 
     if (!sa)
@@ -3381,7 +3497,33 @@ static bool address_is_multicast(const struct sockaddr_storage *sa) {
 
     if (AF_INET6 == sa->ss_family) {
         const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)sa;
+        struct in_addr v4 = {0};
+        if (ipv4_of_mapped(&in6->sin6_addr, &v4))
+            return IN_MULTICAST(ntohl(v4.s_addr));
         return IN6_IS_ADDR_MULTICAST(&in6->sin6_addr);
+    }
+
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool address_is_unspecified(const struct sockaddr_storage *sa) {
+
+    if (!sa)
+        return false;
+
+    if (AF_INET == sa->ss_family) {
+        const struct sockaddr_in *in4 = (const struct sockaddr_in *)sa;
+        return INADDR_ANY == ntohl(in4->sin_addr.s_addr);
+    }
+
+    if (AF_INET6 == sa->ss_family) {
+        const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)sa;
+        struct in_addr v4 = {0};
+        if (ipv4_of_mapped(&in6->sin6_addr, &v4))
+            return INADDR_ANY == ntohl(v4.s_addr);
+        return IN6_IS_ADDR_UNSPECIFIED(&in6->sin6_addr);
     }
 
     return false;

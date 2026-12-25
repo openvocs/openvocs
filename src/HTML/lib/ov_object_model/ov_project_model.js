@@ -28,8 +28,8 @@
     ---------------------------------------------------------------------------
 */
 
-import ov_Parse_Exception from "/lib/ov_exception/ov_parse_exception.js";
-import create_uuid from "/lib/ov_utils/ov_uuid.js";
+import ov_Parse_Exception from "../ov_exception/ov_parse_exception.js";
+import create_uuid from "../ov_utils/ov_uuid.js";
 
 export default class ov_Project {
 	#id; 
@@ -89,9 +89,9 @@ export default class ov_Project {
 		if (!id)
 			throw new ov_Parse_Exception("no id", id);
 
-		if (!json.hasOwnProperty("name"))
-			json.name = id;
+		const data = (json && typeof json === "object") ? json : {};
+		const name = Object.prototype.hasOwnProperty.call(data, "name") ? data.name : id;
 
-		return new this(id, json.name, json.domain, json.logo);
+		return new this(id, name, data.domain, data.logo);
 	}
 }

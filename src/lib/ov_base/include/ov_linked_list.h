@@ -36,6 +36,10 @@
 
 #include "ov_list.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -53,5 +57,10 @@ ov_list *ov_linked_list_create(ov_list_config config);
  * otherwise you will encounter memleaks
  */
 void ov_linked_list_enable_caching(size_t capacity);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_linked_list_h */

@@ -23,47 +23,25 @@
 
     @ingroup        ov_lib
 
-    @brief          implements openvocs monitor protocol and wraps it
-                    around a list of ov_websocket
+    @brief          Implements openvocs monitor protocol for the signaling
+                    connection.
 
     ---------------------------------------------------------------------------
 */
 import ov_Websocket from "./ov_websocket.js";
-import * as ov_Websockets from "./ov_websocket_list.js";
+import * as ov_Connection from "./ov_connection.js";
 
-const EVENT = {
-    CLIENTS: "monitor_get_clients",
-    MIXER_STATES: "monitor_mixer_state",
-    CONNECTIONS_STATE: "monitor_connections_state",
-    MIXER_OVERVIEW: "monitor_mixer_overview",
-    SESSION_STATE: "monitor_session_state",
-
-}
-
-export async function broadcast_switch_server(server_id, ws) {
-    ws = ws ? ws : ov_Websockets.prime_websocket;
-    try {
-        console.log(log_prefix(ws) + "broadcast server switch to server " + server_id + "...");
-        let params = { type: "server_switch", server: server_id }
-        await ws.send_event(ov_Websocket.EVENT.BROADCAST, params);
-        console.log(log_prefix(ws) + "server switch broadcast successful");
-        return true;
-    } catch (error) {
-        console.warn(log_prefix(ws) + "broadcast server switch failed.", error.error);
+export async function broadcast_update(ws = ov_Connection.websocket) {
+    if (!ws)
         return false;
-    }
-}
-
-export async function broadcast_update(ws) {
-    ws = ws ? ws : ov_Websockets.prime_websocket;
     try {
         console.log(log_prefix(ws) + "broadcast update page...");
-        let params = { type: "page_update" }
+        let params = { type: "page_update" };
         await ws.send_event(ov_Websocket.EVENT.BROADCAST, params);
         console.log(log_prefix(ws) + "page update broadcast successful");
         return true;
     } catch (error) {
-        console.warn(log_prefix(ws) + "broadcast update page failed.", error.error);
+        console.warn(log_prefix(ws) + "broadcast update page failed.", error && error.error);
         return false;
     }
 }
@@ -72,5 +50,5 @@ export async function broadcast_update(ws) {
 // logging
 //-----------------------------------------------------------------------------
 function log_prefix(ws) {
-    return "(" + ws.server_name + " monitor) ";
+    return "(" + (ws ? ws.server_name : "disconnected") + " monitor) ";
 }

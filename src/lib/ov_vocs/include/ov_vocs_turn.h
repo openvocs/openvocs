@@ -60,6 +60,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Seconds a credential is valid, if not configured. */
 #define OV_VOCS_TURN_TTL_DEFAULT (24ULL * 3600)
 
@@ -100,6 +104,9 @@ typedef struct ov_vocs_turn_config {
 
     /** URLs of the TURN servers, handed out to the clients. */
     char url[OV_VOCS_TURN_URLS_MAX][OV_VOCS_TURN_URL_MAX];
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_vocs_turn_config;
 
@@ -145,5 +152,10 @@ bool ov_vocs_turn_credential(const char *secret, const char *user, uint64_t end,
 */
 ov_value *ov_vocs_turn_ice_servers(const ov_vocs_turn_config *config,
                                    const char *user, uint64_t now);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_vocs_turn_h */

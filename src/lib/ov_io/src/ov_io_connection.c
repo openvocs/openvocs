@@ -64,8 +64,7 @@ OV_IO_INTERNAL void io_out_bytes_sync(ov_io *self, Connection *conn) {
 
 static bool recompute_out_bytes_cb(const void *key, void *val, void *data) {
 
-    if (!key)
-        return true;
+    UNUSED(key); // the fd, 0 is one
 
     Connection *conn = (Connection *)val;
     size_t *sum = (size_t *)data;
@@ -133,6 +132,7 @@ static bool run_deferred(uint32_t timer, void *data) {
         return false;
 
     self->timer.deferred = OV_TIMER_INVALID;
+    timers_retry(self);
 
     /* What the callbacks below defer is done with the next timer */
 
@@ -505,41 +505,117 @@ OV_IO_INTERNAL bool input_resume(ov_io *self, Connection *conn) {
 
 /*----------------------------------------------------------------------------*/
 
-/* To be called with reconnects.lock held, or by the thread of the event
- * loop. */
-static bool reconnect_is_cancelled(const ov_io *self, const void *userdata,
-                                   uint64_t serial) {
+static void flight_done(Flight *flight) {
 
-    size_t count = ov_list_count(self->reconnects.cancelled);
+    if (!flight)
+        return;
 
-    for (size_t i = 1; i <= count; i++) {
+    if (flight->io)
+        atomic_fetch_sub(&flight->io->reconnects.in_flight, 1);
 
-        const Cancelled *item = ov_list_get(self->reconnects.cancelled, i);
+    // the last use of it here, the loop frees it
+    atomic_store(&flight->done, true);
+}
 
-        if (item && (item->userdata == userdata) && (serial <= item->serial))
-            return true;
+/*----------------------------------------------------------------------------*/
+
+static bool flight_cancelled(const Flight *flight) {
+
+    return flight && atomic_load(&flight->cancelled);
+}
+
+/*----------------------------------------------------------------------------*/
+
+OV_IO_INTERNAL void flights_cancel(ov_io *self, const void *userdata) {
+
+    if (!self)
+        return;
+
+    for (Flight *item = self->reconnects.flights; item; item = item->next)
+        if (item->userdata == userdata)
+            atomic_store(&item->cancelled, true);
+}
+
+/*----------------------------------------------------------------------------*/
+
+OV_IO_INTERNAL void flights_purge(ov_io *self, bool all) {
+
+    if (!self)
+        return;
+
+    Flight **link = &self->reconnects.flights;
+
+    while (*link) {
+
+        Flight *item = *link;
+
+        if (!all && !atomic_load(&item->done)) {
+            link = &item->next;
+            continue;
+        }
+
+        *link = item->next;
+        free(item);
     }
-
-    return false;
 }
 
 /*----------------------------------------------------------------------------*/
 
-static void reconnects_done(ov_io *self, size_t number) {
+static Reconnect *reconnect_create(const ov_io_socket_config *config) {
 
-    if (self && (0 != number))
-        atomic_fetch_sub(&self->reconnects.in_flight, number);
+    Reconnect *self = calloc(1, sizeof(Reconnect));
+    if (!self)
+        return NULL;
+
+    self->flight = calloc(1, sizeof(Flight));
+    if (!self->flight)
+        return ov_data_pointer_free(self);
+
+    atomic_init(&self->flight->cancelled, false);
+    atomic_init(&self->flight->done, false);
+    self->flight->userdata = config->callbacks.userdata;
+    self->config = *config;
+    return self;
 }
 
 /*----------------------------------------------------------------------------*/
 
-/* serial 0: a new reconnect, any other: a reconnect which was in flight
- * with this serial and is to be tried again, if it was not cancelled.
+OV_IO_INTERNAL void *reconnect_free(void *self) {
+
+    Reconnect *item = self;
+
+    if (!item)
+        return NULL;
+
+    if (item->flying)
+        flight_done(item->flight);
+    else
+        free(item->flight);
+
+    return ov_data_pointer_free(item);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* By the thread of the loop: item is with a thread from here on */
+static void reconnect_fly(ov_io *self, Reconnect *item) {
+
+    item->flight->io = self;
+    item->flight->next = self->reconnects.flights;
+    self->reconnects.flights = item->flight;
+    item->flying = true;
+    atomic_fetch_add(&self->reconnects.in_flight, 1);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* flight NULL: a new reconnect, any other: a reconnect which was in flight
+ * and is to be tried again, if it was not cancelled.
  * failures > 0 applies exponential backoff + jitter capped at
  * max(reconnect_interval_usec, OV_IO_RECONNECT_BACKOFF_MAX_USEC). */
 static bool queue_reconnect_backoff(ov_io *self,
                                     const ov_io_socket_config *config,
-                                    uint64_t serial, uint32_t failures,
+                                    const Flight *flight, uint32_t failures,
                                     uint64_t override_next_try_usec) {
 
     Reconnect *conf = NULL;
@@ -547,11 +623,10 @@ static bool queue_reconnect_backoff(ov_io *self,
     if (!self || !config || atomic_load(&self->freeing))
         goto error;
 
-    conf = calloc(1, sizeof(Reconnect));
+    conf = reconnect_create(config);
     if (!conf)
         goto error;
 
-    conf->config = *config;
     conf->failures = failures;
 
     if (0 != override_next_try_usec) {
@@ -574,7 +649,7 @@ static bool queue_reconnect_backoff(ov_io *self,
             delay = cap;
 
         uint64_t now = ov_time_get_current_time_usecs();
-        uint64_t mix = now ^ (serial * 2654435761ULL) ^
+        uint64_t mix = now ^ ((uint64_t)(uintptr_t)conf * 2654435761ULL) ^
                        ((uint64_t)failures * 2246822519ULL);
         uint64_t jitter = ((delay / 8) * (mix & 7ULL)) / 7ULL;
         conf->next_try_usec = now + delay + jitter;
@@ -585,10 +660,10 @@ static bool queue_reconnect_backoff(ov_io *self,
 
     bool pushed = true;
 
-    if ((0 != serial) &&
-        reconnect_is_cancelled(self, config->callbacks.userdata, serial)) {
+    // (with the lock, see flights_cancel)
+    if (flight_cancelled(flight)) {
 
-        conf = ov_data_pointer_free(conf);
+        conf = reconnect_free(conf);
 
     } else {
 
@@ -603,7 +678,7 @@ static bool queue_reconnect_backoff(ov_io *self,
 
     return true;
 error:
-    conf = ov_data_pointer_free(conf);
+    conf = reconnect_free(conf);
     if (self && config && !atomic_load(&self->freeing))
         ov_log_error("failed to enable reconnect to %s:%i", config->socket.host,
                      config->socket.port);
@@ -614,16 +689,16 @@ error:
 
 static bool queue_reconnect_again(ov_io *self,
                                   const ov_io_socket_config *config,
-                                  uint64_t serial) {
+                                  const Flight *flight) {
 
-    return queue_reconnect_backoff(self, config, serial, 0, 0);
+    return queue_reconnect_backoff(self, config, flight, 0, 0);
 }
 
 /*----------------------------------------------------------------------------*/
 
 OV_IO_INTERNAL bool queue_reconnect(ov_io *self, const ov_io_socket_config *config) {
 
-    return queue_reconnect_again(self, config, 0);
+    return queue_reconnect_again(self, config, NULL);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -802,6 +877,44 @@ static void websocket_closed(ov_io *io, Connection *conn) {
 
 /*----------------------------------------------------------------------------*/
 
+OV_IO_INTERNAL void closing_forget_userdata(ov_io *self, const void *userdata) {
+
+    if (!self || !userdata)
+        return;
+
+    for (Connection *conn = self->in_close; conn; conn = conn->in_close_next) {
+
+        if (conn->config.callbacks.userdata == userdata) {
+            conn->config.auto_reconnect = false;
+            conn->config.callbacks = (ov_io_callback){0};
+        }
+
+        if (conn->https.callbacks.userdata == userdata)
+            memset(&conn->https.callbacks, 0, sizeof(conn->https.callbacks));
+    }
+}
+
+/*----------------------------------------------------------------------------*/
+
+OV_IO_INTERNAL bool closing_forget_reconnect(ov_io *self, int socket) {
+
+    if (!self || (socket < 0))
+        return false;
+
+    for (Connection *conn = self->in_close; conn; conn = conn->in_close_next) {
+
+        // (an outer one had the same fd, which is closed by now)
+        if (conn->socket == socket) {
+            conn->config.auto_reconnect = false;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
 OV_IO_INTERNAL void *connection_free(void *self) {
 
     if (!self)
@@ -812,6 +925,7 @@ OV_IO_INTERNAL void *connection_free(void *self) {
     conn->closing = true;
 
     if (io) {
+        timers_retry(io);
         conn->io_data.out.bytes = 0;
         io_out_bytes_sync(io, conn);
 
@@ -882,6 +996,13 @@ OV_IO_INTERNAL void *connection_free(void *self) {
 
     io_enter_scope(io);
 
+    /* Each of the callbacks MAY tear down the userdata of the others, or its
+     * own (ov_io_close_userdata), which takes them out of conn */
+    if (io) {
+        conn->in_close_next = io->in_close;
+        io->in_close = conn;
+    }
+
     websocket_closed(io, conn);
 
     if (conn->https.callbacks.close) {
@@ -893,6 +1014,10 @@ OV_IO_INTERNAL void *connection_free(void *self) {
 
         conn->config.callbacks.close(conn->config.callbacks.userdata, sock);
     }
+
+    // (nested ones are done, conn is the first)
+    if (io)
+        io->in_close = conn->in_close_next;
 
     conn->socket = -1;
 
@@ -938,6 +1063,8 @@ OV_IO_INTERNAL Connection *connection_create(ov_io *self, int socket,
         conn = ov_data_pointer_free(conn);
         goto error;
     }
+
+    timers_retry(self);
 
     conn->socket = socket;
     conn->listener = -1;
@@ -1002,11 +1129,8 @@ static ov_thread_message *thread_message_free(ov_thread_message *msg){
     ThreadMsg *in = (ThreadMsg*)msg;
 
     // whatever is within the message is not in flight any more
-    size_t in_flight = ov_list_count(in->list);
-    if (msg->type == OV_IO_THREAD_MSG_CONNECTED)
-        in_flight++;
-
-    reconnects_done(in->io, in_flight);
+    flight_done(in->flight);
+    in->flight = NULL;
 
     in->list = ov_list_free(in->list);
 
@@ -1049,16 +1173,14 @@ static ov_thread_message *thread_message_reconnect_due(ov_io *self,
     if (!ov_thread_lock_try_lock(&self->reconnects.lock))
         return NULL;
 
-    // nothing in flight: nothing which is still to be cancelled
-    if (0 == atomic_load(&self->reconnects.in_flight))
-        ov_list_clear(self->reconnects.cancelled);
+    flights_purge(self, false);
 
     // nothing to reconnect is the common case
     if (ov_list_is_empty(self->reconnects.list))
         goto done;
 
     msg = thread_message_create(self, OV_IO_THREAD_MSG_RECONNECT);
-    list = ov_list_create((ov_list_config){.item.free = ov_data_pointer_free});
+    list = ov_list_create((ov_list_config){.item.free = reconnect_free});
 
     if (!msg || !list) {
 
@@ -1076,7 +1198,7 @@ static ov_thread_message *thread_message_reconnect_due(ov_io *self,
     } else {
 
         ov_list *due = ov_list_create(
-            (ov_list_config){.item.free = ov_data_pointer_free});
+            (ov_list_config){.item.free = reconnect_free});
         if (!due) {
             msg = ov_data_pointer_free(msg);
             list = ov_list_free(list);
@@ -1090,10 +1212,10 @@ static ov_thread_message *thread_message_reconnect_due(ov_io *self,
 
             if ((0 == item->next_try_usec) || (now >= item->next_try_usec)) {
                 if (!ov_list_queue_push(due, item))
-                    item = ov_data_pointer_free(item);
+                    item = reconnect_free(item);
             } else {
                 if (!ov_list_queue_push(list, item))
-                    item = ov_data_pointer_free(item);
+                    item = reconnect_free(item);
             }
 
             item = ov_list_queue_pop(self->reconnects.list);
@@ -1111,7 +1233,8 @@ static ov_thread_message *thread_message_reconnect_due(ov_io *self,
         msg->list = due;
     }
 
-    atomic_fetch_add(&self->reconnects.in_flight, ov_list_count(msg->list));
+    for (size_t i = 1, count = ov_list_count(msg->list); i <= count; i++)
+        reconnect_fly(self, ov_list_get(msg->list, i));
 
 done:
     ov_thread_lock_unlock(&self->reconnects.lock);
@@ -1219,7 +1342,8 @@ OV_IO_INTERNAL bool check_connection_timeout(const void *key, void *val, void *d
      * did not hold for each idle connection, and never again for a peer
      * which sent one byte of its handshake. */
 
-    if (!key)
+    UNUSED(key); // the fd, 0 is one
+    if (!val)
         return true;
     Connection *conn = (Connection *)val;
     struct container1 *container = (struct container1 *)data;
@@ -1387,6 +1511,76 @@ static bool drop_connection(void *val, void *data) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The interval of the reconnects with up to an eighth of it added: the clients
+ * of a server which was restarted lost their connections at the same time, and
+ * MAY have been started at the same time too. */
+OV_IO_INTERNAL uint64_t reconnect_interval(const ov_io *self) {
+
+    const uint64_t interval = self->config.limits.reconnect_interval_usec;
+
+    uint64_t number = 0;
+    if (!ov_random_bytes_with_zeros((uint8_t *)&number, sizeof(number)))
+        number = ov_time_get_current_time_usecs();
+
+    if (interval > UINT64_MAX / 2)
+        return interval;
+
+    return interval + number % (interval / 8 + 1);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Set the timers for timeouts and reconnects which are not set. One which
+ * could not be set (all of the loop are taken) was lost for good: no timeouts,
+ * or no reconnects any more. It is set again by the other one, or by
+ * timers_retry. */
+static void timers_ensure(ov_io *self) {
+
+    if (!self || atomic_load(&self->freeing))
+        return;
+
+    if (OV_TIMER_INVALID == self->timer.timeouts)
+        self->timer.timeouts = ov_event_loop_timer_set(
+            self->config.loop, self->config.limits.timeout_usec, self,
+            run_timeout_check);
+
+    if (OV_TIMER_INVALID == self->timer.reconnects)
+        self->timer.reconnects = ov_event_loop_timer_set(
+            self->config.loop, reconnect_interval(self), self, run_reconnect);
+
+    if ((OV_TIMER_INVALID != self->timer.timeouts) &&
+        (OV_TIMER_INVALID != self->timer.reconnects)) {
+        self->timer.lost_usec = 0;
+        return;
+    }
+
+    // told once, not with each try
+    if (0 == self->timer.lost_usec)
+        ov_log_error("%s could not set the timer for timeouts or reconnects, "
+                     "tried again later",
+                     self->config.name);
+
+    self->timer.lost_usec = ov_time_get_current_time_usecs();
+}
+
+/*----------------------------------------------------------------------------*/
+
+OV_IO_INTERNAL void timers_retry(ov_io *self) {
+
+    if (!self || (0 == self->timer.lost_usec))
+        return;
+
+    const uint64_t now = ov_time_get_current_time_usecs();
+
+    if ((now >= self->timer.lost_usec) &&
+        (now - self->timer.lost_usec < OV_IO_TIMERS_RETRY_USEC))
+        return;
+
+    timers_ensure(self);
+}
+
+/*----------------------------------------------------------------------------*/
+
 OV_IO_INTERNAL bool run_timeout_check(uint32_t timer, void *data) {
 
     ov_io *self = ov_io_cast(data);
@@ -1395,9 +1589,8 @@ OV_IO_INTERNAL bool run_timeout_check(uint32_t timer, void *data) {
 
     uint64_t now = ov_time_get_current_time_usecs();
 
-    self->timer.timeouts = ov_event_loop_timer_set(
-        self->config.loop, self->config.limits.timeout_usec, self,
-        run_timeout_check);
+    timers_ensure(self);
+    io_certificates_check(self);
 
     struct container1 container = (struct container1){
         .now = now,
@@ -1436,10 +1629,9 @@ OV_IO_INTERNAL void kick_reconnect(ov_io *self) {
 
         while (item) {
 
-            queue_reconnect_backoff(self, &item->config, item->serial,
+            queue_reconnect_backoff(self, &item->config, item->flight,
                                     item->failures, item->next_try_usec);
-            reconnects_done(self, 1);
-            item = ov_data_pointer_free(item);
+            item = reconnect_free(item);
             item = ov_list_queue_pop(in->list);
         }
 
@@ -1457,10 +1649,7 @@ OV_IO_INTERNAL bool run_reconnect(uint32_t timer, void *data) {
 
     kick_reconnect(self);
 
-    self->timer.reconnects = ov_event_loop_timer_set(
-        self->config.loop, self->config.limits.reconnect_interval_usec, self,
-        run_reconnect);
-
+    timers_ensure(self);
     return true;
 }
 
@@ -1479,7 +1668,8 @@ static Connecting *connecting_free(Connecting *self) {
     if (self->addresses)
         freeaddrinfo(self->addresses);
 
-    self->item = ov_data_pointer_free(self->item);
+    // (not in flight any more)
+    self->item = reconnect_free(self->item);
     free(self);
     return NULL;
 }
@@ -1545,6 +1735,134 @@ static bool connecting_resolve(Connecting *entry, bool numeric) {
 
     entry->open = entry->addresses;
     return (NULL != entry->open);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A host name looked up by a thread of its own, as getaddrinfo may block for
+ * as long as the resolver tries, and cannot be cancelled. Freed by whoever is
+ * the last to use it. */
+typedef struct Lookup {
+
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    bool done;
+    bool left; // nobody waits any more
+
+    char host[OV_HOST_NAME_MAX];
+    char port[6];
+    struct addrinfo *addresses;
+
+} Lookup;
+
+#define LOOKUP_WAIT_USEC (100 * 1000)
+
+/*----------------------------------------------------------------------------*/
+
+static void lookup_free(Lookup *self) {
+
+    if (self->addresses) freeaddrinfo(self->addresses);
+    pthread_cond_destroy(&self->cond);
+    pthread_mutex_destroy(&self->lock);
+    free(self);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static void *lookup_run(void *data) {
+
+    Lookup *self = data;
+
+    const struct addrinfo hints = {.ai_family = AF_UNSPEC,
+                                   .ai_socktype = SOCK_STREAM};
+    struct addrinfo *addresses = NULL;
+
+    if (0 != getaddrinfo(self->host, self->port, &hints, &addresses))
+        addresses = NULL;
+
+    pthread_mutex_lock(&self->lock);
+    self->addresses = addresses;
+    self->done = true;
+    const bool left = self->left;
+    pthread_cond_signal(&self->cond);
+    pthread_mutex_unlock(&self->lock);
+
+    if (left) lookup_free(self);
+    return NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static Lookup *lookup_start(const ov_socket_configuration *config) {
+
+    Lookup *self = calloc(1, sizeof(Lookup));
+    if (!self) return NULL;
+
+    if (0 != pthread_mutex_init(&self->lock, NULL)) {
+        free(self);
+        return NULL;
+    }
+
+    if (0 != ov_arch_pthread_cond_init(&self->cond)) {
+        pthread_mutex_destroy(&self->lock);
+        free(self);
+        return NULL;
+    }
+
+    snprintf(self->host, sizeof(self->host), "%s", config->host);
+    snprintf(self->port, sizeof(self->port), "%u", (unsigned)config->port);
+
+    // signals are for the threads which are there already
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old);
+
+    pthread_t thread;
+    const bool ok = (0 == pthread_create(&thread, NULL, lookup_run, self));
+    if (ok) pthread_detach(thread);
+
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+
+    if (ok) return self;
+
+    lookup_free(self);
+    return NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The addresses of the host of entry, looked up. Blocks, but for as long as the
+ * io is not freed only: its end waited for the resolver.
+ *
+ * @returns false if there are none */
+static bool connecting_lookup(Connecting *entry, const atomic_bool *freeing) {
+
+    Lookup *lookup = lookup_start(&entry->item->config.socket);
+
+    // no thread: by this one
+    if (!lookup) return connecting_resolve(entry, false);
+
+    pthread_mutex_lock(&lookup->lock);
+
+    while (!lookup->done && !atomic_load(freeing))
+        ov_arch_pthread_cond_wait_usec(&lookup->cond, &lookup->lock,
+                                       LOOKUP_WAIT_USEC);
+
+    const bool done = lookup->done;
+    lookup->left = !done;
+
+    if (done) {
+        entry->addresses = lookup->addresses;
+        lookup->addresses = NULL;
+    }
+
+    pthread_mutex_unlock(&lookup->lock);
+
+    // else it is of the thread
+    if (done) lookup_free(lookup);
+
+    entry->open = entry->addresses;
+    return NULL != entry->open;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -1662,7 +1980,6 @@ static void connecting_done(ov_thread_loop *self, ov_io *io, Connecting *entry,
                             int socket) {
 
     const ov_io_socket_config *config = &entry->item->config;
-    const uint64_t serial = entry->item->serial;
 
     bool handed_over = false;
 
@@ -1682,7 +1999,8 @@ static void connecting_done(ov_thread_loop *self, ov_io *io, Connecting *entry,
 
             out->socket = socket;
             out->config = *config;
-            out->serial = serial;
+            out->flight = entry->item->flight;
+            entry->item->flight = NULL;
 
             if (ov_thread_loop_send_message(self, (ov_thread_message *)out,
                                             OV_RECEIVER_EVENT_LOOP)) {
@@ -1693,6 +2011,8 @@ static void connecting_done(ov_thread_loop *self, ov_io *io, Connecting *entry,
 
             } else {
 
+                entry->item->flight = out->flight;
+                out->flight = NULL;
                 out->socket = -1;
                 out = ov_data_pointer_free(out);
             }
@@ -1702,15 +2022,10 @@ static void connecting_done(ov_thread_loop *self, ov_io *io, Connecting *entry,
             close(socket);
     }
 
-    if (!handed_over) {
-
-        // tried again with exponential backoff, if not cancelled meanwhile
-        if (config->auto_reconnect)
-            queue_reconnect_backoff(io, config, serial,
-                                    entry->item->failures + 1, 0);
-
-        reconnects_done(io, 1);
-    }
+    // tried again with exponential backoff, if not cancelled meanwhile
+    if (!handed_over && config->auto_reconnect)
+        queue_reconnect_backoff(io, config, entry->item->flight,
+                                entry->item->failures + 1, 0);
 
     connecting_free(entry);
 }
@@ -1804,12 +2119,17 @@ static void connect_due(ov_thread_loop *self, ov_io *io) {
     }
 
     if (connector_held) {
-        while (!ov_thread_lock_lock(&io->reconnects.lock)) {
-            if (atomic_load(&io->freeing))
-                break;
+
+        bool locked = ov_thread_lock_lock(&io->reconnects.lock);
+        while (!locked && !atomic_load(&io->freeing))
+            locked = ov_thread_lock_lock(&io->reconnects.lock);
+
+        /* Not locked: the io is freed, nobody connects any more, and the
+         * lock is the one of somebody else */
+        if (locked) {
+            io->reconnects.connector = false;
+            ov_thread_lock_unlock(&io->reconnects.lock);
         }
-        io->reconnects.connector = false;
-        ov_thread_lock_unlock(&io->reconnects.lock);
     }
 
     while (active) {
@@ -1817,12 +2137,10 @@ static void connect_due(ov_thread_loop *self, ov_io *io) {
         active = entry->next;
         entry->next = NULL;
 
-        if (atomic_load(&io->freeing)) {
-            reconnects_done(io, 1);
+        if (atomic_load(&io->freeing))
             connecting_free(entry);
-        } else {
+        else
             connecting_done(self, io, entry, -1);
-        }
     }
 }
 
@@ -1845,9 +2163,7 @@ static void resolve_names(ov_thread_loop *self, ov_io *io) {
         if (entry) {
             io->reconnects.names = entry->next;
             entry->next = NULL;
-            cancelled = reconnect_is_cancelled(
-                io, entry->item->config.callbacks.userdata,
-                entry->item->serial);
+            cancelled = flight_cancelled(entry->item->flight);
         } else {
             if (io->reconnects.resolvers > 0)
                 io->reconnects.resolvers--;
@@ -1860,12 +2176,11 @@ static void resolve_names(ov_thread_loop *self, ov_io *io) {
             return;
 
         if (cancelled) {
-            reconnects_done(io, 1);
             connecting_free(entry);
             continue;
         }
 
-        if (!connecting_resolve(entry, false)) {
+        if (!connecting_lookup(entry, &io->freeing)) {
             connecting_done(self, io, entry, -1);
             continue;
         }
@@ -1911,11 +2226,10 @@ static void connecting_start(ov_thread_loop *self, ov_io *io,
     if (!entry) {
 
         if (item->config.auto_reconnect)
-            queue_reconnect_backoff(io, &item->config, item->serial,
+            queue_reconnect_backoff(io, &item->config, item->flight,
                                     item->failures + 1, 0);
 
-        ov_data_pointer_free(item);
-        reconnects_done(io, 1);
+        reconnect_free(item);
         return;
     }
 
@@ -1930,11 +2244,8 @@ static void connecting_start(ov_thread_loop *self, ov_io *io,
         return;
     }
 
-    if (atomic_load(&io->freeing) ||
-        reconnect_is_cancelled(io, item->config.callbacks.userdata,
-                               item->serial)) {
+    if (atomic_load(&io->freeing) || flight_cancelled(item->flight)) {
         ov_thread_lock_unlock(&io->reconnects.lock);
-        reconnects_done(io, 1);
         connecting_free(entry);
         return;
     }
@@ -1949,11 +2260,8 @@ static void connecting_start(ov_thread_loop *self, ov_io *io,
         return;
     }
 
-    if (atomic_load(&io->freeing) ||
-        reconnect_is_cancelled(io, item->config.callbacks.userdata,
-                               item->serial)) {
+    if (atomic_load(&io->freeing) || flight_cancelled(item->flight)) {
         ov_thread_lock_unlock(&io->reconnects.lock);
-        reconnects_done(io, 1);
         connecting_free(entry);
         return;
     }
@@ -2050,7 +2358,7 @@ static bool handle_in_loop(ov_thread_loop *self, ov_thread_message *msg) {
      * connected: the userdata may be gone, the socket is closed with the
      * message. */
 
-    if (reconnect_is_cancelled(io, in->config.callbacks.userdata, in->serial))
+    if (flight_cancelled(in->flight))
         goto error;
 
     int socket = in->socket;
@@ -2080,7 +2388,7 @@ OV_IO_INTERNAL ov_thread_loop *start_connect_thread(ov_event_loop *loop,
 
 static bool search_listener(const void *key, void *val, void *data) {
 
-    if (!key)
+    if (!val)
         return true;
     Connection *conn = (Connection *)val;
     struct container1 *container = (struct container1 *)data;
@@ -2422,6 +2730,8 @@ OV_IO_INTERNAL bool io_stream(int socket, uint8_t events, void *data) {
     ov_io *self = ov_io_cast(data);
     if (!self)
         goto error;
+
+    timers_retry(self);
 
     Connection *conn =
         (Connection *)ov_dict_get(self->connections, (void *)(intptr_t)socket);
@@ -2766,7 +3076,8 @@ struct evict_search {
 
 static bool find_evictable(const void *key, void *val, void *data) {
 
-    if (!key)
+    UNUSED(key); // the fd, 0 is one
+    if (!val)
         return true;
 
     Connection *conn = (Connection *)val;
@@ -3180,6 +3491,38 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+/* conn, which was not reported to anybody yet, failed: it is closed, and
+ * queued for a reconnect. Within a call of the user of the io (deferred) that
+ * is done by the loop, as the close callback is not to run within the call. */
+static void client_connection_failed(ov_io *self, Connection *conn,
+                                     const ov_io_socket_config *config,
+                                     bool deferred) {
+
+    const int socket = conn->socket;
+
+    if (deferred) {
+
+        // nothing of it is delivered any more
+        conn->closing = true;
+        conn->close_after_flush = false;
+        ov_event_loop_unset(self->config.loop, socket, NULL);
+
+        if (defer(self, conn, OV_IO_DEFERRED_CLOSE))
+            return;
+
+        // not possible: closed without the callback
+        conn->config.auto_reconnect = false;
+        conn->config.callbacks = (ov_io_callback){0};
+    }
+
+    ov_dict_del(self->connections, (void *)(intptr_t)socket);
+
+    if (deferred && config->auto_reconnect)
+        queue_reconnect(self, config);
+}
+
+/*----------------------------------------------------------------------------*/
+
 OV_IO_INTERNAL int register_client_connection(ov_io *self, int socket,
                                       ov_io_socket_config config,
                                       bool defer_connected) {
@@ -3228,7 +3571,7 @@ OV_IO_INTERNAL int register_client_connection(ov_io *self, int socket,
     if (TLS == config.socket.type) {
 
         if (!init_ssl_client(self, conn)) {
-            ov_dict_del(self->connections, (void *)(intptr_t)socket);
+            client_connection_failed(self, conn, &config, defer_connected);
             goto error;
         }
 
@@ -3239,7 +3582,7 @@ OV_IO_INTERNAL int register_client_connection(ov_io *self, int socket,
 
     if (!set_events(self, conn, conn->io_data.out_enabled)) {
 
-        ov_dict_del(self->connections, (void *)(intptr_t)socket);
+        client_connection_failed(self, conn, &config, defer_connected);
         goto error;
     }
 
@@ -3248,7 +3591,7 @@ OV_IO_INTERNAL int register_client_connection(ov_io *self, int socket,
         if (defer_connected) {
 
             if (!defer(self, conn, OV_IO_DEFERRED_CONNECTED)) {
-                ov_dict_del(self->connections, (void *)(intptr_t)socket);
+                client_connection_failed(self, conn, &config, true);
                 goto error;
             }
 

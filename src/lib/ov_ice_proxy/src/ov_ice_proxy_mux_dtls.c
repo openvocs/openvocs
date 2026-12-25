@@ -455,6 +455,39 @@ static void dtls_timer_cancel(Pair *pair) {
 
 /*----------------------------------------------------------------------------*/
 
+static bool dtls_is_done(const Pair *pair) {
+
+    return pair->dtls.ssl &&
+           (pair->dtls.handshaked || SSL_is_init_finished(pair->dtls.ssl));
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The handshake is done, but there is nothing to check the certificate with
+ * yet: the peer was faster than its answer (see get_profile) */
+static bool dtls_waits_for_answer(const Pair *pair) {
+
+    return dtls_is_done(pair) && !pair->srtp.ready && pair->stream &&
+           (0 == pair->stream->remote.fingerprint[0]);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static uint64_t answer_timeout_usecs(const Pair *pair) {
+
+    const uint64_t usecs =
+        (pair->stream && pair->stream->session && pair->stream->session->proxy)
+            ? pair->stream->session->proxy->public.config.config.timeouts.stun
+                  .session_timeout_usecs
+            : 0;
+
+    return (usecs < OV_ICE_PROXY_DTLS_HANDSHAKE_USECS)
+               ? OV_ICE_PROXY_DTLS_HANDSHAKE_USECS
+               : usecs;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static void dtls_timer_update(Pair *pair) {
 
     if (!pair)
@@ -462,15 +495,28 @@ static void dtls_timer_update(Pair *pair) {
 
     dtls_timer_cancel(pair);
 
-    if (!pair->dtls.ssl || pair->dtls.handshaked ||
-        SSL_is_init_finished(pair->dtls.ssl))
+    if (!pair->dtls.ssl)
         return;
+
+    const bool waits = dtls_waits_for_answer(pair);
+
+    if (!waits && dtls_is_done(pair))
+        return;
+
+    /* The peer is done and does not start again: kept as long as the session
+     * waits to be completed. With the 15 s of a handshake, an answer later
+     * than that gave no audio. */
+    if (waits && !pair->dtls.waits_for_answer) {
+        pair->dtls.waits_for_answer = true;
+        pair->dtls.handshake_deadline_usec =
+            ov_time_get_current_time_usecs() + answer_timeout_usecs(pair);
+    }
 
     bool have_timeout = false;
     uint64_t usec = 0;
 
     struct timeval tv = {0};
-    if (1 == DTLSv1_get_timeout(pair->dtls.ssl, &tv)) {
+    if (!waits && (1 == DTLSv1_get_timeout(pair->dtls.ssl, &tv))) {
         have_timeout = true;
         if (tv.tv_sec > 0 || tv.tv_usec > 0)
             usec = (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
@@ -520,9 +566,19 @@ static bool dtls_retransmit_timer(uint32_t timer_id, void *data) {
 
     pair->dtls.timer = OV_TIMER_INVALID;
 
-    if (!pair->dtls.ssl || pair->dtls.handshaked ||
-        SSL_is_init_finished(pair->dtls.ssl))
+    if (!pair->dtls.ssl)
         return true;
+
+    const bool waits = dtls_waits_for_answer(pair);
+
+    if (!waits && dtls_is_done(pair)) {
+
+        // the answer is there by now (dtls_answer_known)
+        if (!pair->srtp.ready)
+            get_profile(pair);
+
+        return true;
+    }
 
     /* Bound passive DTLS handshakes (e.g. DTLS 1.3 HRR where OpenSSL does
      * not retransmit and DTLSv1_handle_timeout() stays 0) so an uncompleted
@@ -531,6 +587,11 @@ static bool dtls_retransmit_timer(uint32_t timer_id, void *data) {
         (ov_time_get_current_time_usecs() >=
          pair->dtls.handshake_deadline_usec)) {
         dtls_drop(pair);
+        return true;
+    }
+
+    if (waits) {
+        dtls_timer_update(pair);
         return true;
     }
 
@@ -576,6 +637,7 @@ OV_ICE_MUX_INTERNAL void dtls_drop(Pair *pair) {
     pair->dtls.write = NULL;
     pair->dtls.handshaked = false;
     pair->dtls.handshake_deadline_usec = 0;
+    pair->dtls.waits_for_answer = false;
 
     srtp_unset_data(pair);
 }
@@ -601,6 +663,7 @@ OV_ICE_MUX_INTERNAL bool pair_adopt_dtls(Pair *pair, Pair *from) {
     pair->dtls.type = from->dtls.type;
     pair->dtls.handshaked = from->dtls.handshaked;
     pair->dtls.handshake_deadline_usec = from->dtls.handshake_deadline_usec;
+    pair->dtls.waits_for_answer = from->dtls.waits_for_answer;
 
     pair->srtp.ready = from->srtp.ready;
     pair->srtp.profile = from->srtp.profile;
@@ -617,10 +680,39 @@ OV_ICE_MUX_INTERNAL bool pair_adopt_dtls(Pair *pair, Pair *from) {
     if (pair->dtls.write)
         BIO_set_data(pair->dtls.write, pair);
 
-    if (pair->dtls.ssl && !pair->dtls.handshaked)
+    if (pair->dtls.ssl)
         dtls_timer_update(pair);
 
     return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+OV_ICE_MUX_INTERNAL void dtls_answer_known(Stream *stream) {
+
+    if (!stream || !stream->session || !stream->session->proxy ||
+        (0 == stream->remote.fingerprint[0]))
+        return;
+
+    ov_event_loop *loop = stream->session->proxy->public.config.loop;
+
+    for (Pair *pair = stream->pairs; pair; pair = ov_node_next(pair)) {
+
+        if (!dtls_is_done(pair) || pair->srtp.ready)
+            continue;
+
+        /* Not at once: the answer is still processed, and whoever is told
+         * that the session is completed may drop it */
+
+        dtls_timer_cancel(pair);
+
+        if (loop && loop->timer.set)
+            pair->dtls.timer =
+                loop->timer.set(loop, 1, pair, dtls_retransmit_timer);
+
+        if (OV_TIMER_INVALID == pair->dtls.timer)
+            dtls_drop(pair);
+    }
 }
 
 /*----------------------------------------------------------------------------*/
@@ -630,7 +722,17 @@ OV_ICE_MUX_INTERNAL bool get_profile(Pair *pair) {
     if (!pair || !pair->dtls.ssl)
         return false;
 
-    if (!SSL_is_init_finished(pair->dtls.ssl))
+    // (not only SSL_is_init_finished: with OpenSSL 3.0 one forged record
+    // after the handshake makes that false for good, see dtls_io)
+    if (!dtls_is_done(pair))
+        return false;
+
+    /* The peer was faster than its answer (a lost segment of its WebSocket,
+     * a busy vocs): nothing to check the certificate with yet. The
+     * association is kept without keys until then (dtls_answer_known), no
+     * longer than the session waits to be completed. It was dropped, while it was done for the
+     * peer: there was no audio for the whole session. */
+    if (dtls_waits_for_answer(pair))
         return false;
 
     if (!peer_certificate_matches(pair)) {
@@ -958,6 +1060,10 @@ static bool dtls_handshake_passive(ov_ice_proxy *self, Pair *pair,
 
     if (r >= 1) {
 
+        /* What DTLSv1_listen left in the error queue of the thread is no
+         * error of the handshake: SSL_get_error looks at the queue first */
+        ERR_clear_error();
+
         /* The ClientHello with a valid cookie: the handshake continues
          * (man DTLSv1_listen), the ServerHello was sent with the next
          * datagram of the peer only, i.e. its retransmission. */
@@ -993,6 +1099,7 @@ static bool dtls_handshake_passive(ov_ice_proxy *self, Pair *pair,
         /* DTLSv1_listen() did not verify a cookie: drop the uncommitted
          * SSL object so subsequent packets cannot bypass DTLSv1_listen()
          * via dtls_io() or pin the pair without a deadline. */
+        ERR_clear_error();
         dtls_drop(pair);
         return true;
     }
@@ -1010,8 +1117,11 @@ done:
             ov_time_get_current_time_usecs() + OV_ICE_PROXY_DTLS_HANDSHAKE_USECS;
 
     dtls_timer_update(pair);
+    ERR_clear_error();
     return true;
 error:
+    // (the queue is the one of the thread, of all connections)
+    ERR_clear_error();
     dtls_drop(pair);
     return false;
 }
@@ -1313,6 +1423,11 @@ static bool renew_dtls_keys(uint32_t timer_id, void *data) {
             next_usec = 10000000ULL;
     }
 
+    ov_dtls_ctx_log_expiry_daily(self->dtls.ctx,
+                                 self->public.config.config.dtls.cert,
+                                 &self->dtls.expiry_logged_usec);
+    sessions_timers_retry(self);
+
     if (self->public.config.loop) {
         self->timer.dtls_key_renew = self->public.config.loop->timer.set(
             self->public.config.loop, next_usec, self, renew_dtls_keys);
@@ -1408,6 +1523,11 @@ OV_ICE_MUX_INTERNAL bool configure_dtls(ov_ice_proxy *self) {
 
     if (!load_certificates(self->dtls.ctx, &self->public.config, "DTLS"))
         goto error;
+
+    self->dtls.expiry_logged_usec = 0;
+    ov_dtls_ctx_log_expiry_daily(self->dtls.ctx,
+                                 self->public.config.config.dtls.cert,
+                                 &self->dtls.expiry_logged_usec);
 
     if (!ov_ice_proxy_generic_dtls_cookie_store_initialize(
             self->dtls.cookies,

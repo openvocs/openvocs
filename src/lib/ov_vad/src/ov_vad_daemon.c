@@ -56,30 +56,18 @@ struct ov_vad_daemon {
 
 /*----------------------------------------------------------------------------*/
 
-/* Only a regular file below DIR without symlinks or ".." */
-static bool password_path_allowed(const char *path) {
-
-    return ov_peer_login_path_allowed(path, OV_VAD_DAEMON_PASSWORD_DIR);
-}
-
-/*----------------------------------------------------------------------------*/
-
 static bool vad_config_valid(const ov_vad_app_config *config) {
 
     if (!config || !config->loop || !config->io) return false;
     if (0 == config->manager.host[0]) return false;
     if (0 == config->login.path[0]) return false;
-    if (!password_path_allowed(config->login.path)) {
-        ov_log_error("VAD: password file %s is not below %s",
-                     ov_string_sanitize(config->login.path),
-                     OV_VAD_DAEMON_PASSWORD_DIR);
-        return false;
-    }
     if (0 != access(config->login.path, R_OK)) return false;
     if (!isfinite(config->core.vad.zero_crossings_rate_threshold_hertz) ||
         !isfinite(config->core.vad.powerlevel_density_threshold_db))
         return false;
-    return true;
+    // as ov_vad_app_create: the app which runs is stopped before that
+    return ov_peer_login_socket_allowed(&config->manager, config->plaintext,
+                                        "VAD manager");
 }
 
 /*----------------------------------------------------------------------------*/
@@ -104,6 +92,17 @@ static bool cb_configuration(void *userdata, const ov_value *input) {
     ov_vad_app_config config = ov_vad_app_config_from_value(value);
     config.loop = self->config.loop;
     config.io = self->config.io;
+
+    /* The password and whether it may be sent in the clear are the ones of
+     * the local config: the control must not send the password to a host of
+     * its choice. */
+    ov_peer_login_local local = {.plaintext = self->config.plaintext};
+    memcpy(local.path, self->config.login.path, sizeof(local.path));
+
+    if (!ov_peer_login_local_apply(&local, config.login.path,
+                                   sizeof(config.login.path), &config.plaintext,
+                                   "VAD"))
+        config.login.path[0] = 0;
 
     if (!vad_config_valid(&config)) {
         ov_log_error("invalid VAD config assigned by the control");
@@ -160,6 +159,13 @@ ov_vad_daemon_create(ov_vad_daemon_config config) {
     if (!self) goto error;
 
     self->magic_bytes = OV_VAD_DAEMON_MAGIC_BYTES;
+
+    // the password file of the services, if none is configured
+    if (0 == config.login.path[0]) {
+        ov_peer_login_local local =
+            ov_peer_login_local_from_value(NULL, OV_VAD_DAEMON_PASSWORD_DIR);
+        memcpy(config.login.path, local.path, sizeof(config.login.path));
+    }
 
     config.control.loop = config.loop;
     config.control.io = config.io;
@@ -218,6 +224,15 @@ ov_vad_daemon_config_from_value(const ov_value *input) {
     const ov_value *config = ov_value_object_get(input, "control");
     if (!config) config = input;
 
-    return (ov_vad_daemon_config){
+    ov_vad_daemon_config out = {
         .control = ov_core_client_config_from_value(config)};
+
+    // the login at the manager is never the one of the control
+    ov_peer_login_local local =
+        ov_peer_login_local_from_value(config, OV_VAD_DAEMON_PASSWORD_DIR);
+
+    out.plaintext = local.plaintext;
+    memcpy(out.login.path, local.path, sizeof(out.login.path));
+
+    return out;
 }

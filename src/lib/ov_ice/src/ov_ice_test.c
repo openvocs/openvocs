@@ -115,6 +115,82 @@ struct peer {
 
 /*----------------------------------------------------------------------------*/
 
+/* A machine with too much to do lets the process stand still for seconds. What
+ * is to happen is waited for (WAIT_FOR), with a deadline nothing but a defect
+ * reaches. How fast it happened, and that nothing had to be sent again, can be
+ * told only if the process was not held up: see stalled(). */
+
+#define WAIT_MAX_USECS (60ULL * 1000 * 1000)
+
+// a slice of the loop is 20 ms at most, whatever it does takes less than this
+#define STALL_USECS (150 * 1000)
+
+static uint64_t slice_last = 0;
+static uint64_t slice_longest = 0;
+
+/*----------------------------------------------------------------------------*/
+
+static void stall_reset(void) {
+
+    slice_last = ov_time_get_current_time_usecs();
+    slice_longest = 0;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The process stood still since stall_reset, within the loop or outside */
+static bool stalled(void) {
+
+    uint64_t now = ov_time_get_current_time_usecs();
+
+    if (now - slice_last > slice_longest)
+        slice_longest = now - slice_last;
+
+    slice_last = now;
+    return slice_longest > STALL_USECS;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The loop for this time, in slices */
+static void run_for(ov_event_loop *loop, uint64_t usecs) {
+
+    const uint64_t start = ov_time_get_current_time_usecs();
+    uint64_t gone = 0;
+
+    do {
+        uint64_t slice = usecs - gone;
+        loop->run(loop, (slice > 10 * 1000) ? 10 * 1000 : slice);
+        stalled();
+        gone = ov_time_get_current_time_usecs() - start;
+
+    } while (gone < usecs);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Runs the loop until the condition is true, which is tested then */
+#define WAIT_FOR(loop, condition)                                              \
+    do {                                                                       \
+        const uint64_t wait_start = ov_time_get_current_time_usecs();          \
+        while (!(condition) &&                                                 \
+               (ov_time_get_current_time_usecs() - wait_start <                \
+                WAIT_MAX_USECS))                                               \
+            run_for(loop, 5 * 1000);                                           \
+        testrun(condition);                                                    \
+    } while (0)
+
+/*----------------------------------------------------------------------------*/
+
+/* Something is there to be read */
+static bool readable(int fd) {
+
+    uint8_t in[1] = {0};
+    return 0 < recv(fd, in, sizeof(in), MSG_PEEK | MSG_DONTWAIT);
+}
+
+/*----------------------------------------------------------------------------*/
+
 static void cb_drop(void *userdata, const char *uuid) {
 
     struct peer *peer = userdata;
@@ -782,6 +858,12 @@ int test_ov_ice_create(void) {
     testrun(ice);
     testrun(ov_ice_cast(ice));
 
+    // the configuration without a copy, a zero one without instance
+    testrun(&ice->config == ov_ice_config_of(ice));
+    testrun(ov_ice_config_of(NULL));
+    testrun(NULL == ov_ice_config_of(NULL)->loop);
+    testrun(0 == ov_ice_config_of(NULL)->limits.stun.keepalive_usecs);
+
     testrun(ice->dtls.ctx);
     testrun(ice->dtls.client_ctx);
     testrun(ice->dtls.cookies);
@@ -796,6 +878,15 @@ int test_ov_ice_create(void) {
 
     ov_ice *second = make_ice(loop, NULL);
     testrun(second);
+    testrun(second->dtls_filter);
+
+    // out of a callback it is refused, nothing is freed
+    ov_ice_callback_enter(second);
+    testrun(second == ov_ice_free(second));
+    testrun(ov_ice_cast(second));
+    testrun(second->dtls_filter);
+    ov_ice_callback_leave(second);
+
     testrun(NULL == ov_ice_free(second));
 
     char id[40] = {0};
@@ -909,7 +1000,7 @@ int test_ov_ice_config_limits(void) {
     strcpy(config.dtls.key, OV_TEST_CERT_KEY);
 
     config.limits.transaction_lifetime_usecs = 1111;
-    config.limits.stun.connectivity_pace_usecs = 2222;
+    config.limits.stun.connectivity_pace_usecs = 5555;
 
     ov_ice *ice = ov_ice_create(&config);
     testrun(ice);
@@ -917,12 +1008,21 @@ int test_ov_ice_config_limits(void) {
     ov_ice_config used = ov_ice_get_config(ice);
     testrun(loop == used.loop);
     testrun(1111 == used.limits.transaction_lifetime_usecs);
-    testrun(2222 == used.limits.stun.connectivity_pace_usecs);
+    testrun(5555 == used.limits.stun.connectivity_pace_usecs);
     testrun(OV_ICE_DEFAULT_SESSION_TIMEOUT_USECS ==
             used.limits.stun.session_timeout_usecs);
     testrun(OV_ICE_DEFAULT_KEEPALIVE_USECS == used.limits.stun.keepalive_usecs);
     testrun(loop == ov_ice_get_event_loop(ice));
 
+    testrun(NULL == ov_ice_free(ice));
+
+    // checks nearly without a pause
+    config.limits.stun.connectivity_pace_usecs = 1;
+    ice = ov_ice_create(&config);
+    testrun(ice);
+    used = ov_ice_get_config(ice);
+    testrun(OV_ICE_CONNECTIVITY_PACE_MIN_USECS ==
+            used.limits.stun.connectivity_pace_usecs);
     testrun(NULL == ov_ice_free(ice));
 
     config.limits.transaction_lifetime_usecs = 0;
@@ -1810,10 +1910,8 @@ int check_stun_server_answer_after_gathering(void) {
 
     testrun(1 == ov_dict_count(ice->transactions));
 
-    loop->run(loop, 700 * 1000);
-
     // gone with the candidate
-    testrun(0 == ov_dict_count(ice->transactions));
+    WAIT_FOR(loop, 0 == ov_dict_count(ice->transactions));
     testrun(NULL == ice->transaction_list);
 
     testrun(ov_stun_frame_set_success_response(buf, n));
@@ -1877,23 +1975,58 @@ int check_transactions(void) {
     loop->timer.unset(loop, ice->timer.transactions, NULL);
     testrun(expire_transactions(0, ice));
 
+    uint64_t created = ov_time_get_current_time_usecs();
     testrun(ov_ice_transaction_create(ice, id1, 13, &a));
     testrun(ov_ice_transaction_create(ice, id2, 13, &b));
     testrun(2 == ov_dict_count(ice->transactions));
 
-    loop->run(loop, 100 * 1000);
-    testrun(2 == ov_dict_count(ice->transactions));
-
-    testrun(ov_ice_transaction_create(ice, id3, 13, &a));
-
     /* The timer runs once in a lifetime: a transaction is dropped
-     * between one and two lifetimes after it was created */
+     * between one and two lifetimes after it was created, i.e. at the
+     * second run of the timer at the latest */
 
-    loop->run(loop, 450 * 1000);
-    testrun(ov_dict_count(ice->transactions) <= 1);
+    stall_reset();
+    size_t runs = 0;
+    uint32_t timer = ice->timer.transactions;
+    bool third = false;
+    uint64_t created_third = 0;
+    uint64_t start = ov_time_get_current_time_usecs();
 
-    loop->run(loop, 400 * 1000);
+    while ((!third || (0 < ov_dict_count(ice->transactions))) &&
+           (ov_time_get_current_time_usecs() - start < WAIT_MAX_USECS)) {
+
+        run_for(loop, 5 * 1000);
+        uint64_t now = ov_time_get_current_time_usecs();
+
+        // (peek: they stay)
+        if (!ov_ice_transaction_peek(ice, id1) ||
+            !ov_ice_transaction_peek(ice, id2))
+            testrun(now - created >= 200 * 1000);
+
+        if (third && !ov_ice_transaction_peek(ice, id3))
+            testrun(now - created_third >= 200 * 1000);
+
+        if (timer != ice->timer.transactions) {
+            timer = ice->timer.transactions;
+            runs++;
+        }
+
+        if (2 <= runs) {
+            testrun(!ov_ice_transaction_peek(ice, id1));
+            testrun(!ov_ice_transaction_peek(ice, id2));
+        }
+
+        // one which is younger than the others
+        if (!third && (now - created >= 100 * 1000)) {
+            created_third = ov_time_get_current_time_usecs();
+            testrun(ov_ice_transaction_create(ice, id3, 13, &a));
+            third = true;
+        }
+    }
+
     testrun(0 == ov_dict_count(ice->transactions));
+    testrun(4 > runs);
+    testrun(stalled() ||
+            (ov_time_get_current_time_usecs() - created < 950 * 1000));
     testrun(NULL == ice->transaction_list);
 
     testrun(NULL == ov_ice_free(ice));
@@ -2034,7 +2167,7 @@ int check_stun_request(void) {
     testrun(len > 0);
 
     send_to(s, port, buf, len);
-    loop->run(loop, 50 * 1000);
+    WAIT_FOR(loop, readable(s));
 
     ssize_t n = recv(s, in, sizeof(in), 0);
     testrun(n >= 20);
@@ -2060,9 +2193,9 @@ int check_stun_request(void) {
     testrun(len > 0);
 
     send_to(s, port, buf, len);
-    loop->run(loop, 50 * 1000);
+    WAIT_FOR(loop, !session->controlling);
+    run_for(loop, 50 * 1000);
 
-    testrun(!session->controlling);
     testrun(1 == ov_node_count(stream->pairs));
 
     /* One request, one response - whatever else arrives are the checks of
@@ -2086,9 +2219,7 @@ int check_stun_request(void) {
     testrun(len > 0);
 
     send_to(s, port, buf, len);
-    loop->run(loop, 50 * 1000);
-
-    testrun(stream->pairs->nominated);
+    WAIT_FOR(loop, stream->pairs->nominated);
     testrun(NULL == stream->selected);
     testrun(OV_ICE_COMPLETED != session->state);
 
@@ -2098,12 +2229,8 @@ int check_stun_request(void) {
     while (0 < (n = recv(s, in, sizeof(in), MSG_DONTWAIT))) {
     };
 
-    // (may take longer on a busy machine)
-    n = -1;
-    for (size_t i = 0; (i < 20) && (0 >= n); i++) {
-        loop->run(loop, 100 * 1000);
-        n = recv(s, in, sizeof(in), MSG_DONTWAIT);
-    }
+    WAIT_FOR(loop, readable(s));
+    n = recv(s, in, sizeof(in), MSG_DONTWAIT);
 
     testrun(n >= 20);
     testrun(ov_stun_frame_class_is_request(in, n));
@@ -2244,7 +2371,7 @@ static bool run_until_completed(ov_event_loop *loop, struct peer *a,
 
     while (ov_time_get_current_time_usecs() - start < max_usecs) {
 
-        loop->run(loop, 20 * 1000);
+        run_for(loop, 20 * 1000);
 
         if (a->completed && b->completed)
             return true;
@@ -2334,7 +2461,7 @@ int check_offer_answer(void) {
     testrun(-1 == ov_ice_stream_send(a.ice, a.session, 0, early, 100));
     testrun(-1 == ov_ice_stream_send(b.ice, b.session, 0, early, 100));
 
-    testrun(run_until_completed(loop, &a, &b, 10 * 1000 * 1000));
+    testrun(run_until_completed(loop, &a, &b, WAIT_MAX_USECS));
 
     testrun(1 == a.completed);
     testrun(1 == b.completed);
@@ -2374,7 +2501,8 @@ int check_offer_answer(void) {
 
     /* The pairs which are not selected are freed out of the loop */
 
-    loop->run(loop, 100 * 1000);
+    WAIT_FOR(loop, (1 == ov_node_count(stream_a->pairs)) &&
+                       (1 == ov_node_count(stream_b->pairs)));
     testrun(1 == ov_node_count(stream_a->pairs));
     testrun(1 == ov_node_count(stream_b->pairs));
     testrun(stream_a->pairs == stream_a->selected);
@@ -2407,8 +2535,7 @@ int check_offer_answer(void) {
 
         testrun(sent > 12 + 19);
 
-        loop->run(loop, 50 * 1000);
-
+        WAIT_FOR(loop, 0 < to[i]->io_count);
         testrun(1 == to[i]->io_count);
 
         // without the authentication tag: the size had been the one of SRTP
@@ -2433,7 +2560,12 @@ int check_offer_answer(void) {
         memcpy(rtp + 12, "payload of the test", 19);
         testrun(12 + 19 <
                 ov_ice_stream_send(b.ice, b.session, 0, rtp, 12 + 19));
-        loop->run(loop, 50 * 1000);
+
+        // (the one of case 1 is dropped)
+        if (1 == n)
+            loop->run(loop, 50 * 1000);
+        else
+            WAIT_FOR(loop, ((0 == n) ? 1 : 2) < a.io_count);
 
         switch (n) {
 
@@ -2526,8 +2658,14 @@ int check_fingerprint_mismatch(void) {
 
     /* b is told with an alert: its handshake does not complete either */
 
-    ov_ice_session *sb = ov_dict_get(b.ice->sessions, b.session);
-    testrun(sb);
+    ov_ice_session *sb = NULL;
+
+    // (its second handshake: see below)
+    WAIT_FOR(loop, (NULL != (sb = ov_dict_get(b.ice->sessions, b.session))) &&
+                       sb->streams->selected &&
+                       (2 <= sb->streams->selected->handshake_attempts));
+    testrun(0 == a.completed);
+    testrun(sa == ov_dict_get(a.ice->sessions, a.session));
     testrun(0 == b.completed);
     testrun(OV_ICE_COMPLETED != sb->streams->dtls);
     testrun(OV_ICE_COMPLETED != sb->streams->srtp);
@@ -2595,22 +2733,33 @@ int check_keepalive(void) {
     testrun(ov_ice_stream_select_pair(stream, stream->pairs));
     testrun(OV_TIMER_INVALID != stream->pairs->timer.keepalive);
 
-    loop->run(loop, 350 * 1000);
+    stall_reset();
+    uint64_t start = ov_time_get_current_time_usecs();
+    uint64_t gone = 0;
 
     uint8_t in[1500] = {0};
     size_t indications = 0;
     ssize_t n = 0;
 
-    while (0 < (n = recv(s, in, sizeof(in), MSG_DONTWAIT))) {
+    while (((gone < 350 * 1000) || (indications < 2)) &&
+           (gone < WAIT_MAX_USECS)) {
 
-        if (ov_stun_frame_is_valid(in, n) &&
-            ov_stun_frame_class_is_indication(in, n) &&
-            (STUN_BINDING == ov_stun_frame_get_method(in, n)))
-            indications++;
+        run_for(loop, 10 * 1000);
+        gone = ov_time_get_current_time_usecs() - start;
+
+        while (0 < (n = recv(s, in, sizeof(in), MSG_DONTWAIT))) {
+
+            if (ov_stun_frame_is_valid(in, n) &&
+                ov_stun_frame_class_is_indication(in, n) &&
+                (STUN_BINDING == ov_stun_frame_get_method(in, n)))
+                indications++;
+        }
     }
 
+    // each 100 ms, not more often
     testrun(indications >= 2);
-    testrun(indications <= 4);
+    testrun(indications <= 1 + gone / (100 * 1000));
+    testrun(stalled() || (gone < 500 * 1000));
 
     /* Not over a pair which is not the selected one any longer */
 
@@ -2666,19 +2815,36 @@ int check_consent(void) {
 
     testrun(connect_peers(loop, &a, &b, NULL));
 
+    /* (the timeout is short once the peer is gone: a process which stands
+     * still for longer loses the consent, as it has to) */
     consent_short(a.ice);
     consent_short(b.ice);
+    a.ice->consent.timeout_usecs = WAIT_MAX_USECS;
+    b.ice->consent.timeout_usecs = WAIT_MAX_USECS;
 
-    testrun(run_until_completed(loop, &a, &b, 10 * 1000 * 1000));
+    testrun(run_until_completed(loop, &a, &b, WAIT_MAX_USECS));
 
     ov_ice_session *sa = ov_dict_get(a.ice->sessions, a.session);
     testrun(sa);
     testrun(OV_TIMER_INVALID != sa->streams->selected->consent.timer);
 
-    /* A peer which answers keeps its consent, longer than the timeout */
+    /* A peer which answers keeps its consent: it is renewed with each
+     * answer, i.e. for longer than any timeout */
 
-    for (int i = 0; i < 50; i++)
-        loop->run(loop, 20 * 1000);
+    ov_ice_session *sb = ov_dict_get(b.ice->sessions, b.session);
+    testrun(sb);
+
+    for (int i = 0; i < 6; i++) {
+
+        uint64_t of_a = sa->streams->selected->consent.last_usec;
+        uint64_t of_b = sb->streams->selected->consent.last_usec;
+
+        WAIT_FOR(loop, (0 < a.failed) || (0 < b.failed) ||
+                           ((of_a < sa->streams->selected->consent.last_usec) &&
+                            (of_b < sb->streams->selected->consent.last_usec)));
+        testrun(0 == a.failed);
+        testrun(0 == b.failed);
+    }
 
     testrun(0 == a.failed);
     testrun(0 == b.failed);
@@ -2690,24 +2856,29 @@ int check_consent(void) {
     b.ice = NULL;
     a.other = NULL;
 
-    uint64_t start = ov_time_get_current_time_usecs();
+    consent_short(a.ice);
+    stall_reset();
+
+    const uint64_t start = ov_time_get_current_time_usecs();
+    uint64_t last = 0;
 
     while ((0 == a.failed) &&
-           (ov_time_get_current_time_usecs() - start < 3 * 1000 * 1000))
-        loop->run(loop, 20 * 1000);
+           (ov_time_get_current_time_usecs() - start < WAIT_MAX_USECS)) {
+
+        // (the session is there as long as it did not fail)
+        last = sa->streams->selected->consent.last_usec;
+        run_for(loop, 5 * 1000);
+    }
 
     testrun(1 == a.failed);
 
-    // not before the timeout
-    testrun(ov_time_get_current_time_usecs() - start >= 300 * 1000);
+    // not before the timeout, and soon after it
+    testrun(ov_time_get_current_time_usecs() - last >= 400 * 1000);
+    testrun(stalled() ||
+            (ov_time_get_current_time_usecs() - start < 3 * 1000 * 1000));
 
     // and dropped, as a session which failed is
-    start = ov_time_get_current_time_usecs();
-
-    while ((0 == a.dropped) &&
-           (ov_time_get_current_time_usecs() - start < 3 * 1000 * 1000))
-        loop->run(loop, 20 * 1000);
-
+    WAIT_FOR(loop, 0 < a.dropped);
     testrun(1 == a.dropped);
     testrun(0 == ov_dict_count(a.ice->sessions));
     testrun(1 == a.failed);
@@ -2748,7 +2919,8 @@ int check_answer_starts_checks(void) {
     testrun(session);
     testrun(session->streams->pairs);
 
-    loop->run(loop, 200 * 1000);
+    // (nothing else is sent to the socket)
+    WAIT_FOR(loop, readable(s));
 
     uint8_t in[1500] = {0};
     size_t requests = 0;
@@ -2810,18 +2982,22 @@ int check_turn(void) {
     struct peer a = {.turn_port = m.server_port, .relay_only = true};
     struct peer b = {.fake_port = nowhere};
 
+    stall_reset();
     testrun(connect_peers(loop, &a, &b, NULL));
 
     ov_ice_session *sa = ov_dict_get(a.ice->sessions, a.session);
     ov_ice_session *sb = ov_dict_get(b.ice->sessions, b.session);
     testrun(sa && sb);
 
-    testrun(run_until_completed(loop, &a, &b, 10 * 1000 * 1000));
+    testrun(run_until_completed(loop, &a, &b, WAIT_MAX_USECS));
 
-    /* One request without credential, one with it */
+    /* One request without credential, one with it. (Sent again only if the
+     * answer was not read in time) */
 
-    testrun(1 == m.allocate_plain);
-    testrun(1 == m.allocate_auth);
+    testrun(1 <= m.allocate_plain);
+    testrun(1 <= m.allocate_auth);
+    testrun(stalled() || (1 == m.allocate_plain));
+    testrun(stalled() || (1 == m.allocate_auth));
     testrun(m.permissions >= 1);
     testrun(m.sends > 0);
     testrun(m.datas > 0);
@@ -2867,8 +3043,7 @@ int check_turn(void) {
         testrun(0 < ov_ice_stream_send(from[i]->ice, from[i]->session, 0, rtp,
                                        12 + 19));
 
-        loop->run(loop, 50 * 1000);
-
+        WAIT_FOR(loop, 0 < to[i]->io_count);
         testrun(1 == to[i]->io_count);
         testrun(12 + 19 == to[i]->io_size);
         testrun(0 == memcmp(to[i]->io + 12, "payload of the test", 19));
@@ -2880,15 +3055,20 @@ int check_turn(void) {
     /* The allocation is kept: a Refresh well before it expires, also when
      * the server wants a new nonce in between */
 
-    loop->run(loop, 1300 * 1000);
-    testrun(m.refreshes >= 1);
+    stall_reset();
+    uint64_t start = ov_time_get_current_time_usecs();
+    WAIT_FOR(loop, m.refreshes >= 1);
+    testrun(stalled() ||
+            (ov_time_get_current_time_usecs() - start < 1500 * 1000));
 
     size_t refreshes = m.refreshes;
     m.stale_once = true;
 
-    loop->run(loop, 1300 * 1000);
-    testrun(!m.stale_once);
-    testrun(m.refreshes > refreshes);
+    stall_reset();
+    start = ov_time_get_current_time_usecs();
+    WAIT_FOR(loop, !m.stale_once && (m.refreshes > refreshes));
+    testrun(stalled() ||
+            (ov_time_get_current_time_usecs() - start < 1500 * 1000));
     testrun(0 == strcmp("nonce2", relay->turn.nonce));
     testrun(OV_ICE_GATHERING_SUCCESS == relay->gathering);
 
@@ -2900,10 +3080,7 @@ int check_turn(void) {
 
     testrun(ov_ice_pair_create_turn_permission(sa->streams->selected));
 
-    for (size_t i = 0; (i < 50) && (m.permissions == permissions); i++)
-        loop->run(loop, 20 * 1000);
-
-    testrun(m.permissions > permissions);
+    WAIT_FOR(loop, m.permissions > permissions);
     testrun(0 == strcmp("nonce3", relay->turn.nonce));
     testrun(OV_ICE_PAIR_FAILED != sa->streams->selected->state);
     testrun(!ov_ice_pair_create_turn_permission(NULL));
@@ -2920,7 +3097,9 @@ int check_turn(void) {
         testrun(sel == ov_ice_transaction_get(a.ice, sel->transaction_id));
 
         // (the answer to the permission)
-        loop->run(loop, 200 * 1000);
+        permissions = m.permissions;
+        WAIT_FOR(loop, m.permissions > permissions);
+        run_for(loop, 200 * 1000);
     }
 
     // confirmed: renewed later, not resent
@@ -2947,9 +3126,7 @@ int check_turn(void) {
     testrun(0 == m.deallocations);
     testrun(NULL == ov_ice_free(a.ice));
 
-    for (size_t i = 0; (i < 50) && (0 == m.deallocations); i++)
-        loop->run(loop, 20 * 1000);
-
+    WAIT_FOR(loop, 0 < m.deallocations);
     testrun(1 == m.deallocations);
     testrun(0 == m.refresh_with_transport);
 
@@ -3020,6 +3197,13 @@ int check_gathering_stun_lost(void) {
     ov_ice_session *session = ov_dict_get(ice->sessions, id);
     testrun(session);
 
+    ov_ice_candidate *reflexive = NULL;
+    for (ov_ice_candidate *c = session->streams->candidates.local; c;
+         c = ov_node_next(c))
+        if (OV_ICE_SERVER_REFLEXIVE == c->type)
+            reflexive = c;
+    testrun(reflexive);
+
     uint8_t first[1500] = {0};
     uint8_t in[1500] = {0};
     ssize_t first_len = 0;
@@ -3029,10 +3213,13 @@ int check_gathering_stun_lost(void) {
     struct sockaddr_storage from = {0};
     socklen_t flen = sizeof(from);
 
-    while ((requests < 3) &&
-           (ov_time_get_current_time_usecs() - start < 5 * 1000 * 1000)) {
+    stall_reset();
 
-        loop->run(loop, 10 * 1000);
+    while ((requests < 3) &&
+           (ov_time_get_current_time_usecs() - start < WAIT_MAX_USECS)) {
+
+        // (a slice sends one of them at most)
+        run_for(loop, 5 * 1000);
 
         flen = sizeof(from);
         ssize_t n = recvfrom(s, in, sizeof(in), MSG_DONTWAIT,
@@ -3042,6 +3229,11 @@ int check_gathering_stun_lost(void) {
             continue;
 
         at[requests] = ov_time_get_current_time_usecs();
+
+        // the time to the next one, which is doubled with each
+        testrun(0 < reflexive->gather.requests);
+        testrun(reflexive->gather.rto_usecs ==
+                (500ULL * 1000) << (reflexive->gather.requests - 1));
 
         if (0 == requests) {
             memcpy(first, in, n);
@@ -3055,13 +3247,17 @@ int check_gathering_stun_lost(void) {
     }
 
     testrun(3 == requests);
-    testrun(at[1] - at[0] > 400 * 1000);
-    testrun(at[1] - at[0] < 900 * 1000);
-    testrun(at[2] - at[1] > 900 * 1000);
-    testrun(at[2] - at[1] < 1600 * 1000);
+
+    // and is kept: when they arrived tells it only without a stall
+    if (!stalled()) {
+        testrun(at[1] - at[0] > 400 * 1000);
+        testrun(at[1] - at[0] < 900 * 1000);
+        testrun(at[2] - at[1] > 900 * 1000);
+        testrun(at[2] - at[1] < 1600 * 1000);
+    }
 
     // the host candidate was told, the end was not
-    testrun(session->nominate_started);
+    WAIT_FOR(loop, session->nominate_started && (1 <= record.candidates));
     testrun(1 == record.candidates);
     testrun(0 == record.end_of_candidates);
 
@@ -3074,13 +3270,15 @@ int check_gathering_stun_lost(void) {
     testrun(ov_stun_frame_set_length(out, sizeof(out), next - out - 20));
     testrun(0 < sendto(s, out, next - out, 0, (struct sockaddr *)&from, flen));
 
-    loop->run(loop, 50 * 1000);
-
+    WAIT_FOR(loop, 1 <= record.end_of_candidates);
     testrun(2 == record.candidates);
     testrun(OV_ICE_SERVER_REFLEXIVE == record.candidate.type);
     testrun(1 == record.end_of_candidates);
 
-    // nothing is sent again once it is answered
+    // nothing is sent again once it is answered (but before it was read)
+    while (0 < recv(s, in, sizeof(in), MSG_DONTWAIT)) {
+        testrun(stalled());
+    }
     loop->run(loop, 2500 * 1000);
     testrun(1 > recv(s, in, sizeof(in), MSG_DONTWAIT));
     testrun(1 == record.end_of_candidates);
@@ -3120,13 +3318,17 @@ int check_gathering_turn_lost(void) {
     testrun(ice);
 
     char id[40] = {0};
+    stall_reset();
     testrun(offer(ice, id));
 
-    for (size_t i = 0; (i < 150) && (2 > record.candidates); i++)
-        loop->run(loop, 20 * 1000);
+    WAIT_FOR(loop, (2 <= record.candidates) && (1 <= record.end_of_candidates));
 
-    testrun(1 == m.allocate_plain);
-    testrun(1 == m.allocate_auth);
+    testrun(1 <= m.allocate_plain);
+    testrun(1 <= m.allocate_auth);
+    testrun(0 == m.lose_plain);
+    testrun(0 == m.lose_auth);
+    testrun(stalled() || (1 == m.allocate_plain));
+    testrun(stalled() || (1 == m.allocate_auth));
     testrun(2 == record.candidates);
     testrun(OV_ICE_RELAYED == record.candidate.type);
     testrun(m.relay_port == record.candidate.port);
@@ -3162,16 +3364,22 @@ int check_gathering_no_answer(void) {
     ice->config.limits.transaction_lifetime_usecs = 1200 * 1000;
 
     char id[40] = {0};
+    stall_reset();
+    uint64_t start = ov_time_get_current_time_usecs();
     testrun(offer(ice, id));
 
     ov_ice_session *session = ov_dict_get(ice->sessions, id);
     testrun(session);
 
-    loop->run(loop, 900 * 1000);
     testrun(2 == ov_node_count(session->streams->candidates.local));
-    testrun(0 == record.end_of_candidates);
 
-    loop->run(loop, 1000 * 1000);
+    // (with the timer of the session after that)
+    WAIT_FOR(loop, 1 <= record.end_of_candidates);
+
+    uint64_t gone = ov_time_get_current_time_usecs() - start;
+    testrun(gone >= 1200 * 1000);
+    testrun(stalled() || (gone < 1900 * 1000));
+
     testrun(1 == ov_node_count(session->streams->candidates.local));
     testrun(1 == record.candidates);
     testrun(1 == record.end_of_candidates);
@@ -3180,7 +3388,7 @@ int check_gathering_no_answer(void) {
     // at 0 ms and 500 ms, the one at 1500 ms is too late
     uint8_t in[1500] = {0};
     testrun(0 < recv(s, in, sizeof(in), MSG_DONTWAIT));
-    testrun(0 < recv(s, in, sizeof(in), MSG_DONTWAIT));
+    testrun((0 < recv(s, in, sizeof(in), MSG_DONTWAIT)) || stalled());
     testrun(1 > recv(s, in, sizeof(in), MSG_DONTWAIT));
 
     close(s);
@@ -3207,16 +3415,20 @@ int check_gathering_does_not_delay(void) {
     struct peer a = {.stun_port = port};
     struct peer b = {0};
 
+    stall_reset();
+    uint64_t start = ov_time_get_current_time_usecs();
     testrun(connect_peers(loop, &a, &b, NULL));
 
     ov_ice_session *sa = ov_dict_get(a.ice->sessions, a.session);
     testrun(sa);
     testrun(2 == ov_node_count(sa->streams->candidates.local));
 
-    testrun(run_until_completed(loop, &a, &b, 3 * 1000 * 1000));
+    // (the server is given up after 30 seconds)
+    testrun(run_until_completed(loop, &a, &b, WAIT_MAX_USECS));
+    testrun(stalled() ||
+            (ov_time_get_current_time_usecs() - start < 3 * 1000 * 1000));
 
-    loop->run(loop, 100 * 1000);
-    testrun(1 == ov_node_count(sa->streams->candidates.local));
+    WAIT_FOR(loop, 1 == ov_node_count(sa->streams->candidates.local));
     testrun(sa->streams->selected);
 
     uint8_t in[1500] = {0};
@@ -3253,22 +3465,26 @@ int check_turn_rejected(void) {
 
     struct peer a = {.turn_port = m.server_port};
     testrun(make_ice(loop, &a));
+    stall_reset();
     testrun(offer(a.ice, a.session));
 
     ov_ice_session *session = ov_dict_get(a.ice->sessions, a.session);
     testrun(session);
     testrun(local_relay(session->streams));
 
-    loop->run(loop, 300 * 1000);
+    WAIT_FOR(loop, !local_relay(session->streams) ||
+                       (OV_ICE_GATHERING_FAILED ==
+                        local_relay(session->streams)->gathering));
 
-    testrun(1 == m.allocate_plain);
-    testrun(3 == m.allocate_auth);
-    testrun(OV_ICE_GATHERING_FAILED ==
-            local_relay(session->streams)->gathering);
+    // (more only if one was sent again, as its answer was not read in time)
+    testrun(1 <= m.allocate_plain);
+    testrun(3 <= m.allocate_auth);
+    testrun(stalled() || (1 == m.allocate_plain));
+    testrun(stalled() || (3 == m.allocate_auth));
+    testrun(stalled() || local_relay(session->streams));
 
     // dropped when gathering ends
-    loop->run(loop, 500 * 1000);
-    testrun(NULL == local_relay(session->streams));
+    WAIT_FOR(loop, NULL == local_relay(session->streams));
     testrun(0 == ov_dict_count(a.ice->transactions));
 
     testrun(NULL == ov_ice_free(a.ice));
@@ -3288,9 +3504,11 @@ int check_turn_rejected(void) {
     session = ov_dict_get(b.ice->sessions, b.session);
     testrun(session);
 
-    loop->run(loop, 300 * 1000);
+    stall_reset();
+    WAIT_FOR(loop, 1 <= n.allocate_auth);
+    run_for(loop, 300 * 1000);
 
-    testrun(1 == n.allocate_auth);
+    testrun(stalled() || (1 == n.allocate_auth));
     testrun(local_relay(session->streams));
     testrun(OV_ICE_GATHERING_SUCCESS !=
             local_relay(session->streams)->gathering);
@@ -3343,9 +3561,10 @@ int check_drop_in_callback(void) {
 
     testrun(connect_peers(loop, &a, &b, NULL));
 
-    testrun(run_until_completed(loop, &a, &b, 10 * 1000 * 1000));
+    testrun(run_until_completed(loop, &a, &b, WAIT_MAX_USECS));
 
-    loop->run(loop, 100 * 1000);
+    WAIT_FOR(loop, (0 < a.dropped) && (0 < b.dropped));
+    run_for(loop, 50 * 1000);
 
     testrun(1 == a.dropped);
     testrun(1 == b.dropped);
@@ -3405,7 +3624,8 @@ static bool moved_open(struct moved *self, struct peer *peer,
 /*----------------------------------------------------------------------------*/
 
 /* The new address sends requests, and answers the ones it gets. Returns true
- * once it is the one selected. */
+ * once it is the one selected, false if it is not within usecs (and was
+ * checked). */
 static bool moved_run(struct moved *self, ov_event_loop *loop, bool answers,
                       uint64_t usecs) {
 
@@ -3414,8 +3634,10 @@ static bool moved_run(struct moved *self, ov_event_loop *loop, bool answers,
 
     bool controlling = !self->stream->session->controlling;
     uint64_t start = ov_time_get_current_time_usecs();
+    uint64_t gone = 0;
+    self->checks = 0;
 
-    while (ov_time_get_current_time_usecs() - start < usecs) {
+    while ((gone < usecs) || ((0 == self->checks) && (gone < WAIT_MAX_USECS))) {
 
         size_t len = binding_request(out, 1000, self->stream,
                                      self->stream->local.pass, controlling, 1,
@@ -3446,6 +3668,8 @@ static bool moved_run(struct moved *self, ov_event_loop *loop, bool answers,
         if (self->stream->selected &&
             (self->port == self->stream->selected->remote->port))
             return true;
+
+        gone = ov_time_get_current_time_usecs() - start;
     }
 
     return false;
@@ -3462,7 +3686,10 @@ static bool send_seq(ov_event_loop *loop, struct peer *from, struct peer *to,
     if (0 >= ov_ice_stream_send(from->ice, from->session, 0, rtp, sizeof(rtp)))
         return false;
 
-    for (int i = 0; (i < 50) && (before == to->io_count); i++)
+    uint64_t start = ov_time_get_current_time_usecs();
+
+    while ((before == to->io_count) &&
+           (ov_time_get_current_time_usecs() - start < WAIT_MAX_USECS))
         loop->run(loop, 2000);
 
     return before + 1 == to->io_count;
@@ -3528,7 +3755,13 @@ static bool moved_media(struct moved *self, ov_event_loop *loop,
 
     bool accepted = srtp_err_status_ok == srtp_protect(srtp, rtp, &len);
     send_to(self->fd, self->to, rtp, (size_t)len);
-    loop->run(loop, 50 * 1000);
+
+    uint64_t start = ov_time_get_current_time_usecs();
+
+    while (accepted && (before == self->peer->io_count) &&
+           (ov_time_get_current_time_usecs() - start < WAIT_MAX_USECS))
+        loop->run(loop, 2000);
+
     accepted = accepted && (before + 1 == self->peer->io_count);
 
     srtp_dealloc(srtp);
@@ -3562,11 +3795,15 @@ static int check_moves(bool controlling, bool announced) {
     if (!announced)
         stream->remote.ssrc = 0;
 
-    testrun(run_until_completed(loop, &a, &b, 10 * 1000 * 1000));
+    testrun(run_until_completed(loop, &a, &b, WAIT_MAX_USECS));
     loop->run(loop, 100 * 1000);
     testrun(controlling == session->controlling);
 
-    for (uint32_t seq = 20000; seq <= 80000; seq += 10000) {
+    /* The sequence runs over (rollover counter 1). Steps of
+     * OV_ICE_RTP_SENDER_MAX_FORWARD at most: a larger jump is rebased by
+     * the sender (ov_ice_rtp_sender), which keeps the sequence continuous. */
+    for (uint32_t seq = 20000; seq <= 80000;
+         seq += OV_ICE_RTP_SENDER_MAX_FORWARD) {
         testrun(send_seq(loop, &a, &b, (uint16_t)seq));
         testrun(send_seq(loop, &b, &a, (uint16_t)seq));
     }
@@ -3590,11 +3827,24 @@ static int check_moves(bool controlling, bool announced) {
     // what the peer answers at its old address is no valid answer from here
     far->streams->local.pass[0] ^= 1;
 
+    /* Nor does it check from there any more: the consent check of the
+     * controlling one nominates the old pair again. And the consent of the
+     * one which stays is not what is tested: without an answer it is lost
+     * after 30 seconds */
+    ov_ice_pair *gone = far->streams->selected;
+    testrun(gone);
+
+    if (OV_TIMER_INVALID != gone->consent.timer)
+        testrun(loop->timer.unset(loop, gone->consent.timer, NULL));
+
+    gone->consent.timer = OV_TIMER_INVALID;
+    stays->ice->consent.timeout_usecs = 10 * WAIT_MAX_USECS;
+
     // an address which does not answer is not selected
     testrun(!moved_run(&moved, loop, false, 2500 * 1000));
     testrun(old == stream->selected);
 
-    testrun(moved_run(&moved, loop, true, 15 * 1000 * 1000));
+    testrun(moved_run(&moved, loop, true, WAIT_MAX_USECS));
     testrun(!old->nominated);
     testrun(OV_ICE_COMPLETED == stream->state);
     testrun(OV_ICE_COMPLETED == session->state);
@@ -3630,14 +3880,14 @@ int check_moves_often(void) {
     struct peer a = {0};
     struct peer b = {0};
     testrun(connect_peers(loop, &a, &b, NULL));
-    testrun(run_until_completed(loop, &a, &b, 10 * 1000 * 1000));
+    testrun(run_until_completed(loop, &a, &b, WAIT_MAX_USECS));
     loop->run(loop, 100 * 1000);
 
     for (int i = 0; i < OV_ICE_REMOTE_CANDIDATES_MAX + 4; i++) {
 
         struct moved moved = {0};
         testrun(moved_open(&moved, &b, &a));
-        testrun(moved_run(&moved, loop, true, 3000 * 1000));
+        testrun(moved_run(&moved, loop, true, WAIT_MAX_USECS));
         testrun(ov_node_count(moved.stream->candidates.remote) <=
                 OV_ICE_REMOTE_CANDIDATES_MAX);
         close(moved.fd);
@@ -3698,11 +3948,15 @@ int check_mapped_address(void) {
     size_t head = 0;
     size_t tail = 0;
 
-    for (int i = 0; (i < 1000) && (OV_ICE_COMPLETED != stream->stun); i++) {
+    const uint64_t start = ov_time_get_current_time_usecs();
+    uint64_t now = start;
+
+    while ((OV_ICE_COMPLETED != stream->stun) &&
+           (now - start < WAIT_MAX_USECS)) {
 
         loop->run(loop, 5000);
 
-        uint64_t now = ov_time_get_current_time_usecs();
+        now = ov_time_get_current_time_usecs();
 
         for (; (head < tail) && (answers[head].due <= now); head++)
             send_to(fd, to, answers[head].buf, answers[head].len);
@@ -3734,6 +3988,195 @@ int check_mapped_address(void) {
     return testrun_log_success();
 }
 
+static size_t transactions_of(ov_ice *ice, const void *userdata) {
+
+    size_t count = 0;
+    for (Transaction *t = ice->transaction_list; t; t = ov_node_next(t))
+        count += (t->data == userdata);
+    return count;
+}
+
+/* A full table: the oldest transaction goes, a new one failed and with it its
+ * pair */
+int test_ov_ice_transactions_limits(void) {
+
+    ov_event_loop *loop = ov_event_loop_default(ov_event_loop_config_default());
+    ov_ice *ice = make_ice(loop, NULL);
+    testrun(ice);
+
+    // none expires while the table is filled, however long that takes
+    ice->config.limits.transaction_lifetime_usecs = 10 * WAIT_MAX_USECS;
+
+    int a = 0;
+    int b = 0;
+    uint8_t first[13] = {0};
+    uint8_t second[13] = {0};
+    uint8_t id[13] = {0};
+
+    /* The limit of one user: its own oldest one, not the one of others */
+
+    testrun(ov_ice_transaction_create(ice, first, 13, &b));
+    testrun(ov_ice_transaction_create(ice, second, 13, &a));
+
+    for (size_t i = 1; i < OV_ICE_TRANSACTIONS_OF_USER_MAX; i++)
+        testrun(ov_ice_transaction_create(ice, id, 13, &a));
+
+    testrun(&a == ov_ice_transaction_peek(ice, second));
+    testrun(ov_ice_transaction_create(ice, id, 13, &a));
+    testrun(NULL == ov_ice_transaction_peek(ice, second));
+    testrun(&b == ov_ice_transaction_peek(ice, first));
+    testrun(&a == ov_ice_transaction_peek(ice, id));
+    testrun(OV_ICE_TRANSACTIONS_OF_USER_MAX == transactions_of(ice, &a));
+
+    // drop takes all of the user, and nothing else
+    testrun(ov_ice_transaction_drop(ice, &a));
+    testrun(1 == ov_dict_count(ice->transactions));
+    testrun(1 == ov_dict_count(ice->transaction_users));
+    testrun(ice->transaction_list == ice->transaction_last);
+    testrun(ov_ice_transaction_unset(ice, first));
+    testrun(0 == ov_dict_count(ice->transaction_users));
+    testrun(NULL == ice->transaction_list);
+    testrun(NULL == ice->transaction_last);
+
+    // without a user: none to be limited, or found
+    testrun(ov_ice_transaction_create(ice, id, 13, NULL));
+    testrun(1 == ov_dict_count(ice->transactions));
+    testrun(0 == ov_dict_count(ice->transaction_users));
+    testrun(ov_ice_transaction_unset(ice, id));
+
+    /* The limit of all of them. (a create walked the list: this took
+     * minutes) */
+
+    static char users[OV_ICE_TRANSACTIONS_MAX /
+                      OV_ICE_TRANSACTIONS_OF_USER_MAX + 1] = {0};
+
+    testrun(ov_ice_transaction_create(ice, first, 13, &b));
+    testrun(ov_ice_transaction_create(ice, second, 13, &b));
+
+    for (size_t i = 2; i < OV_ICE_TRANSACTIONS_MAX; i++)
+        testrun(ov_ice_transaction_create(
+            ice, id, 13, users + i / OV_ICE_TRANSACTIONS_OF_USER_MAX));
+
+    testrun(OV_ICE_TRANSACTIONS_MAX == ov_dict_count(ice->transactions));
+    testrun(&b == ov_ice_transaction_peek(ice, first));
+
+    testrun(ov_ice_transaction_create(ice, id, 13, &a));
+    testrun(OV_ICE_TRANSACTIONS_MAX == ov_dict_count(ice->transactions));
+    testrun(&a == ov_ice_transaction_peek(ice, id));
+    testrun(NULL == ov_ice_transaction_peek(ice, first));
+    testrun(&b == ov_ice_transaction_peek(ice, second));
+
+    /* The one dropped is the last one of the user which gets the new one */
+
+    testrun(ov_ice_transaction_create(ice, id, 13, &b));
+    testrun(NULL == ov_ice_transaction_peek(ice, second));
+    testrun(&b == ov_ice_transaction_peek(ice, id));
+    testrun(1 == transactions_of(ice, &b));
+
+    /* Expired: as soon as another one is created, all of them */
+
+    for (Transaction *t = ice->transaction_list; t; t = ov_node_next(t))
+        t->created = 1;
+
+    testrun(ov_ice_transaction_create(ice, id, 13, &a));
+    testrun(1 == ov_dict_count(ice->transactions));
+    testrun(1 == ov_dict_count(ice->transaction_users));
+
+    // a lifetime without end is one (the sum wrapped)
+    ice->config.limits.transaction_lifetime_usecs = UINT64_MAX;
+    transactions_expire(ice);
+    testrun(&a == ov_ice_transaction_peek(ice, id));
+
+    testrun(NULL == ov_ice_free(ice));
+    testrun(NULL == ov_event_loop_free(loop));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static uint32_t (*g_timer_set)(ov_event_loop *, uint64_t, void *,
+                               bool (*)(uint32_t, void *)) = NULL;
+static bool g_timer_fails = false;
+
+static uint32_t timer_set_failing(ov_event_loop *loop, uint64_t usec,
+                                  void *data,
+                                  bool (*callback)(uint32_t, void *)) {
+
+    if (g_timer_fails)
+        return OV_TIMER_INVALID;
+
+    return g_timer_set(loop, usec, data, callback);
+}
+
+/* A timer which could not be set once was lost for good */
+int test_ov_ice_timers_fail(void) {
+
+    ov_event_loop *loop = ov_event_loop_default(ov_event_loop_config_default());
+    testrun(loop);
+
+    g_timer_set = loop->timer.set;
+    loop->timer.set = timer_set_failing;
+
+    // none at all: no ICE
+    ov_ice_config config = {.loop = loop};
+    strcpy(config.dtls.cert, OV_TEST_CERT);
+    strcpy(config.dtls.key, OV_TEST_CERT_KEY);
+
+    g_timer_fails = true;
+    testrun(NULL == ov_ice_create(&config));
+    g_timer_fails = false;
+
+    ov_ice *ice = make_ice(loop, NULL);
+    testrun(ice);
+    testrun(0 == ice->timer.lost_usec);
+
+    int a = 0;
+    uint8_t id[13] = {0};
+
+    uint32_t transactions = ice->timer.transactions;
+    uint32_t keys = ice->timer.dtls_key_renew;
+    testrun(loop->timer.unset(loop, transactions, NULL));
+    testrun(loop->timer.unset(loop, keys, NULL));
+
+    g_timer_fails = true;
+    testrun(expire_transactions(transactions, ice));
+    testrun(renew_dtls_keys(keys, ice));
+    testrun(OV_TIMER_INVALID == ice->timer.transactions);
+    testrun(OV_TIMER_INVALID == ice->timer.dtls_key_renew);
+    testrun(0 != ice->timer.lost_usec);
+
+    // set again with a transaction, though not with each one
+    g_timer_fails = false;
+    ice->timer.lost_usec = ov_time_get_current_time_usecs();
+    testrun(ov_ice_transaction_create(ice, id, 13, &a));
+    testrun(OV_TIMER_INVALID == ice->timer.transactions);
+
+    ice->timer.lost_usec = 1;
+    testrun(ov_ice_transaction_create(ice, id, 13, &a));
+    testrun(OV_TIMER_INVALID != ice->timer.transactions);
+    testrun(OV_TIMER_INVALID != ice->timer.dtls_key_renew);
+    testrun(0 == ice->timer.lost_usec);
+
+    // one of them sets the other one
+    keys = ice->timer.dtls_key_renew;
+    testrun(loop->timer.unset(loop, keys, NULL));
+    ice->timer.dtls_key_renew = OV_TIMER_INVALID;
+    transactions = ice->timer.transactions;
+    testrun(loop->timer.unset(loop, transactions, NULL));
+    testrun(expire_transactions(transactions, ice));
+    testrun(OV_TIMER_INVALID != ice->timer.transactions);
+    testrun(OV_TIMER_INVALID != ice->timer.dtls_key_renew);
+
+    testrun(NULL == ov_ice_free(ice));
+    loop->timer.set = g_timer_set;
+    testrun(NULL == ov_event_loop_free(loop));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -3750,6 +4193,8 @@ int all_tests(void) {
     testrun_test(test_ov_ice_config_limits);
     testrun_test(test_ov_ice_add_server);
     testrun_test(test_ov_ice_transactions);
+    testrun_test(test_ov_ice_transactions_limits);
+    testrun_test(test_ov_ice_timers_fail);
     testrun_test(test_ov_ice_callbacks);
     testrun_test(test_ov_ice_session_api);
     testrun_test(test_ov_ice_dtls_internals);

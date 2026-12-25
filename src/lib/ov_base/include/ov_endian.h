@@ -45,6 +45,10 @@
 #include <stdbool.h>
 #include <stdlib.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -140,5 +144,10 @@ bool ov_endian_read_uint32_be(const uint8_t *buffer, size_t length,
 */
 bool ov_endian_read_uint64_be(const uint8_t *buffer, size_t length,
                               uint64_t *number);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_endian_h */

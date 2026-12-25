@@ -61,6 +61,10 @@
 
 #include <ov_base/ov_list.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -124,13 +128,16 @@ typedef struct ov_xml_error {
     char message[256];      /**< Human-readable error description. */
 
 } ov_xml_error;
+/* The layout is frozen: no member is added to it. */
 
 /*----------------------------------------------------------------------------*/
 
 /** XML 1.0 parser resource limits and behavior options. */
 typedef struct ov_xml_config {
 
-    /** Resource bounds (0 selects OV_XML_DEFAULT_*). */
+    /** Resource bounds (0 selects OV_XML_DEFAULT_*). Larger ones than these
+     * are reduced to them: depth 100000, 16 Mi nodes, 16 Ki attributes, names
+     * of 64 KiB, text of 64 MiB, input of 128 MiB. */
     struct {
 
         size_t max_depth;       /**< Maximum element nesting depth. */
@@ -150,6 +157,7 @@ typedef struct ov_xml_config {
 
     } options; /**< Parsing behavior flags. */
 
+    uint64_t reserved[8]; /**< For later versions, MUST be 0. */
 } ov_xml_config;
 
 /*----------------------------------------------------------------------------*/
@@ -166,6 +174,7 @@ typedef struct ov_xml_attribute {
     const char *value; /**< Decoded attribute value. */
 
 } ov_xml_attribute;
+/* The layout is frozen: no member is added to it. */
 
 /*----------------------------------------------------------------------------*/
 
@@ -339,6 +348,8 @@ size_t ov_xml_element_attribute_count(const ov_xml_node *elem);
 /**
  *  Iterate attributes in insertion order.
  *  Stops early and returns false if callback returns false.
+ *  The callback may delete the attribute it was called for, no other one;
+ *  name and value are not valid any more then.
  */
 bool ov_xml_element_for_each_attribute(
     const ov_xml_node *elem, void *userdata,
@@ -489,6 +500,7 @@ typedef struct ov_xml_sax_callbacks {
     /** Invoked on processing instruction (when include_pi is enabled). */
     bool (*on_pi)(const char *target, const char *data, void *userdata);
 
+    void (*reserved[4])(void); /**< For later versions, MUST be 0. */
 } ov_xml_sax_callbacks;
 
 /**
@@ -511,6 +523,11 @@ bool ov_xml_sax_parse(const char *buffer, size_t size, ov_xml_config config,
 
 #ifdef __cplusplus
 }
+#endif
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
 #endif
 
 #endif /* ov_xml_h */

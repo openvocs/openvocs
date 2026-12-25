@@ -28,14 +28,17 @@
         ------------------------------------------------------------------------
 */
 #include "../include/ov_ice_stream.h"
+#include "ov_ice_internal.h"
 #include "ov_ice_session_internal.h"
 
 #include <arpa/inet.h>
+#include <inttypes.h>
 #include <openssl/crypto.h>
 
 #include <ov_arch/ov_arch_memory.h>
 #include <ov_base/ov_linked_list.h>
 #include <ov_base/ov_random.h>
+#include <ov_base/ov_time.h>
 #include <ov_base/ov_utils.h>
 #include <ov_encryption/ov_dtls_cookie.h>
 
@@ -538,10 +541,20 @@ bool ov_ice_stream_candidate(ov_ice_stream *stream, const ov_ice_candidate *c) {
 
     bool deny_private = false;
     if (stream->session && stream->session->ice)
-        deny_private =
-            ov_ice_get_config(stream->session->ice).limits.deny_private_candidates;
+        deny_private = ov_ice_config_of(stream->session->ice)
+                           ->limits.deny_private_candidates;
 
-    if (!ov_ice_candidate_ip_is_allowed(c->addr, deny_private))
+    /* Spelled as the source of the packets of the peer, which it is
+     * compared with */
+
+    char addr[OV_HOST_NAME_MAX] = {0};
+    char raddr[OV_HOST_NAME_MAX] = {0};
+
+    if (!ov_ice_candidate_address_canonical(c->addr, addr, sizeof(addr)) ||
+        !ov_ice_candidate_address_canonical(c->raddr, raddr, sizeof(raddr)))
+        goto error;
+
+    if (!ov_ice_candidate_ip_is_allowed(addr, deny_private))
         goto done;
 
     /*
@@ -564,7 +577,7 @@ bool ov_ice_stream_candidate(ov_ice_stream *stream, const ov_ice_candidate *c) {
         if (test->port != c->port)
             continue;
 
-        if (0 != strncmp(test->addr, c->addr, OV_HOST_NAME_MAX))
+        if (0 != strncmp(test->addr, addr, OV_HOST_NAME_MAX))
             continue;
 
         if (test->rport != c->rport)
@@ -572,8 +585,8 @@ bool ov_ice_stream_candidate(ov_ice_stream *stream, const ov_ice_candidate *c) {
 
         if (0 != test->raddr[0]) {
 
-            if (0 != c->raddr[0])
-                if (0 != strncmp(test->raddr, c->raddr, OV_HOST_NAME_MAX))
+            if (0 != raddr[0])
+                if (0 != strncmp(test->raddr, raddr, OV_HOST_NAME_MAX))
                     continue;
         }
 
@@ -595,6 +608,9 @@ bool ov_ice_stream_candidate(ov_ice_stream *stream, const ov_ice_candidate *c) {
     candidate = ov_ice_candidate_copy(c, stream);
     if (!candidate)
         goto error;
+
+    memcpy(candidate->addr, addr, sizeof(addr));
+    memcpy(candidate->raddr, raddr, sizeof(raddr));
 
     if (!ov_node_push((void **)&stream->candidates.remote, candidate))
         goto error;
@@ -708,14 +724,27 @@ ssize_t ov_ice_stream_send_stream(ov_ice_stream *stream, const uint8_t *buffer,
     uint32_t ssrc = htonl(stream->local.ssrc);
     memcpy(out + 8, &ssrc, 4);
 
+    // a continuous sequence for libsrtp, see ov_ice_rtp_sender
+    ov_ice_rtp_sender_rebase(&stream->rtp_out, out, size);
+
     int length = (int)size;
 
     srtp_err_status_t r =
         srtp_protect(stream->session->srtp.session, out, &length);
 
     if (srtp_err_status_ok != r) {
-        ov_log_error("ICE %s|%i SRTP protect error %i", stream->session->uuid,
-                     stream->index, r);
+
+        uint64_t suppressed = 0;
+
+        if (ov_ice_rtp_sender_error_log_due(&stream->rtp_out,
+                                            ov_time_get_current_time_usecs(),
+                                            &suppressed)) {
+
+            ov_log_error("ICE %s|%i SRTP protect error %i (%" PRIu64
+                         " more not logged)",
+                         stream->session->uuid, stream->index, r, suppressed);
+        }
+
         goto error;
     }
 
@@ -1970,4 +1999,125 @@ bool ov_ice_stream_gathering_stop(ov_ice_stream *stream) {
     return true;
 error:
     return false;
+}
+/*
+ *      ------------------------------------------------------------------------
+ *
+ *      OUTBOUND RTP
+ *
+ *      ------------------------------------------------------------------------
+ */
+
+bool ov_ice_rtp_sender_rebase(ov_ice_rtp_sender *sender, uint8_t *packet,
+                              size_t size) {
+
+    if (!sender || !packet || (size < 12))
+        return false;
+
+    uint16_t seq = (uint16_t)(((uint16_t)packet[2] << 8) | packet[3]);
+    uint32_t ts = ((uint32_t)packet[4] << 24) | ((uint32_t)packet[5] << 16) |
+                  ((uint32_t)packet[6] << 8) | (uint32_t)packet[7];
+
+    bool advance = true;
+
+    if (!sender->started) {
+
+        sender->started = true;
+        sender->seq_offset = 0;
+        sender->ts_offset = 0;
+
+    } else {
+
+        int32_t delta = (int16_t)(uint16_t)(seq - sender->last_in_seq);
+        int64_t dts = (int32_t)(uint32_t)(ts - sender->last_in_ts);
+
+        uint64_t step = sender->ts_step;
+        if (0 == step)
+            step = OV_ICE_RTP_SENDER_DEFAULT_TS_STEP;
+
+        if ((delta > 0) && (delta <= OV_ICE_RTP_SENDER_MAX_FORWARD) &&
+            (dts >= 0) &&
+            ((uint64_t)dts <= (uint64_t)delta * step * 4 +
+                                  OV_ICE_RTP_SENDER_MAX_TS_GAP)) {
+
+            /* packets lost (or a pause of the sender, which keeps its
+             * timestamps running): taken as is */
+
+            if (1 == delta) {
+
+                if ((dts > 0) && (dts <= 48000))
+                    sender->ts_step = (uint32_t)dts;
+            }
+
+        } else if ((delta <= 0) && (delta > -OV_ICE_RTP_SENDER_MAX_REORDER) &&
+                   (dts <= 0) &&
+                   ((uint64_t)(-dts) <= (uint64_t)(-delta) * step * 4)) {
+
+            /* reordered (or a duplicate, which libsrtp refuses): within the
+             * replay window of libsrtp, the state stays at the newest */
+            advance = false;
+
+        } else {
+
+            /* A jump of the sequence, or a timestamp which does not fit
+             * the jump of the sequence (a sender restarted with a new
+             * random sequence and timestamp close to the old ones): the
+             * packet follows the last one sent, marked as the start of a
+             * talkspurt (RFC 3551 4.1). */
+
+            sender->seq_offset =
+                (uint16_t)(sender->last_out_seq + 1u - (uint32_t)seq);
+            sender->ts_offset =
+                (uint32_t)(sender->last_out_ts + (uint32_t)step - ts);
+            sender->rebased++;
+            packet[1] |= 0x80;
+        }
+    }
+
+    uint16_t out_seq = (uint16_t)(seq + sender->seq_offset);
+    uint32_t out_ts = ts + sender->ts_offset;
+
+    packet[2] = (uint8_t)(out_seq >> 8);
+    packet[3] = (uint8_t)(out_seq & 0xff);
+    packet[4] = (uint8_t)(out_ts >> 24);
+    packet[5] = (uint8_t)((out_ts >> 16) & 0xff);
+    packet[6] = (uint8_t)((out_ts >> 8) & 0xff);
+    packet[7] = (uint8_t)(out_ts & 0xff);
+
+    if (advance) {
+        sender->last_in_seq = seq;
+        sender->last_in_ts = ts;
+        sender->last_out_seq = out_seq;
+        sender->last_out_ts = out_ts;
+    }
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_ice_rtp_sender_error_log_due(ov_ice_rtp_sender *sender,
+                                     uint64_t now_usecs, uint64_t *suppressed) {
+
+    if (suppressed)
+        *suppressed = 0;
+
+    if (!sender)
+        return true;
+
+    if ((0 != sender->error_logged_usecs) &&
+        (now_usecs >= sender->error_logged_usecs) &&
+        (now_usecs - sender->error_logged_usecs <
+         OV_ICE_RTP_SENDER_ERROR_LOG_USECS)) {
+
+        sender->errors_suppressed++;
+        return false;
+    }
+
+    if (suppressed)
+        *suppressed = sender->errors_suppressed;
+
+    sender->errors_suppressed = 0;
+    sender->error_logged_usecs = now_usecs ? now_usecs : 1;
+    return true;
 }

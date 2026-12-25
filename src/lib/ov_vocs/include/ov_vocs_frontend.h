@@ -80,12 +80,18 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Opaque frontend instance. */
 typedef struct ov_vocs_frontend ov_vocs_frontend;
 
 /*----------------------------------------------------------------------------*/
 
-/** Session created, the strings are valid during the callback only. */
+/** Session created, the strings are valid during the callback only.
+ * Allocated by the library only: members are
+ * appended in later versions. */
 typedef struct ov_vocs_frontend_session {
 
     const char *id;    /**< Id of the session, for all further requests. */
@@ -200,6 +206,9 @@ typedef struct ov_vocs_frontend_config {
 
     } callback; /**< Callbacks of the frontend. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
+
 } ov_vocs_frontend_config;
 
 /*
@@ -287,5 +296,10 @@ bool ov_vocs_frontend_end_of_candidates_in(ov_vocs_frontend *self,
 bool ov_vocs_frontend_talk(ov_vocs_frontend *self, const char *uuid,
                            const char *session_id, bool on,
                            ov_mc_loop_data data);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_vocs_frontend_h */

@@ -35,6 +35,10 @@
 
 #include "ov_amr_wb_frame.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /**
@@ -68,4 +72,9 @@ bool ov_amr_wb_decoder_decode(ov_amr_wb_decoder *self, uint8_t const *frame,
                               int16_t pcm[OV_AMR_WB_FRAME_SAMPLES]);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif /* ov_amr_wb_decoder_h */

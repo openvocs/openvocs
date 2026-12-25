@@ -146,8 +146,9 @@ const modules = {
 
     open: async function (module) {
 
+        const is_shown = page.visit();
         await page.load();
-        await modules.show(module);
+        if (is_shown()) await modules.show(module);
     },
 
     /* Show the page with what is loaded already */
@@ -233,7 +234,8 @@ const modules = {
                 onsubmit: event => {
                     event.preventDefault();
                     const name = input.value.trim();
-                    if (!name) return page.message("Enter the name of the service.");
+                    const wrong = page.wrong_name(name);
+                    if (wrong) return page.message(wrong);
                     const exists = ov_config.exists(page.configuration(type, name));
                     editor.open(type, name, origin);
                     if (exists)

@@ -27,13 +27,12 @@
 #       https://sarcasm.github.io/notes/dev/compilation-database.html#clang
 #       ------------------------------------------------------------------------
 
-SOURCE=$OPENVOCS_ROOT/build/obj
-TARGET=$OPENVOCS_ROOT/compile_commands.json
-TEMP=$(mktemp)
+SOURCE="${OPENVOCS_ROOT:-}/build/obj"
+TARGET="${OPENVOCS_ROOT:-}/compile_commands.json"
 
-if [ $1 ]; then
+if [ -n "${1:-}" ]; then
 
-    if [ -z $2 ]; then
+    if [ -z "${2:-}" ]; then
 
         echo "You MUST specify in and out or none"
 
@@ -41,14 +40,19 @@ if [ $1 ]; then
 
     fi
 
-    SOURCE=$1
-    TARGET=$2
+    SOURCE="$1"
+    TARGET="$2"
+
+elif [ -z "${OPENVOCS_ROOT:-}" ]; then
+
+    echo "OPENVOCS_ROOT is not set (source env.sh), or specify in and out"
+    exit 1
 
 fi
 
-echo "" > $TEMP
-for i in `find $SOURCE -name "*.o.json"`;
-    do cat $i >> $TEMP;
-done
-sed -e '1s/^/[\n/' -e '$s/,$/\n]/' $TEMP > $TARGET
-rm $TEMP
+TEMP="$(mktemp)" || exit 1
+
+echo "" > "$TEMP"
+find "$SOURCE" -name "*.o.json" -exec cat {} + >> "$TEMP"
+sed -e '1s/^/[\n/' -e '$s/,$/\n]/' "$TEMP" > "$TARGET"
+rm -f -- "$TEMP"

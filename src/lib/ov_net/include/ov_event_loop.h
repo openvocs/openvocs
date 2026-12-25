@@ -69,6 +69,10 @@
 #ifndef ov_event_loop_h
 #define ov_event_loop_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Event flag indicating the socket is ready for reading. */
 #define OV_EVENT_IO_IN 0x01
 /** Event flag indicating the socket is ready for writing. */
@@ -88,6 +92,13 @@
  * which stops reading relies on this (a socket whose peer is done
  * sending is readable forever), so it is the contract, not a defect:
  * whoever needs the end of the input registers for IN and reads.
+ *
+ * The loops report a half close of the peer as CLOSE (epoll: EPOLLRDHUP,
+ * kqueue: EV_EOF of the read filter, poll: POLLRDHUP of Linux, POLLHUP of
+ * macOS), with IN if the socket is registered for IN, and release the socket
+ * once no input is left to read (an output registration of the socket ends
+ * with it). A poll of a system which has neither reports it as IN only (a
+ * read of 0).
  *
  * CLOSE MAY be reported once only, and with or without IN, and in an
  * event of its own while input is unread still (kqueue: the end of the
@@ -166,6 +177,9 @@ struct ov_event_loop_config {
         uint32_t timers;  /**< Maximum number of scheduled timers. */
 
     } max; /**< Maximum capacity limits for monitored resources. */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 };
 
 /*---------------------------------------------------------------------------*/
@@ -233,11 +247,11 @@ struct ov_event_loop {
          * the registration) itself, returning false is not enough.
          *
          * A socket which is registered is registered anew (events,
-         * userdata and callback are replaced). If that fails after
-         * the arguments were accepted (the kernel refused the change),
-         * the socket is NOT registered any more: the old registration
-         * is dropped by the epoll and kqueue loops, a caller MUST NOT
-         * expect its old callback to be called after a failed set.
+         * userdata and callback are replaced). If that fails (the
+         * arguments or the kernel refused the change), the epoll and
+         * kqueue loops keep the old registration as it was (events,
+         * userdata, callback): its old callback is still called. A
+         * caller which wants it gone unsets the socket.
          *
          * While the callback of socket is running, set and unset of another
          * thread wait until it returned: the caller MUST NOT hold a lock
@@ -260,8 +274,11 @@ struct ov_event_loop {
          *                 socket was not registered
          *
          * @returns true if no callback of socket is registered (any
-         *          more): also for a socket which was not registered (the
-         *          poll loop: false for one beyond its capacity).
+         *          more): also for a socket which was not registered,
+         *          whatever its number (*userdata is NULL then). False for
+         *          an invalid loop or a negative socket; the poll loop
+         *          refuses its internal wakeup fds (false, left as they
+         *          are).
          *          The epoll loop uses fds of its own for its timers: an
          *          unset of such an fd (a socket closed by the caller,
          *          whose number a timer took) returns true and leaves the
@@ -288,7 +305,9 @@ struct ov_event_loop {
          * load.
          *
          * @param self          eventloop to use
-         * @param relative_usec relative target callback time in usecs
+         * @param relative_usec relative target callback time in usecs, any:
+         *                      one too far to be reached (UINT64_MAX) is a
+         *                      timer which practically never fires
          * @param data          optional user data for callback
          * @param callback      mandatory callback at target time
          *
@@ -317,6 +336,9 @@ struct ov_event_loop {
     } timer; /**< One-shot timer registration interface. */
 
     int log_fd; /**< Optional file descriptor used for event loop logging. */
+
+    /** For later versions, MUST be NULL. */
+    void (*reserved[4])(void);
 };
 
 /*
@@ -559,5 +581,10 @@ void ov_event_loop_reserve_spare_fd(void);
         @param socket_fd  listening socket file descriptor
 */
 void ov_event_loop_drain_emfile_accept(int socket_fd);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_event_loop_h */

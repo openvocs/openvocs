@@ -28,10 +28,36 @@
 #define OV_TEST_TCP_H
 /*----------------------------------------------------------------------------*/
 
+#include <inttypes.h>
 #include <stdbool.h>
 #include <sys/types.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
+/**
+ * A port which was free a moment ago on all IPv4 addresses (bound to
+ * INADDR_ANY for TCP and UDP, then closed): it may be bound to any of them,
+ * INADDR_ANY included. If the host has IPv6, the port was free on all IPv6
+ * addresses as well (in6addr_any, TCP and UDP).
+ *
+ * NOTE Racy: somebody else may bind it before the caller does. Prefer
+ * ov_test_bind_random_port, which hands out the bound socket itself.
+ */
 int ov_test_get_random_port(void);
+
+/**
+ * A socket of type (SOCK_STREAM: listening, SOCK_DGRAM) bound to a port
+ * of the IPv4 loopback (127.0.0.1) chosen by the system (port 0): no other
+ * process can take the port between choosing and binding it, and nothing
+ * outside the host can reach it.
+ *
+ * @param type  SOCK_STREAM or SOCK_DGRAM
+ * @param port  (optional) the port bound
+ * @return the socket (close-on-exec), -1 on error
+ */
+int ov_test_bind_random_port(int type, int *port);
 
 /**
  * Disable Nagl's algorithm on fd - only for fds referring to TCP sockets
@@ -67,6 +93,7 @@ typedef struct {
     void (*serve_client_callback)(int fd, void *userdata);
     void *userdata;
 
+    uint64_t reserved[8]; /**< For later versions, MUST be 0. */
 } ov_test_tcp_server_config;
 
 /*----------------------------------------------------------------------------*/
@@ -112,4 +139,9 @@ bool ov_test_tcp_server(pid_t *server_pid, int *server_port,
 bool ov_test_tcp_stop_process(pid_t pid);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif

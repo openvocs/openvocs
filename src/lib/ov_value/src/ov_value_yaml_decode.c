@@ -705,6 +705,11 @@ static ov_value *parse_flow_mapping(YamlParser *p, int min_indent) {
                 goto fail;
             }
             val = ov_value_null();
+            if (!val) {
+                free(key);
+                yaml_error(p, OV_VALUE_ERR_MEMORY, "Out of memory");
+                goto fail;
+            }
         } else {
             if (at_end(p) || peek(p) != ':') {
                 free(key);
@@ -724,6 +729,11 @@ static ov_value *parse_flow_mapping(YamlParser *p, int min_indent) {
                     goto fail;
                 }
                 val = ov_value_null();
+                if (!val) {
+                    free(key);
+                    yaml_error(p, OV_VALUE_ERR_MEMORY, "Out of memory");
+                    goto fail;
+                }
             } else {
                 val = parse_flow_node(p, min_indent);
                 if (!val) {
@@ -1150,6 +1160,11 @@ static ov_value *parse_block_mapping(YamlParser *p, int map_indent,
                     goto fail;
                 }
                 val = ov_value_null();
+                if (!val) {
+                    free(key);
+                    yaml_error(p, OV_VALUE_ERR_MEMORY, "Out of memory");
+                    goto fail;
+                }
             } else if ((int)p->col == map_indent && is_seq_here(p)) {
                 val = parse_block_sequence(p, map_indent);
                 if (!val) {
@@ -1162,6 +1177,11 @@ static ov_value *parse_block_mapping(YamlParser *p, int map_indent,
                     goto fail;
                 }
                 val = ov_value_null();
+                if (!val) {
+                    free(key);
+                    yaml_error(p, OV_VALUE_ERR_MEMORY, "Out of memory");
+                    goto fail;
+                }
             } else {
                 val = parse_block_node(p, map_indent, true, true);
                 if (!val) {

@@ -28,6 +28,10 @@
 #ifndef OV_ARCH_MEMORY_H
 #define OV_ARCH_MEMORY_H
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #if defined(__APPLE__) && !defined(__STDC_WANT_LIB_EXT1__)
 #define __STDC_WANT_LIB_EXT1__ 1
 #endif
@@ -69,5 +73,10 @@ static inline void ov_arch_explicit_bzero(void *memory, size_t size) {
 
 #endif
 }
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* OV_ARCH_MEMORY_H */

@@ -29,12 +29,17 @@
 */
 #include "../include/ov_ice_proxy_vocs.h"
 #include <arpa/inet.h>
+#include <errno.h>
+#include <inttypes.h>
+#include <ov_arch/ov_arch.h>
 #include <ov_base/ov_utils.h>
 #include "../include/ov_ice_config_from_generic.h"
 #include "../include/ov_ice_proxy_dynamic.h"
 #include "../include/ov_ice_proxy_multiplexing.h"
+#include "ov_ice_proxy_recv.h"
 
 #include <ov_loop/ov_mc_loop_data.h>
+#include <ov_net/ov_mc_sender.h>
 
 #define OV_ICE_PROXY_VOCS_MAGIC_BYTES 0x1ce9
 
@@ -59,6 +64,12 @@ struct ov_ice_proxy_vocs {
     ov_ice_proxy_generic *proxy;
 
     ov_dict *sessions;
+
+    // of all sessions
+    ov_mc_sender_log not_sent;
+
+    // to the peers, of all sessions
+    ov_mc_sender_log not_sent_peer;
 };
 
 /*----------------------------------------------------------------------------*/
@@ -71,6 +82,10 @@ typedef struct Session {
     int socket;
     ov_socket_data local;
 
+    /* Sends to the loops, socket receives the mix. One for each session: a
+     * merge tells talkers with the same SSRC by their address and port. */
+    ov_mc_sender sender;
+
     ov_dict *talk;
 
 } Session;
@@ -81,7 +96,6 @@ static bool io_internal(int socket, uint8_t events, void *userdata) {
 
     uint8_t buffer[OV_UDP_PAYLOAD_OCTETS] = {0};
     ov_socket_data remote = {};
-    socklen_t src_addr_len = sizeof(remote.sa);
 
     Session *session = (Session *)userdata;
     if (!session || (socket < 0) || !events)
@@ -98,11 +112,21 @@ static bool io_internal(int socket, uint8_t events, void *userdata) {
 
     OV_ASSERT(events & OV_EVENT_IO_IN);
 
-    ssize_t bytes = recvfrom(socket, (char *)buffer, OV_UDP_PAYLOAD_OCTETS, 0,
-                             (struct sockaddr *)&remote.sa, &src_addr_len);
+    bool truncated = false;
+    ssize_t bytes = ov_ice_proxy_recv_datagram(
+        socket, buffer, OV_UDP_PAYLOAD_OCTETS, &remote.sa, &truncated);
 
-    if (bytes < 1)
+    if (bytes < 1) {
+        // nothing (more) to read or interrupted: no error (as io_external)
+        if ((bytes < 0) &&
+            ((errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR)))
+            goto close;
         goto error;
+    }
+
+    // cut by the buffer: not forwarded
+    if (truncated)
+        goto close;
 
     // RTP version 2 with its header, anything else is not forwarded
     if ((bytes < 12) || (0x80 != (buffer[0] & 0xC0)))
@@ -118,10 +142,31 @@ static bool io_internal(int socket, uint8_t events, void *userdata) {
      * the internal socket sends RTP to the peer: the socket is to be bound
      * to an address of the internal network only (socket.internal). */
 
-    ssize_t out = ov_ice_proxy_generic_stream_send(
-        session->proxy->proxy, session->id, 0, buffer, (size_t)bytes);
+    /* Before the session is completed nothing is sent, and -1 returned: this
+     * is no error, and tells none (errno stays 0). A failure of SRTP is logged
+     * by the proxy itself. */
 
-    UNUSED(out);
+    errno = 0;
+
+    if ((0 > ov_ice_proxy_generic_stream_send(session->proxy->proxy,
+                                              session->id, 0, buffer,
+                                              (size_t)bytes)) &&
+        (0 != errno)) {
+
+        const int error = errno;
+        uint64_t failed = 0;
+
+        if (ov_mc_sender_log_due(&session->proxy->not_sent_peer, &failed)) {
+
+            char errbuf[128] = {0};
+            ov_log_warning("Audio was not sent to the peer of session %s: %s "
+                           "(%" PRIu64 " frames of all sessions since the last "
+                           "message)",
+                           session->id,
+                           ov_arch_strerror(error, errbuf, sizeof(errbuf)),
+                           failed);
+        }
+    }
 
 close:
     return true;
@@ -151,9 +196,76 @@ static void *session_free(void *self) {
         session->socket = -1;
     }
 
+    ov_mc_sender_close(&session->sender);
+
     session->talk = ov_dict_free(session->talk);
     session = ov_data_pointer_free(session);
     return session;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* :: and the IPv4-mapped wildcard ::ffff:0.0.0.0 (a socket bound to it
+ * receives on all IPv4 addresses on Linux) */
+static bool in6_is_wildcard(const struct in6_addr *a) {
+
+    if (IN6_IS_ADDR_UNSPECIFIED(a))
+        return true;
+
+    if (!IN6_IS_ADDR_V4MAPPED(a))
+        return false;
+
+    return (0 == a->s6_addr[12]) && (0 == a->s6_addr[13]) &&
+           (0 == a->s6_addr[14]) && (0 == a->s6_addr[15]);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool internal_host_is_wildcard(const char *host) {
+
+    /* No host binds to all interfaces as well (getaddrinfo(NULL) with
+     * AI_PASSIVE in ov_socket_create) */
+    if (!host || (0 == host[0]))
+        return true;
+
+    /* inet_aton accepts the short forms getaddrinfo accepts as well,
+     * e.g. "0", "0x0" or "0.0" */
+    struct in_addr v4 = {0};
+    if (0 != inet_aton(host, &v4))
+        return (INADDR_ANY == v4.s_addr);
+
+    struct in6_addr v6 = {0};
+    if (1 == inet_pton(AF_INET6, host, &v6))
+        return in6_is_wildcard(&v6);
+
+    /* A name: what it resolves to is checked after the bind
+     * (socket_is_bound_to_wildcard) */
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool socket_is_bound_to_wildcard(int socket) {
+
+    struct sockaddr_storage sa = {0};
+    socklen_t len = sizeof(sa);
+
+    if (0 != getsockname(socket, (struct sockaddr *)&sa, &len))
+        return true;
+
+    switch (sa.ss_family) {
+
+    case AF_INET:
+        return (INADDR_ANY == ((struct sockaddr_in *)&sa)->sin_addr.s_addr);
+
+    case AF_INET6:
+        return in6_is_wildcard(&((struct sockaddr_in6 *)&sa)->sin6_addr);
+
+    default:
+        break;
+    }
+
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -177,6 +289,15 @@ static Session *create_session(ov_ice_proxy_vocs *proxy, const char *uuid) {
     self->socket = ov_socket_create(proxy->config.socket.internal, false, NULL);
     if (-1 == self->socket)
         goto error;
+
+    /* A name of the configuration may resolve to the wildcard address */
+    if (socket_is_bound_to_wildcard(self->socket)) {
+        ov_log_error("ICE Proxy internal RTP socket for %s bound to the "
+                     "wildcard address (host '%s') - refused",
+                     uuid, proxy->config.socket.internal.host);
+        goto error;
+    }
+
     ov_socket_get_data(self->socket, &self->local, NULL);
     ov_socket_ensure_nonblocking(self->socket);
 
@@ -266,31 +387,36 @@ static bool send_to_loop(const void *key, void *val, void *data) {
     if (!key)
         return true;
 
-    struct sockaddr_storage sa = {0};
-
-    ov_mc_loop_data *loopdata = (ov_mc_loop_data *)val;
-    struct container_talk *container = (struct container_talk *)data;
-
+    const ov_mc_loop_data *loopdata = val;
+    const struct container_talk *container = data;
     Session *session = container->session;
 
-    socklen_t sock_len = sizeof(struct sockaddr_in);
+    struct sockaddr_storage sa = {0};
+    socklen_t length = 0;
+    uint64_t failed = 0;
+    int error = EDESTADDRREQ;
 
-    if (!ov_socket_fill_sockaddr_storage(&sa, session->local.sa.ss_family,
-                                         loopdata->socket.host,
-                                         loopdata->socket.port))
-        return true;
+    if (ov_mc_sender_address(session->local.sa.ss_family, &loopdata->socket,
+                             &sa, &length)) {
 
-    if (session->local.sa.ss_family == AF_INET6)
-        sock_len = sizeof(struct sockaddr_in6);
+        if (ov_mc_sender_send(&session->sender, session->socket,
+                              &session->local, &sa, length, container->ptr,
+                              container->len))
+            return true;
 
-    ssize_t bytes = sendto(session->socket, container->ptr, container->len, 0,
-                           (struct sockaddr *)&sa, sock_len);
-    /*
-        ov_log_debug("send %zi bytes of %zi bytes to loop %s:%i",
-            bytes, container->len, loopdata->socket.host,
-            loopdata->socket.port);
-    */
-    UNUSED(bytes);
+        error = errno;
+    }
+
+    if (ov_mc_sender_log_due(&session->proxy->not_sent, &failed)) {
+
+        char errbuf[128] = {0};
+        ov_log_error("Audio of session %s was not sent to loop %s at %s:%i: %s "
+                     "(%" PRIu64 " frames of all sessions since the last "
+                     "message)",
+                     session->id, loopdata->name, loopdata->socket.host,
+                     loopdata->socket.port,
+                     ov_arch_strerror(error, errbuf, sizeof(errbuf)), failed);
+    }
 
     return true;
 }
@@ -360,24 +486,6 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
-static bool internal_host_is_wildcard(const char *host) {
-
-    if (!host || (0 == host[0]))
-        return false;
-
-    struct in_addr v4 = {0};
-    if (1 == inet_pton(AF_INET, host, &v4))
-        return (INADDR_ANY == v4.s_addr);
-
-    struct in6_addr v6 = {0};
-    if (1 == inet_pton(AF_INET6, host, &v6))
-        return IN6_IS_ADDR_UNSPECIFIED(&v6);
-
-    return false;
-}
-
-/*----------------------------------------------------------------------------*/
-
 ov_ice_proxy_vocs *ov_ice_proxy_vocs_create(ov_ice_proxy_vocs_config config) {
 
     ov_ice_proxy_vocs *self = NULL;
@@ -386,14 +494,14 @@ ov_ice_proxy_vocs *ov_ice_proxy_vocs_create(ov_ice_proxy_vocs_config config) {
         goto error;
 
     if (internal_host_is_wildcard(config.socket.internal.host)) {
-        ov_log_error("Cannot create ICE Proxy - internal RTP socket must not "
-                     "bind to wildcard address '%s'",
+        ov_log_error("Cannot create ICE Proxy - internal RTP socket needs "
+                     "the address of an internal interface, not '%s' "
+                     "(empty or wildcard binds to all interfaces)",
                      config.socket.internal.host);
         goto error;
     }
 
-    if ((0 != config.socket.internal.host[0]) &&
-        ov_ice_candidate_ip_is_allowed(config.socket.internal.host, true)) {
+    if (ov_ice_candidate_ip_is_allowed(config.socket.internal.host, true)) {
         ov_log_warning("ICE Proxy internal RTP socket is bound to public IP "
                        "'%s' — internal RTP is unauthenticated and must be "
                        "isolated to trusted mixers",

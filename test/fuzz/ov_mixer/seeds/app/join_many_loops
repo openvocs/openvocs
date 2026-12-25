@@ -1,0 +1,16 @@
+1{"event":"register","uuid":"1","response":{}}
+1{"event":"acquire","uuid":"2","parameter":{"socket":{"host":"127.0.0.1","port":12345,"type":"UDP"},"ssrc":4294967295,"payload_type":127,"name":"user1"}}
+1{"event":"join","uuid":"10","parameter":{"name":"loop0","volume":0,"host":"224.0.0.1","port":5000,"type":"UDP"}}
+1{"event":"join","uuid":"11","parameter":{"name":"loop1","volume":10,"host":"224.0.0.1","port":5001,"type":"UDP"}}
+1{"event":"join","uuid":"12","parameter":{"name":"loop2","volume":20,"host":"224.0.0.1","port":5002,"type":"UDP"}}
+1{"event":"join","uuid":"13","parameter":{"name":"loop3","volume":30,"host":"224.0.0.1","port":5003,"type":"UDP"}}
+1{"event":"join","uuid":"14","parameter":{"name":"loop4","volume":40,"host":"224.0.0.1","port":5004,"type":"UDP"}}
+1{"event":"join","uuid":"15","parameter":{"name":"loop5","volume":50,"host":"224.0.0.1","port":5005,"type":"UDP"}}
+1{"event":"join","uuid":"16","parameter":{"name":"loop6","volume":60,"host":"224.0.0.1","port":5006,"type":"UDP"}}
+1{"event":"join","uuid":"17","parameter":{"name":"loop7","volume":70,"host":"224.0.0.1","port":5007,"type":"UDP"}}
+1{"event":"join","uuid":"18","parameter":{"name":"loop8","volume":80,"host":"224.0.0.1","port":5008,"type":"UDP"}}
+1{"event":"join","uuid":"19","parameter":{"name":"loop9","volume":90,"host":"224.0.0.1","port":5009,"type":"UDP"}}
+1{"event":"join","uuid":"20","parameter":{"name":"loop10","volume":100,"host":"224.0.0.1","port":5010,"type":"UDP"}}
+1{"event":"join","uuid":"21","parameter":{"name":"loop11","volume":110,"host":"224.0.0.1","port":5011,"type":"UDP"}}
+1{"event":"leave","uuid":"40","parameter":{"loop":"loop3"}}
+1{"event":"state","uuid":"41"}

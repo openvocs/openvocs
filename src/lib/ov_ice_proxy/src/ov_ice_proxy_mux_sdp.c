@@ -374,7 +374,13 @@ static bool stream_add_candidate(Stream *stream, const ov_ice_candidate *c) {
     bool deny_private =
         stream->session->proxy->public.config.config.limits.deny_private_candidates;
 
-    if (!ov_ice_candidate_ip_is_allowed(c->addr, deny_private))
+    /* Spelled as the source of the packets of the peer, which it is
+     * compared with */
+    char addr[OV_HOST_NAME_MAX] = {0};
+    if (!ov_ice_candidate_address_canonical(c->addr, addr, sizeof(addr)))
+        goto error;
+
+    if (!ov_ice_candidate_ip_is_allowed(addr, deny_private))
         goto error;
 
     /* Candidates of other streams are no longer refused: addresses are
@@ -391,13 +397,13 @@ static bool stream_add_candidate(Stream *stream, const ov_ice_candidate *c) {
 
     pair->local.type = OV_ICE_HOST;
     pair->remote.socket.port = c->port;
-    snprintf(pair->remote.socket.host, OV_HOST_NAME_MAX, "%s", c->addr);
+    snprintf(pair->remote.socket.host, OV_HOST_NAME_MAX, "%s", addr);
     pair->remote.priority = c->priority;
 
     pair_calculate_local_priority(pair);
     pair_calculate_priority(pair);
 
-    ov_log_debug("%s added pair for %s:%i", stream->uuid, c->addr, c->port);
+    ov_log_debug("%s added pair for %s:%i", stream->uuid, addr, c->port);
 
     return true;
 
@@ -722,6 +728,7 @@ OV_ICE_MUX_INTERNAL bool ov_ice_proxy_session_update(ov_ice_proxy_generic *gener
             goto error;
 
         stream_apply_description(stream, desc, &remote);
+        dtls_answer_known(stream);
 
         desc = ov_node_next((void *)desc);
         stream = ov_node_next(stream);
@@ -758,6 +765,14 @@ ov_ice_proxy_stream_candidate_in(ov_ice_proxy_generic *generic,
 
     OV_ASSERT(stream->session == session);
     OV_ASSERT(stream->session->proxy == self);
+
+    // of another generation of the peer (RFC 8838 11): ignored
+    if (!ov_ice_candidate_is_of_ufrag(candidate, stream->remote.user)) {
+        ov_log_info("Session %s stream %" PRIu32
+                    " candidate of another ufrag ignored",
+                    session->uuid, stream_id);
+        return true;
+    }
 
     if (!stream_add_candidate(stream, candidate))
         goto error;

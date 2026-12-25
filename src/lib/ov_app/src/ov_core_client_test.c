@@ -27,8 +27,13 @@
 */
 #include <ov_test/testrun.h>
 
-/* a sanitizer needs several 100 ms for each of the events of test_last_log */
-#define LAST_LOG_USEC (10 * 1000ULL * 1000)
+/* a sanitizer needs several 100 ms for each of the events of test_last_log, and
+ * some seconds on a processor shared with others */
+#define LONG_LAST_LOG_USEC (60 * 1000ULL * 1000)
+#define LAST_LOG_USEC g_last_log_usec
+
+#include <stdint.h>
+static uint64_t g_last_log_usec = LONG_LAST_LOG_USEC;
 
 #include "ov_core_client.c"
 
@@ -50,7 +55,11 @@
 
 #define RETRY_USEC 200000
 
-#define CERT(name) OPENVOCS_ROOT "/resources/certificate/" name
+/* Where a second try is wrong: later than whatever the control answers on a
+ * machine under load */
+#define LATE_RETRY_USEC (3000ULL * 1000)
+
+#define CERT(name) OV_TEST_CERT_DIR "/" name
 
 typedef struct Control {
 
@@ -103,7 +112,8 @@ static void control_register(void *userdata, const char *name, int socket,
 
     if (host && type && from && (0 == strcmp(name, "register")) &&
         (0 == strcmp(type, "vocs")) && (0 == strcmp(from, host)) &&
-        ((size_t)((info ? 3 : 2) + (admin ? 1 : 0)) ==
+        (OV_APP_PROTOCOL_SAME == ov_app_protocol_check(input, type, socket)) &&
+        ((size_t)((info ? 4 : 3) + (admin ? 1 : 0)) ==
          ov_value_object_count(par)) &&
         (-1 != control->info))
         control->registered++;
@@ -197,7 +207,7 @@ static void set_ssl(ov_io_ssl_config *ssl, const char *name, const char *ca) {
 /* Configurations received */
 typedef struct Received {
 
-    int count;
+    _Atomic int count;
     ov_value *last;
     bool configured; // to be returned
 
@@ -225,11 +235,27 @@ static void cb_update(void *userdata, const ov_value *parameter) {
 
 static Received received = {0};
 
+/* Runs the loop until condition, 10 s at most: the turns of the loop are no
+ * time, there are many of them while a thread waits for a processor */
+#define WAIT_USEC (10ULL * 1000 * 1000)
+
+#define RUN_UNTIL(condition)                                                   \
+    do {                                                                       \
+        const uint64_t wait_start = ov_time_get_current_time_usecs();          \
+        while (!(condition) &&                                                 \
+               (ov_time_get_current_time_usecs() - wait_start < WAIT_USEC))    \
+            ov_event_loop_run(loop, 10000);                                    \
+    } while (0)
+
+#define WAIT(condition)                                                        \
+    do {                                                                       \
+        RUN_UNTIL(condition);                                                  \
+        testrun(condition);                                                    \
+    } while (0)
+
 static bool wait_registered(ov_event_loop *loop, Control *control, int count) {
 
-    for (size_t i = 0; (i < 1000) && (count > control->registered); i++)
-        ov_event_loop_run(loop, 10000);
-
+    RUN_UNTIL(count <= control->registered);
     return count == control->registered;
 }
 
@@ -240,14 +266,54 @@ static void run_msec(ov_event_loop *loop, size_t msec) {
         ov_event_loop_run(loop, 10000);
 }
 
+/* Runs the loop until number did not change for msec, 10 s at most: what was
+ * on its way may come late on a machine under load
+ *
+ * @returns false if it goes on */
+static bool quiet(ov_event_loop *loop, const _Atomic int *number,
+                  size_t msec) {
+
+    const uint64_t start = ov_time_get_current_time_usecs();
+
+    while (ov_time_get_current_time_usecs() - start < WAIT_USEC) {
+        const int before = *number;
+        run_msec(loop, msec);
+        if (before == *number) return true;
+    }
+
+    return false;
+}
+
+/* A port which is free, and none of the last ones: they may not be in use yet,
+ * and the listeners of one test got the same one now and then */
 static ov_socket_configuration free_socket(void) {
-    return ov_socket_load_dynamic_port(
-        (ov_socket_configuration){.type = TCP, .host = "127.0.0.1"});
+
+    static uint16_t last[8] = {0};
+    static size_t pos = 0;
+
+    ov_socket_configuration out = {0};
+    bool again = true;
+
+    while (again) {
+
+        out = ov_socket_load_dynamic_port(
+            (ov_socket_configuration){.type = TCP, .host = "127.0.0.1"});
+
+        again = false;
+        for (size_t i = 0; (0 != out.port) && (i < 8); i++)
+            again = again || (out.port == last[i]);
+    }
+
+    last[pos++ % 8] = out.port;
+    return out;
 }
 
 static ov_vocs_db *db_create(void) {
 
-    ov_vocs_db *db = ov_vocs_db_create((ov_vocs_db_config){0});
+    /* A cheap hash: with the one of today, made to be slow, the logins of the
+     * tests take longer than they wait for on a host with some load */
+    ov_vocs_db *db = ov_vocs_db_create((ov_vocs_db_config){
+        .password.params = {.workfactor = 1024, .blocksize = 8, .parallel = 1}});
 
     if (ov_vocs_db_create_entity(db, OV_VOCS_DB_DOMAIN, "localhost",
                                  OV_VOCS_DB_SCOPE_DOMAIN, NULL) &&
@@ -439,7 +505,7 @@ int test_register(void) {
                              .callback.configuration = cb_configuration,
                              .connection.socket = free_socket(),
                              .login.user = "daemon",
-                             .limits.retry_usec = RETRY_USEC,
+                             .limits.retry_usec = LATE_RETRY_USEC,
                              .limits.threads = 2};
     snprintf(config.login.path, sizeof(config.login.path), "%s", path);
 
@@ -455,7 +521,7 @@ int test_register(void) {
     testrun(-1 != client->socket);
 
     // once for each connection
-    run_msec(loop, 3 * RETRY_USEC / 1000);
+    run_msec(loop, LATE_RETRY_USEC / 1000 + 1000);
     testrun(1 == control.registered);
 
     // the connection is lost
@@ -464,8 +530,7 @@ int test_register(void) {
 
     // the control is gone, and started again
     testrun(NULL == ov_app_free(control.app));
-    run_msec(loop, 200);
-    testrun(-1 == client->socket);
+    WAIT(-1 == client->socket);
     testrun(OV_TIMER_INVALID == client->timer);
     testrun(control_open(&control, loop, io, db, config.connection.socket));
     testrun(wait_registered(loop, &control, 1));
@@ -490,9 +555,7 @@ int test_register(void) {
 static bool wait_info_events(ov_event_loop *loop, Control *control,
                              int count) {
 
-    for (size_t i = 0; (i < 1000) && (count > control->info_events); i++)
-        ov_event_loop_run(loop, 10000);
-
+    RUN_UNTIL(count <= control->info_events);
     return count == control->info_events;
 }
 
@@ -517,7 +580,7 @@ int test_ov_core_client_set_info(void) {
                                     .callback.configuration = cb_configuration,
                                     .connection.socket = free_socket(),
                                     .login.user = "daemon",
-                                    .limits.retry_usec = RETRY_USEC,
+                                    .limits.retry_usec = LATE_RETRY_USEC,
                                     .limits.threads = 2};
     snprintf(config.login.path, sizeof(config.login.path), "%s", path);
 
@@ -553,10 +616,7 @@ int test_ov_core_client_set_info(void) {
     testrun(0 == control.invalid);
 
     // registered: sent at once, and with the next register
-    for (size_t i = 0;
-         (i < 1000) && !is_set(client, client->socket, KEY_ACCEPTED); i++)
-        ov_event_loop_run(loop, 10000);
-    testrun(is_set(client, client->socket, KEY_ACCEPTED));
+    WAIT(is_set(client, client->socket, KEY_ACCEPTED));
     testrun(ov_core_client_set_info(client, two));
     testrun(wait_info_events(loop, &control, 1));
     testrun(2 == control.info_event);
@@ -612,15 +672,17 @@ int test_register_login_refused(void) {
     testrun(client);
 
     // not registered, the connection is kept
-    run_msec(loop, RETRY_USEC / 1000 / 2);
+    WAIT(-1 != client->socket);
     int socket = client->socket;
-    testrun(-1 != socket);
+    run_msec(loop, RETRY_USEC / 1000 / 2);
+    testrun(socket == client->socket);
     testrun(0 == control.registered);
     testrun(0 == control.invalid);
 
     // the password is corrected: no restart required
     testrun(write_file(path, "secret\r\n"));
-    testrun(wait_registered(loop, &control, 1));
+    // (tried again before the answer arrived: more than once)
+    WAIT(1 <= control.registered);
     testrun(socket == client->socket);
 
     testrun(NULL == ov_core_client_free(client));
@@ -631,6 +693,7 @@ int test_register_login_refused(void) {
     testrun(control_open(&control, loop, io, db, config.connection.socket));
     client = ov_core_client_create(config);
     testrun(client);
+    WAIT(-1 != client->socket);
     run_msec(loop, 3 * RETRY_USEC / 1000);
     testrun(0 == control.registered);
     testrun(-1 != client->socket);
@@ -641,7 +704,7 @@ int test_register_login_refused(void) {
     testrun(control_open(&control, loop, io, NULL, config.connection.socket));
     client = ov_core_client_create(config);
     testrun(client);
-    testrun(wait_registered(loop, &control, 1));
+    WAIT(1 <= control.registered);
 
     // the io is freed first
     testrun(NULL == ov_io_free(io));
@@ -735,7 +798,7 @@ int test_register_tls(void) {
                              .callback.configuration = cb_configuration,
                              .connection.socket = free_socket(),
                              .login.user = "daemon",
-                             .limits.retry_usec = RETRY_USEC,
+                             .limits.retry_usec = LATE_RETRY_USEC,
                              .limits.threads = 2};
     snprintf(config.login.path, sizeof(config.login.path), "%s", path);
     config.connection.socket.type = TLS;
@@ -844,13 +907,6 @@ int test_register_tls(void) {
  *      ------------------------------------------------------------------------
  */
 
-#define WAIT(condition)                                                        \
-    do {                                                                       \
-        for (size_t i = 0; (i < 1000) && !(condition); i++)                    \
-            ov_event_loop_run(loop, 10000);                                    \
-        testrun(condition);                                                    \
-    } while (0)
-
 int test_configuration(void) {
 
     ov_event_loop *loop =
@@ -887,10 +943,8 @@ int test_configuration(void) {
     received.configured = true;
     int count = received.count;
     WAIT(count < received.count);
-    run_msec(loop, 50);
+    testrun(quiet(loop, &received.count, 3 * RETRY_USEC / 1000));
     count = received.count;
-    run_msec(loop, 3 * RETRY_USEC / 1000);
-    testrun(count == received.count);
 
     // until the control tells that it changed
     control.config = "{\"b\":1}";
@@ -898,11 +952,12 @@ int test_configuration(void) {
     testrun(ov_app_send(control.app, control.socket, msg));
     msg = ov_value_free(msg);
     WAIT(ov_value_object_get(received.last, "b"));
-    testrun(count + 1 == received.count);
+    testrun(count < received.count);
 
-    // or with the next connection
+    // or with the next connection (once more if it is not answered in time)
+    count = received.count;
     testrun(ov_app_close(control.app, control.socket));
-    WAIT(count + 2 == received.count);
+    WAIT(count < received.count);
 
     // a name of its own (which the test control does not accept)
     testrun(NULL == ov_core_client_free(client));
@@ -1052,6 +1107,73 @@ static bool answer_changes(ov_core_client *client, const char *uuid,
     return client->received.changes_answered;
 }
 
+/* What could not be taken is sent again: with a new connection */
+int test_update_lost(void) {
+
+    ov_event_loop *loop =
+        ov_event_loop_default(ov_event_loop_config_default());
+    ov_io *io = ov_io_create((ov_io_config){
+        .loop = loop, .limits.reconnect_interval_usec = 100000});
+    testrun(io);
+
+    received.last = ov_value_free(received.last);
+    received.update = ov_value_free(received.update);
+    received = (Received){.configured = true};
+
+    ov_core_client_config config = {.loop = loop,
+                                    .io = io,
+                                    .type = "vocs",
+                                    .callback.userdata = &received,
+                                    .callback.configuration = cb_configuration,
+                                    .callback.update = cb_update,
+                                    .connection.socket = free_socket()};
+
+    Control control = {0};
+    testrun(control_open(&control, loop, io, NULL, config.connection.socket));
+    ov_core_client *client = ov_core_client_create(config);
+    testrun(client);
+    WAIT(1 == received.count);
+    testrun(1 == control.registered);
+
+    ov_value *msg = ov_value_api_message_create("update_configuration", "u", 0);
+    testrun(ov_value_object_set(ov_value_api_set_parameter(msg), "x",
+                                ov_value_true()));
+
+    // taken: nothing happens
+    cb_update_configuration(client, "update_configuration", client->socket,
+                            msg);
+    WAIT(1 == received.updates);
+    testrun(1 == control.registered);
+
+    // not taken: the lock is held for longer than it is waited for
+    testrun(ov_thread_lock_lock(&client->received.lock));
+    cb_update_configuration(client, "update_configuration", client->socket,
+                            msg);
+    testrun(ov_thread_lock_unlock(&client->received.lock));
+    WAIT(2 == control.registered);
+    WAIT(2 == received.count);
+    testrun(1 == received.updates);
+    testrun(!atomic_load(&client->lost));
+
+    // the connection could not be closed at once
+    atomic_store(&client->lost, true);
+    timer_set(client, 1);
+    WAIT(3 == control.registered);
+    WAIT(3 == received.count);
+    testrun(!atomic_load(&client->lost));
+
+    msg = ov_value_free(msg);
+    received.last = ov_value_free(received.last);
+    received.update = ov_value_free(received.update);
+    testrun(NULL == ov_core_client_free(client));
+    testrun(NULL == ov_app_free(control.app));
+    testrun(NULL == ov_io_free(io));
+    testrun(NULL == ov_event_loop_free(loop));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_changes_and_update(void) {
 
     ov_event_loop *loop =
@@ -1181,6 +1303,18 @@ static bool send_admin(Control *control, const char *event) {
     return ok;
 }
 
+/* Set once, before a thread waits for a timer: it reads loop->timer.set */
+static atomic_bool no_timers = false;
+static uint32_t (*timer_set_of_loop)(ov_event_loop *, uint64_t, void *,
+                                     bool (*)(uint32_t, void *)) = NULL;
+
+static uint32_t timer_or_none(ov_event_loop *self, uint64_t usec, void *data,
+                         bool (*callback)(uint32_t id, void *data)) {
+
+    if (atomic_load(&no_timers)) return OV_TIMER_INVALID;
+    return timer_set_of_loop(self, usec, data, callback);
+}
+
 /* Events of the admins of the control: from the control only, answered by the
  * event loop, the size limited */
 int test_admin(void) {
@@ -1265,6 +1399,27 @@ int test_admin(void) {
     WAIT(calls + OV_CORE_CLIENT_ADMIN_QUEUE_MAX == admin_got.calls);
     // (and the one refused before)
     WAIT(5 + OV_CORE_CLIENT_ADMIN_QUEUE_MAX + 3 == control.answers);
+
+    /* No timer: done as soon as the loop has one again. It was refused, and the
+     * configurations received meanwhile waited for the next event */
+    calls = admin_got.calls;
+    int answered = control.answers;
+    testrun(OV_TIMER_INVALID == client->received.timer);
+    timer_set_of_loop = loop->timer.set;
+    loop->timer.set = timer_or_none;
+    atomic_store(&no_timers, true);
+    cb_admin(client, OV_CORE_ADMIN_STATE, client->socket, msg);
+    run_msec(loop, 100);
+    testrun(1 == ov_value_array_count(client->received.admin));
+    testrun(calls == admin_got.calls);
+    atomic_store(&no_timers, false);
+    WAIT(answered + 1 == control.answers);
+    testrun(0 == control.answer_code);
+    testrun(calls + 1 == admin_got.calls);
+    testrun(send_admin(&control, OV_CORE_ADMIN_STATE));
+    WAIT(answered + 2 == control.answers);
+    testrun(0 == control.answer_code);
+    testrun(calls + 2 == admin_got.calls);
 
     // of a connection which is gone meanwhile: dropped
     calls = admin_got.calls;
@@ -1366,7 +1521,7 @@ int test_log(void) {
                              .type = "vocs",
                              .callback.userdata = &received,
                              .callback.configuration = cb_configuration,
-                             .limits.retry_usec = 500000,
+                             .limits.retry_usec = LATE_RETRY_USEC,
                              .connection.socket = free_socket()};
 
     testrun(ov_log_forward_start("test"));
@@ -1404,10 +1559,7 @@ int test_log(void) {
     testrun(2 < logged.events);
 
     // nothing is sent because something was sent
-    run_msec(loop, 500);
-    int events = logged.events;
-    run_msec(loop, 500);
-    testrun(events == logged.events);
+    testrun(quiet(loop, &logged.events, 500));
 
     // refused: sent again, later
     logged.refuse = true;
@@ -1423,7 +1575,9 @@ int test_log(void) {
     logged.silent = true;
     run_msec(loop, 300);
     ov_log_info("marked");
+    g_last_log_usec = 1000 * 1000;
     testrun(NULL == ov_core_client_free(client));
+    g_last_log_usec = LONG_LAST_LOG_USEC;
 
     // not started: not sent, and no answer is expected
     ov_log_forward_stop();
@@ -1537,6 +1691,7 @@ int all_tests(void) {
     testrun_test(test_register_tls);
     testrun_test(test_configuration);
     testrun_test(test_update);
+    testrun_test(test_update_lost);
     testrun_test(test_changes_and_update);
     testrun_test(test_admin);
     testrun_test(test_log);

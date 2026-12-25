@@ -23,225 +23,84 @@
 
     @ingroup        ov_lib
 
-    @brief          implements openvocs db protocol and wraps it
-                    around a list of ov_websocket
+    @brief          Implements openvocs db protocol for the Voice Client
+                    signaling connection.
 
     ---------------------------------------------------------------------------
 */
 
 import ov_Websocket from "./ov_websocket.js";
-import * as ov_Websockets from "./ov_websocket_list.js";
+import * as ov_Connection from "./ov_connection.js";
 
-export async function check_ldap(ws) {
-    ws = ws ? ws : ov_Websockets.current_lead_websocket;
-    try {
-        console.log(log_prefix(ws) + "checking auth version...");
-        let result = await ws.send_event(ov_Websocket.EVENT.LDAP_CHECK);
-        if (result.user)
-            console.log(log_prefix(ws) + "this instant uses LDAP auth");
-        else
-            console.log(log_prefix(ws) + "this instant uses openvocs auth");
-        return result;
-    } catch (error) {
-        console.warn(log_prefix(ws) + "checking auth version failed. Assuming openvocs auth.", error.error);
-        return { users: false, roles: false };
-    }
-}
-
-export async function check_sip(websocket) {
-    websocket = websocket ? websocket : ov_Websockets.current_lead_websocket;
-    try {
-        console.log(log_prefix(websocket) + "requesting sip status...");
-        let result = await websocket.send_event(ov_Websocket.EVENT.SIP);
-        console.log(log_prefix(websocket) + "sip server connected: " + result.response);
-        return result.response;
-    } catch (error) {
-        console.warn(log_prefix(websocket) + "requesting sip status failed. Assuming SIP is offline.", error.error);
-        return false;
-    }
-}
-
-export async function check_id(id, scope, ws) {
-    let result = false;
-    ws = ws ? ws : ov_Websockets.current_lead_websocket;
-    scope = scope ? scope : "all";
-    try {
-        console.log(log_prefix(ws) + "checking id " + id + " of scope " + scope + "...");
-        let parameter = {
-            id: id
-        };
-        if (scope !== "all")
-            parameter.scope = scope;
-        result = await ws.send_event(ov_Websocket.EVENT.CHECK_ID, parameter);
-        if (result.result)
-            console.log(log_prefix(ws) + id + " in scope " + scope + " exists");
-        else
-            console.log(log_prefix(ws) + id + " in scope " + scope + " doesn't exist");
-
-    } catch (error) {
-        console.warn(log_prefix(ws) + "checking id " + id + " in scope " + scope + " failed. Assuming ID exists.", error.error);
-        return true;
-    }
-    return result.response;
-}
-
-// delete_key
-
-export async function get_config(type, id, ws) {
-    ws = ws ? ws : ov_Websockets.prime_websocket;
-    try {
-        console.log(log_prefix(ws) + "collecting " + type + " " + id + " config...");
-        let parameter = {
-            type: type,
-            id: id
-        };
-        let result = await ws.send_event(ov_Websocket.EVENT.GET, parameter);
-        console.log(log_prefix(ws) + "received " + type + " configuration for " + id);
-        return result.data;
-    } catch (error) {
-        console.warn(log_prefix(ws) + "collect " + type + " " + id + " config failed.", error.error);
-        return false;
-    }
-}
-
-export async function get_key(type, id, key, ws) {
-    ws = ws ? ws : ov_Websockets.prime_websocket;
-    try {
-        console.log(log_prefix(ws) + "collecting " + type + " " + id + " " + key + "...");
-        let parameter = {
-            type: type,
-            key: key,
-            id: id
-        };
-        let result = await ws.send_event(ov_Websocket.EVENT.GET_KEY, parameter);
-        console.log(log_prefix(ws) + "received " + type + " " + key + " for " + id);
-        return result.data;
-    } catch (error) {
-        console.warn(log_prefix(ws) + "collect " + type + " " + id + " " + key + " failed.", error.error);
-        return false;
-    }
-}
-
-export async function collect_roles(ws) {
-    ws = ws ? ws : ov_Websockets.current_lead_websocket;
+export async function collect_roles(ws = ov_Connection.websocket) {
+    if (!ws)
+        return { roles_collected: false, error: { description: "Not connected to server." } };
     try {
         console.log(log_prefix(ws) + "collecting user roles...");
         let roles = await ws.send_event(ov_Websocket.EVENT.USER_ROLES);
-        console.log(log_prefix(ws) + "received " + roles.length + " roles: " + roles.toString());
+        console.log(log_prefix(ws) + "received " + (roles ? roles.length : 0) + " roles: " + String(roles));
         return { roles_collected: true };
     } catch (error) {
-        console.warn(log_prefix(ws) + " collect user roles failed.", error.error);
-        return { roles_collected: false, error: error.error };;
+        console.warn(log_prefix(ws) + "collect user roles failed.", error && error.error);
+        return { roles_collected: false, error: error && error.error };
     }
 }
 
-export async function get_all_loops(ws) {
-    ws = ws ? ws : ov_Websockets.current_lead_websocket;
-    try {
-        console.log(log_prefix(ws) + "get all loops...");
-        let result = await ws.send_event(ov_Websocket.EVENT.LOOPS);
-        console.log(log_prefix(ws) + "get all loops successful");
-        return result.loops;
-    } catch (error) {
-        console.warn(log_prefix(ws) + "get all loops failed.", error.error);
+export async function collect_loops(ws = ov_Connection.websocket) {
+    if (!ws)
         return false;
-    }
-}
-
-export async function collect_loops(ws) {
-    ws = ws ? ws : ov_Websockets.current_lead_websocket;
     try {
         console.log(log_prefix(ws) + "collecting role loops...");
         let result = await ws.send_event(ov_Websocket.EVENT.ROLE_LOOPS);
         console.log(log_prefix(ws) + "received loops");
-        return result.loops;
+        return result && result.loops;
     } catch (error) {
-        console.warn(log_prefix(ws) + "collect role loops failed.", error.error);
+        console.warn(log_prefix(ws) + "collect role loops failed.", error && error.error);
         return false;
     }
 }
 
-// retrieve admin domains of single server - specified or lead
-export async function domains(ws) {
-    ws = ws ? ws : ov_Websockets.current_lead_websocket;
-    try {
-        console.log(log_prefix(ws) + "collecting domains with admin rights...");
-        await ws.send_event(ov_Websocket.EVENT.ADMIN_DOMAINS, { user: ws.user.id });
-        console.log(log_prefix(ws) + "received " + ws.user.domains.size +
-            " domains with admin rights: " + ws.user.domains.toString());
-        return true;
-    } catch (error) {
-        console.warn(log_prefix(ws) + "collect domains with admin rights failed.", error.error);
+export async function collect_keyset_layout(layout_id, ws = ov_Connection.websocket) {
+    if (!ws)
         return false;
-    }
-}
-
-// retrieve admin projects of single server - specified or lead
-export async function projects(ws) {
-    ws = ws ? ws : ov_Websockets.current_lead_websocket;
-    try {
-        console.log(log_prefix(ws) + "collecting projects with admin rights...");
-        await ws.send_event(ov_Websocket.EVENT.ADMIN_PROJECTS, { user: ws.user.id });
-        console.log(log_prefix(ws) + "received " + ws.user.projects.size +
-            " projects with admin rights: " + ws.user.projects.toString());
-        return true;
-    } catch (error) {
-        console.warn(log_prefix(ws) + "collect projects with admin rights failed.", error.error);
-        return false;
-    }
-}
-
-
-export async function get_highest_multicast_port(ws) {
-    ws = ws ? ws : ov_Websockets.current_lead_websocket;
-    try {
-        console.log(log_prefix(ws) + "get highest multicast port...");
-        let result = await ws.send_event(ov_Websocket.EVENT.HIGHEST_MULTICAST_PORT);
-        console.log(log_prefix(ws) + "highest multicast used port:", result.port);
-        return parseInt(result.port);
-    } catch (error) {
-        console.warn(log_prefix(ws) + "getting multicast port failed", error.error);
-        return false;
-    }
-}
-
-export async function collect_keyset_layout(layout_id, ws) {
-    ws = ws ? ws : ov_Websockets.current_lead_websocket;
     if (!layout_id)
         layout_id = "default";
     try {
         console.log(log_prefix(ws) + "collecting keyset layout...");
-        let result = await ws.send_event(ov_Websocket.EVENT.KEYSET_LAYOUT, { domain: ws.user.domain, layout: layout_id });
-        console.log(log_prefix(ws) + "received settings for layout" + layout_id);
-        return result.layout;
+        let domain = ws.user ? ws.user.domain : undefined;
+        let result = await ws.send_event(ov_Websocket.EVENT.KEYSET_LAYOUT, { domain: domain, layout: layout_id });
+        console.log(log_prefix(ws) + "received settings for layout " + layout_id);
+        return result && result.layout;
     } catch (error) {
-        console.warn(log_prefix(ws) + "collect keyset layout failed.", error.error);
+        console.warn(log_prefix(ws) + "collect keyset layout failed.", error && error.error);
         return false;
     }
 }
 
-export async function update_user_settings(parameter, ws) {
-    ws = ws ? ws : ov_Websockets.current_lead_websocket;
+export async function update_user_settings(parameter, ws = ov_Connection.websocket) {
+    if (!ws)
+        return false;
     try {
         console.log(log_prefix(ws) + "update user settings...");
         let result = await ws.send_event(ov_Websocket.EVENT.UPDATE_USER_SETTINGS, parameter);
         console.log(log_prefix(ws) + "updated user settings");
         return result;
     } catch (error) {
-        console.warn(log_prefix(ws) + "update user settings failed.", error.error);
+        console.warn(log_prefix(ws) + "update user settings failed.", error && error.error);
         return false;
     }
 }
 
-export async function collect_user_settings(ws) {
-    ws = ws ? ws : ov_Websockets.current_lead_websocket;
+export async function collect_user_settings(ws = ov_Connection.websocket) {
+    if (!ws)
+        return false;
     try {
         console.log(log_prefix(ws) + "collecting user settings...");
         let result = await ws.send_event(ov_Websocket.EVENT.USER_SETTINGS);
         console.log(log_prefix(ws) + "received user settings");
-        return result.data;
+        return result && result.data;
     } catch (error) {
-        console.warn(log_prefix(ws) + "collect user settings failed.", error.error);
+        console.warn(log_prefix(ws) + "collect user settings failed.", error && error.error);
         return false;
     }
 }
@@ -250,5 +109,5 @@ export async function collect_user_settings(ws) {
 // logging
 //-----------------------------------------------------------------------------
 function log_prefix(ws) {
-    return "(" + ws.server_name + " admin) ";
+    return "(" + (ws ? ws.server_name : "disconnected") + " db) ";
 }

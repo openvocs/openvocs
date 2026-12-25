@@ -91,7 +91,7 @@ bool ov_stun_add_message_integrity(uint8_t *head, size_t length, uint8_t *start,
     size_t len = (size_t)((start - head) + 24);
     size_t hmac_len = 20; // space for the HMAC at content
 
-    if (len > length)
+    if (len > length || (len - 20 > UINT16_MAX))
         goto error;
 
     // not starting at multiple of 32 bit
@@ -185,6 +185,10 @@ bool ov_stun_check_message_integrity(uint8_t *head, size_t length,
     if (hmac_input_len < 20)
         goto error;
 
+    validate_length = hmac_input_len + 4; // + 24 - 20
+    if (validate_length > UINT16_MAX)
+        goto error;
+
     /* Copy frame prefix to patch STUN length without mutating caller memory
      * (safe even when caller passes a read-only buffer). */
     uint8_t stack_copy[2048];
@@ -196,8 +200,6 @@ bool ov_stun_check_message_integrity(uint8_t *head, size_t length,
     }
 
     memcpy(copy, head, hmac_input_len);
-
-    validate_length = hmac_input_len + 4; // + 24 - 20
 
     bool ok = ov_stun_frame_set_length(copy, hmac_input_len, (uint16_t)validate_length);
     if (ok) {

@@ -62,6 +62,23 @@ static ov_rtp_frame *create_test_frame(uint32_t ssid, uint32_t sequence_number,
 
 /*----------------------------------------------------------------------------*/
 
+/**
+ * Wrapper to rtp_frame->free to be used with for_each()
+ */
+static bool free_rtp_frame(void *value, void *arg) {
+
+    UNUSED(arg);
+
+    ov_rtp_frame *frame = value;
+
+    if (0 == frame)
+        return true;
+
+    return 0 == frame->free(frame);
+}
+
+/*----------------------------------------------------------------------------*/
+
 void *free_frame_list(ov_list *list) {
 
     if (0 == list)
@@ -671,6 +688,40 @@ static size_t read_printed(FILE *stream, char *target, size_t capacity) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Frames of a stage (1: the oldest ones of all streams), 1-based */
+static size_t stage_size(internal_frame_buffer *internal, size_t stage) {
+
+    size_t size = 0;
+
+    for (size_t i = 0; i < internal->num_buffered; ++i)
+        size += (internal->buffered[i]->count >= stage) ? 1 : 0;
+
+    return size;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The n-th frame of a stage ordered by SSRC, both 1-based */
+static ov_rtp_frame *stage_get(internal_frame_buffer *internal, size_t stage,
+                               size_t n) {
+
+    ssrc_stream *sorted[OV_RTP_FRAME_BUFFER_MAX_SSRCS];
+    size_t const COUNT = sorted_buffered(internal, sorted);
+
+    for (size_t i = 0; i < COUNT; ++i) {
+
+        if (sorted[i]->count < stage)
+            continue;
+
+        if (0 == --n)
+            return *ring_at(sorted[i], stage - 1);
+    }
+
+    return 0;
+}
+
+/*----------------------------------------------------------------------------*/
+
 int check_stage_limit_and_refused_frames(void) {
 
     ov_rtp_frame_buffer *buffer =
@@ -691,7 +742,7 @@ int check_stage_limit_and_refused_frames(void) {
     testrun(frame == ov_rtp_frame_buffer_add(0, frame));
     testrun(frame == ov_rtp_frame_buffer_add(&foreign, frame));
     testrun(0 == ov_rtp_frame_buffer_add(buffer, 0));
-    testrun(0 == ov_list_count(internal->stages));
+    testrun(0 == count_stages(internal));
 
     /* ------------------------------------------------------------------
      * A stage holds OV_RTP_FRAME_BUFFER_MAX_SSRCS streams at most. A
@@ -705,11 +756,9 @@ int check_stage_limit_and_refused_frames(void) {
                          buffer, create_test_frame(10 + 2 * i, 5, 0)));
     }
 
-    testrun(1 == ov_list_count(internal->stages));
+    testrun(1 == count_stages(internal));
 
-    ov_list *first_stage = ov_list_get(internal->stages, 1);
-    testrun(first_stage);
-    testrun(OV_RTP_FRAME_BUFFER_MAX_SSRCS == ov_list_count(first_stage));
+    testrun(OV_RTP_FRAME_BUFFER_MAX_SSRCS == stage_size(internal, 1));
 
     uint32_t const refused_ssrcs[] = {1, 11, 100000};
 
@@ -718,8 +767,8 @@ int check_stage_limit_and_refused_frames(void) {
 
         frame->expanded.ssrc = refused_ssrcs[i];
         testrun(frame == ov_rtp_frame_buffer_add(buffer, frame));
-        testrun(OV_RTP_FRAME_BUFFER_MAX_SSRCS == ov_list_count(first_stage));
-        testrun(1 == ov_list_count(internal->stages));
+        testrun(OV_RTP_FRAME_BUFFER_MAX_SSRCS == stage_size(internal, 1));
+        testrun(1 == count_stages(internal));
     }
 
     frame = ov_rtp_frame_free(frame);
@@ -727,23 +776,21 @@ int check_stage_limit_and_refused_frames(void) {
     // a frame of a stream which is buffered is not one more stream
     testrun(0 ==
             ov_rtp_frame_buffer_add(buffer, create_test_frame(10, 6, 0)));
-    testrun(2 == ov_list_count(internal->stages));
-    testrun(OV_RTP_FRAME_BUFFER_MAX_SSRCS == ov_list_count(first_stage));
+    testrun(2 == count_stages(internal));
+    testrun(OV_RTP_FRAME_BUFFER_MAX_SSRCS == stage_size(internal, 1));
 
     // an older frame of a buffered stream replaces the one in the first
     // stage, which moves on to the second one
     testrun(0 ==
             ov_rtp_frame_buffer_add(buffer, create_test_frame(12, 4, 0)));
 
-    ov_list *second_stage = ov_list_get(internal->stages, 2);
-    testrun(second_stage);
-    testrun(2 == ov_list_count(second_stage));
+    testrun(2 == stage_size(internal, 2));
 
-    frame = ov_list_get(first_stage, 2);
+    frame = stage_get(internal, 1, 2);
     testrun(12 == frame->expanded.ssrc);
     testrun(4 == frame->expanded.sequence_number);
 
-    frame = ov_list_get(second_stage, 2);
+    frame = stage_get(internal, 2, 2);
     testrun(12 == frame->expanded.ssrc);
     testrun(5 == frame->expanded.sequence_number);
     frame = 0;
@@ -780,8 +827,8 @@ int check_stage_limit_and_refused_frames(void) {
      * A buffer without stages
      * ------------------------------------------------------------------ */
 
-    ov_list *stages = internal->stages;
-    internal->stages = 0;
+    ssrc_stream *streams = internal->streams;
+    internal->streams = 0;
 
     frame = create_test_frame(1, 1, 0);
     testrun(frame == ov_rtp_frame_buffer_add(buffer, frame));
@@ -798,7 +845,7 @@ int check_stage_limit_and_refused_frames(void) {
     testrun(0 != strstr(printed, "FRAME BUFFER"));
     testrun(0 != strstr(printed, "STAGES == NULL"));
 
-    internal->stages = stages;
+    internal->streams = streams;
     // 1 of SSRC 1 was played above
     forget_played(internal);
     testrun(0 == ov_rtp_frame_buffer_add(buffer, frame));
@@ -818,8 +865,8 @@ int check_stage_limit_and_refused_frames(void) {
     testrun(NUM_FRAMES_TO_BUFFER_DEFAULT ==
             internal->config.num_frames_to_buffer_per_stream);
 
-    internal->stages = free_stages(internal->stages);
-    testrun(0 == internal->stages);
+    free(internal->streams);
+    internal->streams = 0;
     testrun(0 == buffer->free(buffer));
 
     /* Excessively large frame-buffer count is clamped to NUM_FRAMES_TO_BUFFER_MAX */
@@ -850,127 +897,80 @@ int check_stage_limit_and_refused_frames(void) {
 
 int check_insert_returns_unowned_frame(void) {
 
-    /* insert_into_stages hands back the frame which no stage owns: the
-     * caller frees what it gets. If a frame was refused by a stage after
-     * the incoming frame had replaced an older one, the incoming frame
-     * was freed by the caller while being stored. */
+    /* stream_insert hands back the frame which the buffer does not own:
+     * the caller frees what it gets. */
 
-    ov_list *stages = ov_linked_list_create((ov_list_config){0});
-    testrun(stages);
+    ov_rtp_frame_buffer *buffer =
+        ov_rtp_frame_buffer_create((ov_rtp_frame_buffer_config){
+            .num_frames_to_buffer_per_stream = 2,
+        });
+    testrun(buffer);
 
-    bool stop = false;
+    internal_frame_buffer *internal = as_internal_frame_buffer(buffer);
 
-    // no stage, and none allowed: the frame is not stored
+    ssrc_stream *s = get_or_create_stream(internal, 7);
+    testrun(s);
+    testrun(s == get_stream(internal, 7));
+    testrun(0 == get_stream(internal, 8));
+
+    // none allowed: the frame is not stored
     ov_rtp_frame *incoming = create_test_frame(7, 3, 0);
-    testrun(incoming == insert_into_stages(stages, 0, incoming, &stop));
-    testrun(stop);
-    testrun(0 == ov_list_count(stages));
+    testrun(incoming == stream_insert(internal, s, incoming, 0));
+    testrun(0 == s->count);
+    testrun(0 == internal->num_buffered);
 
-    // the same without anybody interested in the reason
-    testrun(incoming == insert_into_stages(stages, 0, incoming, 0));
-    testrun(0 == ov_list_count(stages));
+    ov_rtp_frame *stored = create_test_frame(7, 5, 0);
+    testrun(0 == stream_insert(internal, s, stored, 2));
+    testrun(1 == internal->num_buffered);
 
-    testrun(0 == add_stage(stages, 0));
+    // older: sorted in front
+    testrun(0 == stream_insert(internal, s, incoming, 2));
+    testrun(incoming == *ring_at(s, 0));
+    testrun(stored == *ring_at(s, 1));
 
-    ov_list *first = add_stage(stages, 2);
-    ov_list *second = add_stage(stages, 2);
-    testrun(first);
-    testrun(second);
-    testrun(first != second);
-    // 2 stages at most
-    testrun(0 == add_stage(stages, 2));
-    testrun(2 == ov_list_count(stages));
-
-    ov_rtp_frame *stored_first = create_test_frame(7, 5, 0);
-    ov_rtp_frame *stored_second = create_test_frame(7, 5, 0);
-
-    testrun(0 == insert_into_stage(first, stored_first));
-    testrun(0 == insert_into_stage(second, stored_second));
-
-    // the frame is older than the one of the first stage and replaces
-    // it. The one replaced is refused by the second stage, which holds
-    // its sequence number already: it is the one without owner.
-    stop = false;
-    ov_rtp_frame *unowned = insert_into_stages(stages, 2, incoming, &stop);
-
-    testrun(stop);
-    testrun(unowned == stored_first);
-    testrun(unowned != incoming);
-    testrun(incoming == ov_list_get(first, 1));
-    testrun(stored_second == ov_list_get(second, 1));
-    testrun(1 == ov_list_count(first));
-    testrun(1 == ov_list_count(second));
-
-    unowned = ov_rtp_frame_free(unowned);
-    stored_first = 0;
-
-    // a frame which is buffered already is the one without owner itself
+    // buffered already: the frame itself is the one without owner
     ov_rtp_frame *duplicate = create_test_frame(7, 3, 0);
-
-    stop = false;
-    testrun(duplicate == insert_into_stages(stages, 2, duplicate, &stop));
-    testrun(stop);
-    testrun(incoming == ov_list_get(first, 1));
-
-    testrun(duplicate == insert_into_stages(stages, 2, duplicate, 0));
-    testrun(incoming == ov_list_get(first, 1));
+    testrun(duplicate == stream_insert(internal, s, duplicate, 2));
+    testrun(incoming == *ring_at(s, 0));
     duplicate = ov_rtp_frame_free(duplicate);
 
-    // a frame which moves all others on: the youngest one remains, and
-    // the search was not stopped
+    // full and older than all: refused
     ov_rtp_frame *oldest = create_test_frame(7, 1, 0);
+    testrun(oldest == stream_insert(internal, s, oldest, 2));
+    testrun(2 == s->count);
 
-    stop = true;
-    testrun(stored_second == insert_into_stages(stages, 2, oldest, &stop));
-    testrun(!stop);
-    testrun(oldest == ov_list_get(first, 1));
-    testrun(incoming == ov_list_get(second, 1));
+    // full, between: the oldest one is dropped
+    ov_rtp_frame *between = create_test_frame(7, 4, 0);
+    testrun(incoming == stream_insert(internal, s, between, 2));
+    testrun(between == *ring_at(s, 0));
+    testrun(stored == *ring_at(s, 1));
+    incoming = ov_rtp_frame_free(incoming);
 
-    // younger than all: the frame itself remains, nothing was changed
-    stop = true;
-    testrun(stored_second ==
-            insert_into_stages(stages, 2, stored_second, &stop));
-    testrun(!stop);
-    testrun(oldest == ov_list_get(first, 1));
-    testrun(incoming == ov_list_get(second, 1));
-
-    stored_second = ov_rtp_frame_free(stored_second);
-
-    /* ------------------------------------------------------------------
-     * drop_frame_from_stage / drop_oldest_frame
-     * ------------------------------------------------------------------ */
-
-    ov_rtp_frame *other_stream = create_test_frame(9, 1, 0);
-    testrun(0 == insert_into_stage(first, other_stream));
-    testrun(2 == ov_list_count(first));
-
-    // no frame of the stream: in front of, between and behind the ones
-    // buffered
-    testrun(0 == drop_frame_from_stage(first, 1));
-    testrun(0 == drop_frame_from_stage(first, 8));
-    testrun(0 == drop_frame_from_stage(first, 10));
-    testrun(2 == ov_list_count(first));
-
-    testrun(other_stream == drop_frame_from_stage(first, 9));
-    testrun(1 == ov_list_count(first));
-    testrun(oldest == ov_list_get(first, 1));
-    other_stream = ov_rtp_frame_free(other_stream);
-
-    // the oldest frame is dropped, the ones behind move on by one stage
-    testrun(oldest == drop_oldest_frame(stages, incoming));
-    testrun(incoming == ov_list_get(first, 1));
-    testrun(1 == ov_list_count(first));
-    testrun(0 == ov_list_count(second));
+    // full, younger: the oldest one is dropped
     oldest = ov_rtp_frame_free(oldest);
+    ov_rtp_frame *youngest = create_test_frame(7, 9, 0);
+    testrun(between == stream_insert(internal, s, youngest, 2));
+    testrun(stored == *ring_at(s, 0));
+    testrun(youngest == *ring_at(s, 1));
+    between = ov_rtp_frame_free(between);
 
-    // nothing to drop without stages
-    ov_list *no_stages = ov_linked_list_create((ov_list_config){0});
-    testrun(no_stages);
-    testrun(0 == drop_oldest_frame(no_stages, incoming));
-    testrun(0 == free_stages(no_stages));
+    // a stream with frames is not released
+    release_stream(internal, s);
+    testrun(s == get_stream(internal, 7));
 
-    // frees `incoming` as well
-    testrun(0 == free_stages(stages));
+    testrun(stored == stream_take(internal, s));
+    stored = ov_rtp_frame_free(stored);
+    testrun(youngest == stream_take(internal, s));
+    youngest = ov_rtp_frame_free(youngest);
+    testrun(0 == stream_take(internal, s));
+    testrun(0 == internal->num_buffered);
+
+    // without frames and position it is
+    release_stream(internal, s);
+    testrun(0 == get_stream(internal, 7));
+    testrun(STREAMS_MAX == internal->num_free);
+
+    testrun(0 == ov_rtp_frame_buffer_free(buffer));
 
     return testrun_log_success();
 }
@@ -1120,14 +1120,36 @@ int check_late_frames(void) {
     testrun(add_accepted(buffer, 9, 30000));
     testrun(30000 == play(buffer, 9));
 
-    // far behind: the stream started again, at once. What is left of the
-    // former one is dropped.
+    // far behind: the stream started again, with the frame following the
+    // first one. What is left of the former one is dropped.
     testrun(add_accepted(buffer, 9, 30001));
-    testrun(add_accepted(buffer, 9, 5));
-    testrun(5 == play(buffer, 9));
-    testrun(-1 == play(buffer, 9));
+    testrun(!add_accepted(buffer, 9, 5));
     testrun(add_accepted(buffer, 9, 6));
     testrun(6 == play(buffer, 9));
+    testrun(-1 == play(buffer, 9));
+    testrun(add_accepted(buffer, 9, 7));
+    testrun(7 == play(buffer, 9));
+
+    // one duplicate delayed far behind is late: what is buffered stays
+    testrun(add_accepted(buffer, 9, 300));
+    testrun(300 == play(buffer, 9));
+    testrun(add_accepted(buffer, 9, 301));
+    testrun(add_accepted(buffer, 9, 302));
+    testrun(!add_accepted(buffer, 9, 150));
+    testrun(301 == play(buffer, 9));
+    testrun(302 == play(buffer, 9));
+    // a frame of the stream in between: no restart either
+    testrun(!add_accepted(buffer, 9, 160));
+    testrun(add_accepted(buffer, 9, 303));
+    testrun(!add_accepted(buffer, 9, 161));
+    testrun(303 == play(buffer, 9));
+    // far behind and then within LATE_FRAMES_MAX: restarted
+    testrun(!add_accepted(buffer, 9, 303 - LATE_FRAMES_MAX - 1));
+    testrun(add_accepted(buffer, 9, 303 - LATE_FRAMES_MAX));
+    testrun(303 - LATE_FRAMES_MAX == play(buffer, 9));
+    testrun(!add_accepted(buffer, 9, 2));
+    testrun(add_accepted(buffer, 9, 3));
+    testrun(3 == play(buffer, 9));
 
     // started again close behind: with the 5th frame in order
     testrun(add_accepted(buffer, 9, 60));
@@ -1140,6 +1162,18 @@ int check_late_frames(void) {
     testrun(5 == play(buffer, 9));
     testrun(add_accepted(buffer, 9, 6));
     testrun(6 == play(buffer, 9));
+
+    // ... also if each frame is received over two loops
+    testrun(add_accepted(buffer, 9, 60));
+    testrun(60 == play(buffer, 9));
+
+    for (uint16_t i = 1; i < 5; ++i) {
+        testrun(!add_accepted(buffer, 9, i));
+        testrun(!add_accepted(buffer, 9, i));
+    }
+
+    testrun(add_accepted(buffer, 9, 5));
+    testrun(5 == play(buffer, 9));
 
     // late frames out of order, or between the ones of the stream, are late
     testrun(add_accepted(buffer, 9, 60));
@@ -1354,7 +1388,7 @@ int check_depth_shrinks(void) {
     testrun(2 == skipped);
 
     // nothing but the one frame of delay of stream 3, at most
-    testrun(1 >= ov_list_count(internal->stages));
+    testrun(1 >= count_stages(internal));
 
     // the frame dropped is played: it is late if it is received again
     testrun(ov_rtp_frame_buffer_clear(buffer));
@@ -1365,7 +1399,7 @@ int check_depth_shrinks(void) {
     internal->played[0].calm = CALM_CALLS - 1;
     testrun(add_accepted(buffer, 1, 3));
     testrun(2 == play(buffer, 1));
-    testrun(0 == ov_list_count(internal->stages));
+    testrun(0 == count_stages(internal));
     testrun(!add_accepted(buffer, 1, 3));
     testrun(add_accepted(buffer, 1, 4));
     testrun(4 == play(buffer, 1));
@@ -1453,6 +1487,318 @@ int check_pop_frame(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The work of adding a frame does not grow with the number of streams or of
+ * the frames buffered: counted in steps (slots of the hash probed, frames
+ * compared or moved), not with a clock. */
+int check_cost_independent_of_streams(void) {
+
+    size_t const DEPTH = 64;
+
+    ov_rtp_frame_buffer *buffer =
+        ov_rtp_frame_buffer_create((ov_rtp_frame_buffer_config){
+            .num_frames_to_buffer_per_stream = DEPTH,
+        });
+    testrun(buffer);
+
+    internal_frame_buffer *internal = as_internal_frame_buffer(buffer);
+
+    // full: all streams, each with DEPTH frames
+    for (uint16_t seq = 1; seq <= DEPTH; ++seq) {
+        for (uint32_t i = 0; i < OV_RTP_FRAME_BUFFER_MAX_SSRCS; ++i) {
+            testrun(0 ==
+                    ov_rtp_frame_buffer_add(
+                        buffer, create_test_frame(0x1000 + 7 * i, seq, 0)));
+        }
+    }
+
+    testrun(DEPTH == count_stages(internal));
+    testrun(OV_RTP_FRAME_BUFFER_MAX_SSRCS == stage_size(internal, 1));
+    testrun(OV_RTP_FRAME_BUFFER_MAX_SSRCS == stage_size(internal, DEPTH));
+
+    // each frame in order drops the oldest one of its stream
+    uint64_t const BEFORE = internal->steps;
+    size_t adds = 0;
+
+    for (uint16_t seq = DEPTH + 1; seq <= DEPTH + 8; ++seq) {
+        for (uint32_t i = 0; i < OV_RTP_FRAME_BUFFER_MAX_SSRCS; ++i) {
+
+            ov_rtp_frame *dropped = ov_rtp_frame_buffer_add(
+                buffer, create_test_frame(0x1000 + 7 * i, seq, 0));
+
+            testrun(dropped);
+            testrun(seq - DEPTH == dropped->expanded.sequence_number);
+            dropped = ov_rtp_frame_free(dropped);
+            ++adds;
+        }
+    }
+
+    // a few slots probed and two frames compared each: not stages x streams
+    // (which were 256 x 64 here)
+    testrun(8 * adds >= internal->steps - BEFORE);
+
+    // a frame a little out of order moves the younger ones only
+    uint64_t const BEFORE_LATE = internal->steps;
+    ov_rtp_frame *frame = create_test_frame(0x1000, DEPTH + 9, 0);
+    ov_rtp_frame *dropped = ov_rtp_frame_buffer_add(
+        buffer, create_test_frame(0x1000, DEPTH + 10, 0));
+    testrun(dropped);
+    dropped = ov_rtp_frame_free(dropped);
+    dropped = ov_rtp_frame_buffer_add(buffer, frame);
+    testrun(dropped);
+    testrun(dropped != frame);
+    dropped = ov_rtp_frame_free(dropped);
+    testrun(16 >= internal->steps - BEFORE_LATE);
+    testrun(frame == ov_rtp_frame_buffer_find(buffer, 0x1000, DEPTH + 9));
+
+    ov_list *current = ov_rtp_frame_buffer_get_current_frames(buffer);
+    testrun(OV_RTP_FRAME_BUFFER_MAX_SSRCS == ov_list_count(current));
+    current = free_frame_list(current);
+
+    testrun(0 == ov_rtp_frame_buffer_free(buffer));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Frames of a stream more than half of the sequence numbers apart are not in
+ * order: each of them is sorted in as the stages did it before, oldest first
+ * (a frame "older" than the oldest one goes in front). */
+int check_frames_not_in_order(void) {
+
+    ov_rtp_frame_buffer *buffer =
+        ov_rtp_frame_buffer_create((ov_rtp_frame_buffer_config){
+            .num_frames_to_buffer_per_stream = 3,
+        });
+    testrun(buffer);
+
+    internal_frame_buffer *internal = as_internal_frame_buffer(buffer);
+
+    testrun(0 == ov_rtp_frame_buffer_add(buffer, create_test_frame(4, 6, 0)));
+    testrun(0 ==
+            ov_rtp_frame_buffer_add(buffer, create_test_frame(4, 25803, 0)));
+
+    ssrc_stream *s = get_stream(internal, 4);
+    testrun(s);
+    testrun(s->ordered);
+
+    // younger than 25803, but older than 6: in front
+    testrun(0 ==
+            ov_rtp_frame_buffer_add(buffer, create_test_frame(4, 50814, 0)));
+    testrun(!s->ordered);
+    testrun(50814 == stage_get(internal, 1, 1)->expanded.sequence_number);
+    testrun(6 == stage_get(internal, 2, 1)->expanded.sequence_number);
+    testrun(25803 == stage_get(internal, 3, 1)->expanded.sequence_number);
+
+    // full: the pass carries 25803 behind, the oldest one is dropped
+    ov_rtp_frame *dropped =
+        ov_rtp_frame_buffer_add(buffer, create_test_frame(4, 7, 0));
+    testrun(dropped);
+    testrun(50814 == dropped->expanded.sequence_number);
+    dropped = ov_rtp_frame_free(dropped);
+
+    testrun(6 == stage_get(internal, 1, 1)->expanded.sequence_number);
+    testrun(7 == stage_get(internal, 2, 1)->expanded.sequence_number);
+    testrun(25803 == stage_get(internal, 3, 1)->expanded.sequence_number);
+    testrun(s->ordered);
+    testrun(25797 == s->span);
+
+    testrun(6 == play(buffer, 4));
+    testrun(7 == play(buffer, 4));
+    testrun(25803 == play(buffer, 4));
+    testrun(0 == internal->num_buffered);
+
+    testrun(0 == ov_rtp_frame_buffer_free(buffer));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* SSRCs chosen to share one slot of an unseeded multiplicative hash
+ * (k * 244002641) do not collide: the hash is seeded per buffer */
+int check_hash_seeded(void) {
+
+    ov_rtp_frame_buffer *buffer =
+        ov_rtp_frame_buffer_create((ov_rtp_frame_buffer_config){
+            .num_frames_to_buffer_per_stream = 2,
+        });
+    testrun(buffer);
+    ov_rtp_frame_buffer *other =
+        ov_rtp_frame_buffer_create((ov_rtp_frame_buffer_config){0});
+    testrun(other);
+
+    internal_frame_buffer *internal = as_internal_frame_buffer(buffer);
+    internal_frame_buffer *second = as_internal_frame_buffer(other);
+
+    // the homes of a buffer differ from the ones of another
+    size_t same = 0;
+    for (uint32_t k = 1; k <= 64; ++k) {
+        if (hash_home(internal, k * 244002641u) ==
+            hash_home(second, k * 244002641u))
+            ++same;
+    }
+    testrun(8 > same);
+
+    uint64_t const BEFORE = internal->steps;
+
+    for (uint32_t k = 1; k <= OV_RTP_FRAME_BUFFER_MAX_SSRCS; ++k) {
+        testrun(0 == ov_rtp_frame_buffer_add(
+                         buffer, create_test_frame(k * 244002641u, 1, 0)));
+    }
+
+    for (uint32_t k = 1; k <= OV_RTP_FRAME_BUFFER_MAX_SSRCS; ++k) {
+        testrun(0 == ov_rtp_frame_buffer_add(
+                         buffer, create_test_frame(k * 244002641u, 2, 0)));
+    }
+
+    // a few probes per frame, not one per stream of the same slot (which
+    // were some 256 * 256 / 2 per round)
+    testrun(8 * 2 * OV_RTP_FRAME_BUFFER_MAX_SSRCS >= internal->steps - BEFORE);
+
+    ov_list *current = ov_rtp_frame_buffer_get_current_frames(buffer);
+    testrun(OV_RTP_FRAME_BUFFER_MAX_SSRCS == ov_list_count(current));
+    current = free_frame_list(current);
+
+    testrun(0 == ov_rtp_frame_buffer_free(buffer));
+    testrun(0 == ov_rtp_frame_buffer_free(other));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Inserting a reordered frame at pos == 1 into a full ring drops seq[0] and
+ * inserts the new frame at pos == 0: s->span must include distance(new, seq[1])
+ * so draining never underflows s->span and s->ordered stays accurate. */
+int check_full_ring_pos1_span(void) {
+
+    ov_rtp_frame_buffer *buffer =
+        ov_rtp_frame_buffer_create((ov_rtp_frame_buffer_config){
+            .num_frames_to_buffer_per_stream = 3,
+        });
+    testrun(buffer);
+
+    internal_frame_buffer *internal = as_internal_frame_buffer(buffer);
+    uint32_t const SSRC = 0x12345678u;
+
+    testrun(0 == ov_rtp_frame_buffer_add(buffer, create_test_frame(SSRC, 10, 0)));
+    testrun(0 == ov_rtp_frame_buffer_add(buffer, create_test_frame(SSRC, 20, 0)));
+    testrun(0 == ov_rtp_frame_buffer_add(buffer, create_test_frame(SSRC, 30, 0)));
+
+    /* Ring is full [10, 20, 30] (span == 20). Insert 15 -> pos == 1 -> drops 10,
+     * ring becomes [15, 20, 30], true span is 15. */
+    ov_rtp_frame *dropped =
+        ov_rtp_frame_buffer_add(buffer, create_test_frame(SSRC, 15, 0));
+    testrun(dropped);
+    testrun(10 == dropped->expanded.sequence_number);
+    dropped = ov_rtp_frame_free(dropped);
+
+    size_t slot = hash_slot(internal, SSRC);
+    testrun(0 != internal->hash[slot]);
+    ssrc_stream *s = &internal->streams[internal->hash[slot] - 1];
+    testrun(s->ordered);
+    testrun(15 == s->span);
+
+    /* Drain all three frames and verify span reaches 0 without uint32 underflow */
+    ov_list *current = ov_rtp_frame_buffer_get_current_frames(buffer);
+    testrun(1 == ov_list_count(current));
+    ov_rtp_frame *f = ov_list_get(current, 1);
+    testrun(15 == f->expanded.sequence_number);
+    current = free_frame_list(current);
+    testrun(10 == s->span);
+
+    current = ov_rtp_frame_buffer_get_current_frames(buffer);
+    testrun(1 == ov_list_count(current));
+    f = ov_list_get(current, 1);
+    testrun(20 == f->expanded.sequence_number);
+    current = free_frame_list(current);
+    testrun(0 == s->span);
+
+    current = ov_rtp_frame_buffer_get_current_frames(buffer);
+    testrun(1 == ov_list_count(current));
+    f = ov_list_get(current, 1);
+    testrun(30 == f->expanded.sequence_number);
+    current = free_frame_list(current);
+
+    testrun(0 == ov_rtp_frame_buffer_free(buffer));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Adds the sequence numbers to stream 7 of a buffer of max frames per stream,
+ * pops all: true if no sequence number came out twice */
+static bool no_duplicate_popped(size_t max, const uint16_t *seq, size_t n) {
+
+    ov_rtp_frame_buffer *buffer =
+        ov_rtp_frame_buffer_create((ov_rtp_frame_buffer_config){
+            .num_frames_to_buffer_per_stream = max,
+        });
+    if (!buffer) return false;
+
+    for (size_t i = 0; i < n; ++i) {
+        ov_rtp_frame *refused =
+            ov_rtp_frame_buffer_add(buffer, create_test_frame(7, seq[i], 0));
+        ov_rtp_frame_free(refused);
+    }
+
+    bool unique = true;
+    uint16_t out[64] = {0};
+    size_t popped = 0;
+    ov_rtp_frame *frame = 0;
+
+    while ((frame = ov_rtp_frame_buffer_pop_frame(buffer, 7))) {
+
+        for (size_t i = 0; i < popped; ++i) {
+            if (out[i] == frame->expanded.sequence_number) unique = false;
+        }
+
+        if (popped < sizeof(out) / sizeof(out[0]))
+            out[popped++] = frame->expanded.sequence_number;
+
+        frame = ov_rtp_frame_free(frame);
+    }
+
+    ov_rtp_frame_buffer_free(buffer);
+    return unique;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Out of order, the comparison of sequence numbers is not transitive: the
+ * pass sorting a frame in could pass a frame of its sequence number by */
+int check_unordered_duplicates(void) {
+
+    uint16_t const SEQ[] = {49152, 2, 65535, 32769, 2, 49152, 49152};
+    testrun(no_duplicate_popped(5, SEQ, sizeof(SEQ) / sizeof(SEQ[0])));
+
+    // sequence numbers far apart, at random
+    uint16_t const POOL[] = {0,      1,      2,      0x4000, 0x7fff,
+                             0x8000, 0x8001, 0xc000, 0xfffe, 0xffff};
+    uint32_t state = 1234567;
+
+    for (size_t run = 0; run < 20000; ++run) {
+
+        state = state * 1103515245u + 12345u;
+        size_t max = 2 + (state >> 16) % 5;
+        state = state * 1103515245u + 12345u;
+        size_t n = 1 + (state >> 16) % 10;
+
+        uint16_t seq[10] = {0};
+        for (size_t i = 0; i < n; ++i) {
+            state = state * 1103515245u + 12345u;
+            seq[i] = POOL[(state >> 16) % 10];
+        }
+
+        testrun(no_duplicate_popped(max, seq, n));
+    }
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 OV_TEST_RUN("ov_rtp_frame_buffer", test_ov_rtp_frame_buffer_create,
             test_ov_rtp_frame_buffer_add,
             test_ov_rtp_frame_buffer_get_current_frames, test_impl_free,
@@ -1461,5 +1807,7 @@ OV_TEST_RUN("ov_rtp_frame_buffer", test_ov_rtp_frame_buffer_create,
             check_stage_limit_and_refused_frames,
             check_insert_returns_unowned_frame, check_print_content,
             check_late_frames, check_hold_gaps_and_prebuffer,
-            check_depth_shrinks, check_find,
-            check_pop_frame);
+            check_depth_shrinks, check_find, check_pop_frame,
+            check_cost_independent_of_streams, check_frames_not_in_order,
+            check_hash_seeded, check_full_ring_pos1_span,
+            check_unordered_duplicates);

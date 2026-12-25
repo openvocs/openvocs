@@ -49,7 +49,17 @@
 #include <time.h>
 
 static const uint16_t IMPL_POLL_LOOP_TYPE = 0x0001;
-static const uint64_t IMPL_TIMER_INVALID = UINT64_MAX;
+/* The peer is done sending. Hidden by the headers of Linux without
+ * _GNU_SOURCE; others (macOS) report POLLHUP then. */
+#if defined(POLLRDHUP)
+#define IMPL_POLLRDHUP POLLRDHUP
+#elif defined(__linux__) && defined(__sparc__)
+#define IMPL_POLLRDHUP 0x800
+#elif defined(__linux__)
+#define IMPL_POLLRDHUP 0x2000
+#else
+#define IMPL_POLLRDHUP 0
+#endif
 
 #define IMPL_SOCKETS_MIN 10
 #define IMPL_TIMERS_MIN 10
@@ -396,6 +406,14 @@ bool flags_ov_to_poll(uint8_t *ov_flag, short *poll_event) {
 
     if (*ov_flag & OV_EVENT_IO_ERR) {
         flag |= POLLERR;
+    }
+
+    /* A peer which is done sending (half close) is a CLOSE as well, for the
+     * same registrations as with the epoll and kqueue loops */
+    if ((*ov_flag & OV_EVENT_IO_IN) ||
+        (!(*ov_flag & OV_EVENT_IO_OUT) &&
+         (*ov_flag & (OV_EVENT_IO_CLOSE | OV_EVENT_IO_ERR)))) {
+        flag |= IMPL_POLLRDHUP;
     }
 
     *poll_event = flag;
@@ -908,7 +926,8 @@ static void call_timer_callbacks(PollLoop *loop) {
 
     while ((loop->timer_count > 0) && loop->cb.timer &&
            loop->cb.timer[0].enabled &&
-           (now >= loop->cb.timer[0].absolute_usec)) {
+           (now >= loop->cb.timer[0].absolute_usec) &&
+           !atomic_load(&loop->stop)) {
 
         /* Release the slot BEFORE calling back. The callback may set a new
          * timer (which may reuse this slot) or unset timers; clearing the
@@ -997,6 +1016,9 @@ bool impl_poll_event_loop_run(ov_event_loop *self, uint64_t max) {
 
             for (size_t idx = 0; idx < count; idx++) {
 
+                if (atomic_load(&loop->stop))
+                    break;
+
                 short revents = loop->polled[idx].revents;
                 if (0 == revents)
                     continue;
@@ -1038,7 +1060,7 @@ bool impl_poll_event_loop_run(ov_event_loop *self, uint64_t max) {
                     event |= OV_EVENT_IO_OUT;
                 }
 
-                if (revents & POLLHUP) {
+                if (revents & (POLLHUP | IMPL_POLLRDHUP)) {
 
                     event |= OV_EVENT_IO_CLOSE;
                 }
@@ -1082,7 +1104,8 @@ bool impl_poll_event_loop_run(ov_event_loop *self, uint64_t max) {
                  * left a part of the input unread: the rest is reported
                  * with the next pass. The socket is not closed, it stays
                  * the caller's. */
-                if ((revents & POLLHUP) && ((uint32_t)fd < loop->fd_cap) &&
+                if ((revents & (POLLHUP | IMPL_POLLRDHUP)) &&
+                    ((uint32_t)fd < loop->fd_cap) &&
                     (loop->generation[fd] == polled_gen)) {
 
                     int unread = 0;
@@ -1186,6 +1209,16 @@ bool impl_poll_event_loop_callback_set(
 
     pthread_mutex_lock(&loop->lock);
 
+    if ((socket == loop->wakeup[0]) || (socket == loop->wakeup[1])) {
+        pthread_mutex_unlock(&loop->lock);
+        ov_log_error("EVENTLOOP refusing internal wakeup fd %i", socket);
+        goto error;
+    }
+
+    /* Wait unconditionally while any callback for this socket is still in
+     * flight (even if that callback already called unset() and cleared func). */
+    wait_until_idle(loop, socket);
+
     bool already_registered =
         ((uint32_t)socket < loop->fd_cap) && (loop->fd_to_active[socket] >= 0);
 
@@ -1200,13 +1233,6 @@ bool impl_poll_event_loop_callback_set(
         ov_log_error("EVENTLOOP failed to grow fd table for socket %i", socket);
         goto error;
     }
-
-    /* A registered socket is replaced: its old callback is neither
-     * running nor called when this returns, as for unset, and as the
-     * Linux loop does. It was replaced while its callback was running
-     * with the old data. */
-    if (NULL != loop->cb.socket[socket].func)
-        wait_until_idle(loop, socket);
 
     // ensure the socket is set as listener fd
     loop->fds[socket].fd = socket;
@@ -1256,9 +1282,18 @@ bool impl_poll_event_loop_callback_unset(ov_event_loop *self, int socket,
 
     pthread_mutex_lock(&loop->lock);
 
-    if ((uint32_t)socket >= loop->fd_cap) {
+    if ((socket == loop->wakeup[0]) || (socket == loop->wakeup[1])) {
         pthread_mutex_unlock(&loop->lock);
+        ov_log_error("EVENTLOOP refusing unset on internal wakeup fd %i",
+                     socket);
         goto error;
+    }
+
+    if ((uint32_t)socket >= loop->fd_cap) {
+        if (userdata)
+            *userdata = NULL;
+        pthread_mutex_unlock(&loop->lock);
+        return true;
     }
 
     if (userdata)
@@ -1489,8 +1524,7 @@ uint32_t impl_poll_event_loop_timer_set(ov_event_loop *self,
                                                          void *data)) {
 
     PollLoop *loop = AS_POLL_LOOP(self);
-    if (!loop || !loop->cb.timer || !callback ||
-        (relative_usec == IMPL_TIMER_INVALID))
+    if (!loop || !loop->cb.timer || !callback)
         goto error;
 
     uint64_t now = ov_time_get_current_time_usecs();

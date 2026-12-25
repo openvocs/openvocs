@@ -39,6 +39,7 @@
 */
 #include "../include/ov_app_plugin.h"
 
+#include <ov_arch/ov_arch_compile.h>
 #include <ov_base/ov_utils.h>
 #include <ov_value/ov_value_api.h>
 
@@ -47,16 +48,16 @@
 #include <string.h>
 
 // looked up by the test
-extern int ov_app_test_plugin_calls[3];
+OV_EXPORT extern int ov_app_test_plugin_calls[3];
 int ov_app_test_plugin_calls[3] = {0}; // create, stop, free
 
-extern atomic_int ov_app_test_plugin_told;
+OV_EXPORT extern atomic_int ov_app_test_plugin_told;
 atomic_int ov_app_test_plugin_told = 0;
 
-extern atomic_int ov_app_test_plugin_logs;
+OV_EXPORT extern atomic_int ov_app_test_plugin_logs;
 atomic_int ov_app_test_plugin_logs = 0;
 
-extern atomic_int ov_app_test_plugin_logins;
+OV_EXPORT extern atomic_int ov_app_test_plugin_logins;
 atomic_int ov_app_test_plugin_logins = 0;
 
 typedef struct {
@@ -195,7 +196,11 @@ static void plugin_free(void *self) {
 /*----------------------------------------------------------------------------*/
 
 extern const char OV_APP_PLUGIN_NAME_SYMBOL[];
-const char OV_APP_PLUGIN_NAME_SYMBOL[] = "ov_app_test_plugin";
+#ifndef TEST_PLUGIN_NAME
+#define TEST_PLUGIN_NAME "ov_app_test_plugin"
+#endif
+
+const char OV_APP_PLUGIN_NAME_SYMBOL[] = TEST_PLUGIN_NAME;
 
 extern const ov_app_plugin OV_APP_PLUGIN_SYMBOL;
 

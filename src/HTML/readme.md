@@ -1,8 +1,6 @@
 # openvocs web
 
 * [Structure](#structure)
-* [Prerequisites](#prerequisites)
-* [Protocol](#protocol)
 * [Copyright](#copyright)
 
 ## Structure
@@ -13,14 +11,12 @@
 * **components**            openvocs custom web components
 * **css**                   common openvocs styles
 * **documentation**         documentation
-* **extensions**            openvocs plugins
 * **fonts**                 common openvocs fonts (HTML page resources)
 * **images**                common openvocs images (HTML page resources)
 * **lib**                   openvocs core web library
 * **plugin**                third party plugins
 
-* **config_vocs.js**        **!important** user configuration for the vocs user interfaces
-* **index.html**            overview page containing links to all openvocs apps, documentation, testing tools and examples
+* **index.html**            entry page, forwards to the voice client (app/vocs)
 
 ## Copyright
 
@@ -45,14 +41,15 @@ This file is part of the openvocs project. http://openvocs.org
 #### Fonts
 Openvocs web applications use following external fonts:
 * [Abel](https://www.madtype.com/abel-released-companion-bold/) licensed under [SIL Open Font License, 1.1](../../LICENSES/Abel/OFL.txt)
+* [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) by Microsoft licensed under [MIT License](../../LICENSES/fluent-ui-system-icons/LICENSE)
 
 #### CSS
 Openvocs uses the following third party css libraries:
-* [normalize.css](github.com/necolas/normalize.css) licensed under [MIT License](../../LICENSES/normalize-css-8.0.1/LICENSE.md)
+* [normalize.css](https://github.com/necolas/normalize.css) licensed under [MIT License](../../LICENSES/normalize-css-8.0.1/LICENSE.md)
 * [loading.io.css](https://loading.io/css/) licensed under [CC0 License](../../LICENSES/loading-io-2.0.3/CC0.md)
 
 #### Images
-Openvocs contains three Icons (arrow-enter-left.svg, backspace.svg, keyboard-shift.svg) from 
+Openvocs contains one icon (speaker_3.svg), changed by openvocs, from
 * [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) by Microsoft licensed under [MIT License](../../LICENSES/fluent-ui-system-icons/LICENSE)
 
 #### Plugins

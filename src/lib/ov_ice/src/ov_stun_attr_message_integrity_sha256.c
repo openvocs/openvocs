@@ -85,7 +85,7 @@ bool ov_stun_add_message_integrity_sha256(uint8_t *head, size_t length,
     size_t len = (size_t)((start - head) + 36);
     size_t hmac_len = 32; // space for the HMAC at content
 
-    if (len > length)
+    if (len > length || (len - 20 > UINT16_MAX))
         goto error;
 
     // not starting at multiple of 32 bit
@@ -179,6 +179,8 @@ bool ov_stun_check_message_integrity_sha256(uint8_t *head, size_t length,
     uint8_t hmac_buffer[36] = {0};
     size_t prefix_len = (size_t)(integrity - head);
     validate_length = prefix_len + 16; // + 36 - 20
+    if (validate_length > UINT16_MAX)
+        goto error;
 
     /* Copy frame prefix to avoid mutating caller's buffer in-place. */
     uint8_t stack_copy[1500];

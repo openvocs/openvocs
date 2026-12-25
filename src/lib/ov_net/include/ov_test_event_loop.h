@@ -33,6 +33,10 @@
 #include "ov_event_loop.h"
 #include <pthread.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Start running loop in a newly spawned background thread and store its handle in tid. */
@@ -45,4 +49,9 @@ bool ov_test_event_loop_stop_thread(ov_event_loop *loop, pthread_t tid);
 bool ov_test_event_loop_run_for_secs(ov_event_loop *loop, unsigned int secs);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif

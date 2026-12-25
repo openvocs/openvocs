@@ -1,0 +1,11 @@
+# Authorized OpenVOCS release signing keys (Git SSH signatures).
+#
+# Verify a signed release tag with:
+#   scripts/release_tag.sh verify v<version>
+#   git -c gpg.ssh.allowedSignersFile=.allowed_signers tag -v v<version>
+#
+# Changes to this file require maintainer approval via merge request.
+# To retire a key while preserving historical verification, add
+# valid-before="YYYYMMDDHHMMSS" rather than deleting the line.
+
+Markus.Toepfer@spacecomms.com,markus.toepfer@spacecomms.com namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN/jZAe3sljqkIv1q/5VCjSMz3VIzsBBR4hFxkvy9pK7

@@ -51,6 +51,10 @@
 #include <sys/time.h>
 #include <time.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 typedef struct ov_data_function ov_data_function;
 
 /** Function pointer type to clear the contents of a data structure. */
@@ -86,6 +90,8 @@ struct ov_data_function {
     OV_DATA_CLEAR clear; /**< Clear content of a struct. */
     OV_DATA_COPY copy;   /**< Copy a struct including its content. */
     OV_DATA_DUMP dump;   /**< Dump a struct to a stream (e.g. for debugging). */
+
+    void (*reserved[4])(void); /**< For later versions, MUST be 0. */
 };
 
 /*
@@ -145,7 +151,8 @@ bool ov_data_function_dump(FILE *stream, const ov_data_function *func);
  *      ------------------------------------------------------------------------
  */
 
-/** Zero out a C string in place. */
+/** Make a C string empty: its first byte is set to 0, the others stay. Not for
+ * a secret, use OPENSSL_cleanse or the like. */
 bool ov_data_string_clear(void *string);
 /** Free a heap-allocated C string. */
 void *ov_data_string_free(void *string);
@@ -215,7 +222,7 @@ void *ov_data_pointer_free(void *data);
  *
  *      ------------------------------------------------------------------------
  */
-/** Wrapper around ov_data_function_free() matching OV_DATA_FREE signature. */
+/** free() with the signature of OV_DATA_FREE. @returns NULL */
 void *ov_data_function_wrapper_free(void *ptr);
 
 /*
@@ -232,5 +239,10 @@ void *ov_data_function_wrapper_free(void *ptr);
 */
 ov_data_function *
     ov_data_function_allocated(ov_data_function (*function_fill_struct)(void));
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_data_function_h */

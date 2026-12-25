@@ -33,6 +33,10 @@
 #include "ov_rtp_frame.h"
 #include <ov_net/ov_thread_message.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Thread message type identifier for ov_rtp_frame_message. */
@@ -43,6 +47,8 @@
 
 /**
  * Thread message wrapper carrying an ov_rtp_frame pointer.
+ *
+ * The layout is frozen: no member is added within version 4.
  */
 typedef struct {
 
@@ -67,5 +73,10 @@ void ov_rtp_frame_message_enable_caching(size_t cache_size);
 ov_thread_message *ov_rtp_frame_message_create(ov_rtp_frame *frame);
 
 /*----------------------------------------------------------------------------*/
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif

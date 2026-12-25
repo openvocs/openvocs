@@ -33,7 +33,7 @@
 #------------------------------------------------------------------------------
 
 PASSWORD=secret
-USER=openvocs
+DB_USER=openvocs
 DATABASE=openvocs
 
 function deploy() {
@@ -46,7 +46,7 @@ function deploy() {
 
 function run_db() { docker container stop ov_postgres
     docker container rm ov_postgres
-    docker run --name ov_postgres -e POSTGRES_PASSWORD=$PASSWORD -e POSTGRES_USER=$USER -d -p 5432:5432 postgres:16
+    docker run --name ov_postgres -e POSTGRES_PASSWORD="$PASSWORD" -e POSTGRES_USER="$DB_USER" -d -p 5432:5432 postgres:16
 
 }
 
@@ -54,7 +54,7 @@ function run_db() { docker container stop ov_postgres
 
 function client() {
 
-    docker exec -it ov_postgres psql -U $USER $DATABASE
+    docker exec -it ov_postgres psql -U "$DB_USER" "$DATABASE"
 
 }
 
@@ -64,11 +64,11 @@ function usage() {
 
     echo "Control Postrges Database (dockerized)"
     echo
-    echo "    $1   deploy           Setup docker container"
+    echo "    $0   deploy           Setup docker container"
     echo
-    echo "    $1   server           (Re-)Start Postgres server"
+    echo "    $0   server           (Re-)Start Postgres server"
     echo
-    echo "    $1   client           Start psql shell"
+    echo "    $0   client [db]      Start psql shell"
 
     exit 1
 
@@ -76,11 +76,11 @@ function usage() {
 
 #-------------------------------------------------------------------------------
 
-if [ X"$2" != X ]; then
-    DATABASE=$2
+if [ -n "${2:-}" ]; then
+    DATABASE="$2"
 fi
 
-case "$1" in
+case "${1:-}" in
 
     "deploy")
 

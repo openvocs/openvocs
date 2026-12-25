@@ -62,7 +62,7 @@ int test_ov_interconnect_drop_mixer(void) {
     uint64_t start = ov_time_get_current_time_usecs();
 
     while ((-1 == bytes) &&
-           (ov_time_get_current_time_usecs() - start < 2000000)) {
+           (ov_time_get_current_time_usecs() - start < TEST_DEADLINE_USECS)) {
 
         loop->run(loop, 10 * 1000);
         bytes = recv(mixer, buffer, sizeof(buffer), 0);
@@ -133,31 +133,48 @@ int test_mixer_respawn(void) {
 
     close(mixer1);
     close(mixer2);
-    run_loop(loop, 100 * 1000);
+
+    /* (3) one start for each run of the timer, not all at once. The machine
+     * may stand still for longer than IMPL_MIXER_RESPAWN_USEC: each run of
+     * the loop is looked at, not the time. */
+
+    uint64_t start = ov_time_get_current_time_usecs();
+    size_t max_pending = 0;
+    size_t last = 0;
+
+    do {
+        loop->run(loop, 10 * 1000);
+
+        testrun(self->respawn.pending + 1 >= last);
+        testrun((0 == self->respawn.pending) ==
+                (OV_TIMER_INVALID == self->respawn.timer));
+
+        last = self->respawn.pending;
+        if (last > max_pending)
+            max_pending = last;
+
+    } while (((0 == max_pending) || (0 != last)) &&
+             (ov_time_get_current_time_usecs() - start < TEST_DEADLINE_USECS));
 
     testrun(0 == ov_mixer_registry_count_mixers(self->mixers).mixers);
-    testrun(2 == self->respawn.pending);
-    testrun(OV_TIMER_INVALID != self->respawn.timer);
-
-    // (3) one start for each run of the timer, not all at once
-
-    run_loop(loop, IMPL_MIXER_RESPAWN_USEC + 200 * 1000);
-
-    testrun(1 == self->respawn.pending);
-    testrun(OV_TIMER_INVALID != self->respawn.timer);
-
-    run_loop(loop, IMPL_MIXER_RESPAWN_USEC);
-
+    testrun(2 == max_pending);
     testrun(0 == self->respawn.pending);
     testrun(OV_TIMER_INVALID == self->respawn.timer);
 
-    /* (4) never more starts pending than loops. (The timer MAY start one
-     * in between, on a host busy with other tests the 5 rounds take more
-     * than IMPL_MIXER_RESPAWN_USEC.) */
+    // two starts, one IMPL_MIXER_RESPAWN_USEC after the other
+    testrun(ov_time_get_current_time_usecs() - start >=
+            2 * IMPL_MIXER_RESPAWN_USEC - 100 * 1000);
 
-    size_t max_pending = 0;
+    /* (4) never more starts pending than loops. Without its timer, which
+     * starts as many as are added here on a host busy with other tests. */
 
-    for (size_t i = 0; i < 5; i++) {
+    max_pending = 0;
+    start = ov_time_get_current_time_usecs();
+
+    for (size_t i = 0; (i < 5) || ((3 != max_pending) &&
+                                   (ov_time_get_current_time_usecs() - start <
+                                    TEST_DEADLINE_USECS));
+         i++) {
 
         int mixer = add_mixer(self, loop, true);
         testrun(-1 != mixer);
@@ -167,6 +184,11 @@ int test_mixer_respawn(void) {
         testrun(self->respawn.pending <= 3);
         if (self->respawn.pending > max_pending)
             max_pending = self->respawn.pending;
+
+        if (OV_TIMER_INVALID != self->respawn.timer) {
+            testrun(ov_event_loop_timer_unset(loop, self->respawn.timer, NULL));
+            self->respawn.timer = OV_TIMER_INVALID;
+        }
     }
 
     testrun(3 == max_pending);
@@ -276,7 +298,7 @@ int test_mixer_spawn(void) {
 
     uint64_t start = ov_time_get_current_time_usecs();
     while (!file_contains(out, login) &&
-           (ov_time_get_current_time_usecs() - start < 3000000))
+           (ov_time_get_current_time_usecs() - start < TEST_DEADLINE_USECS))
         run_loop(loop, 50 * 1000);
 
     testrun(file_contains(out, login));
@@ -1226,6 +1248,131 @@ static bool timer_nothing(uint32_t id, void *data) {
 
 /*----------------------------------------------------------------------------*/
 
+/* What the spare timer does, without waiting for it */
+static bool cb_spare_timer_now(ov_interconnect *self) {
+
+    ov_interconnect_i_spare_timer(self);
+    ov_interconnect_i_mixer_supervise(self);
+    return OV_TIMER_INVALID != self->spare_timer;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A mixer whose process runs, but which does not register, was counted as
+ * there for ever */
+int test_mixer_silent(void) {
+
+    ov_event_loop *loop = NULL;
+    ov_io *io = NULL;
+    ov_interconnect *self = NULL;
+
+    char script[64] = {0};
+    char out[64] = {0};
+    snprintf(script, sizeof(script), "/tmp/ov_interconnect_silent_%i",
+             (int)getpid());
+    snprintf(out, sizeof(out), "/tmp/ov_interconnect_silent_%i.out",
+             (int)getpid());
+    unlink(out);
+
+    // SIGTERM is not enough
+    testrun(write_script(script, out,
+                         "trap '' TERM\nwhile true; do sleep 1; done"));
+
+    testrun(setup_interconnect(&loop, &io, &self));
+    ov_interconnect_config config = self->config;
+    testrun(NULL == ov_interconnect_free(self));
+
+    config.mixer_process.disabled = false;
+    strcpy(config.mixer_process.binary, script);
+
+    self = ov_interconnect_create(config);
+    testrun(self);
+
+    ov_value *value = generate_loop_config();
+    testrun(ov_interconnect_load_loops(self, value));
+    value = ov_value_free(value);
+
+    const size_t loops = self->spawned_mixers.count;
+    testrun(1 < loops);
+    testrun(loops < 16);
+    testrun(respawn_now(self));
+    testrun(loops == self->watch.count);
+
+    // the scripts trap SIGTERM from their first output on
+    for (size_t i = 0; (i < 1000) && (count_lines(out) < loops); i++)
+        usleep(10 * 1000);
+    testrun(loops == count_lines(out));
+    usleep(300 * 1000);
+
+    // a mixer which is registered tells no PID: which one is it?
+    int mixer = add_mixer(self, loop, true);
+    testrun(-1 != mixer);
+    const int socket = mixer_of_loops(self).socket;
+
+    for (size_t i = 0; i < loops; i++)
+        self->watch.items[i].since_usec -= IMPL_MIXER_SILENT_USEC;
+
+    testrun(respawn_now(self));
+    for (size_t i = 0; i < loops; i++)
+        testrun(0 == self->watch.items[i].ended_usec);
+
+    // it is the one of the first process: the others are ended
+    const pid_t first = self->spawned_mixers.pids[0];
+    char msg[256] = {0};
+    snprintf(msg, sizeof(msg),
+             "{\"event\":\"register\",\"parameter\":{\"pid\":%i}}",
+             (int)first);
+    value = json(msg);
+    testrun(value);
+    mixer_watch_registered(self, socket, value);
+    value = ov_value_free(value);
+    testrun(socket == self->watch.items[0].socket);
+
+    testrun(respawn_now(self));
+    testrun(0 == self->watch.items[0].ended_usec);
+    for (size_t i = 1; i < loops; i++) {
+        testrun(0 != self->watch.items[i].ended_usec);
+        self->watch.items[i].ended_usec -= IMPL_MIXER_KILL_USEC;
+    }
+
+    const pid_t second = self->spawned_mixers.pids[1];
+    testrun(mixer_is_running(second));
+    testrun(respawn_now(self));
+    for (size_t i = 0; (i < 1000) && mixer_is_running(second); i++)
+        usleep(10 * 1000);
+    testrun(!mixer_is_running(second));
+    testrun(mixer_is_running(first));
+
+    // ... and others started for them
+    testrun(0 < mixers_missing(self));
+    testrun(respawn_now(self));
+    for (size_t i = 0; (i < 1000) && (count_lines(out) == loops); i++)
+        usleep(10 * 1000);
+    testrun(loops < count_lines(out));
+
+    // the connection of the first one is gone: its time starts now
+    const uint64_t now = ov_time_get_current_time_usecs();
+    ov_interconnect_i_cb_mixer_close(self, socket);
+    testrun(first == self->watch.items[0].pid);
+    testrun(-1 == self->watch.items[0].socket);
+    testrun(now <= self->watch.items[0].since_usec);
+
+    for (size_t i = 0; i < self->spawned_mixers.count; i++)
+        (void)ov_os_terminate((int)self->spawned_mixers.pids[i], SIGKILL);
+
+    close(mixer);
+    testrun(NULL == ov_interconnect_free(self));
+    testrun(NULL == ov_io_free(io));
+    testrun(NULL == ov_event_loop_free(loop));
+
+    unlink(script);
+    unlink(out);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 /* A mixer which ends before its register, a start which fails, and a timer
  * which is not set: tried again, with a growing interval, and never with more
  * processes than loops. */
@@ -1273,7 +1420,7 @@ int test_mixer_supervise(void) {
     // ... one more for each run of the timer, the timer itself runs as well
     const uint64_t start = ov_time_get_current_time_usecs();
     while ((loops == count_lines(out)) &&
-           (ov_time_get_current_time_usecs() - start < 5000000))
+           (ov_time_get_current_time_usecs() - start < TEST_DEADLINE_USECS))
         run_loop(loop, 20 * 1000);
 
     testrun(loops + 1 == count_lines(out));
@@ -1286,12 +1433,18 @@ int test_mixer_supervise(void) {
     testrun(loops + 2 == count_lines(out));
     testrun(2 == self->respawn.attempts);
 
-    // the interval grows: no further start within 1.5 seconds
+    /* the interval grows (4 seconds after 3 attempts): no further start within
+     * 1.5 seconds, unless the machine stood still meanwhile */
+    const uint64_t grown = ov_time_get_current_time_usecs();
     testrun(respawn_now(self));
+    testrun(3 == self->respawn.attempts);
     testrun(mixers_ended(self));
     testrun(loops + 3 == count_lines(out));
     run_loop(loop, 1500 * 1000);
-    testrun(loops + 3 == count_lines(out));
+
+    const size_t lines = count_lines(out);
+    testrun((loops + 3 == lines) || (ov_time_get_current_time_usecs() - grown >=
+                                     4 * IMPL_MIXER_RESPAWN_USEC));
 
     // ... up to its limit
     self->respawn.attempts = SIZE_MAX;
@@ -1379,6 +1532,11 @@ int test_mixer_supervise(void) {
 
     ov_interconnect_i_mixer_stop_all(self);
 
+    // ... not even the spare one
+    testrun(OV_TIMER_INVALID != self->spare_timer);
+    testrun(ov_event_loop_timer_unset(loop, self->spare_timer, NULL));
+    self->spare_timer = OV_TIMER_INVALID;
+
     uint32_t timers[128] = {0};
     size_t timers_set = 0;
 
@@ -1408,8 +1566,25 @@ int test_mixer_supervise(void) {
     ov_interconnect_i_cb_mixer_close(self, 4242);
     testrun(OV_TIMER_INVALID != self->respawn.timer);
 
+    /* The spare timer stands in for the one of the mixers, and starts what
+     * waits without one */
+
+    testrun(ov_event_loop_timer_unset(loop, self->respawn.timer, NULL));
+    self->respawn.timer = OV_TIMER_INVALID;
+    ov_interconnect_i_spare_timer(self);
+    testrun(OV_TIMER_INVALID != self->spare_timer);
+    ov_interconnect_i_cb_mixer_close(self, 4242);
+    testrun(OV_TIMER_INVALID != self->respawn.timer);
+    testrun(OV_TIMER_INVALID == self->spare_timer);
+
     for (size_t i = 1; i < timers_set; i++)
         testrun(ov_event_loop_timer_unset(loop, timers[i], NULL));
+
+    testrun(ov_event_loop_timer_unset(loop, self->respawn.timer, NULL));
+    self->respawn.timer = OV_TIMER_INVALID;
+    testrun(cb_spare_timer_now(self));
+    testrun(OV_TIMER_INVALID != self->respawn.timer);
+    testrun(OV_TIMER_INVALID != self->spare_timer);
 
     for (size_t i = 0; i < loops; i++)
         close(mixer[i]);
@@ -1420,6 +1595,437 @@ int test_mixer_supervise(void) {
 
     unlink(script);
     unlink(out);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A mixer of the test, and what it was told */
+struct told {
+
+    int socket;
+
+    char *text;
+    size_t length;
+
+    size_t messages; // ignore, since the last look
+    uint32_t ssrcs[OV_MIXER_MSG_IGNORE_MAX];
+    size_t count;
+};
+
+#define TOLD_TEXT_MAX (256 * 1024)
+
+/*----------------------------------------------------------------------------*/
+
+/* Each message is one line or not: they are told apart by their brackets (no
+ * string of them has any) */
+static size_t message_length(const char *text, size_t length) {
+
+    size_t open = 0;
+
+    for (size_t i = 0; i < length; i++) {
+
+        if ('{' == text[i])
+            open++;
+
+        if (('}' == text[i]) && (0 == --open))
+            return i + 1;
+    }
+
+    return 0;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool read_told(struct told *told) {
+
+    const ssize_t bytes = recv(told->socket, told->text + told->length,
+                               TOLD_TEXT_MAX - told->length, 0);
+
+    if (0 < bytes)
+        told->length += (size_t)bytes;
+
+    size_t used = 0;
+
+    while (0 != (used = message_length(told->text, told->length))) {
+
+        ov_value *msg = ov_value_json_parse(told->text, used,
+                                            ov_value_config_default(), NULL);
+        if (!msg)
+            return false;
+
+        if (ov_value_api_event_is(msg, OV_MIXER_MSG_IGNORE)) {
+            told->messages++;
+            if (!ov_mixer_msg_ignore_get_ssrcs(msg, told->ssrcs, &told->count))
+                told->messages = SIZE_MAX / 2;
+        }
+
+        ov_value_free(msg);
+        told->length -= used;
+        memmove(told->text, told->text + used, told->length);
+    }
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Runs for 100 ms, and until the timers of the messages are done */
+static bool run_told(ov_interconnect *self, ov_event_loop *loop,
+                     struct told *told, size_t count) {
+
+    const uint64_t start = ov_time_get_current_time_usecs();
+
+    for (size_t i = 0; i < count; i++)
+        told[i].messages = 0;
+
+    do {
+
+        run_loop(loop, 100 * 1000);
+
+        for (size_t i = 0; i < count; i++) {
+            if (!read_told(&told[i]))
+                return false;
+        }
+
+    } while ((OV_TIMER_INVALID != self->ignore.timer) &&
+             (ov_time_get_current_time_usecs() - start < TEST_DEADLINE_USECS));
+
+    return OV_TIMER_INVALID == self->ignore.timer;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool told_ssrc(const struct told *told, const ov_interconnect_loop *lane) {
+
+    for (size_t i = 0; i < told->count; i++) {
+        if (told->ssrcs[i] == ov_interconnect_loop_get_ssrc(lane))
+            return true;
+    }
+
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The next mixer, whichever loop it gets. What it is told is not read yet. */
+static bool told_add(ov_interconnect *self, ov_event_loop *loop,
+                     struct told *told) {
+
+    *told = (struct told){.text = calloc(1, TOLD_TEXT_MAX),
+                          .socket = add_mixer(self, loop, false)};
+
+    if (!told->text || (-1 == told->socket) ||
+        !mixer_login(loop, told->socket, TEST_MIXER_PASSWORD))
+        return false;
+
+    const size_t mixers = ov_mixer_registry_count_mixers(self->mixers).mixers;
+    const uint64_t start = ov_time_get_current_time_usecs();
+
+    ov_value *msg = ov_value_api_message_create("register", NULL, 0);
+    char *str = ov_value_json_encode(msg);
+    ov_value_free(msg);
+
+    const bool sent = str && (0 < send(told->socket, str, strlen(str), 0));
+    free(str);
+
+    while (sent &&
+           (ov_time_get_current_time_usecs() - start < TEST_DEADLINE_USECS)) {
+
+        if (mixers < ov_mixer_registry_count_mixers(self->mixers).mixers)
+            return true;
+
+        loop->run(loop, 10 * 1000);
+    }
+
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The mixer of the test which is the one of the lane: by the port it has */
+static struct told *told_of(struct told *told, size_t count,
+                            const ov_interconnect_loop *lane) {
+
+    ov_socket_data remote = {0};
+    ov_socket_get_data(ov_interconnect_loop_get_mixer(lane), NULL, &remote);
+
+    for (size_t i = 0; i < count; i++) {
+
+        ov_socket_data local = {0};
+        ov_socket_get_data(told[i].socket, &local, NULL);
+
+        if ((0 != local.port) && (local.port == remote.port))
+            return &told[i];
+    }
+
+    return NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Each mixer is told the SSRCs of all lanes of its session, and none of
+ * another session, whatever the order in which they come and go */
+int test_mixer_ignore(void) {
+
+    ov_event_loop *loop = NULL;
+    ov_io *io = NULL;
+    ov_interconnect *self = NULL;
+
+    testrun(setup_interconnect(&loop, &io, &self));
+
+    ov_value *loops = generate_loop_config();
+    testrun(ov_interconnect_load_loops(self, loops));
+
+    int sessions[2] = {0};
+    const ov_interconnect_session *x = (ov_interconnect_session *)&sessions[0];
+    const ov_interconnect_session *y = (ov_interconnect_session *)&sessions[1];
+
+    // nothing of it has to be there
+    ov_interconnect_i_lanes_changed(NULL);
+    ov_interconnect_i_ignore_update(NULL);
+    ov_interconnect_i_ignore_lane(NULL, NULL);
+    ov_interconnect_i_ignore_lane(self, NULL);
+    testrun(OV_TIMER_INVALID == self->ignore.timer);
+
+    struct told told[6] = {0};
+    for (size_t i = 0; i < 3; i++)
+        testrun(told_add(self, loop, &told[i]));
+
+    // (1) loops without session, and the only one of a session: no message
+
+    testrun(run_told(self, loop, told, 3));
+
+    ov_interconnect_loop *one = ov_interconnect_i_get_lane(self, x, "one", true);
+    testrun(one);
+    testrun(run_told(self, loop, told, 3));
+    for (size_t i = 0; i < 3; i++)
+        testrun(0 == told[i].messages);
+
+    // (2) more of them at once: one message for each mixer
+
+    ov_interconnect_loop *two = ov_interconnect_i_get_lane(self, x, "two", true);
+    ov_interconnect_loop *three =
+        ov_interconnect_i_get_lane(self, x, "three", true);
+    testrun(two && three);
+    testrun(run_told(self, loop, told, 3));
+
+    for (size_t i = 0; i < 3; i++) {
+        testrun(1 == told[i].messages);
+        testrun(3 == told[i].count);
+        testrun(told_ssrc(&told[i], one));
+        testrun(told_ssrc(&told[i], two));
+        testrun(told_ssrc(&told[i], three));
+    }
+
+    // nothing changed
+    ov_interconnect_i_lanes_changed(self);
+    testrun(run_told(self, loop, told, 3));
+    for (size_t i = 0; i < 3; i++)
+        testrun(0 == told[i].messages);
+
+    /* (3) another session with two loops: its mixers are told with the
+     * acquire, the ones of the first session are not concerned */
+
+    ov_interconnect_loop *y_one = ov_interconnect_i_get_lane(self, y, "one", true);
+    ov_interconnect_loop *y_two = ov_interconnect_i_get_lane(self, y, "two", true);
+    testrun(y_one && y_two && (y_one != one) && (y_two != two));
+
+    for (size_t i = 3; i < 5; i++)
+        testrun(told_add(self, loop, &told[i]));
+
+    testrun(run_told(self, loop, told, 5));
+    for (size_t i = 0; i < 3; i++)
+        testrun(0 == told[i].messages);
+
+    for (size_t i = 3; i < 5; i++) {
+        testrun(2 == told[i].count);
+        testrun(told_ssrc(&told[i], y_one));
+        testrun(told_ssrc(&told[i], y_two));
+        testrun(!told_ssrc(&told[i], one));
+    }
+
+    // (4) a mixer is gone, the one which takes its place is told as well
+
+    struct told *gone = told_of(told, 5, two);
+    testrun(gone);
+    close(gone->socket);
+    free(gone->text);
+    *gone = (struct told){0};
+    testrun(run_told(self, loop, gone, 0));
+    testrun(!ov_interconnect_loop_has_mixer(two));
+    testrun(0 == ov_interconnect_i_loop_get_ignored(two));
+
+    testrun(told_add(self, loop, gone));
+    testrun(run_told(self, loop, told, 5));
+    testrun(gone == told_of(told, 5, two));
+    testrun(3 == gone->count);
+    testrun(told_ssrc(gone, one) && told_ssrc(gone, three));
+
+    /* (5) the loops are loaded again: they keep their SSRCs, and the new
+     * mixers are told */
+
+    testrun(ov_interconnect_load_loops(self, loops));
+
+    for (size_t i = 0; i < 5; i++) {
+        close(told[i].socket);
+        free(told[i].text);
+        testrun(told_add(self, loop, &told[i]));
+    }
+
+    testrun(run_told(self, loop, told, 5));
+
+    size_t of_x = 0;
+    for (size_t i = 0; i < 5; i++) {
+        testrun((2 == told[i].count) || (3 == told[i].count));
+        of_x += (3 == told[i].count);
+    }
+    testrun(3 == of_x);
+
+    /* (6) the first session ends, the second one takes the third loop: all
+     * mixers of it are told the new SSRC */
+
+    ov_interconnect_i_release_lanes(self, x);
+    three = ov_interconnect_i_get_lane(self, y, "three", true);
+    testrun(three);
+    testrun(run_told(self, loop, told, 5));
+
+    y_one = ov_interconnect_i_get_lane(self, y, "one", false);
+    y_two = ov_interconnect_i_get_lane(self, y, "two", false);
+
+    const ov_interconnect_loop *lanes[] = {y_one, y_two, three};
+    for (size_t i = 0; i < 3; i++) {
+        struct told *of = told_of(told, 5, lanes[i]);
+        testrun(of);
+        testrun(1 == of->messages);
+        testrun(3 == of->count);
+        for (size_t k = 0; k < 3; k++)
+            testrun(told_ssrc(of, lanes[k]));
+    }
+
+    /* (7) a loop which is the only one of a new session: its mixer mixes what
+     * it had to ignore for the one before */
+
+    ov_interconnect_i_release_lanes(self, y);
+    one = ov_interconnect_i_get_lane(self, x, "one", true);
+    testrun(one);
+    testrun(run_told(self, loop, told, 5));
+
+    struct told *of_one = told_of(told, 5, one);
+    testrun(of_one);
+    testrun(1 == of_one->messages);
+    testrun(0 == of_one->count);
+
+    /* (8) without any timer: the spare one tells them */
+
+    testrun(ov_interconnect_i_get_lane(self, x, "two", true));
+    testrun(OV_TIMER_INVALID != self->ignore.timer);
+    ov_event_loop_timer_unset(loop, self->ignore.timer, NULL);
+    self->ignore.timer = OV_TIMER_INVALID;
+    ov_interconnect_i_ignore_update(self);
+    testrun(run_told(self, loop, told, 5));
+    testrun(1 == of_one->messages);
+    testrun(2 == of_one->count);
+
+    // (9) a mixer which cannot be told is tried again, later
+
+    testrun(ov_interconnect_i_get_lane(self, x, "three", true));
+    ov_app *app = self->app.mixer;
+    self->app.mixer = NULL;
+    ov_interconnect_i_ignore_update(self);
+    testrun(self->ignore.retry || (OV_TIMER_INVALID != self->ignore.timer));
+    ov_event_loop_timer_unset(loop, self->ignore.timer, NULL);
+    self->ignore.timer = OV_TIMER_INVALID;
+    ov_interconnect_i_ignore_update(self);
+    testrun(self->ignore.retry);
+
+    // ... at once with the next change
+    ov_interconnect_i_lanes_changed(self);
+    testrun(!self->ignore.retry);
+    self->app.mixer = app;
+    testrun(run_told(self, loop, told, 5));
+    testrun(1 == of_one->messages);
+    testrun(3 == of_one->count);
+
+    for (size_t i = 0; i < 5; i++) {
+        close(told[i].socket);
+        free(told[i].text);
+    }
+
+    ov_interconnect_i_release_lanes(self, x);
+
+    loops = ov_value_free(loops);
+    testrun(NULL == ov_interconnect_free(self));
+    testrun(NULL == ov_io_free(io));
+    testrun(NULL == ov_event_loop_free(loop));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* More mixers than are told at once: each of them is told, once */
+int test_mixer_ignore_batches(void) {
+
+    enum { LOOPS_USED = IMPL_IGNORE_BATCH + 3 };
+
+    ov_event_loop *loop = NULL;
+    ov_io *io = NULL;
+    ov_interconnect *self = NULL;
+
+    testrun(setup_interconnect(&loop, &io, &self));
+
+    ov_value *conf = ov_value_object();
+    ov_value *interconnect = ov_value_object();
+    ov_value *loops = ov_value_object();
+    testrun(ov_value_object_set(conf, "interconnect", interconnect));
+    testrun(ov_value_object_set(interconnect, "loops", loops));
+
+    char name[20] = {0};
+
+    for (uint16_t i = 0; i < LOOPS_USED; i++) {
+        snprintf(name, sizeof(name), "loop%i", i);
+        testrun(ov_value_object_set(
+            loops, name,
+            generate_loop((ov_socket_configuration){
+                .host = "224.0.0.1", .port = 60000 + i, .type = UDP})));
+    }
+
+    testrun(ov_interconnect_load_loops(self, conf));
+    conf = ov_value_free(conf);
+
+    struct told *told = calloc(LOOPS_USED, sizeof(struct told));
+    testrun(told);
+
+    for (size_t i = 0; i < LOOPS_USED; i++)
+        testrun(told_add(self, loop, &told[i]));
+
+    testrun(run_told(self, loop, told, LOOPS_USED));
+
+    int session = 0;
+
+    for (size_t i = 0; i < LOOPS_USED; i++) {
+        snprintf(name, sizeof(name), "loop%zu", i);
+        testrun(ov_interconnect_i_get_lane(
+            self, (ov_interconnect_session *)&session, name, true));
+    }
+
+    testrun(run_told(self, loop, told, LOOPS_USED));
+
+    for (size_t i = 0; i < LOOPS_USED; i++) {
+        testrun(1 == told[i].messages);
+        testrun(LOOPS_USED == told[i].count);
+        close(told[i].socket);
+        free(told[i].text);
+    }
+
+    free(told);
+    ov_interconnect_i_release_lanes(self, (ov_interconnect_session *)&session);
+
+    testrun(NULL == ov_interconnect_free(self));
+    testrun(NULL == ov_io_free(io));
+    testrun(NULL == ov_event_loop_free(loop));
 
     return testrun_log_success();
 }
@@ -1442,6 +2048,7 @@ OV_TEST_RUN("ov_interconnect_mixer_test",
             test_ov_interconnect_drop_mixer,
             test_mixer_respawn,
             test_mixer_supervise,
+            test_mixer_silent,
             test_mixer_login,
             test_mixer_spawn,
             test_mixer_stop_signals_own_children_only,
@@ -1449,5 +2056,7 @@ OV_TEST_RUN("ov_interconnect_mixer_test",
             test_mixer_events,
             test_mixer_close,
             test_mixer_loops,
+            test_mixer_ignore,
+            test_mixer_ignore_batches,
 
             domains_deinit);

@@ -78,9 +78,22 @@ once it is back. The proxy connects again and registers once more.
 ## Configure login
 
 The manager only accepts proxies which log in with its password (frontend/password
-of the configuration of ov_cc_vocs):
+of the configuration of ov_cc_vocs).
 
-    "login" : { "path" : "<path of the password file>" }
+Password and plaintext of the login at the manager are taken from the local
+config file only, never from the configuration at ov_cc: whoever controls ov_cc
+must not send the password to a host of its choice, or in the clear.
+
+    control:
+      service:
+        login:
+          path: /etc/openvocs/services/password_media   # the default
+        plaintext: false                              # the default
+
+"login" and "plaintext" of the configuration at ov_cc are ignored (a warning is
+logged if they differ). A manager it assigns is reached over TCP at a loopback
+address only, unless "control/service/plaintext" is true. TLS is not available
+for this connection: set "plaintext" within a protected network or a tunnel only.
 
 A refused login or register is logged as an error.
 
@@ -95,6 +108,11 @@ look at /etc/hosts if the name of the machine is used.
 ## Configure internal
 
 Internal is the internal core network, where your mixers life. You need to configure the host, ports will be used dynamically. 
+
+The mixers send to this address: 127.0.0.1 if all of them are at this host. The
+multicast groups of the loops are sent to on "multicast/interface" of the config
+file of the service. Without it this is the interface of the host configured
+here, or if it is a loopback address the one of the routing table.
 
 The hosts of external and internal within the example are the
 ones of a development machine: set the addresses of your own machine.

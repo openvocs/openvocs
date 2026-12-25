@@ -27,6 +27,20 @@
 
         ------------------------------------------------------------------------
 */
+/* What ov_sdp_string_free_wiped frees: each byte of it MUST be 0 */
+#include <stdbool.h>
+#include <stdlib.h>
+static size_t wiped_frees = 0;
+static size_t wiped_nonzero = 0;
+static void wiped_free(char *string, size_t size) {
+    for (size_t i = 0; i < size; i++) {
+        if (0 != string[i])
+            wiped_nonzero++;
+    }
+    wiped_frees++;
+    free(string);
+}
+#define OV_SDP_STRING_FREE(string, size) wiped_free((string), (size))
 #include "ov_sdp_value.c"
 #include <ov_test/testrun.h>
 #include "../include/ov_sdp_attribute.h"
@@ -1665,6 +1679,52 @@ int check_value_flag_and_value_attribute(void) {
 
 /*----------------------------------------------------------------------------*/
 
+static int check_from_value_wipes_strings(void) {
+
+    const char *in = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+                     "a=ice-pwd:secretsecretsecretsecret00\r\n";
+
+    ov_sdp_session *session = ov_sdp_parse(in, strlen(in));
+    testrun(session);
+
+    ov_value *value = ov_sdp_to_value(session);
+    testrun(value);
+
+    wiped_frees = 0;
+    wiped_nonzero = 0;
+
+    // the SDP written to validate the session made of the value
+    ov_sdp_session *back = ov_sdp_from_value(value);
+    testrun(back);
+    testrun(1 == wiped_frees);
+    testrun(0 == wiped_nonzero);
+    back = ov_sdp_session_free(back);
+    value = ov_value_free(value);
+
+    // the SDP of ov_sdp_session_to_value
+    value = ov_sdp_session_to_value(session);
+    testrun(value);
+    testrun(2 == wiped_frees);
+    testrun(0 == wiped_nonzero);
+    value = ov_value_free(value);
+
+    // the SDP with the escaped line ends replaced
+    value = ov_value_string("v=0\\r\\no=- 1 1 IN IP4 127.0.0.1\\r\\ns=-"
+                            "\\r\\nt=0 0\\r\\na=ice-pwd:secret\\r\\n");
+    testrun(value);
+    back = ov_sdp_session_from_value(value);
+    testrun(back);
+    testrun(3 == wiped_frees);
+    testrun(0 == wiped_nonzero);
+
+    back = ov_sdp_session_free(back);
+    value = ov_value_free(value);
+    ov_sdp_session_free(session);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int all_tests(void) {
 
     testrun_init();
@@ -1683,6 +1743,7 @@ int all_tests(void) {
     testrun_test(check_session_string_values);
     testrun_test(check_value_numbers_exact);
     testrun_test(check_value_flag_and_value_attribute);
+    testrun_test(check_from_value_wipes_strings);
 
     return testrun_counter;
 }

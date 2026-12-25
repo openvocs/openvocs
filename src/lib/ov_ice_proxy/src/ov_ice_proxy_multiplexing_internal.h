@@ -28,6 +28,7 @@
 /* Slots of the per source limit of unauthenticated STUN responses */
 #define OV_ICE_PROXY_STUN_UNAUTH_SOURCE_SLOTS 256
 
+#include <inttypes.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <pthread.h>
@@ -62,6 +63,7 @@
 #include <ov_ice/ov_stun_ice_auth.h>
 
 #include <ov_ice/ov_ice_candidate.h>
+#include <ov_ice/ov_ice_stream.h>
 #include <ov_ice/ov_ice_string.h>
 
 #include <ov_encryption/ov_hash.h>
@@ -128,6 +130,9 @@
  * pace of the checks these are some seconds of round trip time. */
 #define OV_ICE_PROXY_PAIR_TRANSACTIONS_MAX 100
 
+/* A timer which could not be set is not tried again with each check */
+#define OV_ICE_PROXY_TIMER_RETRY_USECS (100 * 1000)
+
 /* A completed stream follows the peer to another address, see
  * stream_follow_peer (ov_ice_proxy_mux_stun.c). Times are in ticks. */
 #define OV_ICE_PROXY_FOLLOW_TICK_USECS 250000
@@ -175,6 +180,7 @@ typedef struct ov_ice_proxy {
         ov_ice_proxy_generic_dtls_cookie_store *cookies;
         SSL_CTX *ctx;
         char fingerprint[ov_ice_proxy_generic_dtls_FINGERPRINT_MAX];
+        uint64_t expiry_logged_usec; // ov_dtls_ctx_log_expiry_daily
 
     } dtls;
 
@@ -182,6 +188,13 @@ typedef struct ov_ice_proxy {
 
         uint32_t dtls_key_renew;
         uint32_t transactions_invalidate;
+
+        /* since when transactions_invalidate could not be set (0: it is) */
+        uint64_t transactions_lost_usec;
+
+        /* since when a timer of some session (consent checks, report of its
+         * state) could not be set, see sessions_timers_retry */
+        uint64_t sessions_lost_usec;
 
     } timer;
 
@@ -257,6 +270,9 @@ struct Pair {
 
         uint32_t timer;
         uint64_t handshake_deadline_usec;
+
+        // done, the answer is not there yet: the deadline is the one of that
+        bool waits_for_answer;
 
         /* An association of this pair, not done, had our cookie returned
          * while no check of the pair was answered: such an association
@@ -448,6 +464,9 @@ struct Stream {
 
     Pair *pairs;
     Pair *selected;
+
+    // sequence and timestamp of the SRTP sent, see ov_ice_rtp_sender
+    ov_ice_rtp_sender rtp_out;
 };
 
 /*----------------------------------------------------------------------------*/
@@ -552,6 +571,13 @@ OV_ICE_MUX_INTERNAL bool session_ssrc_in_use(const Session *session,
 OV_ICE_MUX_INTERNAL void *transaction_free(void *self);
 OV_ICE_MUX_INTERNAL bool transactions_drop_pair(ov_ice_proxy *self, Pair *pair);
 OV_ICE_MUX_INTERNAL bool invalidate_transactions(uint32_t timer, void *self);
+/* Sets the timer of invalidate_transactions, if it is not set. If that fails it
+ * is tried again with one of the next checks. */
+OV_ICE_MUX_INTERNAL bool transactions_timer_set(ov_ice_proxy *self);
+/* A timer of a session could not be set: it is tried again with whatever
+ * happens at the proxy, see sessions_timers_retry */
+OV_ICE_MUX_INTERNAL void session_timer_lost(Session *session);
+OV_ICE_MUX_INTERNAL void sessions_timers_retry(ov_ice_proxy *self);
 OV_ICE_MUX_INTERNAL bool send_stun_binding_request(ov_ice_proxy *self,
                                                    Pair *pair);
 OV_ICE_MUX_INTERNAL bool stream_update_stun(Stream *stream);
@@ -571,6 +597,9 @@ OV_ICE_MUX_INTERNAL bool stream_callback_selected_ready(Stream *stream);
 /** Give the SRTP keys of the peer to the SSRC announced last (a repeated
  *  answer may change it while media runs). */
 OV_ICE_MUX_INTERNAL void stream_update_remote_ssrc(Stream *stream);
+
+OV_ICE_MUX_INTERNAL void consent_intervals_from_keepalive(ov_ice_proxy *self,
+                                                          uint64_t keepalive);
 OV_ICE_MUX_INTERNAL bool stream_complete_dtls(Stream *stream, Pair *pair);
 OV_ICE_MUX_INTERNAL bool pair_adopt_dtls(Pair *pair, Pair *from);
 OV_ICE_MUX_INTERNAL bool create_fingerprint_cert(const char *path,
@@ -579,6 +608,9 @@ OV_ICE_MUX_INTERNAL bool create_fingerprint_cert(const char *path,
 OV_ICE_MUX_INTERNAL bool srtp_unset_data(Pair *pair);
 OV_ICE_MUX_INTERNAL void dtls_drop(Pair *pair);
 OV_ICE_MUX_INTERNAL bool get_profile(Pair *pair);
+/* The fingerprint of the answer is there: handshakes done before are checked
+ * by the event loop */
+OV_ICE_MUX_INTERNAL void dtls_answer_known(Stream *stream);
 OV_ICE_MUX_INTERNAL bool dtls_filter_init(void);
 OV_ICE_MUX_INTERNAL void dtls_filter_deinit(void);
 OV_ICE_MUX_INTERNAL bool io_external_ssl(ov_ice_proxy *self, uint8_t *buffer,

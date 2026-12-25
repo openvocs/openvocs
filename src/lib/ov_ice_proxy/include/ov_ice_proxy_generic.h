@@ -41,6 +41,10 @@
 #include "ov_ice_proxy_generic_dtls_config.h"
 #include "ov_ice_proxy_generic_dtls_cookie.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define OV_ICE_PROXY_GENERIC_MAGIC_BYTES 0x01ce /**< Magic bytes identifying an ov_ice_proxy_generic instance. */
 
 #define OV_ICE_PROXY_GENERIC_TURN_USERNAME_MAX 255 /**< Maximum byte length of TURN username. */
@@ -118,7 +122,7 @@ typedef struct ov_ice_proxy_generic_config {
             struct {
 
                 uint64_t connectivity_pace_usecs; /**< Pacing interval between STUN connectivity checks in microseconds. */
-                uint64_t session_timeout_usecs;   /**< ICE session inactivity timeout in microseconds. */
+                uint64_t session_timeout_usecs;   /**< Time a session has to be completed (ICE and DTLS), in microseconds: it is dropped then. A session which is completed has no such limit. */
                 uint64_t keepalive_usecs;         /**< STUN keepalive interval in microseconds. */
 
             } stun; /**< STUN/ICE timing intervals. */
@@ -164,6 +168,8 @@ typedef struct ov_ice_proxy_generic_config {
 
     } callbacks; /**< Callbacks invoked by the ICE proxy. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 } ov_ice_proxy_generic_config;
 
 /*----------------------------------------------------------------------------*/
@@ -220,6 +226,9 @@ struct ov_ice_proxy_generic {
                         uint32_t stream_id, uint8_t *buffer, size_t size);
 
     } stream; /**< Virtual stream candidate and media transport operations. */
+
+    /** For later versions, MUST be NULL. */
+    void (*reserved[4])(void);
 };
 
 /*
@@ -258,7 +267,12 @@ bool ov_ice_proxy_generic_drop_session(ov_ice_proxy_generic *self,
 
 /*----------------------------------------------------------------------------*/
 
-/** Update an existing ICE session with a remote SDP description. */
+/** Update an existing ICE session with a remote SDP description.
+ *
+ * The fingerprint counts for associations which are not verified yet: an answer
+ * with another one does not end the association which is in use. A peer which
+ * starts anew (another certificate, or DTLS again from the same address and
+ * port) needs a new session. */
 bool ov_ice_proxy_generic_update_session(ov_ice_proxy_generic *self,
                                          const char *session_id,
                                          const ov_sdp_session *sdp);
@@ -291,5 +305,10 @@ ssize_t ov_ice_proxy_generic_stream_send(ov_ice_proxy_generic *self,
                                          const char *session_id,
                                          uint32_t stream_id, uint8_t *buffer,
                                          size_t size);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_ice_proxy_generic_h */

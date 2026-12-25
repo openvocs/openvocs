@@ -69,6 +69,47 @@ int test_ov_mixer_msg_acquire(void) {
 
 /*----------------------------------------------------------------------------*/
 
+int check_message_without_parameter(void) {
+
+    /* A message without parameter was read as its own parameter object */
+    ov_value *msg = ov_value_api_message_create(OV_KEY_ACQUIRE, NULL, 0);
+    testrun(msg);
+    testrun(ov_value_object_set(msg, OV_KEY_NAME, ov_value_string("user")));
+    testrun(ov_value_object_set(msg, OV_KEY_LOOP, ov_value_string("loop")));
+    testrun(ov_value_object_set(msg, OV_KEY_VOLUME, ov_value_number(50)));
+    testrun(ov_value_object_set(msg, OV_KEY_SSRC, ov_value_number(7)));
+
+    testrun(NULL == ov_mixer_msg_acquire_get_username(msg));
+    testrun(0 == ov_mixer_msg_acquire_get_forward(msg).ssrc);
+    testrun(0 == ov_mixer_msg_join_from_value(msg).name[0]);
+    testrun(NULL == ov_mixer_msg_leave_from_value(msg));
+    testrun(NULL == ov_mixer_msg_volume_get_name(msg));
+    testrun(0 == ov_mixer_msg_volume_get_volume(msg));
+
+    // the same keys as a parameter object (no event) are read
+    ov_value *par = ov_value_object();
+    testrun(par);
+    testrun(ov_value_object_set(par, OV_KEY_NAME, ov_value_string("user")));
+    testrun(ov_value_object_set(par, OV_KEY_LOOP, ov_value_string("loop")));
+    testrun(ov_value_object_set(par, OV_KEY_VOLUME, ov_value_number(50)));
+
+    testrun(0 == strcmp("user", ov_mixer_msg_acquire_get_username(par)));
+    testrun(0 == strcmp("loop", ov_mixer_msg_leave_from_value(par)));
+    testrun(0 == strcmp("loop", ov_mixer_msg_volume_get_name(par)));
+    testrun(50 == ov_mixer_msg_volume_get_volume(par));
+
+    // no object at all
+    ov_value *str = ov_value_string("x");
+    testrun(NULL == ov_mixer_msg_leave_from_value(str));
+
+    ov_value_free(str);
+    ov_value_free(par);
+    ov_value_free(msg);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_ov_mixer_msg_acquire_get_username(void) {
 
     ov_value *val = val = ov_mixer_msg_acquire(
@@ -741,6 +782,81 @@ int check_forward_and_volume(void) {
     return testrun_log_success();
 }
 
+/*----------------------------------------------------------------------------*/
+
+int check_ignore(void) {
+
+    uint32_t in[OV_MIXER_MSG_IGNORE_MAX + 1] = {0};
+    uint32_t out[OV_MIXER_MSG_IGNORE_MAX] = {0};
+    size_t count = 1;
+
+    for (size_t i = 0; i <= OV_MIXER_MSG_IGNORE_MAX; i++)
+        in[i] = UINT32_MAX - (uint32_t)i;
+
+    // as many as there may be, over the wire
+    ov_value *msg = ov_mixer_msg_ignore(in, OV_MIXER_MSG_IGNORE_MAX);
+    testrun(ov_value_api_event_is(msg, "ignore"));
+
+    char *string = ov_value_json_encode(msg);
+    msg = ov_value_free(msg);
+    testrun(string);
+    testrun(strlen(string) < 16 * 1024);
+    msg = ov_value_json_decode(string);
+    string = ov_data_pointer_free(string);
+
+    testrun(ov_mixer_msg_ignore_get_ssrcs(msg, out, &count));
+    testrun(OV_MIXER_MSG_IGNORE_MAX == count);
+    testrun(0 == memcmp(in, out, sizeof(out)));
+
+    testrun(!ov_mixer_msg_ignore_get_ssrcs(NULL, out, &count));
+    testrun(!ov_mixer_msg_ignore_get_ssrcs(msg, NULL, &count));
+    testrun(!ov_mixer_msg_ignore_get_ssrcs(msg, out, NULL));
+    msg = ov_value_free(msg);
+
+    // none
+    msg = ov_mixer_msg_ignore(NULL, 0);
+    testrun(ov_value_is_array(ov_value_pointer_get(msg, "/parameter/ssrcs")));
+    count = 1;
+    testrun(ov_mixer_msg_ignore_get_ssrcs(msg, out, &count));
+    testrun(0 == count);
+    msg = ov_value_free(msg);
+
+    // too many, one missing, or 0
+    testrun(!ov_mixer_msg_ignore(in, OV_MIXER_MSG_IGNORE_MAX + 1));
+    testrun(!ov_mixer_msg_ignore(NULL, 1));
+    in[1] = 0;
+    testrun(!ov_mixer_msg_ignore(in, 2));
+
+    const char *invalid[] = {
+        "{\"event\":\"ignore\"}",
+        "{\"event\":\"ignore\",\"parameter\":{}}",
+        "{\"event\":\"ignore\",\"parameter\":{\"ssrcs\":1}}",
+        "{\"event\":\"ignore\",\"parameter\":{\"ssrcs\":[1,\"2\"]}}",
+        "{\"event\":\"ignore\",\"parameter\":{\"ssrcs\":[0]}}",
+        "{\"event\":\"ignore\",\"parameter\":{\"ssrcs\":[-1]}}",
+        "{\"event\":\"ignore\",\"parameter\":{\"ssrcs\":[1.5]}}",
+        "{\"event\":\"ignore\",\"parameter\":{\"ssrcs\":[4294967296]}}"};
+
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+
+        msg = ov_value_json_decode(invalid[i]);
+        testrun(msg);
+        testrun(!ov_mixer_msg_ignore_get_ssrcs(msg, out, &count));
+        testrun(0 == count);
+        msg = ov_value_free(msg);
+    }
+
+    msg = ov_value_array();
+    for (size_t i = 0; i <= OV_MIXER_MSG_IGNORE_MAX; i++)
+        testrun(ov_value_array_push(msg, ov_value_number(1)));
+    ov_value *parameter = ov_value_object();
+    testrun(ov_value_object_set(parameter, "ssrcs", msg));
+    testrun(!ov_mixer_msg_ignore_get_ssrcs(parameter, out, &count));
+    parameter = ov_value_free(parameter);
+
+    return testrun_log_success();
+}
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -755,6 +871,7 @@ int all_tests(void) {
 
     testrun_test(test_ov_mixer_msg_acquire);
     testrun_test(test_ov_mixer_msg_acquire_get_username);
+    testrun_test(check_message_without_parameter);
     testrun_test(test_ov_mixer_msg_acquire_get_forward);
     testrun_test(test_ov_mixer_msg_numbers);
 
@@ -769,6 +886,7 @@ int all_tests(void) {
     testrun_test(test_ov_mixer_msg_state);
     testrun_test(check_register_and_configure);
     testrun_test(check_forward_and_volume);
+    testrun_test(check_ignore);
 
     return testrun_counter;
 }

@@ -34,6 +34,31 @@
 #include <openssl/sha.h>
 
 
+/* A connection which cannot go on is closed: the client role connects again
+ * and starts anew. Without it the peer stayed registered, but without media,
+ * until somebody restarted one of both. Drops the peer and its session, none
+ * of them MUST be used afterwards. */
+static void signaling_failed(ov_interconnect *self, int socket,
+                             const char *what) {
+
+    ov_log_error("signaling at %i: %s - closing the connection", socket, what);
+    ov_app_close(self->app.signaling, socket);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Send the answer of a request, or close the connection: whoever asked waits
+ * for it without end. out is freed. @see signaling_failed */
+static void signaling_answer(ov_interconnect *self, int socket, ov_value *out) {
+
+    if (!out || !ov_app_send(self->app.signaling, socket, out))
+        signaling_failed(self, socket, "no answer sent");
+
+    ov_value_free(out);
+}
+
+/*----------------------------------------------------------------------------*/
+
 void ov_interconnect_i_cb_cc_close(void *userdata, int socket) {
 
     ov_interconnect *self = ov_interconnect_cast(userdata);
@@ -108,13 +133,25 @@ void ov_interconnect_i_cb_signaling_connected(void *userdata, int socket) {
     msg = ov_interconnect_msg_register(self->config.name,
                                        peer->identity->password);
 
-    // only the response of a request which was sent is used
-    if (ov_app_send(self->app.signaling, socket, msg))
-        peer->sent.reg = true;
+    if (!ov_interconnect_msg_set_capabilities(
+            ov_value_api_get_parameter(msg)))
+        goto error;
 
+    // only the response of a request which was sent is used
+    if (!ov_app_send(self->app.signaling, socket, msg))
+        goto error;
+
+    peer->sent.reg = true;
+
+    ov_auth_cleanse_request_secrets(msg);
+    ov_value_free(msg);
+    return;
 error:
     ov_auth_cleanse_request_secrets(msg);
     ov_value_free(msg);
+
+    if (self)
+        signaling_failed(self, socket, "register not sent");
     return;
 }
 
@@ -508,6 +545,17 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+/* What the remote tells of itself with its register, or the response */
+static void peer_told(Peer *peer, int socket, const ov_value *object) {
+
+    peer->version = ov_interconnect_msg_get_version(object);
+
+    ov_log_info("remote at %i speaks version %" PRIu32 " of the signaling",
+                socket, peer->version);
+}
+
+/*----------------------------------------------------------------------------*/
+
 static void event_register_response(ov_interconnect *self, int socket,
                                     const ov_value *input) {
 
@@ -557,8 +605,11 @@ static void event_register_response(ov_interconnect *self, int socket,
     ov_log_debug("REGISTER SUCCESS at %i remote |%s|", socket,
                  ov_string_sanitize(name));
 
-    if (!ov_interconnect_i_get_session_by_signaling_socket(self, socket))
-        send_connect_media(self, socket, peer);
+    peer_told(peer, socket, ov_value_api_get_response(input));
+
+    if (!ov_interconnect_i_get_session_by_signaling_socket(self, socket) &&
+        !send_connect_media(self, socket, peer))
+        signaling_failed(self, socket, "connect_media not sent");
 
     return;
 error:
@@ -654,6 +705,8 @@ void ov_interconnect_i_event_signaling_register(void *userdata, const char *even
     ov_log_debug("REGISTER at %i remote |%.255s|", socket,
                  ov_string_sanitize(name));
 
+    peer_told(peer, socket, ov_value_api_get_parameter(input));
+
     out = ov_value_api_create_success_response(sanitized);
     res = ov_value_api_get_response(out);
     val = ov_value_string(self->config.name);
@@ -665,6 +718,12 @@ void ov_interconnect_i_event_signaling_register(void *userdata, const char *even
     }
     val = NULL;
 
+    if (!ov_interconnect_msg_set_capabilities(res)) {
+        peer->registered = false;
+        ov_io_set_authenticated(self->config.io, socket, 0, false);
+        goto processing_error;
+    }
+
     /* Signaling is silent once the loops are connected (the keepalive is
      * STUN at the media socket): the io does not close it for being idle,
      * which dropped the session with its media. */
@@ -672,8 +731,7 @@ void ov_interconnect_i_event_signaling_register(void *userdata, const char *even
 
 send_response:
 
-    ov_app_send(self->app.signaling, socket, out);
-    ov_value_free(out);
+    signaling_answer(self, socket, out);
     ov_value_free(sanitized);
 
     return;
@@ -692,6 +750,10 @@ error:
     ov_value_free(out);
     ov_value_free(val);
     ov_value_free(sanitized);
+
+    // (only without memory for the answer)
+    if (self && event_name && input)
+        signaling_failed(self, socket, "no answer to the register");
     return;
 }
 
@@ -796,8 +858,10 @@ static void event_connect_media_response(ov_interconnect *self, int socket,
         .keepalive_trigger_usec = self->config.limits.keepalive_trigger_usec};
 
     ov_socket_data remote = (ov_socket_data){0};
-    if (!ov_socket_get_data(socket, NULL, &remote))
+    if (!ov_socket_get_data(socket, NULL, &remote)) {
+        signaling_failed(self, socket, "address of the remote unknown");
         goto error;
+    }
 
     config.remote.signaling = remote;
     config.signaling = socket;
@@ -1119,8 +1183,7 @@ send_response:
     OPENSSL_cleanse(client_part, sizeof(client_part));
     OPENSSL_cleanse(server_part, sizeof(server_part));
 
-    ov_app_send(self->app.signaling, socket, out);
-    ov_value_free(out);
+    signaling_answer(self, socket, out);
 
     return;
 error:
@@ -1128,12 +1191,14 @@ error:
     OPENSSL_cleanse(client_part, sizeof(client_part));
     OPENSSL_cleanse(server_part, sizeof(server_part));
 
-    // no session without the response which tells the remote of it
-    if (session)
-        ov_interconnect_i_drop_session_by_signaling_socket(self, socket);
-
     ov_value_free(out);
     ov_value_free(val);
+
+    // no session without the response which tells the remote of it
+    if (self && event_name && input) {
+        ov_interconnect_i_drop_session_by_signaling_socket(self, socket);
+        signaling_failed(self, socket, "no answer to the connect_media");
+    }
     return;
 }
 
@@ -1146,9 +1211,15 @@ struct container {
     ov_interconnect_session *session;
     ov_dict *seen;
 
+    // add_loops_response: loops added to the session
+    size_t added;
+
     // whose loops these are
     Peer *peer;
     int socket;
+
+    // loops this instance has not
+    Unconnected unconnected;
 
     /* add_loops: the SSRC of the remote for each item of array */
     uint32_t *remote_ssrcs;
@@ -1176,15 +1247,17 @@ static bool add_loops_response(size_t index, ov_value *value, void *data) {
         goto error;
 
     ov_interconnect_loop *loop = ov_dict_get(c->self->loops, name);
-    if (!loop)
+    if (!loop) {
+        ov_interconnect_i_unconnected_add(&c->unconnected, name);
         goto done;
+    }
 
     // only the loops of the server, whatever it answers
     if (!ov_interconnect_i_loop_allowed(c->peer, c->socket, name))
         goto done;
 
-    if (!ov_interconnect_session_add(c->session, name, (uint32_t)ssrc))
-        goto done;
+    if (ov_interconnect_session_add(c->session, name, (uint32_t)ssrc))
+        c->added++;
 
 done:
     return true;
@@ -1224,21 +1297,47 @@ static void event_connect_loops_response(ov_interconnect *self, int socket,
     const ov_value *loops =
         ov_value_pointer_get(input, "/" OV_KEY_RESPONSE "/" OV_KEY_LOOPS);
     if (!loops || !ov_value_is_array(loops) ||
-        (ov_value_array_count(loops) > OV_INTERCONNECT_SESSION_LOOPS_MAX))
+        (ov_value_array_count(loops) > OV_INTERCONNECT_SESSION_LOOPS_MAX)) {
+        signaling_failed(self, socket, "LOOPS response without loops");
         goto error;
+    }
 
     ov_interconnect_session *session =
         ov_interconnect_i_get_session_by_signaling_socket(self, socket);
 
-    if (!session)
+    if (!session) {
+        signaling_failed(self, socket, "LOOPS response without session");
         goto error;
+    }
 
     struct container container = (struct container){
         .self = self, .session = session, .peer = peer, .socket = socket};
 
     if (!ov_value_array_for_each(loops, &container, add_loops_response)) {
 
-        goto error;
+        // (the loops in front of the invalid item are connected)
+        if (0 == container.added) {
+            signaling_failed(self, socket, "LOOPS response invalid");
+            goto error;
+        }
+
+        ov_log_error("LOOPS response at %i with an invalid loop: %zu loops "
+                     "in front of it are connected",
+                     socket, container.added);
+    }
+
+    if (!ov_interconnect_i_unconnected_log(
+            peer, socket, "this instance has no loop of this name",
+            &container.unconnected)) {
+
+        Unconnected missing = {0};
+        ov_interconnect_i_unconnected_find(self, peer, session, &missing);
+
+        // (it does not tell which of both)
+        ov_interconnect_i_unconnected_log(
+            peer, socket,
+            "the remote has no loop of this name, or does not allow it",
+            &missing);
     }
 
     return;
@@ -1301,8 +1400,10 @@ static bool add_loops(size_t index, ov_value *item, void *data) {
     }
 
     ov_interconnect_loop *loop = ov_dict_get(c->self->loops, name);
-    if (!loop)
+    if (!loop) {
+        ov_interconnect_i_unconnected_add(&c->unconnected, name);
         goto done;
+    }
 
     /* A loop which is not one of the peer is left out as one which is not
      * configured: the peer is not told which loops there are. */
@@ -1463,6 +1564,10 @@ void ov_interconnect_i_event_signaling_connect_loops(void *userdata, const char 
                  ov_value_array_for_each(loops, &container, add_loops) &&
                  apply_added_loops(&container);
 
+    ov_interconnect_i_unconnected_log(container.peer, socket,
+                                      "this instance has no loop of this name",
+                                      &container.unconnected);
+
     seen = ov_dict_free(seen);
     free(remote_ssrcs);
     remote_ssrcs = NULL;
@@ -1486,11 +1591,13 @@ void ov_interconnect_i_event_signaling_connect_loops(void *userdata, const char 
 
 send_response:
 
-    ov_app_send(self->app.signaling, socket, out);
-    ov_value_free(out);
+    signaling_answer(self, socket, out);
     return;
 error:
     ov_value_free(out);
     ov_value_free(val);
+
+    if (self && input && name)
+        signaling_failed(self, socket, "no answer to the connect_loops");
     return;
 }

@@ -30,6 +30,10 @@
 #ifndef ov_ice_pair_h
 #define ov_ice_pair_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Forward declaration of an ICE candidate pair. */
 typedef struct ov_ice_pair ov_ice_pair;
 
@@ -49,7 +53,14 @@ typedef struct ov_ice_pair ov_ice_pair;
  * handshakes are started, see ov_ice_pair_handshake_passive */
 #define OV_ICE_PAIR_HANDSHAKE_PASSIVE_WINDOW_USEC 30000000
 
-/** ICE candidate pair combining a local and remote candidate with DTLS/SRTP state. */
+/**
+ * ICE candidate pair combining a local and remote candidate with DTLS/SRTP state.
+ *
+ * Allocated by the library only: members are appended in later versions,
+ * sizeof is no contract. Internal fields reference distribution OpenSSL
+ * handles; external modules MUST use the opaque ov_ice API rather than
+ * accessing struct members directly.
+ */
 struct ov_ice_pair {
 
     ov_node node; /**< Intrusive list node for linking pairs in a stream. */
@@ -112,7 +123,7 @@ struct ov_ice_pair {
         BIO *read;  /**< Memory BIO for incoming DTLS packets. */
         BIO *write; /**< Memory BIO for outgoing DTLS packets. */
 
-        uint64_t handshake_deadline_usec; /**< Deadline after which an incomplete passive DTLS handshake resets. */
+        uint64_t handshake_deadline_usec; /**< Deadline after which an incomplete passive DTLS handshake resets. UINT64_MAX: the handshake is done, and waits for the SDP answer as long as the session does. */
 
     } dtls; /**< DTLS handshake and transport state for this pair. */
 
@@ -171,6 +182,13 @@ struct ov_ice_pair {
                                          it is once the cookie is returned. */
     uint64_t passive_handshake_window; /**< Start of the window counted in
                                           passive_handshake_attempts. */
+
+    struct {
+
+        uint16_t errors; /**< Checks in a row which could not be sent. */
+        uint64_t not_before_usec; /**< The next one, if it is not triggered. */
+
+    } send; /**< Checks which cannot be sent, see ov_ice_pair_send_stun_binding_request. */
 };
 
 /*
@@ -285,5 +303,10 @@ bool ov_ice_pair_calculate_priority(ov_ice_pair *pair, ov_ice_session *session);
 
 /** Send a STUN Binding connectivity check request for pair. */
 bool ov_ice_pair_send_stun_binding_request(ov_ice_pair *pair);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_ice_pair_h */

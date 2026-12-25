@@ -35,7 +35,7 @@
 #define ov_interconnect_internal_h
 
 #include "../include/ov_interconnect.h"
-#include "../include/ov_interconnect_dtls_filter.h"
+#include "ov_interconnect_dtls_filter.h"
 #include "../include/ov_interconnect_loop.h"
 #include "../include/ov_interconnect_msg.h"
 #include "../include/ov_interconnect_session.h"
@@ -50,7 +50,9 @@
 #include <ov_value/ov_value_api.h>
 #include <ov_app/ov_app.h>
 
+#include <ov_net/ov_mc_sender.h>
 #include <ov_os/ov_os.h>
+#include <srtp2/srtp.h>
 
 #include <ov_ice/ov_stun_binding.h>
 #include <ov_ice/ov_stun_frame.h>
@@ -78,6 +80,28 @@
 /* The longest time between two starts, if no mixer registers */
 #define IMPL_MIXER_RESPAWN_MAX_USEC (60 * 1000000ULL)
 
+/* A mixer process which runs, but is not registered for this time, is ended:
+ * another one is started for it then (see mixers_end_silent) */
+#define IMPL_MIXER_SILENT_USEC (120 * 1000000ULL)
+
+/* SIGKILL if it still runs this long after SIGTERM */
+#define IMPL_MIXER_KILL_USEC (10 * 1000000ULL)
+
+/* Time between a change of the lanes and the messages about it, which are one
+ * per mixer for all changes within (e.g. all loops of a connection) */
+#define IMPL_IGNORE_USEC 1000
+
+/* Mixers told at once, the next ones after IMPL_IGNORE_BATCH_USEC: with 1024
+ * loops a message has 11 kB, all of them at once stop the media meanwhile */
+#define IMPL_IGNORE_BATCH 32
+#define IMPL_IGNORE_BATCH_USEC (5 * 1000)
+
+/* A mixer which could not be told is told again after */
+#define IMPL_IGNORE_RETRY_USEC (1000 * 1000)
+
+/* How often the spare timer looks for what waits without timer */
+#define IMPL_SPARE_TIMER_USEC (10 * 1000000ULL)
+
 /*----------------------------------------------------------------------------*/
 
 /* Sessions of a peer at the same time, if nothing else is configured */
@@ -87,6 +111,11 @@
  * per interval with the number of loops refused without message: a peer may
  * ask for them again and again. */
 #define IMPL_REFUSED_LOG_INTERVAL_USEC (10ULL * 1000 * 1000)
+
+/* The same for the loops which exist at one of both instances only, all
+ * of a message at once: as many names as these characters are told */
+#define IMPL_UNCONNECTED_LOG_INTERVAL_USEC (60ULL * 1000 * 1000)
+#define IMPL_UNCONNECTED_NAMES_MAX 300
 
 /*----------------------------------------------------------------------------*/
 
@@ -149,6 +178,14 @@ typedef struct Peer {
 
     } refused;
 
+    // and those of ov_interconnect_i_unconnected_log
+    struct {
+
+        uint64_t last_usec;
+        bool logged;
+
+    } unconnected;
+
     /* Requests this instance sent, which are not answered yet. Some
      * response is used only if its request is outstanding. */
     struct {
@@ -158,6 +195,9 @@ typedef struct Peer {
         bool loops;
 
     } sent;
+
+    // of the signaling, as the remote told it (1: it told none)
+    uint32_t version;
 
 } Peer;
 
@@ -209,6 +249,24 @@ struct ov_interconnect {
 
     } respawn;
 
+    /* A timer which is there when the event loop has no other one left
+     * (ov_interconnect_i_timer_set) */
+    uint32_t spare_timer;
+
+    /* Sends to the multicast groups of the loops, one for all of them: whoever
+     * mixes tells the frames apart by their SSRC */
+    ov_mc_sender sender;
+    ov_mc_sender_log not_sent;
+
+    /* The mixers are to be told the SSRCs of the lanes
+     * (ov_interconnect_i_lanes_changed) */
+    struct {
+
+        uint32_t timer;
+        bool retry; // it waits for IMPL_IGNORE_RETRY_USEC
+
+    } ignore;
+
     ov_dict *loops;
     ov_dict *peers;      // signaling socket -> Peer
     ov_dict *registered; // sockets of the cc socket, which sent the password
@@ -231,6 +289,22 @@ struct ov_interconnect {
          * going on. Follows the mixers when the PIDs are compacted. */
         size_t load_start;
     } spawned_mixers;
+
+    /* What is known of the processes of spawned_mixers: some mixer told its
+     * PID with its register (mixers_end_silent) */
+    struct {
+
+        struct MixerWatch {
+
+            pid_t pid;
+            int socket;          // -1: not registered
+            uint64_t since_usec; // since then
+            uint64_t ended_usec; // SIGTERM was sent, 0: not
+
+        } *items;
+        size_t count;
+
+    } watch;
 
     // absolute path of mixer_process.password, the mixers run elsewhere
     char mixer_login[PATH_MAX];
@@ -289,7 +363,14 @@ static inline bool path_is_regular_file(const char *path) {
  * to, and freed with it.
  *
  * The SSRC a remote is told and gets is the one of the loop, for each
- * session. */
+ * session.
+ *
+ * Loops may be merged (ov_merge): the frames of a lane come to the mixer of
+ * another loop then, with their SSRC. If both are lanes of one session it
+ * would send them back to the remote they came from, and with a merge at both
+ * sides they go round for ever. Hence each mixer is told the SSRCs of all
+ * lanes of the session (ov_mixer_msg_ignore), and mixes none of them. The
+ * ones of other sessions are mixed: one remote hears the other one. */
 
 /* Lanes of one loop, i.e. sessions which use it at the same time */
 #define IMPL_LOOP_LANES_MAX 64
@@ -328,6 +409,16 @@ void ov_interconnect_i_loop_bridge_moved(ov_interconnect_loop *self,
                                          const char *name,
                                          ov_socket_configuration socket);
 
+/* The session which uses the lane, NULL if none does */
+const ov_interconnect_session *
+ov_interconnect_i_loop_get_session(const ov_interconnect_loop *self);
+
+/* Which SSRCs the mixer of the lane was told to ignore last: a fingerprint,
+ * 0 for none. A mixer which is assigned was told none. */
+uint64_t ov_interconnect_i_loop_get_ignored(const ov_interconnect_loop *self);
+void ov_interconnect_i_loop_set_ignored(ov_interconnect_loop *self,
+                                        uint64_t fingerprint);
+
 /* Choose another SSRC. Only before the SSRC is used. */
 void ov_interconnect_i_loop_new_ssrc(ov_interconnect_loop *self);
 
@@ -340,6 +431,33 @@ void ov_interconnect_i_loop_new_ssrc(ov_interconnect_loop *self);
 bool ov_interconnect_i_for_each_lane(ov_dict *loops, void *data,
                                      bool (*function)(const void *key,
                                                       void *loop, void *data));
+
+/* As ov_event_loop_timer_set. If the event loop has no timer left, the spare
+ * one of the instance is given back for it. */
+uint32_t ov_interconnect_i_timer_set(ov_interconnect *self, uint64_t usec,
+                                     void *data,
+                                     bool (*callback)(uint32_t id, void *data));
+
+/* Hold a spare timer (again). While it is there, it sets now and then what
+ * waits without a timer: the start of mixers, and the sockets of loops. */
+void ov_interconnect_i_spare_timer(ov_interconnect *self);
+
+/* Some session has other lanes than before: the mixers concerned are told the
+ * SSRCs soon (IMPL_IGNORE_USEC). It may be called more than once, and for
+ * nothing: a mixer which knows them already gets no message. */
+void ov_interconnect_i_lanes_changed(ov_interconnect *self);
+
+/* The mixers which do not know the SSRCs of their session are told them now,
+ * IMPL_IGNORE_BATCH of them, and the next ones by a timer. */
+void ov_interconnect_i_ignore_update(ov_interconnect *self);
+
+/* The mixer of lane was acquired: it is told the SSRCs of its session at once,
+ * before it joins the loop */
+void ov_interconnect_i_ignore_lane(ov_interconnect *self,
+                                   ov_interconnect_loop *lane);
+
+/* The socket of a loop which waits to be set, but has no timer for it */
+void ov_interconnect_i_loop_register_pending(ov_interconnect_loop *self);
 
 /* The lane of the session for the loop name, with create it is created if the
  * session has none. NULL if there is none. */
@@ -383,6 +501,32 @@ void *ov_interconnect_i_identity_free(void *identity);
 /* Whether the remote of the connection may be connected with the loop name.
  * A loop which is refused is logged (IMPL_REFUSED_LOG_INTERVAL_USEC). */
 bool ov_interconnect_i_loop_allowed(Peer *peer, int socket, const char *name);
+
+/* Loops which are not connected, as they are not configured at both sides: the
+ * name of one is misspelled, or it is missing. Nothing else tells of it, the
+ * session is up. The remote is not told, as with a loop it may not have. */
+typedef struct {
+
+    size_t count;
+    char names[IMPL_UNCONNECTED_NAMES_MAX]; // the first ones
+
+} Unconnected;
+
+void ov_interconnect_i_unconnected_add(Unconnected *loops, const char *name);
+
+/* The loops of this instance the remote was asked for, which it did not
+ * connect with the session (client role) */
+void ov_interconnect_i_unconnected_find(ov_interconnect *self, const Peer *peer,
+                                        const ov_interconnect_session *session,
+                                        Unconnected *loops);
+
+/* Logs them, if there are any and nothing was logged for this connection within
+ * IMPL_UNCONNECTED_LOG_INTERVAL_USEC. reason: which instance has
+ * them not.
+ * @returns true if they were logged */
+bool ov_interconnect_i_unconnected_log(Peer *peer, int socket,
+                                       const char *reason,
+                                       const Unconnected *loops);
 
 /* Whether the identity may have one more session. If not, its sessions are
  * probed: one whose remote is gone ends within seconds (see

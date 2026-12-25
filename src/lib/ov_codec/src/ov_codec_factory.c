@@ -41,9 +41,12 @@ Copyright (c) 2026 Spacecomms GmbH
 #include "../include/ov_codec_pcm16_signed.h"
 #include "../include/ov_codec_raw.h"
 #include <ov_base/ov_error_codes.h>
+#include <ov_arch/ov_arch.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <ov_log/ov_log.h>
 #include <ov_base/ov_string.h>
@@ -55,6 +58,11 @@ Copyright (c) 2026 Spacecomms GmbH
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#if defined(__APPLE__)
+#include <membership.h>
+#include <sys/acl.h>
+#endif
 
 /*****************************************************************************
                                  Global Factory
@@ -148,6 +156,7 @@ struct ov_codec_factory_struct {
     char *codec_name;
     ov_codec_generator get_codec_for;
     dl_handle_ref *shared_object_handle;
+    void *closing; /* used by ov_codec_factory_free only */
 
     /* Used in the head only: the generators of this factory which are at
      * work, without the lock. The factory is not freed under them. */
@@ -243,6 +252,77 @@ static void *close_dl_handle(void *handle) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The ACLs of macOS are in addition to the mode, which does not show them (on
+ * Linux the mode of the group is the most any entry of an ACL allows): whether
+ * one of them lets somebody else than root and this user change the file or the
+ * directory fd. One which cannot be read is taken for such a one. */
+static bool acl_allows_others(int fd) {
+
+#if defined(__APPLE__)
+
+    // (for a directory: to add, to rename and to remove files)
+    static const acl_perm_t changes[] = {
+        ACL_WRITE_DATA,   ACL_APPEND_DATA,    ACL_DELETE,
+        ACL_DELETE_CHILD, ACL_WRITE_SECURITY, ACL_CHANGE_OWNER};
+
+    errno = 0;
+    acl_t acl = acl_get_fd(fd);
+    if (0 == acl) {
+        return (ENOENT != errno) && (ENOTSUP != errno);
+    }
+
+    bool others = false;
+    acl_entry_t entry = 0;
+
+    // 0 for an entry, -1 after the last one
+    for (int which = ACL_FIRST_ENTRY;
+         (!others) && (0 == acl_get_entry(acl, which, &entry));
+         which = ACL_NEXT_ENTRY) {
+
+        acl_tag_t tag = ACL_UNDEFINED_TAG;
+        acl_permset_t perms = 0;
+
+        if ((0 != acl_get_tag_type(entry, &tag)) ||
+            (0 != acl_get_permset(entry, &perms))) {
+            others = true;
+            break;
+        }
+
+        bool change = false;
+        for (size_t i = 0; i < sizeof(changes) / sizeof(changes[0]); ++i) {
+            change = change || (0 != acl_get_perm_np(perms, changes[i]));
+        }
+
+        if ((ACL_EXTENDED_DENY == tag) || (!change)) {
+            continue;
+        }
+
+        // a group is never one of this user alone
+        uid_t id = 0;
+        int type = -1;
+        guid_t *who = acl_get_qualifier(entry);
+
+        others = (0 == who) || (0 != mbr_uuid_to_id(who->g_guid, &id, &type)) ||
+                 (ID_TYPE_UID != type) || ((0 != id) && (geteuid() != id));
+
+        if (0 != who) {
+            acl_free(who);
+        }
+    }
+
+    acl_free(acl);
+    return others;
+
+#else
+
+    UNUSED(fd);
+    return false;
+
+#endif
+}
+
+/*----------------------------------------------------------------------------*/
+
 /* A plugin runs with all rights of the process: Load only regular files
  * which nobody but root or the user of the process can change. */
 static bool plugin_file_is_trusted(struct stat const *st) {
@@ -264,40 +344,99 @@ static bool plugin_file_is_trusted(struct stat const *st) {
  * names: each directory from the one of the file up to / is owned by one of
  * them and not group- or world-writable. Without /proc the plugin is loaded
  * by its path after its check: whoever may write to one of the directories
- * could rename another file into place in between. */
-static bool plugin_dirs_are_trusted(char const *path) {
+ * could rename another file into place in between.
+ *
+ * The directories checked are the ones of the path without links
+ * (realpath), written to resolved (PATH_MAX): that path is the one to be
+ * loaded. Loading path itself would follow its links again, a link in a
+ * directory others may write to could be swapped in between. */
+static bool plugin_path_resolve_trusted(char const *path, char *resolved) {
 
-    char resolved[PATH_MAX] = {0};
-    if ((0 == path) || (0 == realpath(path, resolved))) {
+    if ((0 == path) || (0 == resolved) || (0 == realpath(path, resolved))) {
         return false;
     }
 
-    char *slash = strrchr(resolved, '/');
+    char dirs[PATH_MAX] = {0};
+    memcpy(dirs, resolved, sizeof(dirs));
+    dirs[PATH_MAX - 1] = 0;
+
+    char *slash = strrchr(dirs, '/');
 
     while (0 != slash) {
 
         // the directory of this part, "/" for the root
-        if (slash == resolved) {
+        if (slash == dirs) {
             slash[1] = 0;
         } else {
             *slash = 0;
         }
 
         struct stat st = {0};
-        if ((0 != lstat(resolved, &st)) || (!S_ISDIR(st.st_mode)) ||
+        if ((0 != lstat(dirs, &st)) || (!S_ISDIR(st.st_mode)) ||
             (0 != (st.st_mode & (S_IWGRP | S_IWOTH))) ||
             ((0 != st.st_uid) && (geteuid() != st.st_uid))) {
             return false;
         }
 
-        if (0 == strcmp(resolved, "/")) {
+#if defined(__APPLE__)
+        const int fd = open(dirs, O_RDONLY | O_DIRECTORY | O_CLOEXEC |
+                                      O_NOFOLLOW);
+        const bool others = (0 > fd) || acl_allows_others(fd);
+        if (0 <= fd) {
+            close(fd);
+        }
+        if (others) {
+            return false;
+        }
+#endif
+
+        if (0 == strcmp(dirs, "/")) {
             break;
         }
 
-        slash = strrchr(resolved, '/');
+        slash = strrchr(dirs, '/');
     }
 
     return true;
+}
+
+/* Read by the tests only */
+__attribute__((unused)) static bool plugin_dirs_are_trusted(char const *path) {
+
+    char resolved[PATH_MAX] = {0};
+    return plugin_path_resolve_trusted(path, resolved);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The file at path (not following a link) is the one of st */
+static bool same_file_at(char const *path, struct stat const *st) {
+
+    struct stat now = {0};
+    return (0 == lstat(path, &now)) && S_ISREG(now.st_mode) &&
+           (now.st_dev == st->st_dev) && (now.st_ino == st->st_ino);
+}
+
+/* Without /proc: the path without links, whose directories were checked, is
+ * loaded. Device and inode at it are compared to the ones of the file
+ * checked (st, of fstat) before dlopen - no constructor of another file is
+ * run if it was swapped before - and after it. */
+static void *dlopen_checked_path(char const *resolved, struct stat const *st) {
+
+    if (!same_file_at(resolved, st)) {
+        ov_log_error("plugin %s changed after it was checked", resolved);
+        return 0;
+    }
+
+    void *handle = dlopen(resolved, RTLD_NOW);
+
+    if ((0 != handle) && !same_file_at(resolved, st)) {
+        dlclose(handle);
+        ov_log_error("plugin %s changed while it was loaded", resolved);
+        return 0;
+    }
+
+    return handle;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -380,58 +519,98 @@ static int unique_fd_name(int fd, char *name, size_t size) {
 
 /*----------------------------------------------------------------------------*/
 
-static dl_handle_ref *open_dl_handle(char const *path) {
+/* Why the plugin at path is not loaded */
+static void set_refused(ov_result *res, char const *path, char const *reason) {
+
+    char message[PATH_MAX + 512] = {0};
+    snprintf(message, sizeof(message),
+             "Shared object %.*s could not be opened: %.400s", PATH_MAX, path,
+             reason);
+    ov_result_set(res, OV_ERROR_BAD_ARG, message);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* @param res   set if 0 is returned */
+static dl_handle_ref *open_dl_handle(char const *path, ov_result *res) {
     void *handle = 0;
+    char const *reason = 0;
+    char errbuf[128] = {0};
 
     if (0 == path) {
+        ov_result_set(res, OV_ERROR_BAD_ARG,
+                      "Shared object could not be opened: no path");
         return 0;
     }
 
     int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (0 > fd) {
+        set_refused(res, path, ov_arch_strerror(errno, errbuf, sizeof(errbuf)));
         return 0;
     }
 
     struct stat st = {0};
-    if ((0 != fstat(fd, &st)) || (!plugin_file_is_trusted(&st))) {
+    if ((0 != fstat(fd, &st)) || (!plugin_file_is_trusted(&st)) ||
+        acl_allows_others(fd)) {
         close(fd);
+        set_refused(res, path,
+                    "it is no regular file of root or this user which nobody "
+                    "else may write to");
         return 0;
     }
 
     /* Load the very file just checked: Where the open descriptor can be
      * named (Linux /proc), a swap of the file under path after the check
      * cannot slip in another one. The descriptor stays open until dlopen
-     * returns. Without /proc (e.g. macOS) the path is loaded. */
+     * returns. Without /proc (e.g. macOS) the path without links is
+     * loaded, if it is still the file checked. */
     char fd_path[64] = {0};
     const int named = unique_fd_name(fd, fd_path, sizeof(fd_path));
 
     if (-2 == named) {
         close(fd);
+        set_refused(res, path, "no file descriptor left");
         return 0;
     }
 
+    (void)dlerror(); // the one of a call before
+
+    char resolved[PATH_MAX] = {0};
+
     if (0 <= named) {
         handle = dlopen(fd_path, RTLD_NOW);
+        reason = (0 == handle) ? dlerror() : 0;
         close(named);
-    } else if (plugin_dirs_are_trusted(path)) {
-        handle = dlopen(path, RTLD_NOW);
+    } else if (plugin_path_resolve_trusted(path, resolved)) {
+        handle = dlopen_checked_path(resolved, &st);
+        reason = (0 == handle) ? dlerror() : 0;
+        if ((0 == handle) && (0 == reason)) {
+            reason = "it was changed meanwhile";
+        }
     } else {
+        reason = "a directory of it may be changed by others than root and "
+                 "this user";
         ov_log_error("plugin %s not loaded: a directory of it may be changed "
                      "by others than root and this user",
                      path);
     }
 
-    close(fd);
-
+    /* (before anything else: the text of dlerror is the one of this thread
+     * until its next call) */
     if (0 == handle) {
+        set_refused(res, path, (0 != reason) ? reason : "unknown reason");
+        close(fd);
         return 0;
     }
+
+    close(fd);
 
     ++open_dls;
 
     dl_handle_ref *ref = calloc(1, sizeof(dl_handle_ref));
     if (0 == ref) {
         close_dl_handle(handle);
+        set_refused(res, path, "out of memory");
         return 0;
     }
 
@@ -597,48 +776,37 @@ ov_codec_factory *ov_codec_factory_free(ov_codec_factory *factory) {
         pthread_cond_wait(&g_generators_cond, &g_entries_lock);
     }
 
-    /* Collect raw dl handles that reached refcount 0 to close outside lock */
-    size_t close_cap = 0;
-    size_t close_len = 0;
-    void **to_close = 0;
+    /* The handles whose last reference is gone are closed without the lock.
+     * They stay in their entries until then: no memory is needed for it. */
+    codec_entry *to_close = 0;
+    codec_entry *entry = factory;
 
-    codec_entry *head = factory;
+    while (0 != entry) {
 
-    while (0 != head->next) {
-        head = head->next;
-        free(factory);
-        factory = head;
+        codec_entry *next = entry->next;
 
-        head->codec_name = ov_free(head->codec_name);
-        void *h = release_dl_ref_locked(head->shared_object_handle);
-        head->shared_object_handle = 0;
-        if (0 != h) {
-            if (close_len == close_cap) {
-                size_t next_cap = (0 == close_cap) ? 8 : close_cap * 2;
-                void **grown = realloc(to_close, next_cap * sizeof(void *));
-                if (0 != grown) {
-                    to_close = grown;
-                    close_cap = next_cap;
-                } else {
-                    /* Fallback: close directly if realloc failed */
-                    close_dl_handle(h);
-                    h = 0;
-                }
-            }
-            if (0 != h) {
-                to_close[close_len++] = h;
-            }
+        entry->codec_name = ov_free(entry->codec_name);
+        entry->closing = release_dl_ref_locked(entry->shared_object_handle);
+        entry->shared_object_handle = 0;
+
+        if (0 != entry->closing) {
+            entry->next = to_close;
+            to_close = entry;
+        } else {
+            free(entry);
         }
-    }
 
-    free(head);
+        entry = next;
+    }
 
     pthread_mutex_unlock(&g_entries_lock);
 
-    for (size_t i = 0; i < close_len; ++i) {
-        close_dl_handle(to_close[i]);
+    while (0 != to_close) {
+        codec_entry *next = to_close->next;
+        close_dl_handle(to_close->closing);
+        free(to_close);
+        to_close = next;
     }
-    free(to_close);
 
     return 0;
 }
@@ -967,18 +1135,54 @@ static bool install_codec(
 
 /*----------------------------------------------------------------------------*/
 
+/* Whether the ov_codec the plugin was built with is one known here, before
+ * anything else of the plugin is called.
+ *
+ * @param version_func  0 if the plugin has none: it was built with openvocs
+ *                      up to 4.7.0. Its ov_codec ends with get_channels, there
+ *                      is memory of somebody else where `reserved` is now. A
+ *                      member which gets a meaning there later must not be
+ *                      looked at for such a plugin. */
+static bool plugin_version_is_supported(uint32_t (*version_func)(void),
+                                        ov_result *res) {
+
+    if (0 == version_func) {
+        ov_log_debug("Codec plugin without " OV_CODEC_VERSION_FUNCNAME
+                     ": taken as one of openvocs up to 4.7.0");
+        return true;
+    }
+
+    const uint32_t version = version_func();
+
+    if (OV_CODEC_PLUGIN_VERSION == version) {
+        return true;
+    }
+
+    char message[200] = {0};
+    snprintf(message, sizeof(message),
+             "Codec plugin has the version %" PRIu32
+             " of the plugin interface, supported is %d: it has to be built "
+             "for this release of openvocs",
+             version, OV_CODEC_PLUGIN_VERSION);
+    ov_result_set(res, OV_ERROR_CODE_NOT_IMPLEMENTED, message);
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool install_codec_from_handle(ov_codec_factory *self,
                                       dl_handle_ref *ref, ov_result *res) {
-    if ((0 != ref) && (0 != ref->handle)) {
-        return install_codec(self, ref,
-                             dlsym(ref->handle, OV_CODEC_ID_FUNCNAME),
-                             dlsym(ref->handle, OV_CODEC_CREATE_FUNCNAME), res);
 
-    } else {
+    if ((0 == ref) || (0 == ref->handle)) {
         ov_result_set(res, OV_ERROR_BAD_ARG,
                       "Shared object could not be opened");
         return false;
     }
+
+    return plugin_version_is_supported(
+               dlsym(ref->handle, OV_CODEC_VERSION_FUNCNAME), res) &&
+           install_codec(self, ref, dlsym(ref->handle, OV_CODEC_ID_FUNCNAME),
+                         dlsym(ref->handle, OV_CODEC_CREATE_FUNCNAME), res);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -986,18 +1190,19 @@ static bool install_codec_from_handle(ov_codec_factory *self,
 bool ov_codec_factory_install_codec_from_so(ov_codec_factory *self,
                                             char const *so_path,
                                             ov_result *res) {
-    dl_handle_ref *ref = open_dl_handle(so_path);
+    dl_handle_ref *ref = open_dl_handle(so_path, res);
+
+    if (0 == ref) {
+        return false; // res tells why
+    }
 
     if (install_codec_from_handle(self, ref, res)) {
         return true;
-
-    } else {
-        if (0 != ref) {
-            close_dl_handle(ref->handle);
-            free(ref);
-        }
-        return false;
     }
+
+    close_dl_handle(ref->handle);
+    free(ref);
+    return false;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -1052,6 +1257,13 @@ static int so_dir_loader(const char *fpath, const struct stat *sb, int typeflag,
         if (ov_codec_factory_install_codec_from_so(so_dir_loader_args.factory,
                                                    fpath, &res)) {
             ++so_dir_loader_args.so_counter;
+
+        } else {
+
+            // the caller gets their number only
+            char const *reason = ov_result_get_message(res);
+            ov_log_warning("%s is not installed as a codec: %s", fpath,
+                           (0 != reason) ? reason : "unknown reason");
         }
 
         ov_result_clear(&res);

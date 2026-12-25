@@ -26,6 +26,7 @@
 */
 
 #include "log_assert.h"
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 
@@ -33,10 +34,33 @@
 static atomic_bool g_copy_fails = false;
 #define OV_LOG_TEST_COPY_FAILS atomic_load(&g_copy_fails)
 
+/* While g_hold_rotation is set, a rotation waits within its files (without
+ * g_lock), g_in_rotation tells it is there */
+static atomic_bool g_hold_rotation = false;
+static atomic_bool g_in_rotation = false;
+
+static void rotation_hook(void) {
+
+    if (!atomic_load(&g_hold_rotation))
+        return;
+
+    atomic_store(&g_in_rotation, true);
+
+    while (atomic_load(&g_hold_rotation))
+        sched_yield();
+
+    atomic_store(&g_in_rotation, false);
+}
+
+#define OV_LOG_TEST_ROTATION_FILES rotation_hook()
+
 #include "ov_log.c"
 #include <ov_arch/testrun.h>
 
 #include <ctype.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/ioctl.h>
 #include <ftw.h>
 #include <limits.h>
 #include <sched.h>
@@ -857,8 +881,114 @@ static int check_write_rest(void) {
     testrun(WRITE_REST_MSEC / 2 > (end.tv_sec - start.tv_sec) * 1000 +
                                       (end.tv_nsec - start.tv_nsec) / 1000000);
 
+    /* Read again: the next record starts a new line, not within the one which
+     * was cut, and the ones after it follow as usual */
+    static char seen[sizeof(big)];
+    testrun(0 == fcntl(p[0], F_SETFL, O_NONBLOCK));
+    while (0 < read(p[0], seen, sizeof(seen))) {
+    }
+
+    testrun(write_all(p[1], "one\n", 4));
+    testrun(write_all(p[1], "two\n", 4));
+    memset(seen, 0, 16);
+    testrun(9 == read(p[0], seen, 15));
+    testrun(0 == strcmp("\none\ntwo\n", seen));
+
     close(p[0]);
     close(p[1]);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static atomic_bool g_signalled = false;
+
+static void on_signal(int signum) {
+
+    UNUSED(signum);
+    atomic_store(&g_signalled, true);
+}
+
+struct slow_reader {
+
+    int fd;
+    pthread_t writer;
+    size_t bytes;
+};
+
+/* Signals the writer once the pipe is full, and reads then. (No time is waited:
+ * of a process which is slowed down 1 ms is 100 ms) */
+static void *read_after_signal(void *arg) {
+
+    static char seen[1 << 16];
+    struct slow_reader *self = arg;
+
+    for (int before = 0, now = 0, same = 0; same < 1000; before = now) {
+        if (0 != ioctl(self->fd, FIONREAD, &now)) break;
+        same = ((0 < now) && (before == now)) ? same + 1 : 0;
+        sched_yield();
+    }
+
+    pthread_kill(self->writer, SIGALRM);
+    while (!atomic_load(&g_signalled))
+        sched_yield();
+
+    for (ssize_t n = 0; 0 < (n = read(self->fd, seen, sizeof(seen)));)
+        self->bytes += (size_t)n;
+
+    return NULL;
+}
+
+/* @returns whether all was written, with a signal in between */
+static bool write_with_signal(void) {
+
+    static char big[200000];
+    memset(big, 'x', sizeof(big));
+
+    int p[2] = {-1, -1};
+    if ((0 != pipe(p)) || (0 != fcntl(p[1], F_SETFL, O_NONBLOCK)))
+        return false;
+
+    atomic_store(&g_signalled, false);
+
+    struct slow_reader reader = {.fd = p[0], .writer = pthread_self()};
+    pthread_t thread;
+    if (0 != pthread_create(&thread, NULL, read_after_signal, &reader))
+        return false;
+
+    const bool written = write_all(p[1], big, sizeof(big));
+    close(p[1]);
+    pthread_join(thread, NULL);
+    close(p[0]);
+
+    return written && (sizeof(big) == reader.bytes);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A signal while a slow reader is waited for (as of a child which ended) cuts
+ * no record */
+static int check_write_rest_signal(void) {
+
+    struct sigaction action = {.sa_handler = on_signal};
+    struct sigaction former = {0};
+    sigemptyset(&action.sa_mask);
+    testrun(0 == sigaction(SIGALRM, &action, &former));
+
+    // more than one: the signal may have been there before the wait, and on a
+    // busy host the reader may be too late
+    size_t written = 0;
+    for (size_t i = 0; (i < 20) && (written < 5); i++)
+        if (write_with_signal()) written++;
+
+    // a pipe of a later test may look like one whose reader was too late
+    for (size_t i = 0; i < CUT_MAX; i++)
+        if (0 != atomic_exchange(&g_cut[i], 0))
+            atomic_fetch_sub(&g_cut_count, 1);
+    testrun(0 == atomic_load(&g_cut_count));
+
+    testrun(0 == sigaction(SIGALRM, &former, NULL));
+    testrun(5 == written);
     return testrun_log_success();
 }
 
@@ -2721,6 +2851,87 @@ static int check_copies_closed(void) {
 
 /*----------------------------------------------------------------------------*/
 
+static int check_waited_line_follows_new_descriptor(void) {
+
+    /* Without a descriptor left for a copy a line waits for the lock of the
+     * output's descriptor. An output which got another descriptor meanwhile
+     * (rotated) dropped the line: it goes to the new one. */
+
+    ov_log_close();
+    testrun(ov_log_init());
+
+    int p[2] = {-1, -1};
+    int q[2] = {-1, -1};
+    testrun(0 == pipe(p));
+    testrun(0 == pipe(q));
+    testrun(0 == fcntl(p[0], F_SETFL, O_NONBLOCK));
+    testrun(0 == fcntl(q[0], F_SETFL, O_NONBLOCK));
+
+    testrun(1 == ov_log_set_output("rotated.c", 0, OV_LOG_INFO,
+                                   (ov_log_output){.filehandle = p[1]}));
+
+    // as a thread within its write to p[1]
+    lock();
+    fd_writer *w = writer_acquire_nolock(p[1]);
+    unlock();
+    testrun(0 != w);
+    pthread_mutex_lock(&w->mutex);
+
+    atomic_store(&g_copy_fails, true);
+
+    struct logger in_rotated = {.module = "rotated.c"};
+    pthread_t thread;
+    bool started = (0 == pthread_create(&thread, 0, logger_thread, &in_rotated));
+
+    // waiting for the lock of p[1]
+    bool reached =
+        started && wait_done_or_users(&in_rotated.done, p[1], 2, 3000);
+    bool done_early = atomic_load(&in_rotated.done);
+
+    // meanwhile the output is another descriptor
+    int previous = ov_log_set_output("rotated.c", 0, OV_LOG_INFO,
+                                     (ov_log_output){.filehandle = q[1]});
+
+    pthread_mutex_unlock(&w->mutex);
+
+    if (started)
+        pthread_join(thread, 0);
+
+    atomic_store(&g_copy_fails, false);
+
+    lock();
+    writer_release_nolock(w);
+    unlock();
+
+    testrun(started);
+    testrun(reached);
+    testrun(!done_early);
+    testrun(p[1] == previous);
+
+    char buffer[1024] = {0};
+    testrun(0 > read(p[0], buffer, sizeof(buffer) - 1));
+
+    ssize_t bytes = read(q[0], buffer, sizeof(buffer) - 1);
+    testrun(0 < bytes);
+    buffer[bytes] = 0;
+    testrun(0 != strstr(buffer, "from rotated.c\n"));
+
+    testrun(0 == g_writers);
+
+    testrun(q[1] == ov_log_set_output("rotated.c", 0, OV_LOG_INFO,
+                                      (ov_log_output){.filehandle = 1}));
+
+    close(p[0]);
+    close(p[1]);
+    close(q[0]);
+    close(q[1]);
+    ov_log_close();
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 static int check_no_copy_waits_for_writer(void) {
 
     /* Without a descriptor left for a copy the line was written under
@@ -2878,6 +3089,460 @@ static int test_rotation_with_stale_new_file(void) {
 
 /*----------------------------------------------------------------------------*/
 
+static ov_log_output rotated_output(int fh, size_t messages) {
+
+    return (ov_log_output){.filehandle = fh,
+                           .log_rotation.messages_per_file = messages,
+                           .log_rotation.max_num_files = 3,
+                           .log_rotation.path = ROTATE_FILE};
+}
+
+static size_t messages_of(char const *path, char const *what) {
+
+    char *content = file_content(path);
+    if (0 == content) return 0;
+
+    size_t messages = count_of(content, what);
+    free(content);
+    return messages;
+}
+
+/* The messages were counted from 0 with each start: a service which starts
+ * often never rotated its file */
+static int check_rotation_with_many_starts(void) {
+
+    char rot1[PATH_MAX] = {0};
+    char rot2[PATH_MAX] = {0};
+    snprintf(rot1, sizeof(rot1), "%s.001", ROTATE_FILE);
+    snprintf(rot2, sizeof(rot2), "%s.002", ROTATE_FILE);
+
+    // by both functions, in both formats: several lines each
+    for (int variant = 0; variant < 4; ++variant) {
+
+        const bool json = (0 != (variant & 2));
+        char const *message = json ? "\"INFO\"" : "message ";
+
+        ov_log_close();
+        testrun(ov_log_init());
+        remove_rotated_files();
+
+        for (size_t start = 0; start < 6; ++start) {
+
+            int fh = open(ROTATE_FILE, O_WRONLY | O_CREAT | O_APPEND, 0600);
+            testrun(0 < fh);
+
+            ov_log_output output = rotated_output(fh, 10);
+            output.format = json ? OV_LOG_JSON : OV_LOG_TEXT;
+            errno = 0;
+            if (0 == (variant & 1)) {
+                ov_log_set_output(0, 0, OV_LOG_INFO, output);
+            } else {
+                ov_log_set_output_file(0, 0, OV_LOG_INFO, output);
+            }
+            testrun(0 == errno);
+
+            for (size_t i = 0; i < 4; ++i)
+                testrun(ov_log_info("message %zu\nand one line more", i));
+
+            ov_log_close();
+        }
+
+        testrun(10 == messages_of(rot2, message));
+        testrun(10 == messages_of(rot1, message));
+        testrun(4 == messages_of(ROTATE_FILE, message));
+    }
+
+    // more than there may be: rotated with the next message
+
+    remove_rotated_files();
+    int fh = log_file_open(ROTATE_FILE);
+    testrun(0 < fh);
+    for (int i = 0; i < 100; ++i) testrun(5 == write(fh, "line\n", 5));
+
+    ov_log_output output = rotated_output(fh, 10);
+    testrun(10 == messages_in_file(&output));
+    ov_log_set_output(0, 0, OV_LOG_INFO, output);
+    testrun(ov_log_info("the last one"));
+    testrun(101 == lines_of(rot1));
+    testrun(0 == lines_of(ROTATE_FILE));
+    ov_log_close();
+
+    // a large file is estimated by its first octets
+
+    remove_rotated_files();
+    fh = log_file_open(ROTATE_FILE);
+    testrun(0 < fh);
+    char line[1000] = {0};
+    memset(line, 'x', sizeof(line));
+    line[sizeof(line) - 1] = '\n';
+    for (int i = 0; i < 200; ++i)
+        testrun(sizeof(line) == write(fh, line, sizeof(line)));
+
+    const size_t max_bytes = g_count_max_bytes;
+    output = rotated_output(fh, 1000);
+    testrun(200 == messages_in_file(&output));
+    g_count_max_bytes = 20000;
+    const size_t estimated = messages_in_file(&output);
+    output.log_rotation.messages_per_file = 150;
+    const size_t limited = messages_in_file(&output);
+    g_count_max_bytes = max_bytes;
+    testrun((190 < estimated) && (210 > estimated));
+    testrun(150 == limited);
+
+    // another file, no rotation, nothing to be read
+
+    output.log_rotation.messages_per_file = 0;
+    testrun(0 == messages_in_file(&output));
+    output = rotated_output(1, 10);
+    testrun(0 == messages_in_file(&output));
+    output = rotated_output(fh, 10);
+    output.log_rotation.path = "/no_such_file";
+    testrun(0 == messages_in_file(&output));
+    output.log_rotation.path = g_temp_dir;
+    testrun(0 == messages_in_file(&output));
+
+    close(fh);
+    remove_rotated_files();
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_rotation_without_g_lock(void) {
+
+    /* The files of a rotation were created and renamed under g_lock: a slow
+     * disk stopped every thread which logged, to whatever output. The
+     * threads which log to the file rotated wait, each file keeps its
+     * number of messages. */
+
+    ov_log_close();
+    testrun(ov_log_init());
+    remove_rotated_files();
+
+    int fh = open(ROTATE_FILE, O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0600);
+    testrun(-1 < fh);
+
+    int other[2] = {-1, -1};
+    testrun(0 == pipe(other));
+    testrun(0 == fcntl(other[0], F_SETFL, O_NONBLOCK));
+
+    testrun(ov_log_set_output("rot.c", 0, OV_LOG_INFO,
+                              (ov_log_output){
+                                  .filehandle = fh,
+                                  .log_rotation.messages_per_file = 1,
+                                  .log_rotation.max_num_files = 5,
+                                  .log_rotation.path = ROTATE_FILE,
+                              }));
+    testrun(1 == ov_log_set_output("free.c", 0, OV_LOG_INFO,
+                                   (ov_log_output){.filehandle = other[1]}));
+
+    atomic_store(&g_hold_rotation, true);
+
+    struct logger first = {.module = "rot.c"};
+    struct logger second = {.module = "rot.c"};
+
+    pthread_t first_thread;
+    testrun(0 == pthread_create(&first_thread, 0, logger_thread, &first));
+
+    for (size_t i = 0; (i < 3000) && !atomic_load(&g_in_rotation); ++i)
+        usleep(1000);
+
+    bool in_rotation = atomic_load(&g_in_rotation);
+
+    // another output takes lines meanwhile
+    bool other_logged = ov_log_ng(OV_LOG_INFO, "free.c", "fn", 1, "free");
+
+    // the file rotated does not
+    pthread_t second_thread;
+    bool started =
+        (0 == pthread_create(&second_thread, 0, logger_thread, &second));
+    usleep(20000);
+    bool second_waited = !atomic_load(&second.done);
+
+    atomic_store(&g_hold_rotation, false);
+
+    testrun(0 == pthread_join(first_thread, 0));
+    if (started)
+        testrun(0 == pthread_join(second_thread, 0));
+
+    testrun(in_rotation);
+    testrun(other_logged);
+    testrun(started);
+    testrun(second_waited);
+
+    char buffer[256] = {0};
+    testrun(0 < read(other[0], buffer, sizeof(buffer) - 1));
+    testrun(0 != strstr(buffer, "free\n"));
+
+    ov_log_close();
+
+    // each message in a file of its own (one message per file)
+    size_t total = 0;
+
+    for (size_t i = 0; i < 5; i++) {
+
+        char path[PATH_MAX] = {0};
+
+        if (0 == i) {
+            snprintf(path, sizeof(path), "%s", ROTATE_FILE);
+        } else {
+            snprintf(path, sizeof(path), "%s.%03zu", ROTATE_FILE, i);
+        }
+
+        char *content = file_content(path);
+        if (0 == content)
+            continue;
+
+        size_t lines = count_of(content, "from rot.c\n");
+        free(content);
+
+        testrun(1 >= lines);
+        total += lines;
+    }
+
+    testrun(2 == total);
+
+    close(other[0]);
+    close(other[1]);
+    remove_rotated_files();
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+#if OV_ARCH == OV_LINUX
+
+static uint_fast64_t msec_of(bool (*function)(int), int fd, bool *result) {
+
+    const uint_fast64_t start = now_msec();
+    *result = function(fd);
+    return now_msec() - start;
+}
+
+static bool write_big(int fd) {
+
+    static char big[1 << 16];
+    memset(big, 'x', sizeof(big));
+    return write_all(fd, big, sizeof(big));
+}
+
+/* stdout of a service is a socket to journald: one which hangs does not stop
+ * who logs */
+static int check_socket_nobody_reads(void) {
+
+    int s[2] = {-1, -1};
+    testrun(0 == socketpair(AF_UNIX, SOCK_STREAM, 0, s));
+    atomic_store(&g_socket_hold, 0);
+
+    bool written = true;
+    uint_fast64_t took = 0;
+    for (int i = 0; written && (i < 1000); i++)
+        took = msec_of(write_big, s[0], &written);
+
+    testrun(!written);
+    testrun(took < 10 * OUTPUT_WAIT_MSEC);
+
+    // not waited for again
+    took = msec_of(write_big, s[0], &written);
+    testrun(!written);
+    testrun(took < OUTPUT_WAIT_MSEC / 2);
+
+    // read again: written again
+    testrun(0 == fcntl(s[1], F_SETFL, O_NONBLOCK));
+    static char seen[1 << 16];
+    while (0 < read(s[1], seen, sizeof(seen))) {
+    }
+    testrun(write_all(s[0], "one\n", 4));
+    memset(seen, 0, 16);
+    testrun(5 == read(s[1], seen, 15));
+    testrun(0 == strcmp("\none\n", seen));
+
+    atomic_store(&g_socket_hold, 0);
+    close(s[0]);
+    close(s[1]);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool send_one(int unused) {
+
+    UNUSED(unused);
+    return log_to_systemd(OV_LOG_INFO, "file.c", "function", 42, "text\nmore");
+}
+
+/* The journal is a socket of the test */
+static int check_journal(void) {
+
+    char path[108] = {0};
+    snprintf(path, sizeof(path), "/tmp/ov_log_journal_%li.sock", (long)getpid());
+    unlink(path);
+
+    char const *former = g_journal_path;
+    g_journal_path = path;
+
+    // none: nothing to tell
+    testrun(send_one(0));
+
+    int journal = socket(AF_UNIX, SOCK_DGRAM, 0);
+    testrun(0 <= journal);
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+    testrun(0 == bind(journal, (struct sockaddr *)&addr, sizeof(addr)));
+    testrun(0 == fcntl(journal, F_SETFL, O_NONBLOCK));
+
+    // the record, in the native protocol
+    static char seen[OV_LOG_MESSAGE_MAX_CHARS + 2048];
+    testrun(send_one(0));
+    ssize_t n = recv(journal, seen, sizeof(seen), 0);
+    const char expected[] = "MESSAGE\n\x1f\0\0\0\0\0\0\0"
+                            "file.c:42 (function): text\nmore\n"
+                            "PRIORITY\n\1\0\0\0\0\0\0\0"
+                            "6\n"
+                            "CODE_FILE\n\6\0\0\0\0\0\0\0"
+                            "file.c\n";
+    testrun((ssize_t)sizeof(expected) - 1 < n);
+    testrun(0 == memcmp(expected, seen, sizeof(expected) - 1));
+
+    // it hangs: waited for once
+    bool sent = true;
+    uint_fast64_t took = 0;
+    for (int i = 0; sent && (i < 100000); i++)
+        took = msec_of(send_one, 0, &sent);
+    testrun(!sent);
+    testrun(took < 10 * OUTPUT_WAIT_MSEC);
+    took = msec_of(send_one, 0, &sent);
+    testrun(!sent);
+    testrun(took < OUTPUT_WAIT_MSEC / 2);
+
+    // read again: what is missing is told
+    while (0 < recv(journal, seen, sizeof(seen), 0)) {
+    }
+    testrun(send_one(0));
+    testrun(0 < recv(journal, seen, sizeof(seen), 0));
+    n = recv(journal, seen, sizeof(seen) - 1, 0);
+    testrun(0 < n);
+    testrun(memmem(seen, (size_t)n, "2 messages are missing", 22));
+    testrun(0 == atomic_load(&g_journal_dropped));
+
+    // somebody closed the socket
+    close(atomic_load(&g_journal_fd));
+    testrun(send_one(0));
+    testrun(0 < recv(journal, seen, sizeof(seen), 0));
+
+    /* stdout is the journal: the same text is not written there as well,
+     * JSON is */
+    int out = file_temp();
+    testrun(0 <= out);
+    struct stat st = {0};
+    testrun(0 == fstat(out, &st));
+    char stream[64] = {0};
+    snprintf(stream, sizeof(stream), "%llu:%llu", (unsigned long long)st.st_dev,
+             (unsigned long long)st.st_ino);
+
+    for (int i = 0; i < 3; i++) {
+
+        // journal and text; JSON; another stream
+        testrun(0 == setenv("JOURNAL_STREAM", (2 == i) ? "1:1" : stream, 1));
+        testrun(0 == ftruncate(out, 0));
+        int before = ov_log_set_output(
+            0, 0, OV_LOG_INFO,
+            (ov_log_output){.use.systemd = true,
+                            .filehandle = out,
+                            .format = (1 == i) ? OV_LOG_JSON : OV_LOG_TEXT});
+        ov_log_error("once");
+        testrun(0 < recv(journal, seen, sizeof(seen), 0));
+        testrun(0 == fstat(out, &st));
+        testrun((0 == i) == (0 == st.st_size));
+        testrun(out == ov_log_set_output(0, 0, OV_LOG_INFO,
+                                         (ov_log_output){.filehandle = 1}));
+        UNUSED(before);
+    }
+
+    unsetenv("JOURNAL_STREAM");
+    close(out);
+    close(journal);
+    unlink(path);
+    g_journal_path = former;
+    atomic_store(&g_journal_hold, 0);
+    return testrun_log_success();
+}
+
+#else
+
+static int check_socket_nobody_reads(void) { return testrun_log_success(); }
+static int check_journal(void) { return testrun_log_success(); }
+
+#endif
+
+/*----------------------------------------------------------------------------*/
+
+static void *log_until_cancelled(void *data) {
+
+    atomic_bool *begun = data;
+    static char text[4000];
+    memset(text, 'x', sizeof(text) - 1);
+
+    atomic_store(begun, true);
+    while (true) {
+        ov_log_ng(OV_LOG_ERR, "cancel.c", "f", 1, "%s", text);
+        pthread_testcancel();
+    }
+    return NULL;
+}
+
+/* A thread cancelled while it waits for an output nobody reads left it locked:
+ * the next one which logged there waited for ever */
+static int check_cancelled_thread(void) {
+
+    int p[2] = {-1, -1};
+    testrun(0 == pipe(p));
+    testrun(0 == fcntl(p[0], F_SETFL, O_NONBLOCK));
+    ov_log_set_output("cancel.c", NULL, OV_LOG_ERR,
+                      (ov_log_output){.filehandle = p[1]});
+
+    atomic_bool begun = false;
+    pthread_t thread;
+    testrun(0 == pthread_create(&thread, NULL, log_until_cancelled, &begun));
+    while (!atomic_load(&begun)) usleep(1000);
+    usleep(200000); // the pipe is full by now
+
+    testrun(0 == pthread_cancel(thread));
+
+    // read, until the thread has ended
+    static char seen[1 << 16];
+    void *result = NULL;
+    for (int i = 0; i < 30; i++) {
+        while (0 < read(p[0], seen, sizeof(seen))) {
+        }
+        usleep(10000);
+    }
+    testrun(0 == pthread_join(thread, &result));
+    testrun(PTHREAD_CANCELED == result);
+    while (0 < read(p[0], seen, sizeof(seen))) {
+    }
+
+    // (a lock which is left ends the test, instead of stopping it)
+    alarm(20);
+    testrun(ov_log_ng(OV_LOG_ERR, "cancel.c", "f", 1, "after"));
+    alarm(0);
+    testrun(0 < read(p[0], seen, sizeof(seen)));
+
+    // and this one may be cancelled as before
+    int state = PTHREAD_CANCEL_DISABLE;
+    pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, &state);
+    testrun(PTHREAD_CANCEL_ENABLE == state);
+
+    ov_log_set_output("cancel.c", NULL, OV_LOG_ERR,
+                      (ov_log_output){.filehandle = STDERR_FILENO});
+    close(p[0]);
+    close(p[1]);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 static int tear_down(void) {
 
     remove_tmp_dir();
@@ -2889,12 +3554,16 @@ static int tear_down(void) {
 
 RUN_TESTS("ov_log", init, test_ov_log, test_ov_log_level_from_string,
           test_ov_log_level_to_string, test_text_format, test_json_format,
-          check_write_rest, test_rotation, test_set_output_without_init, test_threads,
+          check_write_rest, check_write_rest_signal, test_rotation, test_set_output_without_init, test_threads,
           test_hashtable, test_hardening_and_features,
           test_output_routing_and_ownership, test_shared_filehandle,
           test_shared_filehandle_other_rotation_path,
           test_set_output_file, check_rotation_path_without_memory,
           check_blocked_output_blocks_no_other, check_null_function_one_scope,
           check_copy_not_a_standard_stream, check_copies_closed,
-          check_no_copy_waits_for_writer, test_rotation_with_stale_new_file,
-          tear_down);
+          check_no_copy_waits_for_writer,
+          check_waited_line_follows_new_descriptor,
+          check_rotation_with_many_starts,
+          test_rotation_with_stale_new_file,
+          check_rotation_without_g_lock, check_socket_nobody_reads,
+          check_journal, check_cancelled_thread, tear_down);

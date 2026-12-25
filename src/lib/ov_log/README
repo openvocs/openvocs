@@ -1,4 +1,4 @@
-ov_log is the low-level logging module for openvocs (Layer 1, below ov_base). It depends only on ov_arch, plus optional libsystemd on Linux to forward log entries to the systemd journal.
+ov_log is the low-level logging module for openvocs (Layer 1, below ov_base). It depends only on ov_arch, and writes to the systemd journal on Linux by its socket, without libsystemd.
 
 Features include thread-safe and fork-safe logging, per-global/module/function severity thresholds and output descriptors, plain text and RFC 8259 JSON formats with log-injection and control-sequence escaping, UTF-8-safe truncation, log file rotation (ov_log_rotate), and runtime muting.
 

@@ -180,13 +180,27 @@ int test_ov_vocs_db_persistance_load(void) {
     testrun(loop);
     testrun(db);
 
-    ov_vocs_db_persistance_config c = (ov_vocs_db_persistance_config){
-        .loop = loop, .db = db, .path = OV_TEST_RESOURCE_DIR};
+    /* a copy of the resources, which no other test program locks */
+    char root[PATH_MAX] = {0};
+    testrun(make_tmp_dir(root));
 
-    ov_vocs_db_persistance *self = ov_vocs_db_persistance_create(c);
+    ov_vocs_db_persistance *self = setup_copy(loop, db, root);
+    testrun(self);
+    testrun(NULL == ov_vocs_db_persistance_free(self));
+    testrun(NULL == ov_vocs_db_free(db));
+
+    db = ov_vocs_db_create((ov_vocs_db_config){0});
+    testrun(db);
+
+    ov_vocs_db_persistance_config c =
+        (ov_vocs_db_persistance_config){.loop = loop, .db = db};
+    strncpy(c.path, root, PATH_MAX - 1);
+
+    self = ov_vocs_db_persistance_create(c);
+    testrun(self);
 
     uint64_t start = ov_time_get_current_time_usecs();
-    testrun(load_resources(self));
+    testrun(ov_vocs_db_persistance_load(self));
     uint64_t stop = ov_time_get_current_time_usecs();
     fprintf(stdout, "... loaded in %" PRIu64 " usec\n", stop - start);
 
@@ -198,6 +212,7 @@ int test_ov_vocs_db_persistance_load(void) {
     testrun(NULL == ov_vocs_db_persistance_free(self));
     testrun(NULL == ov_vocs_db_free(db));
     testrun(NULL == ov_event_loop_free(loop));
+    testrun(ov_dir_tree_remove(root));
 
     return testrun_log_success();
 }
@@ -324,7 +339,101 @@ int test_ov_vocs_db_persistance_save(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Ids the file system takes for one (case, normalization of Unicode on
+ * APFS): the entity is saved to another directory, not every save of auth
+ * failed. Loaded by the id of its config. */
+int test_ov_vocs_db_persistance_save_collisions(void) {
 
+    ov_event_loop *loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 100, .max.timers = 100});
+    testrun(loop);
+
+    char root[PATH_MAX] = {0};
+    testrun(make_tmp_dir(root));
+
+    /* The name taken (a directory there before, as the file system tells
+     * for a name equal to one of its own): another one */
+
+    ov_value *entity = ov_value_json_decode("{\"id\":\"X y\"}");
+    testrun(entity);
+
+    char path[PATH_MAX] = {0};
+    pathf(path, "%s/X y", root);
+    testrun(0 == mkdir(path, 0700));
+
+    struct container_write cw = {.path = root, .is_project = true};
+    testrun(ov_vocs_db_persistance_i_save_config("X y", entity, &cw));
+    pathf(path, "%s/~1-Xy/config.json", root);
+    testrun(path_exists(path));
+
+    // and the next one
+    testrun(ov_vocs_db_persistance_i_save_config("X y", entity, &cw));
+    pathf(path, "%s/~2-Xy/config.json", root);
+    testrun(path_exists(path));
+    entity = ov_value_free(entity);
+    testrun(ov_dir_tree_remove(root));
+
+    /* Saved and loaded: ids which differ in case only (loaded from a file
+     * system with case, kept), and in normalization of Unicode only (NFC
+     * and NFD of e acute) */
+
+    testrun(make_tmp_dir(root));
+
+    ov_vocs_db *db = ov_vocs_db_create((ov_vocs_db_config){0});
+    testrun(db);
+
+    ov_vocs_db_persistance_config config = {.loop = loop, .db = db};
+    strncpy(config.path, root, PATH_MAX - 1);
+    ov_vocs_db_persistance *self = ov_vocs_db_persistance_create(config);
+    testrun(self);
+    testrun(ov_vocs_db_set_persistance(db, self));
+
+    ov_value *data = ov_value_json_decode(
+        "{\"A\":{\"id\":\"A\"},\"a\":{\"id\":\"a\"},"
+        "\"B\":{\"id\":\"B\",\"projects\":{\"X\":{\"id\":\"X\"},"
+        "\"x\":{\"id\":\"x\"},"
+        "\"\xc3\xa9\":{\"id\":\"\xc3\xa9\"},"
+        "\"e\xcc\x81\":{\"id\":\"e\xcc\x81\"}}}}");
+    testrun(data);
+    testrun(ov_vocs_db_inject(db, OV_VOCS_DB_TYPE_AUTH, data));
+
+    testrun(ov_vocs_db_persistance_save(self));
+
+    // twice: the tree of the save is a new one each time
+    testrun(ov_vocs_db_persistance_save(self));
+
+    ov_vocs_db *loaded = ov_vocs_db_create((ov_vocs_db_config){0});
+    testrun(loaded);
+    testrun(ov_vocs_db_set_persistance(db, NULL));
+    self->config.db = loaded;
+    testrun(ov_vocs_db_persistance_load(self));
+
+    const char *domains[] = {"A", "a", "B"};
+    for (size_t i = 0; i < 3; ++i) {
+        ov_value *out =
+            ov_vocs_db_get_entity(loaded, OV_VOCS_DB_DOMAIN, domains[i]);
+        testrun(out);
+        out = ov_value_free(out);
+    }
+
+    const char *projects[] = {"X", "x", "\xc3\xa9", "e\xcc\x81"};
+    for (size_t i = 0; i < 4; ++i) {
+        ov_value *out =
+            ov_vocs_db_get_entity(loaded, OV_VOCS_DB_PROJECT, projects[i]);
+        testrun(out);
+        out = ov_value_free(out);
+    }
+
+    testrun(NULL == ov_vocs_db_persistance_free(self));
+    testrun(NULL == ov_vocs_db_free(loaded));
+    testrun(NULL == ov_vocs_db_free(db));
+    testrun(NULL == ov_event_loop_free(loop));
+    testrun(ov_dir_tree_remove(root));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
 
 int test_ov_vocs_db_persistance_config_from_value(void) {
 
@@ -683,6 +792,145 @@ int check_state_of_deleted_user_not_loaded(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* A file of the resources, which were written by a former version */
+static bool copy_resource(const char *from, const char *to) {
+
+    char buffer[4096] = {0};
+    FILE *in = fopen(from, "r");
+    FILE *out = in ? fopen(to, "w") : NULL;
+    size_t size = in ? fread(buffer, 1, sizeof(buffer), in) : 0;
+
+    bool ok = out && (0 < size) && (size < sizeof(buffer)) &&
+              (size == fwrite(buffer, 1, size, out));
+
+    if (in) fclose(in);
+    if (out) ok = (0 == fclose(out)) && ok;
+    return ok && (0 == chmod(to, 0600));
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The DB as 4.6.11 wrote it, with the state of a role deleted meanwhile */
+int check_written_by_4_6(void) {
+
+    ov_event_loop *loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 100, .max.timers = 100});
+    ov_vocs_db *db = ov_vocs_db_create((ov_vocs_db_config){0});
+    testrun(loop);
+    testrun(db);
+
+    const char *names[] = {"/auth/localhost/project/config.json",
+                           "/auth/localhost/config.json", "/state.json"};
+    const char *dirs[] = {"/auth", "/auth/localhost",
+                          "/auth/localhost/project"};
+
+    char root[PATH_MAX] = {0};
+    testrun(make_tmp_dir(root));
+
+    for (size_t i = 0; i < 3; i++) {
+        char dir[PATH_MAX] = {0};
+        pathf(dir, "%s%s", root, dirs[i]);
+        testrun(0 == mkdir(dir, 0700));
+    }
+
+    for (size_t i = 0; i < 3; i++) {
+        char from[PATH_MAX] = {0};
+        char to[PATH_MAX] = {0};
+        pathf(from, "%s/written_by_4.6.11%s", OV_TEST_RESOURCE_DIR, names[i]);
+        pathf(to, "%s%s", root, names[i]);
+        testrun(copy_resource(from, to));
+    }
+
+    testrun(load_root_into(loop, db, root));
+    testrun(ov_vocs_db_authenticate(db, "alice", "secret of alice"));
+    testrun(!ov_vocs_db_authenticate(db, "alice", "other"));
+    testrun(OV_VOCS_SEND ==
+            ov_vocs_db_get_state(db, "alice", "operator", "loop"));
+    testrun(42 == ov_vocs_db_get_volume(db, "alice", "operator", "loop"));
+
+    ov_value *state = ov_vocs_db_eject(db, OV_VOCS_DB_TYPE_STATE);
+    testrun(state);
+    testrun(!ov_value_pointer_get(state, "/alice/former"));
+    testrun(1 == ov_value_object_count(ov_value_object_get(state, "alice")));
+    state = ov_value_free(state);
+
+    testrun(NULL == ov_vocs_db_free(db));
+    testrun(NULL == ov_event_loop_free(loop));
+    testrun(ov_dir_tree_remove(root));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A directory of a later version is neither loaded nor written, one without a
+ * format (of a former version) is as before */
+int check_format(void) {
+
+    ov_event_loop *loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 100, .max.timers = 100});
+    ov_vocs_db *db = ov_vocs_db_create((ov_vocs_db_config){0});
+    testrun(loop);
+    testrun(db);
+
+    char root[PATH_MAX] = {0};
+    char format[PATH_MAX] = {0};
+    testrun(make_tmp_dir(root));
+    pathf(format, "%s/" OV_DISK_FORMAT_FILE, root);
+
+    ov_vocs_db_persistance *self = setup_copy(loop, db, root);
+    testrun(self);
+
+    // written with the first save
+    testrun(ov_vocs_db_persistance_save(self));
+    testrun(path_exists(format));
+    testrun(ov_disk_format_check(root, "DB"));
+
+    // as a former version left it
+    testrun(0 == unlink(format));
+    ov_vocs_db *other = ov_vocs_db_create((ov_vocs_db_config){0});
+    testrun(load_root_into(loop, other, root));
+    other = ov_vocs_db_free(other);
+    testrun(ov_vocs_db_persistance_load(self));
+    testrun(ov_vocs_db_persistance_save(self));
+    testrun(path_exists(format));
+
+    // more of the same format
+    const char *texts[] = {"{\"format\":1,\"minor\":3}", "{\"format\":2}"};
+    for (size_t i = 0; i < 2; i++) {
+
+        FILE *file = fopen(format, "w");
+        testrun(file);
+        testrun(EOF != fputs(texts[i], file));
+        testrun(0 == fclose(file));
+
+        const bool known = (0 == i);
+        char config[PATH_MAX] = {0};
+        struct stat before = {0};
+        struct stat after = {0};
+        pathf(config, "%s/" IMPL_AUTH_DIR "/localhost/config.json", root);
+        testrun(0 == lstat(config, &before));
+
+        other = ov_vocs_db_create((ov_vocs_db_config){0});
+        testrun(known == load_root_into(loop, other, root));
+        other = ov_vocs_db_free(other);
+
+        testrun(known == ov_vocs_db_persistance_load(self));
+        if (!known) self->save_blocked = false; // the write checks it as well
+        testrun(known == ov_vocs_db_persistance_save(self));
+        testrun(known == ov_vocs_db_persistance_save_state(self));
+        testrun(0 == lstat(config, &after));
+        if (!known) testrun(before.st_ino == after.st_ino);
+    }
+
+    testrun(NULL == ov_vocs_db_persistance_free(self));
+    testrun(NULL == ov_vocs_db_free(db));
+    testrun(NULL == ov_event_loop_free(loop));
+    testrun(ov_dir_tree_remove(root));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 /* Passwords, deleted users and admins are on disk at once if the DB has a
  * persistance, not with the next snapshot only */
 int check_auth_changes_saved_at_once(void) {
@@ -862,12 +1110,17 @@ static bool create_test_db_state(ov_vocs_db *db) {
 static uint32_t (*timer_set_of_loop)(ov_event_loop *, uint64_t, void *,
                                      bool (*)(uint32_t, void *)) = NULL;
 
+/* Whether timer_set_failing fails. The function of the loop is set only once,
+ * before a thread waits for a timer: it reads loop->timer.set */
+static atomic_bool timers_failing = false;
+
 /* Sets any timer but the ones of the snapshots */
 static uint32_t timer_set_failing(ov_event_loop *self, uint64_t relative_usec,
                                   void *data,
                                   bool (*callback)(uint32_t id, void *data)) {
 
-    if ((callback == timer_auth_snapshot) || (callback == timer_state_snapshot))
+    if (atomic_load(&timers_failing) && ((callback == timer_auth_snapshot) ||
+                                         (callback == timer_state_snapshot)))
         return OV_TIMER_INVALID;
 
     return timer_set_of_loop(self, relative_usec, data, callback);
@@ -1068,7 +1321,7 @@ int check_timers_failing(void) {
     pathf(path, "%s/" IMPL_STATE_FILE, root);
     testrun(path_exists(path));
 
-    /* the loop sets no timer: saved, but not again */
+    /* the loop sets no timer: saved, and again once it does */
     auth_id = self->timer.auth_snapshot;
     state_id = self->timer.state_snapshot;
     testrun(loop->timer.unset(loop, auth_id, NULL));
@@ -1080,6 +1333,7 @@ int check_timers_failing(void) {
 
     timer_set_of_loop = loop->timer.set;
     loop->timer.set = timer_set_failing;
+    atomic_store(&timers_failing, true);
 
     testrun(run_auth_snapshot(auth_id, self));
     testrun(OV_TIMER_INVALID == self->timer.auth_snapshot);
@@ -1109,7 +1363,32 @@ int check_timers_failing(void) {
     testrun(untimed);
     testrun(NULL == ov_vocs_db_persistance_free(untimed));
 
-    loop->timer.set = timer_set_of_loop;
+    /* (a slow host: the timers were set meanwhile by the thread which tries
+     * again, for the 3600 s from above) */
+    ov_timer_keep_unset(loop, OV_TIMER_INVALID, self, timer_auth_snapshot);
+    ov_timer_keep_unset(loop, OV_TIMER_INVALID, self, timer_state_snapshot);
+
+    /* the snapshots stopped for good */
+    self->config.timeout.state_snapshot_seconds = 1;
+    self->config.timeout.auth_snapshot_seconds = 1;
+    testrun(run_auth_snapshot(OV_TIMER_INVALID, self));
+    testrun(run_state_snapshot(OV_TIMER_INVALID, self));
+    testrun(OV_TIMER_INVALID == self->timer.auth_snapshot);
+    testrun(OV_TIMER_INVALID == self->timer.state_snapshot);
+
+    self->config.timeout.state_snapshot_seconds = 3600;
+    self->config.timeout.auth_snapshot_seconds = 3600;
+    atomic_store(&timers_failing, false);
+
+    for (uint64_t start = ov_time_get_current_time_usecs();
+         ((OV_TIMER_INVALID == self->timer.auth_snapshot) ||
+          (OV_TIMER_INVALID == self->timer.state_snapshot)) &&
+         (ov_time_get_current_time_usecs() - start < 10ULL * 1000 * 1000);)
+        ov_event_loop_run(loop, 10000);
+
+    testrun(OV_TIMER_INVALID != self->timer.auth_snapshot);
+    testrun(OV_TIMER_INVALID != self->timer.state_snapshot);
+    wait_for_saver(self);
 
     testrun(disk_has_test_data(loop, root));
 
@@ -1326,6 +1605,35 @@ int check_timeouts_from_value(void) {
  *      ------------------------------------------------------------------------
  */
 
+/* Loops of each user of check_large_state. The sanitizers of gcc take some
+ * minutes for 200 (each octet encoded is a call with a stack of its own), next
+ * to other tests more than a test may run: as many as are needed to be more
+ * than the parser takes from others (OV_VALUE_DEFAULT_MAX_NODES), which is
+ * what is checked. */
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define LARGE_STATE_LOOPS 40
+#endif
+#endif
+#if !defined(LARGE_STATE_LOOPS) &&                                             \
+    (defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__))
+#define LARGE_STATE_LOOPS 40
+#endif
+#ifndef LARGE_STATE_LOOPS
+#define LARGE_STATE_LOOPS 200
+#endif
+
+static bool count_nodes(const char *key, ov_value *val, void *data) {
+
+    UNUSED(key);
+    size_t *nodes = data;
+    (*nodes)++;
+
+    // (the arrays of the user data do not matter)
+    return !ov_value_is_object(val) ||
+           ov_value_object_for_each(val, nodes, count_nodes);
+}
+
 /* 1000 users, roles and loops: whatever was saved is loaded again */
 int check_large_state(void) {
 
@@ -1375,9 +1683,9 @@ int check_large_state(void) {
     ov_vocs_db *db = ov_vocs_db_create((ov_vocs_db_config){0});
     testrun(ov_vocs_db_inject(db, OV_VOCS_DB_TYPE_AUTH, auth));
 
-    // each user with 200 loops
+    // each user with LARGE_STATE_LOOPS loops
     for (int u = 0; u < count[0]; u++)
-        for (int l = 0; l < 200; l++) {
+        for (int l = 0; l < LARGE_STATE_LOOPS; l++) {
             snprintf(id[0], 30, "u%i", u);
             snprintf(id[1], 30, "r%i", u);
             snprintf(id[2], 30, "l%i", (u + l) % 1000);
@@ -1385,6 +1693,12 @@ int check_large_state(void) {
                                          OV_VOCS_RECV));
             testrun(ov_vocs_db_set_volume(db, id[0], id[1], id[2], 50));
         }
+
+    size_t nodes = 0;
+    ov_value *state = ov_vocs_db_eject(db, OV_VOCS_DB_TYPE_STATE);
+    testrun(ov_value_object_for_each(state, &nodes, count_nodes));
+    state = ov_value_free(state);
+    testrun(OV_VALUE_DEFAULT_MAX_NODES < nodes);
 
     // nested as deep as the parser of input of others accepts
     char deep[2 * 120 + 20] = "{\"x\":";
@@ -1410,7 +1724,8 @@ int check_large_state(void) {
     config.db = db;
     self = ov_vocs_db_persistance_create(config);
     testrun(OV_VOCS_DB_LOAD_OK == ov_vocs_db_persistance_load(self));
-    testrun(OV_VOCS_RECV == ov_vocs_db_get_state(db, "u999", "r999", "l198"));
+    snprintf(id[2], 30, "l%i", (999 + LARGE_STATE_LOOPS - 1) % 1000);
+    testrun(OV_VOCS_RECV == ov_vocs_db_get_state(db, "u999", "r999", id[2]));
     testrun(ov_vocs_db_authorize(db, "u999", "r998"));
     testrun(OV_VOCS_SEND == ov_vocs_db_get_permission(db, "r999", "l998"));
 
@@ -1448,6 +1763,7 @@ int all_tests(void) {
     testrun_test(test_ov_vocs_db_persistance_free);
     testrun_test(test_ov_vocs_db_persistance_cast);
     testrun_test(test_ov_vocs_db_persistance_save);
+    testrun_test(test_ov_vocs_db_persistance_save_collisions);
     testrun_test(test_ov_vocs_db_persistance_load);
     testrun_test(test_ov_vocs_db_persistance_config_from_value);
     testrun_test(check_create_and_args);
@@ -1457,6 +1773,8 @@ int all_tests(void) {
     testrun_test(check_state_of_deleted_user_not_loaded);
     testrun_test(check_lifecycle);
     testrun_test(check_timers_failing);
+    testrun_test(check_format);
+    testrun_test(check_written_by_4_6);
     testrun_test(check_detach);
     testrun_test(check_timeouts_from_value);
     testrun_test(check_large_state);

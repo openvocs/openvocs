@@ -1,6 +1,6 @@
 This folder contains the default openvocs.test certificates, as well as some script to regenerate the certificates.
 
-usage: sudo ./ov_generate_test_certicicate.sh
+usage (in this folder): ./ov_generate_test_certificate.sh [--key-type rsa|ecdsa|mldsa65]
 
 Development C files using certificates for testing SHOULD use
 

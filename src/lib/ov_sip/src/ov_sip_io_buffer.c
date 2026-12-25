@@ -126,13 +126,24 @@ static bool sip_conn_buf_append(sip_conn_buf *c, const uint8_t *data,
     if (!c || !c->buf || !data || (0 == len))
         return false;
 
-    if ((c->offset > 0) && (c->buf->length + len > c->buf->capacity)) {
+    if (len > SIZE_MAX - c->buf->length)
+        return false;
+
+    if ((c->offset > 0) &&
+        ((c->buf->length + len > c->buf->capacity) ||
+         ((max_size > 0) && (c->buf->length + len > max_size)))) {
         if (!sip_conn_buf_compact(c))
             return false;
     }
 
-    if (c->buf->length + len > c->buf->capacity) {
-        size_t need = c->buf->length + len;
+    size_t need = c->buf->length + len;
+    /* Hard memory ceiling: callers slice pushes to what is left of max_size
+     * besides the bytes buffered (ov_sip_io_buffer_push), so no more than
+     * max_size bytes are ever buffered for a socket. */
+    if ((max_size > 0) && (need > max_size))
+        return false;
+
+    if (need > c->buf->capacity) {
         size_t grow = c->buf->capacity;
         if (grow < IMPL_DEFAULT_SIZE)
             grow = IMPL_DEFAULT_SIZE;
@@ -228,22 +239,15 @@ bool ov_sip_io_buffer_drop(ov_sip_io_buffer *self, int socket) {
 
 /*----------------------------------------------------------------------------*/
 
-bool ov_sip_io_buffer_push(ov_sip_io_buffer *self, int socket,
-                            const ov_memory_pointer input) {
+static bool sip_io_buffer_push_chunk(ov_sip_io_buffer *self, int socket,
+                                     const ov_memory_pointer input,
+                                     size_t max_size) {
 
     ov_sip_message *out = NULL;
-
-    if (!self || !self->dict || !input.start || (input.length == 0))
-        goto error;
 
     intptr_t key = socket;
 
     sip_conn_buf *conn = ov_dict_get(self->dict, (void *)key);
-
-    /* The limit of one message, not of what is received at once: that may be
-     * a lot of them. Less than it is left for the next push. */
-    const size_t max_size =
-        ov_sip_message_config_init(self->config.message).buffer.max_size;
 
     if (!conn) {
 
@@ -417,4 +421,86 @@ error:
     if (self && self->config.callback.failure)
         self->config.callback.failure(self->config.callback.userdata, socket);
     return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The bytes buffered for socket which are not parsed into a message yet,
+ * -1 if the socket has no buffer (none yet, or dropped) */
+static int64_t buffered(ov_sip_io_buffer *self, int socket) {
+
+    intptr_t key = socket;
+    const sip_conn_buf *conn = ov_dict_get(self->dict, (void *)key);
+
+    if (!conn || !conn->buf)
+        return -1;
+
+    if (conn->offset >= conn->buf->length)
+        return 0;
+
+    return (int64_t)(conn->buf->length - conn->offset);
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_sip_io_buffer_push(ov_sip_io_buffer *self, int socket,
+                           const ov_memory_pointer input) {
+
+    if (!self || !self->dict || !input.start || (input.length == 0)) {
+        if (self && self->config.callback.failure) {
+            ov_sip_io_buffer_drop(self, socket);
+            self->config.callback.failure(self->config.callback.userdata,
+                                          socket);
+        }
+        return false;
+    }
+
+    /* Slice bursts to what is left of max_size besides the bytes buffered
+     * so pipelined messages still stream through while no more than
+     * max_size bytes are buffered for a socket. */
+    const size_t max_size =
+        ov_sip_message_config_init(self->config.message).buffer.max_size;
+
+    if (0 == max_size)
+        return sip_io_buffer_push_chunk(self, socket, input, max_size);
+
+    size_t pos = 0;
+    while (pos < input.length) {
+
+        int64_t held = buffered(self, socket);
+
+        /* Dropped by a callback (it found an error, or closed the
+         * connection): the rest of the input is not parsed, it would go
+         * to a new buffer of the socket. */
+        if ((pos > 0) && (held < 0))
+            return true;
+
+        if (held < 0)
+            held = 0;
+
+        /* (A message without end at max_size is an error of the parser,
+         * the buffer is dropped then: there is always some room.) */
+        if ((uint64_t)held >= max_size) {
+            ov_sip_io_buffer_drop(self, socket);
+            if (self->config.callback.failure)
+                self->config.callback.failure(self->config.callback.userdata,
+                                              socket);
+            return false;
+        }
+
+        size_t chunk = input.length - pos;
+        if (chunk > max_size - (size_t)held)
+            chunk = max_size - (size_t)held;
+
+        ov_memory_pointer slice = {
+            .start = input.start + pos,
+            .length = chunk,
+        };
+        if (!sip_io_buffer_push_chunk(self, socket, slice, max_size))
+            return false;
+
+        pos += chunk;
+    }
+
+    return true;
 }

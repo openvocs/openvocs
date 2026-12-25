@@ -44,6 +44,10 @@
 
 #include <ov_log/ov_log.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Granularity scope for formatted time strings. */
 typedef enum ov_time_scope {
     TIME_SCOPE_YEAR,        /**< Year precision (YYYY). */
@@ -77,6 +81,7 @@ typedef struct {
     uint8_t second; /**< Second of minute (0..59, 60 is a leap second). */
 
 } ov_time;
+/* The layout is frozen: no member is added to it. */
 
 /*----------------------------------------------------------------------------*/
 
@@ -215,5 +220,10 @@ bool ov_time_to_string(char *target, size_t size, uint64_t timeval,
                        ov_time_unit unit);
 
 /*----------------------------------------------------------------------------*/
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_time_h */

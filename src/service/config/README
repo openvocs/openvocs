@@ -12,6 +12,7 @@ starts to work once there is one, and goes on if ov_cc is gone.
     ov_cc_ice_proxy     ice_proxy
     ov_cc_mixer         mixer
     ov_cc_vad           vad
+    ov_cc_merge         merge
     ov_cc_interconnect  interconnect
 
 (ov_mfa has a config of its own, and is not part of the packages)
@@ -56,8 +57,8 @@ these at ov_cc itself.
 
 They see and change the configurations of all services at the web page of ov_cc,
 with the passwords within. "control/admins" of the config of ov_cc is an array of
-their names. Without it these are the admins of any domain: set it if there are
-domains whose admins must not see the ones of the others. The admin of a project
+their names. Without it there is none (up to 4.6.3 the admins of any domain
+were): set it, the admin of a domain sees its own domain only. The admin of a project
 has access to the users, roles and loops of this project only.
 
 A user who lost the authenticator (MFA) asks an admin, who resets it at the page
@@ -79,6 +80,16 @@ noticed after about 40 seconds.
 "control/plaintext" : true allows a login over TCP to an ov_cc which is not at a
 loopback address (the password is sent in the clear). This holds for all
 services, ov_cc_vocs as well. Use TLS instead wherever possible.
+
+The ICE proxy, the mixers, the VAD and merge log in at the manager ov_cc assigns
+(ov_cc_vocs) with the password of "control/service/login/path" (default
+/etc/openvocs/services/password_media) and "control/service/plaintext" of this
+file: the ones of a configuration of ov_cc are ignored (a control which was
+taken over would get the password otherwise). They connect with TCP (TLS is not
+available for it), and only to a loopback address, unless
+"control/service/plaintext" is true here. Set this within a protected network or
+a tunnel only. The interconnect takes "control/service/plaintext" of this file
+as well.
 
 ## Log messages
 
@@ -180,7 +191,7 @@ an admin of the control, all services connected are listed there.
 
 A new configuration is prefilled with the files ov_config.sh creates:
 /etc/openvocs/services/password_media, /etc/openvocs/certificate/<host>.crt and
-.key, certificate/openvocs.local.crt (the CA), the DB
+.key (the .crt as CA file as well: it is self signed), the DB
 /var/lib/openvocs/ov_cc_vocs, the domains /etc/openvocs/ov_cc_vocs/domains and
 the sessions /var/lib/openvocs/sessions.
 
@@ -198,13 +209,13 @@ ov_cc stores all of them in config_store.json, within the directory
 "control/path" of its config. config_store.example.json is an example for local
 development: replace <hostname>, and copy it there before ov_cc is started.
 
-The mixers, ice_proxy, vad and interconnect only read password files named by
-ov_cc below /etc/openvocs/services/, given as an absolute path. The example
-names /etc/openvocs/services/password_media, as ov_config.sh does. For local
-development copy src/service/config/proxy_password there (mode 0600, owned by
-the user who runs the services), or build with
-make OV_SERVICE_PASSWORD_DIR=$OPENVOCS_ROOT/src/service/config/ and name
-$OPENVOCS_ROOT/src/service/config/proxy_password with its full path.
+The interconnect only reads password files named by ov_cc below
+/etc/openvocs/services/, given as an absolute path. The mixers, ice_proxy, vad
+and merge read "control/service/login/path" of their local config file, whatever
+ov_cc names. The example names /etc/openvocs/services/password_media, the default
+of this key, as ov_config.sh does. For local development copy
+src/service/config/proxy_password there (mode 0600, owned by the user who runs
+the services), or set the key to the full path of the file.
 
 Files named in a configuration are the ones of the host of the service.
 
@@ -218,9 +229,9 @@ Required:
                     certificate, and the path of the web pages
     webserver       socket of the web server. It is always HTTPS (TLS) with
                     the certificate of the domain, whatever "type" says.
-                    "require_origin" : true refuses websocket upgrades
-                    without an Origin header (one which is sent is always
-                    checked).
+                    Websocket upgrades without an Origin header are refused,
+                    unless "require_origin" is false (one which is sent is
+                    always checked).
     db              path of the DB (auth/ and state.json), and its timeouts
     frontend        socket the ICE proxies connect to, and the file with the
                     password they log in with
@@ -235,6 +246,8 @@ Optional:
                     loops somebody speaks. With "vad" (zero_crossings_rate_hertz,
                     powerlevel_density_dbfs) it replaces the thresholds of
                     ov_cc_vad.
+    merge           the same for the merges of loops (ov_cc_merge): "socket" and
+                    "password/path". Without it the users cannot merge loops.
     session/path    directory of the sessions of the clients
                     (/var/lib/openvocs/sessions)
     ldap            "enabled" : true to check passwords with an LDAP server:
@@ -244,7 +257,8 @@ Optional:
                     domain may be left out if there is just one domain. The
                     users are imported by ov_cc only, see below.
     mfa             true to require a second factor
-    frontend/plaintext, backend/plaintext, vad/plaintext
+    frontend/plaintext, backend/plaintext, vad/plaintext,
+    merge/plaintext
                     true: a TCP socket at an address other than loopback is
                     allowed (the passwords are sent in the clear)
     db/password     length, min_length, workfactor, blocksize, parallel and
@@ -264,7 +278,7 @@ Optional:
                     readable by the user openvocs), e.g. the one of the package
                     of ov_turn_server, /etc/openvocs/ov_turn_server/secret.
                     Without "turn" the clients use ICE_SERVERS of their page
-                    (default_config.js), with a password anybody can read.
+                    (config_vocs.js), with a password anybody can read.
     limits/threads  number of threads
     limits/media_per_user
                     audio connections (event "media") of one user at the same
@@ -318,19 +332,24 @@ an ov_cc_vocs with LDAP, set "ldap" of its configuration too.
 
 ## Configuration of ov_cc_ice_proxy
 
-See the README of ov_cc_ice_proxy. "manager" is the socket of the frontend,
-"login" the file with its password.
+See the README of ov_cc_ice_proxy. "manager" is the socket of the frontend of
+ov_cc_vocs. Its password is read from the local config file ("Connection" above),
+as for the mixer, the VAD and merge: "login" is ignored.
 
 ## Configuration of ov_cc_mixer
 
-See the README of ov_cc_mixer. "manager" is who assigns users to the mixer, and
-"login" the file with its password: the socket and the password of the backend
-of ov_cc_vocs.
+See the README of ov_cc_mixer. "manager" is who assigns users to the mixer: the
+socket of the backend of ov_cc_vocs.
 
 ## Configuration of ov_cc_vad
 
-See the README of ov_cc_vad. "socket" is the manager it tells the active loops,
-"login" the file with its password: "vad/socket" and "vad/password" of ov_cc_vocs.
+See the README of ov_cc_vad. "socket" is the manager it tells the active loops:
+"vad/socket" of ov_cc_vocs.
+
+## Configuration of ov_cc_merge
+
+See the README of ov_cc_merge. "socket" is the manager which tells the loops to
+merge: "merge/socket" of ov_cc_vocs.
 
 ## Configuration of ov_cc_interconnect
 

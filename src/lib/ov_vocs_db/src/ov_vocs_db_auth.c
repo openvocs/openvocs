@@ -110,6 +110,38 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+/* With the DB locked: the hash of user, NULL if there is none */
+static const ov_value *password_hash_of(const ov_vocs_db *self,
+                                        const char *user) {
+
+    const ov_value *hash = ov_value_object_get(
+        ov_dict_get(self->index.users, user), OV_KEY_PASSWORD);
+
+    if (hash && ov_value_is_object(hash) &&
+        ov_value_is_string(ov_value_object_get(hash, OV_AUTH_KEY_HASH)) &&
+        ov_value_is_string(ov_value_object_get(hash, OV_AUTH_KEY_SALT)))
+        return hash;
+
+    return NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static ov_value *copy_password_hash(ov_vocs_db *self, const char *user) {
+
+    DB_LOCK(self);
+
+    ov_value *out = NULL;
+    const ov_value *hash = password_hash_of(self, user);
+
+    if (hash)
+        ov_value_copy((void **)&out, hash);
+
+    return out;
+}
+
+/*----------------------------------------------------------------------------*/
+
 ov_value *ov_vocs_db_get_password_hash(ov_vocs_db *self, const char *user,
                                             bool *known) {
 
@@ -121,12 +153,9 @@ ov_value *ov_vocs_db_get_password_hash(ov_vocs_db *self, const char *user,
     if (!ov_vocs_db_lock(self))
         return NULL;
 
-    ov_value *hash = ov_value_object_get(
-        ov_dict_get(self->index.users, user), OV_KEY_PASSWORD);
+    const ov_value *hash = password_hash_of(self, user);
 
-    if (hash && ov_value_is_object(hash) &&
-        ov_value_is_string(ov_value_object_get(hash, OV_AUTH_KEY_HASH)) &&
-        ov_value_is_string(ov_value_object_get(hash, OV_AUTH_KEY_SALT))) {
+    if (hash) {
         *known = true;
         ov_value_copy((void **)&out, hash);
         ov_vocs_db_unlock(self);
@@ -250,21 +279,29 @@ bool ov_vocs_db_i_authenticate(ov_vocs_db *self, const char *user,
     if (!self || !user || !pass)
         return false;
 
-    bool known = false;
-
-    // an empty password is none, it is checked like the one of an unknown user
-    ov_value *hash = ov_vocs_db_get_password_hash(
-        self, (0 == pass[0]) ? "" : user, &known);
+    /* An empty password is none, it is checked like the one of an unknown
+     * user. Whoever has no hash, or a weak one, takes as long as the others
+     * (see ov_password_is_valid_padded). */
+    ov_value *hash = (0 == pass[0]) ? NULL : copy_password_hash(self, user);
 
     // not locked: this takes long
-    bool valid = hash && ov_password_is_valid(pass, hash);
-
-    valid = valid && known && (0 != pass[0]);
+    bool valid = ov_password_is_valid_padded(
+        pass, hash, self->config.password.params, self->config.password.length);
 
     if (valid && upgrade && !self->config.password.no_upgrade &&
         ov_password_needs_rehash(hash, self->config.password.params,
                                  self->config.password.length))
         upgrade_password_hash(self, user, pass, hash);
+
+    /* (after the derivation, whoever logs in is told the same as for a wrong
+     * password) */
+    if (hash && !ov_password_algorithm_known(hash))
+        ov_log_error("DB: the password of user %s is stored with the algorithm "
+                     "%s, which this version does not know: it is of a later "
+                     "version. Use that version, or set a new password.",
+                     ov_string_sanitize(user),
+                     ov_string_sanitize(ov_value_get_string(
+                         ov_value_object_get(hash, OV_AUTH_KEY_ALGORITHM))));
 
     hash = ov_value_free(hash);
 
@@ -298,8 +335,14 @@ static bool is_admin_of_scope(ov_value *scope, void *data) {
     return !c->admin;
 }
 
-/* user is admin of some domain or project */
+/* user is admin of some domain or project. Takes the lock of the DB itself
+ * (recursive: callers which hold it already, as ov_vocs_db_authorize, may
+ * call it as well) instead of relying on the caller to hold it */
 bool ov_vocs_db_is_admin(ov_vocs_db *self, const char *user) {
+
+    DB_LOCK(self);
+
+    if (!self || !user) return false;
 
     struct container_admin c = {.user = user, .admin = false};
 

@@ -48,6 +48,10 @@
 
 #include "ov_sip_pointer.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** SIP protocol version 2.0. */
@@ -129,7 +133,10 @@ ov_memory_pointer ov_sip_pointer_from_string(const char *string);
  *      ------------------------------------------------------------------------
  */
 
-/** Single SIP URI or header parameter (name[=value]). */
+/** Single SIP URI or header parameter (name[=value]).
+ *
+ * The layout of the types of this header is frozen: they are values, views
+ * of what was parsed. */
 typedef struct {
 
     ov_memory_pointer name; /**< Parameter name */
@@ -270,7 +277,8 @@ typedef struct {
         @param item     the item without whitespace around it
 
         @return true with an item, false if there is none left (or the
-        value is malformed: quotes or brackets which do not end)
+        value is malformed: quotes or brackets which do not end). Malformed
+        leaves offset before the value's end, none left behind it.
 */
 bool ov_sip_value_next(ov_memory_pointer value, size_t *offset,
                        ov_memory_pointer *item);
@@ -351,6 +359,12 @@ typedef struct {
         Contact, Allow, Supported, Require ...), in the order of the
         message.
 
+        A line whose value is malformed (brackets or quotes which do not
+        end) ends the iteration there: false, with the lines behind it not
+        read, and ov_sip_value_iterator_malformed true. Before, the line
+        was skipped silently: a malformed top Via was passed over for the
+        one behind it.
+
         @param msg      parsed SIP message
         @param name     header name (long or compact, case-insensitive)
         @param iter     zero initialized to start
@@ -359,6 +373,19 @@ typedef struct {
 bool ov_sip_message_value_next(const ov_sip_message *msg, const char *name,
                                ov_sip_value_iterator *iter,
                                ov_memory_pointer *item);
+
+/**
+        @return true if the iteration of ov_sip_message_value_next ended at
+        a malformed value, false if at the end of the values (or still
+        going on).
+*/
+bool ov_sip_value_iterator_malformed(const ov_sip_value_iterator *iter);
+
+/**
+        @return true if no value of the header lines of that name is
+        malformed (also if there is none), see ov_sip_message_value_next
+*/
+bool ov_sip_message_values_valid(const ov_sip_message *msg, const char *name);
 
 /*----------------------------------------------------------------------------*/
 
@@ -478,7 +505,8 @@ bool ov_sip_message_add_header_format(ov_sip_message *msg, const char *name,
         The header is still open, complete the message with
         ov_sip_message_finish.
 
-        @param request  parsed request
+        @param request  parsed request (with a method; NULL is returned
+                        for a response or a message without method)
         @param code     status 100 .. 699
         @param phrase   (optional) reason phrase, the default one of the
                         code otherwise
@@ -516,5 +544,10 @@ bool ov_sip_random_token(char *out, size_t size, size_t length);
         followed by a random token (unique over space and time, 8.1.1.7).
 */
 bool ov_sip_branch_create(char *out, size_t size);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_sip_header_h */

@@ -20,6 +20,7 @@
         ------------------------------------------------------------------------
 */
 #include "ov_ice_proxy_multiplexing_internal.h"
+#include "ov_ice_proxy_recv.h"
 
 #include <ov_arch/ov_arch_memory.h>
 #include <ov_encryption/ov_dtls_cookie.h>
@@ -64,6 +65,19 @@ static bool init_config(ov_ice_proxy_generic_config *config) {
         config->config.timeouts.stun.connectivity_pace_usecs =
             OV_ICE_PROXY_CONNECTIVITY_PACE_USECS;
 
+    /* Checks without a pause were a busy loop, and a flood for the peer */
+    if (OV_ICE_CONNECTIVITY_PACE_MIN_USECS >
+        config->config.timeouts.stun.connectivity_pace_usecs) {
+
+        ov_log_warning("ICE proxy: connectivity pace %" PRIu64
+                       " usecs taken as %i usecs",
+                       config->config.timeouts.stun.connectivity_pace_usecs,
+                       OV_ICE_CONNECTIVITY_PACE_MIN_USECS);
+
+        config->config.timeouts.stun.connectivity_pace_usecs =
+            OV_ICE_CONNECTIVITY_PACE_MIN_USECS;
+    }
+
     if (0 == config->config.timeouts.stun.session_timeout_usecs)
         config->config.timeouts.stun.session_timeout_usecs =
             OV_ICE_PROXY_SESSION_TIMEOUT_USECS;
@@ -103,6 +117,36 @@ static bool init_config(ov_ice_proxy_generic_config *config) {
 
     return true;
 }
+
+/* keepalive_usecs of the configuration is the mean time between consent
+ * checks (RFC 7675 5.1: randomized by +-20 %), bounded so that at least three
+ * checks fall within the time consent is lost without answer */
+OV_ICE_MUX_INTERNAL void consent_intervals_from_keepalive(ov_ice_proxy *self,
+                                                          uint64_t keepalive) {
+
+    if (!self || (0 == keepalive))
+        return;
+
+    uint64_t max = self->consent.timeout_usecs / 3;
+    uint64_t interval = keepalive;
+
+    if (interval < OV_ICE_PROXY_MULTIPLEXING_KEEPALIVE_MIN_USECS)
+        interval = OV_ICE_PROXY_MULTIPLEXING_KEEPALIVE_MIN_USECS;
+
+    if (interval > max)
+        interval = max;
+
+    if (interval != keepalive) {
+        ov_log_warning("ICE proxy: keepalive %" PRIu64
+                       " usecs taken as %" PRIu64 " usecs",
+                       keepalive, interval);
+    }
+
+    self->consent.interval_min_usecs = interval - interval / 5;
+    self->consent.interval_max_usecs = interval + interval / 5;
+}
+
+/*----------------------------------------------------------------------------*/
 
 static bool remote_key(const ov_socket_data *remote, char *key, size_t size) {
 
@@ -749,14 +793,17 @@ error:
 
 OV_ICE_MUX_INTERNAL Pair *get_pair_by_candidate(Stream *stream, const ov_ice_candidate *c) {
 
-    if (!stream || !c)
+    char addr[OV_HOST_NAME_MAX] = {0};
+
+    if (!stream || !c ||
+        !ov_ice_candidate_address_canonical(c->addr, addr, sizeof(addr)))
         goto error;
 
     Pair *pair = stream->pairs;
     while (pair) {
 
         if ((pair->remote.socket.port == c->port) &&
-            (0 == ov_string_compare(pair->remote.socket.host, c->addr))) {
+            (0 == ov_string_compare(pair->remote.socket.host, addr))) {
 
             break;
         }
@@ -861,6 +908,10 @@ OV_ICE_MUX_INTERNAL void session_state_change(Session *session) {
 
     session->timer.report = ov_event_loop_timer_set(
         session->proxy->public.config.loop, 1, session, session_report_state);
+
+    // never reported, a session which failed stayed for good
+    if (OV_TIMER_INVALID == session->timer.report)
+        session_timer_lost(session);
 
 error:
     return;
@@ -1425,8 +1476,10 @@ OV_ICE_MUX_INTERNAL Session *session_create(ov_ice_proxy *self) {
         goto error;
 
     /* Bound concurrent sessions to prevent unbounded state growth under flood. */
-    if (ov_dict_count(self->sessions) >= 4096) {
-        ov_log_error("ICE proxy session limit reached");
+    if (ov_dict_count(self->sessions) >=
+        OV_ICE_PROXY_MULTIPLEXING_SESSIONS_MAX) {
+        ov_log_error("ICE proxy session limit %i reached",
+                     OV_ICE_PROXY_MULTIPLEXING_SESSIONS_MAX);
         goto error;
     }
 
@@ -1664,7 +1717,6 @@ static bool io_external(int socket, uint8_t events, void *userdata) {
 
     uint8_t buffer[OV_UDP_PAYLOAD_OCTETS + SRTP_MAX_TRAILER_LEN] = {0};
     ov_socket_data remote = {};
-    socklen_t src_addr_len = sizeof(remote.sa);
 
     ov_ice_proxy *self = as_ice_proxy(userdata);
     if (!self)
@@ -1679,11 +1731,22 @@ static bool io_external(int socket, uint8_t events, void *userdata) {
 
     OV_ASSERT(events & OV_EVENT_IO_IN);
 
-    ssize_t bytes = recvfrom(socket, (char *)buffer, sizeof(buffer), 0,
-                             (struct sockaddr *)&remote.sa, &src_addr_len);
+    bool truncated = false;
+    ssize_t bytes = ov_ice_proxy_recv_datagram(socket, buffer, sizeof(buffer),
+                                               &remote.sa, &truncated);
 
-    if (bytes < 1)
+    if (bytes < 1) {
+        if ((bytes < 0) &&
+            ((errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR)))
+            return true;
         goto error;
+    }
+
+    if (truncated) {
+        ov_log_debug("%i - dropped datagram larger than %zu bytes", socket,
+                     sizeof(buffer));
+        return true;
+    }
 
     if (!ov_socket_parse_sockaddr_storage(&remote.sa, remote.host,
                                           OV_HOST_NAME_MAX, &remote.port))
@@ -1884,19 +1947,29 @@ static ssize_t ov_ice_proxy_stream_send(ov_ice_proxy_generic *generic,
     packet[1] = 0x80 & packet[1];
     packet[1] |= (uint8_t)stream->format;
 
+    /* The sequence of the internal sender may jump (a mixer restarts, a
+     * second sender): libsrtp would refuse every packet behind its window.
+     * The sequence sent is kept continuous, see ov_ice_rtp_sender. */
+    ov_ice_rtp_sender_rebase(&stream->rtp_out, packet, bytes);
+
     int out = (int)bytes;
 
     srtp_err_status_t r = srtp_protect(srtp_session, packet, &out);
 
-    switch (r) {
+    if (srtp_err_status_ok != r) {
 
-    case srtp_err_status_ok:
-        break;
+        uint64_t suppressed = 0;
 
-    default:
-        ov_log_error("SRTP protect error %i", r);
+        if (ov_ice_rtp_sender_error_log_due(&stream->rtp_out,
+                                            ov_time_get_current_time_usecs(),
+                                            &suppressed)) {
+
+            ov_log_error("%s|%" PRIu32 " SRTP protect error %i (%" PRIu64
+                         " more not logged)",
+                         session_id, stream_id, r, suppressed);
+        }
+
         goto error;
-        break;
     }
 
     return pair_send(stream->selected, packet, (size_t)out);
@@ -1927,6 +2000,18 @@ ov_ice_proxy_multiplexing_create(ov_ice_proxy_generic_config config) {
     self->consent.interval_min_usecs = OV_ICE_PROXY_CONSENT_INTERVAL_MIN_USECS;
     self->consent.interval_max_usecs = OV_ICE_PROXY_CONSENT_INTERVAL_MAX_USECS;
     self->consent.timeout_usecs = OV_ICE_PROXY_CONSENT_TIMEOUT_USECS;
+
+    consent_intervals_from_keepalive(
+        self, config.config.timeouts.stun.keepalive_usecs);
+
+    if (!config.config.limits.deny_private_candidates) {
+
+        ov_log_warning("ICE proxy %s: limits/deny_private_candidates is false, "
+                       "remote candidates of private, loopback and link-local "
+                       "addresses are taken - set it true for a proxy facing "
+                       "the internet",
+                       config.external.host);
+    }
 
     // was 0 from calloc, the error path closed stdin
     self->socket = -1;
@@ -2000,11 +2085,7 @@ ov_ice_proxy_multiplexing_create(ov_ice_proxy_generic_config config) {
     if (!self->transactions)
         goto error;
 
-    self->timer.transactions_invalidate = ov_event_loop_timer_set(
-        config.loop, config.config.limits.transaction_lifetime_usecs, self,
-        invalidate_transactions);
-
-    if (OV_TIMER_INVALID == self->timer.transactions_invalidate)
+    if (!transactions_timer_set(self))
         goto error;
 
     ov_socket_get_data(self->socket, &self->local, NULL);

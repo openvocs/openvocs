@@ -33,8 +33,9 @@
     grid-template-columns: 4fr 2fr 1fr;
     grid-template-areas:
         "name     permission participants"
+        "merge    merge      merge       "
         "activity activity   activity    ";
-    grid-template-rows: 1.5fr 1fr;
+    grid-template-rows: 1.5fr auto 1fr;
     align-items: center;
     min-height: 5em;
     border-bottom-width: 0.063em;
@@ -77,6 +78,28 @@
     text-align: left;
     overflow: hidden;
     padding-left: 0.5em;
+}
+
+/* the loop this one is merged with */
+#join_loop #loop_merge {
+    grid-area: merge;
+    display: none;
+    padding: 0.2em 0.5em;
+    color: var(--black);
+    background-color: var(--yellow);
+    text-align: left;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+:host(.merged) #join_loop #loop_merge {
+    display: block;
+}
+
+:host(.merge_inactive) #join_loop #loop_merge {
+    color: var(--white);
+    background-color: var(--red);
 }
 
 #join_loop #loop_participants {
@@ -254,8 +277,8 @@ loops for grid layout ---------------------------------------------------------
 
     #join_loop {
         grid-template-columns: repeat(2, 1fr);
-        grid-template-areas: "permission participants" "name name" "activity activity";
-        grid-template-rows: 1.8em minmax(calc(2 * clamp(10px, min(13cqh, 13cqw), 1.8rem)), 1fr) 1.8em;
+        grid-template-areas: "permission participants" "name name" "merge merge" "activity activity";
+        grid-template-rows: 1.8em minmax(calc(2 * clamp(10px, min(13cqh, 13cqw), 1.8rem)), 1fr) auto 1.8em;
     }
 
     #join_loop #loop_name {
@@ -279,6 +302,10 @@ loops for grid layout ---------------------------------------------------------
     #join_loop #loop_activity {
         /* height: 18cqh; */
         overflow-wrap: break-word;
+        text-align: center;
+    }
+
+    #join_loop #loop_merge {
         text-align: center;
     }
 }

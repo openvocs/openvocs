@@ -481,6 +481,45 @@ int test_ov_vocs_backend_config_from_value(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Set once, before a thread waits for a timer: it reads loop->timer.set */
+static atomic_bool no_timers = false;
+static uint32_t (*timer_set_of_loop)(ov_event_loop *, uint64_t, void *,
+                                     bool (*)(uint32_t, void *)) = NULL;
+
+static uint32_t timer_or_none(ov_event_loop *self, uint64_t usec, void *data,
+                         bool (*callback)(uint32_t id, void *data)) {
+
+    if (atomic_load(&no_timers)) return OV_TIMER_INVALID;
+    return timer_set_of_loop(self, usec, data, callback);
+}
+
+/* A loop without a timer: the checks (of requests not answered, ...) go on as
+ * soon as it has one, they ended for good */
+int test_timer(void) {
+
+    Env env = {0};
+    testrun(env_open(&env, 0, false));
+
+    timer_set_of_loop = env.loop->timer.set;
+    env.loop->timer.set = timer_or_none;
+    atomic_store(&no_timers, true);
+    timer_set(env.backend, 1000);
+    testrun(OV_TIMER_INVALID == env.backend->timer);
+    atomic_store(&no_timers, false);
+
+    // (cb_check sets the next one)
+    const uint64_t end = ov_time_get_abs_timeout_usec(10 * 1000 * 1000);
+    while ((OV_TIMER_INVALID == env.backend->timer) &&
+           (ov_time_get_abs_timeout_usec(0) < end))
+        ov_event_loop_run(env.loop, 10000);
+    testrun(OV_TIMER_INVALID != env.backend->timer);
+
+    testrun(env_close(&env));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_ov_vocs_backend_create(void) {
 
     Env env = {0};
@@ -893,6 +932,35 @@ int test_unexpected(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* What each mixer refuses is refused here: they came and went without end */
+int test_mixer_config_refused(void) {
+
+    Env env = {0};
+    testrun(env_open(&env, 0, true));
+
+    ov_vocs_backend_config config = env_config(&env);
+    config.listener.socket = ov_socket_load_dynamic_port(
+        (ov_socket_configuration){.type = TCP, .host = "127.0.0.1"});
+    config.mixer.configure = true;
+    config.mixer.config.comfort_noise_max_amplitude = 5;
+    testrun(NULL == ov_vocs_backend_create(config));
+
+    config.mixer.config.comfort_noise_max_amplitude = -50;
+    config.mixer.config.agc.enabled = true;
+    config.mixer.config.agc.target_level_dbfs = 5;
+    testrun(NULL == ov_vocs_backend_create(config));
+
+    config.mixer.config.agc.target_level_dbfs = 0;
+    ov_vocs_backend *backend = ov_vocs_backend_create(config);
+    testrun(backend);
+    testrun(NULL == ov_vocs_backend_free(backend));
+
+    testrun(env_close(&env));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_timeout(void) {
 
     Env env = {0};
@@ -914,8 +982,12 @@ int test_timeout(void) {
     // acquired: lost, after all was answered
     testrun(fake_open(&fake, &env, PASSWORD_FILE, NULL, NULL));
     WAIT(&env, 1 == mixers(&env));
+    // (in time also on a host busy with other tests, which stands still)
+    backend->config.limits.request_usec = 10 * 1000 * 1000;
     testrun(acquire(&env, "2", "a"));
     ANSWER(&env, &fake, OV_KEY_ACQUIRE, true);
+    WAIT(&env, 2 == env.told.count);
+    backend->config.limits.request_usec = 300 * 1000;
     testrun(ov_vocs_backend_join(backend, "3", "a", loop_data("a", 1)));
     testrun(ov_vocs_backend_leave(backend, "4", "a", "a"));
     WAIT(&env, 1 == env.told.lost);
@@ -1031,6 +1103,12 @@ int test_send_broken(void) {
 #define STRESS_ROUNDS 300
 #define STRESS_MIXERS 3
 
+/* Requests open at most. Each mixer is asked one request after the other, so
+ * they wait for each other: without a limit the threads left some 3000 behind
+ * on a machine under load, which are answered one by one for longer than any
+ * test waits. */
+#define STRESS_OPEN 100
+
 typedef struct Stress {
 
     ov_vocs_backend *backend;
@@ -1052,6 +1130,12 @@ static void stress_response(void *userdata,
     stress->answered++;
 }
 
+static bool stress_full(const Stress *stress) {
+
+    // (a request answered before it was counted makes it one less, no matter)
+    return STRESS_OPEN <= stress->accepted - stress->answered;
+}
+
 static void stress_round(Stress *stress) {
 
     char user[100] = {0};
@@ -1071,6 +1155,8 @@ static void *stress_run(void *data) {
     Stress *stress = data;
 
     for (int i = 0; i < STRESS_ROUNDS; i++) {
+        // (the loop runs until the threads are done)
+        while (stress_full(stress)) usleep(500);
         stress_round(stress);
         usleep(200);
     }
@@ -1116,7 +1202,7 @@ int test_threads(void) {
     for (size_t i = 0; 0 < stress.threads; i++) {
 
         for (size_t k = 0; k < 10; k++) {
-            stress_round(&stress);
+            if (!stress_full(&stress)) stress_round(&stress);
             env_run(&env, 1000);
         }
 
@@ -1132,7 +1218,11 @@ int test_threads(void) {
     for (size_t i = 0; i < STRESS_THREADS; i++)
         testrun(0 == pthread_join(threads[i], NULL));
 
-    WAIT(&env, stress.accepted == stress.answered);
+    // as long as there are answers: none for the time of WAIT is one lost
+    while (stress.accepted != stress.answered) {
+        const int answered = stress.answered;
+        WAIT(&env, answered != stress.answered);
+    }
     env_run(&env, 50000);
     testrun(stress.accepted == stress.answered);
 
@@ -1157,12 +1247,14 @@ int all_tests(void) {
     testrun_init();
     testrun_test(test_ov_vocs_backend_config_from_value);
     testrun_test(test_ov_vocs_backend_create);
+    testrun_test(test_timer);
     testrun_test(test_register);
     testrun_test(test_login_late);
     testrun_test(test_mixers);
     testrun_test(test_order);
     testrun_test(test_refused);
     testrun_test(test_unexpected);
+    testrun_test(test_mixer_config_refused);
     testrun_test(test_timeout);
     testrun_test(test_lost);
     testrun_test(test_send_broken);

@@ -25,6 +25,10 @@
         ------------------------------------------------------------------------
 */
 #include "ov_format_wav.c"
+#include "../include/ov_format_crypt.h"
+#include <limits.h>
+#include <stdlib.h>
+#include <unistd.h>
 
 #include <ov_arch/ov_byteorder.h>
 #include <ov_test/ov_test.h>
@@ -1204,6 +1208,33 @@ static int check_sizes_while_writing(void) {
     testrun(36 + 10 == size_at(file, 4));
     testrun(10 == size_at(file, 40));
 
+    /* Audio continued in the pad octet, the rest not written (the memory
+     * is full): the octet written is told, not -1 */
+
+    uint8_t tight[44 + 4] = {0};
+
+    mem = ov_format_from_memory(tight, sizeof(tight), OV_WRITE);
+    wav = ov_format_as(mem, "wav", &options, 0);
+    testrun(0 != wav);
+
+    chunk.start = (uint8_t *)"abc";
+    chunk.length = 3;
+    testrun(3 == ov_format_payload_write_chunk(wav, &chunk));
+    memory = ov_format_get_memory(wav);
+    testrun(tight == memory.start);
+    testrun(36 + 4 == size_at(tight, 4));
+
+    chunk.start = (uint8_t *)"xyz";
+    testrun(1 == ov_format_payload_write_chunk(wav, &chunk));
+    testrun(4 == size_at(tight, 40));
+    testrun(0 == memcmp(tight + 44, "abcx", 4));
+
+    // nothing at all written: an error
+    testrun(-1 == ov_format_payload_write_chunk(wav, &chunk));
+    testrun(4 == size_at(tight, 40));
+
+    wav = ov_format_close(wav);
+
     /* The sizes are 32 bits: more audio is refused, not written with sizes
      * of what is left of the number. The file stays valid. */
 
@@ -1231,8 +1262,113 @@ static int check_sizes_while_writing(void) {
     wdata->payload.bytes_written = 2;
     wav = ov_format_close(wav);
 
+    /* Beyond what ov_format_open reads: not on a file, nothing to warn
+     * about (the octets of the WAV are not the ones of a file) */
+
+    memset(file, 0, sizeof(file));
+
+    mem = ov_format_from_memory(file, sizeof(file), OV_WRITE);
+    wav = ov_format_as(mem, "wav", &options, 0);
+    testrun(0 != wav);
+
+    wdata = as_wave_data(ov_format_get_custom_data(wav));
+    testrun(0 != wdata);
+    testrun(!wdata->payload.on_file);
+
+    wdata->payload.bytes_written =
+        OV_FORMAT_FILE_READ_MAX_OCTETS - wdata->payload.offset + 2;
+    testrun(2 == ov_format_payload_write_chunk(wav, &chunk));
+    testrun(!wdata->payload.reader_limit_warned);
+
+    wdata->payload.bytes_written = 8;
+    wav = ov_format_close(wav);
+
+    /* On a file: warned once, written still */
+
+    char root[PATH_MAX] = {0};
+    snprintf(root, sizeof(root), "/tmp/ov_format_wav_test_XXXXXX");
+    testrun(0 != mkdtemp(root));
+    char path[PATH_MAX + 20] = {0};
+    snprintf(path, sizeof(path), "%s/limit.wav", root);
+
+    ov_format *on_file = ov_format_open(path, OV_WRITE);
+    testrun(0 != on_file);
+    wav = ov_format_as(on_file, "wav", &options, 0);
+    testrun(0 != wav);
+
+    wdata = as_wave_data(ov_format_get_custom_data(wav));
+    testrun(0 != wdata);
+    testrun(wdata->payload.on_file);
+
+    testrun(2 == ov_format_payload_write_chunk(wav, &chunk));
+    testrun(!wdata->payload.reader_limit_warned);
+
+    // as if almost 512 MiB were written
+    wdata->payload.bytes_written =
+        OV_FORMAT_FILE_READ_MAX_OCTETS - wdata->payload.offset - 2;
+    testrun(2 == ov_format_payload_write_chunk(wav, &chunk));
+    testrun(!wdata->payload.reader_limit_warned);
+
+    testrun(2 == ov_format_payload_write_chunk(wav, &chunk));
+    testrun(wdata->payload.reader_limit_warned);
+    testrun(2 == ov_format_payload_write_chunk(wav, &chunk));
+    testrun(wdata->payload.reader_limit_warned);
+
+    wdata->payload.bytes_written = 8;
+    wav = ov_format_close(wav);
+    testrun(0 == unlink(path));
+    testrun(0 == rmdir(root));
+
     ov_format_registry_clear(0);
 
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A lower layer which cannot overwrite the sizes: refused at once (each
+ * write was reported as failed, with the audio written, and the headers
+ * said size 0) */
+static int check_lower_layer_without_overwrite(void) {
+
+    testrun(ov_format_wav_install(0));
+
+    char root[PATH_MAX] = {0};
+    snprintf(root, sizeof(root), "/tmp/ov_format_wav_test_XXXXXX");
+    testrun(0 != mkdtemp(root));
+    char path[PATH_MAX + 20] = {0};
+    snprintf(path, sizeof(path), "%s/crypt.wav", root);
+
+    ov_format *file = ov_format_open(path, OV_WRITE);
+    testrun(0 != file);
+    ov_format *enc = ov_format_crypt_writer(file, "some key");
+    testrun(0 != enc);
+
+    testrun(0 == ov_format_as(enc, "wav", 0, 0));
+
+    enc = ov_format_close(enc);
+    testrun(0 == enc);
+
+    /* Refused before anything was written: no WAV header in the encrypted
+     * file */
+    ov_format_crypt_reader *reader =
+        ov_format_crypt_reader_open_strict(path, "some key", true, false);
+    testrun(0 != reader);
+    testrun(ov_format_crypt_reader_is_complete(reader));
+    testrun(0 == ov_format_crypt_reader_size(reader));
+    reader = ov_format_crypt_reader_free(reader);
+
+    testrun(0 == unlink(path));
+    testrun(0 == rmdir(root));
+
+    // on memory and on a file it is there
+    uint8_t memory[100] = {0};
+    ov_format *mem = ov_format_from_memory(memory, sizeof(memory), OV_WRITE);
+    ov_format *wav = ov_format_as(mem, "wav", 0, 0);
+    testrun(0 != wav);
+    wav = ov_format_close(wav);
+
+    ov_format_registry_clear(0);
     return testrun_log_success();
 }
 
@@ -1667,10 +1803,114 @@ static int check_excessive_unknown_chunks(void) {
 
 /*----------------------------------------------------------------------------*/
 
-OV_TEST_RUN("ov_format_wav", check_chunks_around_data, check_close_checked, check_fmt_numbers,
+/* A lower layer in memory whose overwrite can be made to fail */
+typedef struct {
+
+    uint8_t octets[128];
+    size_t length;
+    bool overwrite_fails;
+
+} Sink;
+
+static ssize_t sink_write(ov_format *f, ov_buffer const *chunk, void *data) {
+
+    (void)f;
+    Sink *sink = data;
+
+    if (chunk->length > sizeof(sink->octets) - sink->length)
+        return -1;
+
+    memcpy(sink->octets + sink->length, chunk->start, chunk->length);
+    sink->length += chunk->length;
+    return (ssize_t)chunk->length;
+}
+
+static ssize_t sink_overwrite(ov_format *f, size_t offset,
+                              ov_buffer const *chunk, void *data) {
+
+    (void)f;
+    Sink *sink = data;
+
+    if (sink->overwrite_fails || (offset > sink->length) ||
+        (chunk->length > sink->length - offset))
+        return -1;
+
+    memcpy(sink->octets + offset, chunk->start, chunk->length);
+    return (ssize_t)chunk->length;
+}
+
+static bool sink_ready(ov_format *f, void *data) {
+
+    (void)f;
+    (void)data;
+    return true;
+}
+
+static void *sink_create(ov_format *f, void *options) {
+
+    (void)f;
+    return options;
+}
+
+static void *sink_free(void *data) {
+
+    (void)data;
+    return 0;
+}
+
+/* The audio was written, its sizes were not: the write failed, and written
+ * again the audio was there twice. */
+static int check_sizes_not_updated(void) {
+
+    testrun(ov_format_wav_install(0));
+
+    Sink sink = {0};
+    ov_format_handler handler = {.write_chunk = sink_write,
+                                 .overwrite = sink_overwrite,
+                                 .ready_format = sink_ready,
+                                 .create_data = sink_create,
+                                 .free_data = sink_free};
+
+    uint8_t unused[128] = {0};
+    ov_format *mem = ov_format_from_memory(unused, sizeof(unused), OV_WRITE);
+    ov_format *lower = ov_format_wrap(mem, "sink", &handler, &sink);
+    testrun(0 != lower);
+    ov_format *wav = ov_format_as(lower, "wav", 0, 0);
+    testrun(0 != wav);
+
+    ov_buffer chunk = {.start = (uint8_t *)"abcd", .length = 4};
+    testrun(4 == ov_format_payload_write_chunk(wav, &chunk));
+    const size_t before = sink.length;
+
+    sink.overwrite_fails = true;
+    chunk.start = (uint8_t *)"efgh";
+    testrun(-1 == ov_format_payload_write_chunk(wav, &chunk));
+    testrun(before + 4 == sink.length);
+
+    // tried again, also once the lower layer works again: refused
+    testrun(-1 == ov_format_payload_write_chunk(wav, &chunk));
+    sink.overwrite_fails = false;
+    testrun(-1 == ov_format_payload_write_chunk(wav, &chunk));
+    testrun(before + 4 == sink.length);
+
+    // the close tells it, the sizes are the ones of what was written
+    bool ok = true;
+    testrun(0 == ov_format_close_checked(wav, &ok));
+    testrun(!ok);
+    testrun(8 == sink.octets[PAYLOAD_SIZE_OFFSET]);
+    testrun(0 == memcmp(sink.octets + before - 4, "abcdefgh", 8));
+
+    ov_format_registry_clear(0);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+OV_TEST_RUN("ov_format_wav", check_sizes_not_updated, check_chunks_around_data, check_close_checked, check_fmt_numbers,
             check_only_pcm_read, check_riff_size_and_frames,
             check_has_more_data, check_sizes_while_writing,
             check_only_pcm_written, test_ov_format_wav_install,
             test_impl_next_chunk, test_impl_write_chunk,
             test_ov_format_wav_get_header, check_handler_guards,
-            check_excessive_unknown_chunks);
+            check_excessive_unknown_chunks,
+            check_lower_layer_without_overwrite);

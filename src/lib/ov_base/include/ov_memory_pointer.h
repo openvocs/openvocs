@@ -33,6 +33,10 @@
 #include <inttypes.h>
 #include <stdlib.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Non-owning pointer and length view into a byte buffer. */
 typedef struct {
 
@@ -40,5 +44,11 @@ typedef struct {
     size_t length;        /**< Length of the memory region in bytes. */
 
 } ov_memory_pointer;
+/* The layout is frozen: no member is added to it. */
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_memory_pointer_h */

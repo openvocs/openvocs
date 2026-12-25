@@ -38,7 +38,33 @@
  *      ------------------------------------------------------------------------
  */
 
+/* As ov_mc_test_common_open_socket: an IPv4 address but loopback */
+static bool host_has_interface(void) {
+
+    struct ifaddrs *ifaddr = NULL;
+    bool found = false;
+
+    if (-1 == getifaddrs(&ifaddr))
+        return true; // (the test shows it)
+
+    for (struct ifaddrs *ifa = ifaddr; ifa && !found; ifa = ifa->ifa_next) {
+
+        found = ifa->ifa_addr && (AF_INET == ifa->ifa_addr->sa_family) &&
+                interface_permit_ipv4((struct sockaddr_in *)ifa->ifa_addr);
+    }
+
+    freeifaddrs(ifaddr);
+    return found;
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_ov_mc_test_common_open_socket(void) {
+
+    if (!host_has_interface()) {
+        testrun(-1 == ov_mc_test_common_open_socket(AF_INET));
+        return testrun_log_skipped("no interface but loopback on this host");
+    }
 
     int socket[20] = {0};
 

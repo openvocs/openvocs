@@ -62,6 +62,93 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+/* The certificates and keys of the checkout, copied to a directory of the
+ * user who runs the test, which is the working directory of it: root (sudo
+ * make) uses no key of the user the checkout belongs to */
+static const char *const checkout_files[] = {
+    OV_TEST_CERT,
+    OV_TEST_CERT_KEY,
+    OV_TEST_CERT_ONE,
+    OV_TEST_CERT_ONE_KEY,
+    OV_TEST_CERT_TWO,
+    OV_TEST_CERT_TWO_KEY,
+};
+
+#undef OV_TEST_CERT
+#define OV_TEST_CERT "openvocs.test.crt"
+#undef OV_TEST_CERT_KEY
+#define OV_TEST_CERT_KEY "openvocs.test.key"
+#undef OV_TEST_CERT_ONE
+#define OV_TEST_CERT_ONE "one.crt"
+#undef OV_TEST_CERT_ONE_KEY
+#define OV_TEST_CERT_ONE_KEY "one.key"
+#undef OV_TEST_CERT_TWO
+#define OV_TEST_CERT_TWO "two.crt"
+#undef OV_TEST_CERT_TWO_KEY
+#define OV_TEST_CERT_TWO_KEY "two.key"
+
+static const char *const copied_files[] = {
+    OV_TEST_CERT,
+    OV_TEST_CERT_KEY,
+    OV_TEST_CERT_ONE,
+    OV_TEST_CERT_ONE_KEY,
+    OV_TEST_CERT_TWO,
+    OV_TEST_CERT_TWO_KEY,
+};
+
+#define COPIED_FILES (sizeof(copied_files) / sizeof(copied_files[0]))
+
+static char copied_dir[] = "/tmp/ov_domain_test_cert_XXXXXX";
+
+/*----------------------------------------------------------------------------*/
+
+static bool copy_file(const char *from, const char *to) {
+
+    char data[4096] = {0};
+    bool ok = false;
+
+    int in = open(from, O_RDONLY | O_CLOEXEC);
+    int out = open(to, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+
+    while ((0 <= in) && (0 <= out)) {
+
+        ssize_t got = read(in, data, sizeof(data));
+        ok = (0 == got);
+        if ((0 >= got) || (got != write(out, data, (size_t)got)))
+            break;
+    }
+
+    if (0 <= in)
+        close(in);
+    if (0 <= out)
+        close(out);
+    return ok;
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_copy_certificates(void) {
+
+    testrun(NULL != mkdtemp(copied_dir));
+    testrun(0 == chdir(copied_dir));
+    for (size_t i = 0; i < COPIED_FILES; i++)
+        testrun(copy_file(checkout_files[i], copied_files[i]));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_remove_certificates(void) {
+
+    for (size_t i = 0; i < COPIED_FILES; i++)
+        testrun(0 == unlink(copied_files[i]));
+    testrun(0 == chdir("/"));
+    testrun(0 == rmdir(copied_dir));
+
+    return testrun_log_success();
+}
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -197,6 +284,26 @@ int test_ov_domain_csp_origin_valid(void) {
     ov_domain_config again = ov_domain_config_from_value(cfg);
     testrun(0 == strcmp("wss://b.test", again.csp.origin[0]));
     testrun(0 == strcmp("https://b.test", again.csp.origin[1]));
+    testrun(!again.hsts.no_subdomains);
+    testrun(!ov_value_object_get(cfg, "hsts"));
+    cfg = ov_value_free(cfg);
+
+    // HSTS of the subdomains: unless false
+    cfg = ov_value_json_decode("{\"hsts\":{\"subdomains\":false}}");
+    testrun(cfg);
+    out = ov_domain_config_from_value(cfg);
+    testrun(out.hsts.no_subdomains);
+    cfg = ov_value_free(cfg);
+    snprintf(out.certificate.cert, PATH_MAX, "/cert.pem");
+    snprintf(out.certificate.key, PATH_MAX, "/key.pem");
+    cfg = ov_domain_config_to_value(out);
+    testrun(cfg);
+    again = ov_domain_config_from_value(cfg);
+    testrun(again.hsts.no_subdomains);
+    cfg = ov_value_free(cfg);
+    cfg = ov_value_json_decode("{\"hsts\":{\"subdomains\":true}}");
+    out = ov_domain_config_from_value(cfg);
+    testrun(!out.hsts.no_subdomains);
     cfg = ov_value_free(cfg);
 
     // an invalid one makes the config invalid
@@ -1366,6 +1473,200 @@ int test_ov_domain_load_hardening(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Who may write to the directory or a file of it may add a domain (a
+ * certificate and key of their choice): refused as a config would be.
+ * Backups of editors (the same domain twice) are skipped. */
+static bool logged(FILE *file, const char *text) {
+
+    char log[16384] = {0};
+    rewind(file);
+    size_t got = fread(log, 1, sizeof(log) - 1, file);
+    return (0 < got) && (NULL != strstr(log, text));
+}
+
+/* A domain file which could not be read (or is too large) was told to be
+ * no JSON as well */
+int check_domain_read_file_reason(void) {
+
+    char file[PATH_MAX] = {0};
+    testrun(test_path(file, "large"));
+
+    FILE *log = tmpfile();
+    testrun(log);
+    ov_log_output output = {.filehandle = fileno(log)};
+    ov_log_set_output("ov_domain.c", 0, OV_LOG_ERR, output);
+
+    int dfd = open(test_dir, O_RDONLY | O_DIRECTORY);
+    testrun(0 <= dfd);
+
+    // larger than a config may be: a hole
+    int fd = open(file, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    testrun(0 <= fd);
+    testrun(0 == ftruncate(fd, (off_t)ov_value_config_default()
+                                       .limits.max_input_size + 1));
+    testrun(NULL == domain_read_file(dfd, "large", file));
+    testrun(logged(log, "exceeds"));
+    testrun(logged(log, "could not be read"));
+    testrun(!logged(log, "no JSON"));
+
+    // no JSON
+    testrun(0 == ftruncate(fd, 0));
+    testrun(4 == write(fd, "{\"a\"", 4));
+    testrun(NULL == domain_read_file(dfd, "large", file));
+    testrun(logged(log, "no JSON"));
+
+    close(fd);
+    close(dfd);
+    testrun(0 == unlink(file));
+
+    output.filehandle = STDERR_FILENO;
+    ov_log_set_output("ov_domain.c", 0, OV_LOG_ERR, output);
+    fclose(log);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_ov_domain_load_trust(void) {
+
+    char dir[PATH_MAX] = {0};
+    char file[PATH_MAX] = {0};
+    char link[PATH_MAX] = {0};
+    char backups[6][PATH_MAX] = {0};
+    const char *backup_names[6] = {"trust/a.json~",   "trust/#a.json#",
+                                   "trust/a.json.bak", "trust/a.dpkg-old",
+                                   "trust/a.rpmsave",  "trust/a.json.orig"};
+
+    testrun(test_path(dir, "trust"));
+    testrun(test_path(file, "trust/a.json"));
+    testrun(test_path(link, "trust/b.json"));
+    for (size_t i = 0; i < 6; ++i)
+        testrun(test_path(backups[i], backup_names[i]));
+
+    testrun(0 == mkdir(dir, 0700));
+
+    ov_value *conf = domain_value("a.test", test_dir, OV_TEST_CERT,
+                                  OV_TEST_CERT_KEY, NULL, NULL, true, false);
+    testrun(ov_value_json_write_file(file, conf, false));
+    testrun(0 == chmod(file, 0644));
+
+    // the same domain again in backups: skipped (was a duplicate, failed)
+    for (size_t i = 0; i < 6; ++i)
+        testrun(ov_value_json_write_file(backups[i], conf, false));
+
+    size_t size = 0;
+    ov_domain *array = NULL;
+    testrun(ov_domain_load(dir, &size, &array));
+    testrun(1 == size);
+    testrun(0 == strcmp("a.test", (char *)array[0].config.name.start));
+    array = ov_domain_array_free(size, array);
+    size = 0;
+
+    // a file anybody may write to is ignored (no domain left: false)
+    testrun(0 == chmod(file, 0666));
+    testrun(!ov_domain_load(dir, &size, &array));
+    testrun(0 == size);
+    testrun(NULL == array);
+
+    /* writable by a group which is no user private group of ours (as
+     * "staff" on macOS): ignored; of ours alone: used (warned) */
+    testrun(0 == chown(file, (uid_t)-1, getegid()));
+    testrun(0 == chmod(file, 0664));
+    bool loaded = ov_domain_load(dir, &size, &array);
+    testrun(loaded == (0 < size));
+    testrun_log("group writable domain of egid %u: %s", (unsigned)getegid(),
+                loaded ? "used (user private group)" : "refused");
+    array = ov_domain_array_free(size, array);
+    size = 0;
+
+    // a link to a file anybody may write to: what it points to is checked
+    testrun(0 == chmod(file, 0644));
+    testrun(0 == symlink("a.json", link));
+    testrun(0 == chmod(file, 0646));
+    testrun(!ov_domain_load(dir, &size, &array));
+    testrun(0 == size);
+    testrun(0 == unlink(link));
+    testrun(0 == chmod(file, 0644));
+
+    // a directory anybody may write to (add a domain to) is refused
+    testrun(0 == chmod(dir, 0703));
+    testrun(!ov_domain_load(dir, &size, &array));
+    testrun(0 == size);
+    testrun(NULL == array);
+    testrun(0 == chmod(dir, 0755));
+
+    testrun(ov_domain_load(dir, &size, &array));
+    testrun(1 == size);
+    array = ov_domain_array_free(size, array);
+    size = 0;
+
+    // as root: of another user, the file is ignored, the directory refused
+    if (0 == geteuid()) {
+        testrun(0 == chown(file, 1, (gid_t)-1));
+        testrun(!ov_domain_load(dir, &size, &array));
+        testrun(0 == chown(file, 0, (gid_t)-1));
+        testrun(0 == chown(dir, 1, (gid_t)-1));
+        testrun(!ov_domain_load(dir, &size, &array));
+        testrun(0 == chown(dir, 0, (gid_t)-1));
+    } else {
+        testrun_log("not root: domains of another user not tested");
+    }
+
+    conf = ov_value_free(conf);
+
+    for (size_t i = 0; i < 6; ++i)
+        testrun(0 == unlink(backups[i]));
+    testrun(0 == unlink(file));
+    testrun(0 == rmdir(dir));
+
+    testrun(is_backup_name("x~"));
+    testrun(is_backup_name("#x#"));
+    testrun(is_backup_name("x.BAK"));
+    testrun(is_backup_name("x.json.dpkg-dist"));
+    testrun(!is_backup_name("x"));
+    testrun(!is_backup_name("x.json"));
+    testrun(!is_backup_name("#"));
+    testrun(!is_backup_name(".bak.json"));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A private key others may access, or its group may write, is refused; the
+ * group may read it (root:openvocs 0640) */
+static int check_private_key_mode(void) {
+
+    char path[] = "/tmp/ov_io_key_mode_XXXXXX";
+    int fd = mkstemp(path);
+    testrun(0 <= fd);
+    testrun(1 == write(fd, "k", 1));
+    close(fd);
+
+    static const struct {
+        mode_t mode;
+        bool accepted;
+    } modes[] = {
+        {0600, true},  {0400, true},  {0640, true},  {0644, false},
+        {0604, false}, {0602, false}, {0601, false}, {0620, false},
+        {0660, false}, {0666, false},
+    };
+
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        testrun(0 == chmod(path, modes[i].mode));
+        testrun(modes[i].accepted ==
+                io_check_regular_readable_file(path, true));
+        // no private key: no check of its mode
+        testrun(io_check_regular_readable_file(path, false));
+    }
+
+    testrun(0 == unlink(path));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_ov_domain_array_clean(void) {
 
     ov_domain domain = {.magic_byte = OV_DOMAIN_MAGIC_BYTE};
@@ -1463,6 +1764,7 @@ int all_tests(void) {
 
     testrun_init();
 
+    testrun_test(test_copy_certificates);
     testrun_test(test_dir_create);
 
     testrun_test(test_ov_domain_init);
@@ -1472,6 +1774,9 @@ int all_tests(void) {
     testrun_test(test_ov_domain_load_invalid_certificate);
     testrun_test(check_domain_config_items);
     testrun_test(test_ov_domain_load_hardening);
+    testrun_test(test_ov_domain_load_trust);
+    testrun_test(check_domain_read_file_reason);
+    testrun_test(check_private_key_mode);
 
     testrun_test(test_dir_remove);
 
@@ -1483,6 +1788,8 @@ int all_tests(void) {
     testrun_test(test_ov_domain_csp_origin_valid);
     testrun_test(test_ov_domain_config_from_value);
     testrun_test(test_ov_domain_config_to_value);
+
+    testrun_test(test_remove_certificates);
 
     return testrun_counter;
 }

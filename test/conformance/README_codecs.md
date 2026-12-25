@@ -26,15 +26,14 @@ turn, for DTX).
 ## Results
 
 Measured on arm64 macOS with lame 4.1, mpg123 1.34.1, opencore-amrwb 0.1.6 and
-vo-amrwbenc 0.1.3. **The CI (Ubuntu 24.04, other versions of lame and mpg123)
-has not run these tests yet**: its numbers of the MP3 encoder against lame may
-differ. Each run writes its numbers for each case to
+vo-amrwbenc 0.1.3. The CI runs the tests with lame 3.100 of Ubuntu 24.04: its
+numbers of the MP3 encoder against lame differ. Each run writes its numbers for each case to
 `build/conformance/codec_mp3.txt` and `codec_amr_wb.txt`.
 
-| | cases | passed | known failures | next to the limit |
+| | cases | passed | known failures | next to the limit, or on either side of it (1) |
 |---|---:|---:|---:|---:|
 | MP3: lame to `ov_mp3` (decoder) | 114 | 111 | 3 | |
-| MP3: `ov_mp3` to mpg123 (encoder) | 120 | 83 | 15 | 22 |
+| MP3: `ov_mp3` to mpg123 (encoder) | 120 | 87 | 9 | 24 |
 | AMR-WB, both directions for each case | 48 | 39 | 9 | |
 
 ### MP3 decoder: lame encodes, `ov_mp3` decodes, compared with mpg123
@@ -78,34 +77,42 @@ and bit rate: the SNR shall be no more than 6 dB below the one of lame (twice
 the amplitude of the error). lame lowers the level by 5 % at most bit rates,
 its SNR is the one with the gain which fits best. As the result of lame depends
 on its version, a case within 2 dB of this limit is reported as `margin` and
-neither fails nor passes: a case fails from 8 dB below lame on.
+neither fails nor passes: a case fails from 8 dB below lame on. A case which
+lies further from the limit with one version of lame than the margin, but on
+the other side with another, is listed in `known_failures_codec.txt` with a
+reason starting with `lame-dependent`: it is reported as `varies` and neither
+fails nor counts as fixed (lame 4.1 on macOS and lame 3.100 of Ubuntu 24.04
+differ by up to 7 dB for tones). The SNR of `ov_mp3` itself does not depend on lame, and
+is in the list: a listed case which passes counts as fixed, and has to be removed from
+the list, only if this SNR is better than the one there by 0.5 dB or more.
 
 SNR in dB for speech, `ov_mp3` / lame:
 
 | Hz | mono, kbit/s | | | | stereo, kbit/s | | | |
 |---|---|---|---|---|---|---|---|---|
-| 32000 | 32: 14.3 / 18.7 | 64: 22.3 / 21.6 | 128: 33.0 / 23.8 | 320: 47.3 / 36.8 | 64: 12.4 / 15.7 | 128: 20.5 / 18.8 | 192: 26.9 / 26.8 | 320: 37.3 / 35.1 |
-| 44100 | 32: 13.8 / 18.0 | 64: 22.2 / 20.6 | 128: 31.3 / 23.5 | 320: 44.4 / 38.0 | 64: 12.5 / 15.9 | 128: 19.7 / 17.7 | 192: 24.6 / 24.0 | 320: 31.3 / 31.6 |
-| 48000 | 32: 14.6 / 18.4 | 64: 22.2 / 20.6 | 128: 30.9 / 24.0 | 320: 42.3 / 37.4 | 64: 12.1 / 16.4 | 128: 19.4 / 17.9 | 192: 24.3 / 24.1 | 320: 30.2 / 31.3 |
-| 16000 | 8: 2.9 / 10.1 | 32: 17.9 / 19.2 | 64: 31.2 / 21.8 | 160: 46.4 / 27.5 | 16: 4.1 / 11.4 | 64: 19.3 / 21.0 | 96: 25.9 / 22.8 | 160: 37.0 / 26.3 |
-| 22050 | 8: 1.9 / 8.9 | 32: 12.8 / 18.3 | 64: 25.8 / 21.4 | 160: 46.6 / 26.2 | 16: 3.3 / 9.8 | 64: 15.5 / 18.5 | 96: 21.8 / 20.3 | 160: 29.7 / 23.7 |
-| 24000 | 8: 1.0 / 8.5 | 32: 13.3 / 18.3 | 64: 24.4 / 22.0 | 160: 44.3 / 26.9 | 16: 2.8 / 9.3 | 64: 14.6 / 18.0 | 96: 20.3 / 19.1 | 160: 28.1 / 23.0 |
-| 8000 | 8: 7.1 / 12.7 | 24: 19.4 / 19.3 | 64: 40.3 / 20.9 | | 16: 8.5 / 14.6 | 32: 15.8 / 19.9 | 64: 26.3 / 23.7 | |
-| 11025 | 8: 5.1 / 11.4 | 24: 16.3 / 18.5 | 64: 36.1 / 23.1 | | 16: 5.2 / 13.1 | 32: 12.5 / 17.9 | 64: 21.0 / 21.9 | |
-| 12000 | 8: 4.0 / 11.1 | 24: 16.8 / 18.7 | 64: 35.1 / 22.5 | | 16: 5.3 / 13.0 | 32: 13.1 / 17.9 | 64: 21.3 / 22.0 | |
+| 32000 | 32: 16.0 / 18.7 | 64: 22.4 / 21.6 | 128: 33.4 / 23.8 | 320: 47.9 / 36.8 | 64: 13.7 / 15.7 | 128: 20.7 / 18.8 | 192: 27.0 / 26.8 | 320: 37.4 / 35.1 |
+| 44100 | 32: 14.6 / 18.0 | 64: 22.2 / 20.6 | 128: 31.3 / 23.5 | 320: 44.5 / 38.0 | 64: 12.1 / 15.8 | 128: 19.8 / 17.7 | 192: 24.8 / 24.0 | 320: 31.3 / 31.6 |
+| 48000 | 32: 14.5 / 18.4 | 64: 22.2 / 20.6 | 128: 31.0 / 24.0 | 320: 42.4 / 37.4 | 64: 11.9 / 16.4 | 128: 19.4 / 17.9 | 192: 24.4 / 24.1 | 320: 30.5 / 31.3 |
+| 16000 | 8: 2.9 / 10.1 | 32: 17.9 / 19.2 | 64: 31.2 / 21.8 | 160: 46.3 / 27.5 | 16: 4.1 / 11.4 | 64: 19.4 / 21.0 | 96: 26.1 / 22.8 | 160: 37.1 / 26.3 |
+| 22050 | 8: 1.9 / 8.9 | 32: 14.5 / 18.3 | 64: 25.8 / 21.4 | 160: 46.6 / 26.2 | 16: 3.4 / 9.8 | 64: 15.8 / 18.5 | 96: 21.9 / 20.3 | 160: 29.8 / 23.7 |
+| 24000 | 8: 1.0 / 8.5 | 32: 16.5 / 18.3 | 64: 24.4 / 22.0 | 160: 44.3 / 26.9 | 16: 2.9 / 9.3 | 64: 15.0 / 18.0 | 96: 20.4 / 19.1 | 160: 28.2 / 23.0 |
+| 8000 | 8: 7.1 / 12.7 | 24: 19.4 / 19.3 | 64: 40.3 / 20.9 | | 16: 9.2 / 14.6 | 32: 16.1 / 19.9 | 64: 26.5 / 23.7 | |
+| 11025 | 8: 5.0 / 11.3 | 24: 16.4 / 18.5 | 64: 36.2 / 23.1 | | 16: 5.2 / 13.1 | 32: 13.8 / 17.9 | 64: 21.2 / 21.9 | |
+| 12000 | 8: 3.9 / 11.1 | 24: 16.8 / 18.7 | 64: 35.2 / 22.5 | | 16: 5.4 / 12.9 | 32: 13.4 / 17.9 | 64: 21.5 / 22.0 | |
 
 What this shows, besides the streams being read:
 
 - From 48 kbit/s for each channel on the SNR of `ov_mp3` is the one of lame or
-  higher (at most 1.1 dB lower: stereo at 320 kbit/s).
-- Below it is not: at 8 kbit/s for each channel 5.6 to 7.9 dB below lame, at
-  16 kbit/s 4.1 to 5.4 dB, at 32 kbit/s between 5.5 dB below and 2.5 dB above.
-  20 of the 22 cases next to the limit are these (the other 2 are tones). The
+  higher (at most 0.8 dB lower: stereo at 320 kbit/s).
+- Below it is not: at 8 kbit/s for each channel 5.4 to 8.0 dB below lame, at
+  16 kbit/s 3.8 to 4.5 dB, at 32 kbit/s between 4.4 dB below and 2.8 dB above.
+  15 of the 23 cases next to the limit are these (the others are 7 tones and a sweep). The
   encoder has no bit reservoir and keeps a wider band than lame at these bit
   rates.
-- Known failures (15): the encoder cuts off above 3500 Hz + 140 Hz for each
-  kbit/s of a channel, a tone or a sweep above that is lost (8 cases); lame
-  codes stationary tones with 45 to 50 dB, `ov_mp3` with 24 to 41 dB (7 cases).
+- Known failures of the encoder (12): it cuts off above 3500 Hz + 140 Hz for each
+  kbit/s of a channel, a tone or a sweep above that is lost (8 cases); lame codes
+  stationary tones with 42 to 57 dB, `ov_mp3` with 36 to 49 dB (4 cases, 2 of which
+  fail with some versions of lame only; with lame 4.1 one of the 4 fails).
   The numbers of each case are in `known_failures_codec.txt`.
 
 ### AMR-WB

@@ -14,83 +14,17 @@
 
 * [ ] typ in wrong credentials 
 * [ ] the password field gets cleared 
-* [ ] an login failed message is displayed
+* [ ] "You have entered an invalid username or password." is displayed
 * [ ] login with correct credentials
 * [ ] login succeeds
 
-## server sync 
-
-* [ ] same as "ui - success", validate the process for both servers in console
-
-## server sync - authentication error
-
-* [ ] same as "ui - authentication error"
-
-## server sync - prime succeeds, backup doesn't
-
-* [ ] have different auth config for both serves
-* [ ] use authentication for login on prime server
-* [ ] login succeeded
-* [ ] verify disconnect notice in browser console
-* [ ] backup gateway does not try to reconnect
-
-## server sync - backup succeeds, prime doesn't
-
-* [ ] have different auth config for both serves
-* [ ] use authentication for login on the backup server
-* [ ] error is shown
-* [ ] login to backup server is never triggered
-
-## server sync - prime gateway disconnects before login
-
-* [ ] change prime websocket url to something that does not work
-* [ ] load page and log in
-* [ ] connection error should be displayed
-* [ ] login to backup server is never triggered
-
-## server sync - prime gateway disconnects after login
-
-* [ ] login in
-* [ ] shut down prime gateway
-* [ ] disconnect notice should be displayed
-* [ ] client doesn't try to reconnect
-
 # LOGIN - VOCS
 
-## success - single server
+## success
 
-* [ ] configure only one server
 * [ ] login
 * [ ] choose role
 * [ ] vocs client gets loaded 
-
-## server sync success 
-
-* [ ] configure at least two server
-* [ ] login
-* [ ] choose role
-* [ ] vocs client gets loaded 
-* [ ] verify that all server are connected (server list in gui or console)
-
-## only prime succeeded, backend doesn`t
-
-* [ ] have different auth config for both serves
-* [ ] use authentication for login on prime server
-* [ ] login succeeded
-* [ ] verify disconnect notice in browser console
-* [ ] backup gateway does not try to reconnect
-* [ ] chose role
-* [ ] vocs client gets loaded
-* [ ] backup server tries to reconnect
-
-## backup server disconnected
-
-* [ ] login
-* [ ] disconnect backup gateway
-* [ ] choose role
-* [ ] verify in console that the backup client tries to reconnect
-* [ ] restart backup gateway
-* [ ] verify over the server list in the gui or the console that backup server reconnect was successful
 
 # VOCS
 
@@ -107,6 +41,34 @@
 * [ ] leave loop -> name is no longer displayed (mute/talk button is still active)
 * [ ] enter loop in send -> name is displayed again
 
+## PTT devices
+
+With a real gamepad and a real HID device each, a second client listens.
+
+* [ ] press, unplug while pressed -> microphone closed, name no longer displayed
+* [ ] the same with a wireless device: switch it off, take out its battery
+* [ ] press the device and hold the space bar, unplug the device -> microphone still open until the space bar is released
+* [ ] lock PTT (mute button), microphone open, press and unplug -> microphone still open
+* [ ] plug in again -> one press works once
+* [ ] press, switch to another tab or window while pressed -> microphone closed
+* [ ] hold the PTT button with the mouse, stop the server, release over the loading screen -> microphone closed after the reconnect
+* [ ] stop the server, press the space bar -> the message of the lost connection stays, PTT button not green; start the server while it is held -> green, name displayed
+* [ ] hold PTT, cut the network of the client -> after some seconds "Audio connection interrupted", PTT button not green; connect it again within 10 s -> green, name displayed
+* [ ] the same, leave it cut -> after about 11 s more "Client disconnected" or "Server closed connection", not after a minute
+* [ ] talk in a loop, take the right to talk (then the loop) away in ov_cc -> the loop shows listening (then not joined); reload the page -> the same
+* [ ] microphone with secure voice PTT: press and release the device -> hardware PTT still transmits
+
+## audio devices
+
+* [ ] unplug the chosen USB microphone while talking -> the default one is used; plug in again -> the USB one again
+* [ ] withdraw the permission for the microphone, or unplug the only one -> red message, PTT button not green, name no longer displayed; undo it -> message gone
+* [ ] secure voice PTT, a headset chosen: unplug it -> red message, the built-in microphone is not used; plug in again -> message gone, it transmits
+* [ ] secure voice PTT, the chosen headset unplugged: reload the page -> red message, nothing is transmitted; choose "System default" -> message gone
+* [ ] mute the microphone with the system (Chrome), or take a phone call on iOS -> red message, PTT button not green; unmute -> message gone
+* [ ] secure voice PTT, "System default" chosen, the headset is the default one: unplug it -> red message; plug in again -> message gone, it transmits
+* [ ] unplug the chosen USB speaker -> the loops are heard on the default one; plug in again -> on the USB one
+* [ ] Firefox: choose a speaker, reload the page -> note in the audio settings; "Choose speaker" -> it is used again
+
 ## verify audio and volume
 
 * [ ] login with two devices on the same server
@@ -119,7 +81,7 @@
 
 * [ ] join loops
 * [ ] change volume level in a joined loop
-* [ ] change volume level in a not joined loop
+* [ ] the volume slider of a not joined loop is disabled
 * [ ] logout
 * [ ] re-login
 * [ ] the same loops are joined as before logout
@@ -139,8 +101,8 @@
 * [ ] other client should also switch
 * [ ] switch volume in active loop
 * [ ] other client should also switch
-* [ ] switch volume in inactive loop
-* [ ] other client should also switch
+* [ ] both clients show the same page, change the page in one client
+* [ ] other client stays on its page, the loops which were left are switched off there
 * [ ] activate PTT
 * [ ] other client should NOT activate PTT
 
@@ -151,88 +113,22 @@
 * [ ] no loop should be switched in second client
 * [ ] change volume level in active loop. loop should exists in both roles
 * [ ] volume change should not change in second client
-* [ ] change volume level in inactive loop. loop should exists in both roles
-* [ ] volume change should not change in second client
 
-## server sync
+## server reconnect
 
-* [ ] connected with prime and back up server
-* [ ] switch loop in prime
-* [ ] control switch in backup (switch server to verify)
-* [ ] change volume in a loop in backup
-* [ ] control change of volume in prime
-
-## server reconnect PRIME
-
-* [ ] connected with prime and back up server
-* [ ] kill prime server
-* [ ] prime server tries to reconnect
-* [ ] load screen is displayed
-* [ ] restart prime ice-server
-* [ ] prime server reconnects
-* [ ] load screen disappears
-
-## server reconnect - BACKUP
-
-* [ ] connected with prime and back up server
-* [ ] kill backup server
-* [ ] backup server tries to reconnect
-* [ ] switch loop in prime server
-* [ ] restart backup ice-server
-* [ ] backup server reconnects
-* [ ] has same configuration as prime server (switch to backup server to verify)
-
-todo: stop single instance? (only ice? or gateway or mixer?) 
+* [ ] stop the server while the login page is shown -> "Connection to server lost. Please wait."
+* [ ] start the server -> message gone after some seconds, login succeeds
+* [ ] join loops, stop the server -> loading screen "Server closed connection" or "Client disconnected"
+* [ ] "Open Menu" on the loading screen -> menu is opened, dot of the server is red
+* [ ] start the server -> loading screen disappears after some seconds, same loops joined, dot is green
 
 ## server reconnect - audio
 
 * [ ] login with two devices on the same server
 * [ ] join the same loop
 * [ ] speak with first device and listen on the second
-* [ ] restart prime server
+* [ ] restart the server, wait until the loading screen disappears
 * [ ] speak with first device and listen on the second
-
-## server switch
-
-* [ ] connected with prime and back up server
-* [ ] login with second devices on prime server
-* [ ] join the same loop
-* [ ] speak with first device and listen on the second
-* [ ] switch second devices to back server
-* [ ] speak with second device and listen on the first
-* [ ] on first device switch server to backup while still speaking
-* [ ] kill prime server
-* [ ] button on load screen opens menu slider
-* [ ] prime server is displayed as disconnected + back up as connected
-* [ ] switch server 
-* [ ] loading screen disappears + loops are redrawn and can be switched
-* [ ] switch back
-* [ ] loading screen appears
-* [ ] restart prime server
-* [ ] prime server button is displayed as connected
-* [ ] loading screen disappears
-* [ ] prime server configuration has also changed according to what we changed on the backup server, no prime working again hint is shown
-* [ ] kill prime server again
-* [ ] switch server 
-* [ ] restart prime server
-* [ ] hint and start is shown, that prime is working again
-* [ ] click on page, hides hint
-* [ ] click on menu button hides star
-
-## server prime-backup configuration
-
-* [ ] do not have any server flagged as prime in vars.js
-* [ ] prime server should be the request server
-* [ ] flag one of the additional servers as prime
-* [ ] prime server should be this server
-
-## single server
-
-* [ ] remove server backup list
-* [ ] only one server button is displayed
-* [ ] test ui
-* [ ] verify audio
-* [ ] test reconnect see server reconnect - PRIME
 
 ## reload page
 
@@ -253,9 +149,9 @@ todo: stop single instance? (only ice? or gateway or mixer?)
 
 ## Test session reconnect for removed user
 * [ ] login as user1 (user1)
-* [ ] stop server
-* [ ] activate LDAP
-* [ ] start server
+* [ ] stop the vocs server
+* [ ] remove user1 at ov_cc ("Users and loops", Users, "Remove", "Save changes")
+* [ ] start the vocs server
 * [ ] -> user should get logged out (user is no longer valid)
 
 ## Test Login for users not imported from LDAP
@@ -266,6 +162,5 @@ todo: stop single instance? (only ice? or gateway or mixer?)
 
 ## Logout removed users
 * [ ] login as a user
-* [ ] remove this user from the LDAP/configuration
-* [ ] save configuration
+* [ ] remove this user at ov_cc ("Users and loops", Users, "Remove", "Save changes"), or in LDAP and import again ("Import users from LDAP")
 * [ ] -> user should get logged out (user is no longer valid)

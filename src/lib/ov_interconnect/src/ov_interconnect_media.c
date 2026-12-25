@@ -213,7 +213,6 @@ bool ov_interconnect_i_io_external_media(int socket, uint8_t events, void *userd
 
     uint8_t buffer[OV_UDP_PAYLOAD_OCTETS + SRTP_MAX_TRAILER_LEN] = {0};
     ov_socket_data remote = {};
-    socklen_t src_addr_len = sizeof(remote.sa);
 
     ov_interconnect *self = ov_interconnect_cast(userdata);
     if (!self)
@@ -226,14 +225,29 @@ bool ov_interconnect_i_io_external_media(int socket, uint8_t events, void *userd
         return true;
     }
 
-    ssize_t bytes = recvfrom(socket, (char *)buffer, sizeof(buffer), 0,
-                             (struct sockaddr *)&remote.sa, &src_addr_len);
+    struct iovec iov = {.iov_base = buffer, .iov_len = sizeof(buffer)};
+    struct msghdr msg = {0};
+    ssize_t bytes = 0;
+
+    do {
+        memset(&msg, 0, sizeof(msg));
+        msg.msg_name = &remote.sa;
+        msg.msg_namelen = (socklen_t)sizeof(remote.sa);
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        bytes = recvmsg(socket, &msg, 0);
+    } while ((bytes < 0) && (EINTR == errno));
 
     if (bytes < 1) {
-        if ((bytes < 0) &&
-            ((errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR)))
+        if ((bytes < 0) && ((errno == EAGAIN) || (errno == EWOULDBLOCK)))
             return true;
         goto error;
+    }
+
+    if (msg.msg_flags & MSG_TRUNC) {
+        ov_log_debug("%i - dropped datagram larger than %zu bytes", socket,
+                     sizeof(buffer));
+        return true;
     }
 
     if (!ov_socket_parse_sockaddr_storage(&remote.sa, remote.host,

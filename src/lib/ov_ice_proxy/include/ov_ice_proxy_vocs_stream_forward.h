@@ -34,6 +34,10 @@
 #include <ov_value/ov_value.h>
 #include <ov_net/ov_socket.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Stream forwarding target describing stream ID, SSRC, and destination socket. */
 typedef struct {
 
@@ -41,6 +45,8 @@ typedef struct {
     uint32_t ssrc;                  /**< RTP SSRC for the forwarded stream. */
     ov_socket_configuration socket; /**< Destination socket configuration for forwarded packets. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 } ov_ice_proxy_vocs_stream_forward_data;
 
 /*----------------------------------------------------------------------------*/
@@ -83,5 +89,10 @@ ov_value *ov_ice_proxy_vocs_stream_forward_data_to_value(
 /** Return true if data contains a valid stream ID, SSRC, and socket configuration. */
 bool ov_ice_proxy_vocs_stream_forward_data_check_valid(
     const ov_ice_proxy_vocs_stream_forward_data *data);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_ice_proxy_vocs_stream_forward_h */

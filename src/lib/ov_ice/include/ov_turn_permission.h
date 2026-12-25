@@ -36,9 +36,18 @@
 #include <ov_base/ov_node.h>
 #include <ov_net/ov_socket.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
-/** TURN peer permission entry tracking a permitted peer host and expiration. */
+/**
+ * TURN peer permission entry tracking a permitted peer host and expiration.
+ *
+ * Allocated by the library only: members are appended in later versions,
+ * sizeof is no contract.
+ */
 typedef struct ov_turn_permission {
 
     ov_node node;           /**< Intrusive list node for linking permissions. */
@@ -65,5 +74,10 @@ ov_turn_permission *ov_turn_permission_create(const char *host,
 
 /** Free an ov_turn_permission instance. */
 ov_turn_permission *ov_turn_permission_free(ov_turn_permission *self);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_turn_permission_h */

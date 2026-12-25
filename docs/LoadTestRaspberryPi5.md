@@ -87,7 +87,7 @@ The temperature never levelled off: after 10 minutes it was still rising into th
 
 ## Findings
 
-- **Heat sets the practical limit.** With passive cooling the Pi idles at 61–63 °C, passes its 80 °C soft limit within 2 minutes at 60 users, and throttles at 85 °C. The same 80 users were clean from a cool start and had stalls from a hot one. Under-voltage never occurred, so the power supply is not a factor.
+- **Heat sets the practical limit.** With passive cooling the Pi idles at 61–63 °C, passes its 80 °C soft limit within 3 minutes at 60 users, and throttles at 85 °C. The same 80 users were clean from a cool start and had stalls from a hot one. Under-voltage never occurred, so the power supply is not a factor.
 - **CPU is the next limit, and the mixers use it.** About 3.2 % of one core per user (one mixer per media session), plus roughly 0.3 % per user in the ICE proxy. At 100 users all four cores reach 100 %, the mixers miss their 20 ms cycle (`Timer expired` about 14,000 times a minute), and clients receive silence.
 - **The image allows 20 users.** It starts 20 mixers (`ov_cc_mixer.target.d/20-mixers.conf`, `image.sh`, `check.py`, `status_widget.py` in the raspi repository) and creates as many voice users. At 20 users the Pi uses 27 % CPU and stays near 65 °C.
 - **One mixer per media session, not per user.** Every open voice-client tab or device holds its own mixer until it closes; `media_per_user` allows up to 10 per user. During the test one forgotten browser tab held a mixer for the whole test, and the 21st session was refused with "no mixer available".

@@ -26,6 +26,16 @@
 
         CLI wrapper delegating LDAP user import to ov_ldap_import.
 
+        Names of users the import never writes as users of LDAP: the ones
+        of "control" (admins, daemon_users, vocs_users, with the defaults of
+        ov_core) and "reserved_users" of its config, and, with "cc_config"
+        (path of the config of ov_cc, e.g. /etc/openvocs/ov_cc/config.json),
+        the ones of "control" of that config. Without "cc_config" the lists
+        of this config are to be the ones of ov_cc: a uid of the directory
+        with the name of a user of ov_cc's config was written as a user of
+        LDAP otherwise (ov_cc drops it when it loads the domain file, see
+        ov_vocs_db_set_ldap_reserved_users).
+
         ------------------------------------------------------------------------
 */
 
@@ -82,10 +92,118 @@ static bool build_ldap_config(const ov_value *config, const char *host,
 
 /*----------------------------------------------------------------------------*/
 
+static bool push_names(ov_value *out, const ov_value *names,
+                       const char *fallback) {
+
+    if (!names) {
+
+        if (!fallback)
+            return true;
+
+        ov_value *name = ov_value_string(fallback);
+        if (!name || !ov_value_array_push(out, name)) {
+            ov_value_free(name);
+            return false;
+        }
+        return true;
+    }
+
+    if (!ov_value_is_array(names))
+        return false;
+
+    for (size_t i = 0; i < ov_value_array_count(names); i++) {
+
+        const char *str = ov_value_get_string(ov_value_array_get(names, i));
+        if (!str)
+            return false;
+
+        ov_value *name = ov_value_string(str);
+        if (!name || !ov_value_array_push(out, name)) {
+            ov_value_free(name);
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/* The names the import never takes: the users of the config of ov_cc
+ * (control/admins, daemon_users and vocs_users, with the defaults of ov_core,
+ * "ov_services" and "ov_vocs", if not set), as ov_core reserves them for its
+ * import (reserve_config_users), and those of "reserved_users". Else a uid of
+ * the directory with the name of one of them was written to the domain file
+ * as a user of LDAP, and its owner logged in with LDAP and the rights of the
+ * user of the config. NULL if one of the lists is no array of strings. */
+static bool push_control_users(ov_value *out, const ov_value *config) {
+
+    const ov_value *control = ov_value_object_get(config, OV_KEY_CONTROL);
+
+    return push_names(out, ov_value_object_get(control, "admins"), NULL) &&
+           push_names(out, ov_value_object_get(control, "daemon_users"),
+                      "ov_services") &&
+           push_names(out, ov_value_object_get(control, "vocs_users"),
+                      "ov_vocs");
+}
+
+/* With "cc_config": the users of control of that config (of ov_cc) too. null
+ * is not set (the default config shows the key that way: there may be no ov_cc
+ * at the host). A path set which cannot be loaded (or is no string) fails the import: the
+ * names it is to reserve are not known. */
+#define KEY_CC_CONFIG "cc_config"
+
+static ov_value *reserved_users_of(const ov_value *config) {
+
+    ov_value *out = ov_value_array();
+    ov_value *cc = NULL;
+
+    if (!out || !push_control_users(out, config) ||
+        !push_names(out, ov_value_object_get(config, "reserved_users"),
+                    NULL))
+        goto error;
+
+    const ov_value *cc_path = ov_value_object_get(config, KEY_CC_CONFIG);
+
+    if (cc_path && !ov_value_is_null(cc_path)) {
+
+        const char *path = ov_value_get_string(cc_path);
+
+        if (!path || (0 == path[0])) {
+            fprintf(stderr, KEY_CC_CONFIG " is to be the path of the config "
+                            "of ov_cc\n");
+            goto error;
+        }
+
+        cc = ov_config_load(path);
+
+        if (!cc) {
+            fprintf(stderr, "failed to load the config of ov_cc %s\n", path);
+            goto error;
+        }
+
+        if (!push_control_users(out, cc)) {
+            fprintf(stderr, "config of ov_cc %s: control/admins, "
+                            "daemon_users and vocs_users are to be arrays "
+                            "of names\n",
+                    path);
+            goto error;
+        }
+    }
+
+    ov_value_free(cc);
+    return out;
+
+error:
+    ov_value_free(cc);
+    return ov_value_free(out);
+}
+
+/*----------------------------------------------------------------------------*/
+
 int main(int argc, char **argv) {
 
     ov_value *config = NULL;
     ov_value *users = NULL;
+    ov_value *reserved = NULL;
     char *pass_read = NULL;
     ov_ldap_config ldap_cfg = {0};
 
@@ -144,6 +262,16 @@ int main(int argc, char **argv) {
         }
     }
 
+    reserved = reserved_users_of(config);
+    if (!reserved) {
+        fprintf(stderr,
+                "config %s: control/admins, daemon_users, vocs_users and "
+                "reserved_users are to be arrays of names (and those of "
+                "control of " KEY_CC_CONFIG ", if set)\n",
+                config_path);
+        goto error;
+    }
+
     if (!build_ldap_config(config, host, base, user, pass, domain, &ldap_cfg)) {
         fprintf(stderr, "invalid ldap configuration\n");
         goto error;
@@ -152,16 +280,22 @@ int main(int argc, char **argv) {
     fprintf(stdout, "using host %s user %s path %s\n", ldap_cfg.host,
             ldap_cfg.user, target_path);
 
-    users = ov_ldap_import_fetch_users(&ldap_cfg, timeout, NULL);
+    /* The ids the DB takes: with any other one ov_cc does not start */
+    users = ov_ldap_import_fetch_users(&ldap_cfg, timeout,
+                                       ov_ldap_import_valid_id);
     if (!users) {
         fprintf(stderr, "failed to generate users object\n");
         goto error;
     }
 
-    if (!ov_ldap_import_write_domain_file(target_path, domain, users, NULL))
+    if (!ov_ldap_import_write_domain_file_reserved(target_path, domain, users,
+                                                   NULL, reserved)) {
+        fprintf(stderr, "failed to write the users to %s\n", target_path);
         goto error;
+    }
 
     ov_arch_explicit_bzero(ldap_cfg.pass, sizeof(ldap_cfg.pass));
+    ov_value_free(reserved);
     ov_value_free(users);
     ov_value_free(config);
     ov_ldap_import_free_secret(pass_read);
@@ -169,6 +303,7 @@ int main(int argc, char **argv) {
 
 error:
     ov_arch_explicit_bzero(ldap_cfg.pass, sizeof(ldap_cfg.pass));
+    ov_value_free(reserved);
     ov_value_free(users);
     ov_value_free(config);
     ov_ldap_import_free_secret(pass_read);

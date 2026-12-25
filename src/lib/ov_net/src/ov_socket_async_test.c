@@ -31,7 +31,28 @@
 
         ------------------------------------------------------------------------
 */
+#include <netdb.h>
+#include <string.h>
+#include <unistd.h>
+
+/* getaddrinfo() hook for the free/detach race test: hosts named
+ * "uaf-slow.invalid" / "uaf-fast.invalid" block 300 ms / 30 ms and fail,
+ * every other host goes to the real resolver. */
+static int test_getaddrinfo(const char *host, const char *service,
+                            const struct addrinfo *hints,
+                            struct addrinfo **res) {
+
+    if (host && (0 == strncmp(host, "uaf-", 4))) {
+        *res = NULL;
+        usleep((0 == strncmp(host, "uaf-slow", 8)) ? 300 * 1000 : 30 * 1000);
+        return EAI_NONAME;
+    }
+    return getaddrinfo(host, service, hints, res);
+}
+
+#define getaddrinfo test_getaddrinfo
 #include "ov_socket_async.c"
+#undef getaddrinfo
 
 #include <ov_arch/testrun.h>
 
@@ -494,6 +515,147 @@ static int check_local_server_busy(void) {
 
 /*----------------------------------------------------------------------------*/
 
+typedef struct {
+    atomic_int cancelled;
+    atomic_bool called;
+} DetachTestCtx;
+
+static void detach_on_resolve(void *userdata, bool ok,
+                              const struct sockaddr_storage *addr,
+                              socklen_t addrlen, const char *ip, uint16_t port,
+                              ov_socket_error err) {
+
+    (void)ok;
+    (void)addr;
+    (void)addrlen;
+    (void)ip;
+    (void)port;
+    (void)err;
+
+    DetachTestCtx *ctx = userdata;
+    atomic_store(&ctx->called, true);
+}
+
+static void detach_on_cancel(void *userdata) {
+
+    DetachTestCtx *ctx = userdata;
+    atomic_fetch_add(&ctx->cancelled, 1);
+}
+
+static int check_free_does_not_block_on_hung_worker(void) {
+
+    ov_event_loop *loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 64, .max.timers = 32});
+    testrun(loop);
+
+    ov_socket_async *async = ov_socket_async_create(loop, 8, 1);
+    testrun(async);
+
+    /* Simulate a worker blocked in a slow getaddrinfo() call (400 ms). */
+    pthread_mutex_lock(&async->lock);
+    async->test_worker_delay_msec = 400;
+    pthread_mutex_unlock(&async->lock);
+
+    DetachTestCtx ctx = {0};
+    testrun(ov_socket_async_resolve(async, "127.0.0.1", 5060, UDP, AF_INET,
+                                    &ctx, detach_on_resolve, detach_on_cancel));
+
+    /* Give worker time to pick up the request and enter the 400 ms block. */
+    usleep(30 * 1000);
+
+    uint64_t t0 = ov_time_get_current_time_usecs();
+    testrun(NULL == ov_socket_async_free(async));
+    uint64_t elapsed_ms = (ov_time_get_current_time_usecs() - t0) / 1000ULL;
+
+    /* Must return promptly (~50 ms grace), well before the 400 ms worker. */
+    testrun(elapsed_ms < 250ULL);
+
+    /* Event loop can be freed immediately while detached worker is still busy. */
+    testrun(NULL == ov_event_loop_free(loop));
+
+    /* Wait for detached worker to finish, fire on_cancel, and self-free. */
+    for (int i = 0; (i < 100) && (0 == atomic_load(&ctx.cancelled)); i++)
+        usleep(10 * 1000);
+
+    testrun(1 == atomic_load(&ctx.cancelled));
+    testrun(!atomic_load(&ctx.called));
+
+    /* Brief grace so detached worker finishes async_destroy() before exit. */
+    usleep(30 * 1000);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+typedef struct {
+    atomic_int cancelled;
+    uint32_t sleep_msec;
+} LateCancelCtx;
+
+static void late_on_resolve(void *userdata, bool ok,
+                            const struct sockaddr_storage *addr,
+                            socklen_t addrlen, const char *ip, uint16_t port,
+                            ov_socket_error err) {
+
+    (void)userdata;
+    (void)ok;
+    (void)addr;
+    (void)addrlen;
+    (void)ip;
+    (void)port;
+    (void)err;
+}
+
+static void late_on_cancel(void *userdata) {
+
+    LateCancelCtx *ctx = userdata;
+    /* keep the caller inside ov_socket_async_free() while the slow worker
+     * finishes and frees the async object */
+    if (ctx->sleep_msec > 0)
+        usleep(ctx->sleep_msec * 1000);
+    atomic_fetch_add(&ctx->cancelled, 1);
+}
+
+static int check_free_late_cancel_after_detach(void) {
+
+    /* Two workers: one blocked 300 ms, one finishing inside the 50 ms join
+     * window of ov_socket_async_free(). The finished request is cancelled on
+     * the caller thread after the slow worker owns (and frees) the async
+     * object; that cancel must not touch the freed object (ASan/TSan). */
+    ov_event_loop *loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 64, .max.timers = 32});
+    testrun(loop);
+
+    ov_socket_async *async = ov_socket_async_create(loop, 8, 2);
+    testrun(async);
+
+    LateCancelCtx slow = {0};
+    LateCancelCtx fast = {.sleep_msec = 600};
+
+    testrun(ov_socket_async_resolve(async, "uaf-slow.invalid", 1, UDP, AF_INET,
+                                    &slow, late_on_resolve, late_on_cancel));
+    testrun(ov_socket_async_resolve(async, "uaf-fast.invalid", 1, UDP, AF_INET,
+                                    &fast, late_on_resolve, late_on_cancel));
+
+    usleep(10 * 1000);
+
+    testrun(NULL == ov_socket_async_free(async));
+
+    /* both callbacks ran on the caller thread before free returned */
+    testrun(1 == atomic_load(&fast.cancelled));
+    testrun(1 == atomic_load(&slow.cancelled));
+
+    testrun(NULL == ov_event_loop_free(loop));
+
+    /* grace for the detached worker to finish async_destroy() */
+    usleep(100 * 1000);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 static int all_tests(void) {
 
     testrun_init();
@@ -504,6 +666,8 @@ static int all_tests(void) {
     testrun_test(test_ov_socket_async_connect);
     testrun_test(check_free_within_callback);
     testrun_test(check_local_server_busy);
+    testrun_test(check_free_does_not_block_on_hung_worker);
+    testrun_test(check_free_late_cancel_after_detach);
     return testrun_counter;
 }
 

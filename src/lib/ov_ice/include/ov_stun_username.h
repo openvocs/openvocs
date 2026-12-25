@@ -42,6 +42,10 @@
 #ifndef ov_stun_username_h
 #define ov_stun_username_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define STUN_USERNAME 0x0006 /**< STUN USERNAME attribute type (RFC 5389). */
 
 #include <ov_base/ov_utf8.h>
@@ -117,5 +121,10 @@ bool ov_stun_username_encode(uint8_t *buffer, size_t length, uint8_t **next,
 */
 bool ov_stun_username_decode(const uint8_t *buffer, size_t length,
                              uint8_t **username, size_t *size);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_stun_username_h */

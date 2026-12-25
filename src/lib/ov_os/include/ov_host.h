@@ -32,6 +32,10 @@
 
 #include <ov_value/ov_value.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /**
  * Return the local system hostname as a newly allocated string.
  *
@@ -142,5 +146,10 @@ bool ov_host_is_safe_path(const char *path);
  * @return true if all restart commands succeeded, false otherwise.
  */
 bool ov_host_restart_services(void);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_host_h */

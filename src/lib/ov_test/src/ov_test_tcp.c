@@ -213,23 +213,34 @@ static void out(int lineno, char const *msg, ...) {
 
 /*----------------------------------------------------------------------------*/
 
-static int bound_port(int type, int port) {
-
-    /* Binds a socket of type to port of any interface (0: one chosen by
-     * the system) and returns the port it got, -1 if it could not. */
+static int socket_cloexec(int domain, int type) {
 
 #if defined(__linux__) && defined(SOCK_CLOEXEC)
-    int fd = socket(AF_INET, type | SOCK_CLOEXEC, 0);
+    int fd = socket(domain, type | SOCK_CLOEXEC, 0);
 #else
-    int fd = socket(AF_INET, type, 0);
+    int fd = socket(domain, type, 0);
+    if (0 <= fd)
+        (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
 #endif
+
+    return fd;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int bound_port(int type, int port) {
+
+    /* Binds a socket of type to port of all interfaces (INADDR_ANY; 0: one
+     * chosen by the system) and returns the port it got, -1 if it could not.
+     * A port in use on any IPv4 address (the loopback, one of the host)
+     * cannot be bound so: the caller may bind the port returned to any
+     * IPv4 address, INADDR_ANY included. Nothing listens, it is closed
+     * again at once. */
+
+    int fd = socket_cloexec(AF_INET, type);
 
     if (0 > fd)
         return -1;
-
-#if !defined(__linux__) || !defined(SOCK_CLOEXEC)
-    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
-#endif
 
     struct sockaddr_in sa = {
         .sin_family = AF_INET,
@@ -249,6 +260,71 @@ static int bound_port(int type, int port) {
     close(fd);
 
     return result;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The same for IPv6 (in6addr_any, IPV6_V6ONLY: the IPv4 side is checked by
+ * bound_port). -2 if the host has no IPv6: no socket of it to be had, or
+ * the wildcard address cannot be bound (EADDRNOTAVAIL, a kernel without an
+ * IPv6 address) */
+static int bound_port6(int type, int port) {
+
+    int fd = socket_cloexec(AF_INET6, type);
+
+    if (0 > fd) {
+        return ((EAFNOSUPPORT == errno) || (EPROTONOSUPPORT == errno))
+                   ? -2
+                   : -1;
+    }
+
+    int on = 1;
+    (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof(on));
+
+    struct sockaddr_in6 sa = {
+        .sin6_family = AF_INET6,
+        .sin6_port = htons((uint16_t)port),
+        .sin6_addr = in6addr_any,
+    };
+
+    socklen_t len = sizeof(sa);
+    int result = -1;
+
+    if ((0 == bind(fd, (struct sockaddr *)&sa, sizeof(sa))) &&
+        (0 == getsockname(fd, (struct sockaddr *)&sa, &len))) {
+
+        result = ntohs(sa.sin6_port);
+
+    } else if (EADDRNOTAVAIL == errno) {
+
+        result = -2;
+    }
+
+    close(fd);
+
+    return result;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* port is free for TCP and UDP on all IPv4 addresses, and on all IPv6 ones
+ * if the host has IPv6 */
+static bool port_is_free(int port) {
+
+    if ((0 >= port) || (port != bound_port(SOCK_STREAM, port)) ||
+        (port != bound_port(SOCK_DGRAM, port)))
+        return false;
+
+    const int types[] = {SOCK_STREAM, SOCK_DGRAM};
+
+    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+
+        int got = bound_port6(types[i], port);
+        if ((-2 != got) && (port != got))
+            return false;
+    }
+
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -274,8 +350,9 @@ static int unchecked_random_port(void) {
 int ov_test_get_random_port(void) {
 
     /* A port the system handed out for TCP, which could be bound for UDP
-     * as well. The port was a random number nobody had checked: now and
-     * then it was one in use, and the test using it failed.
+     * as well, on IPv4 and IPv6 (if the host has it). The port was a random
+     * number nobody had checked: now and then it was one in use, and the test
+     * using it failed.
      * It is free again when returned, so somebody else may still get it
      * before the caller binds it. */
 
@@ -283,12 +360,58 @@ int ov_test_get_random_port(void) {
 
         int port = bound_port(SOCK_STREAM, 0);
 
-        if ((0 < port) && (port == bound_port(SOCK_DGRAM, port)))
+        if (port_is_free(port))
             return port;
     }
 
     // no socket to be had: as good as it gets
     return unchecked_random_port();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int ov_test_bind_random_port(int type, int *port) {
+
+    if (port)
+        *port = -1;
+
+    if ((SOCK_STREAM != type) && (SOCK_DGRAM != type))
+        return -1;
+
+#if defined(__linux__) && defined(SOCK_CLOEXEC)
+    int fd = socket(AF_INET, type | SOCK_CLOEXEC, 0);
+#else
+    int fd = socket(AF_INET, type, 0);
+#endif
+
+    if (0 > fd)
+        return -1;
+
+#if !defined(__linux__) || !defined(SOCK_CLOEXEC)
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
+
+    struct sockaddr_in sa = {
+        .sin_family = AF_INET,
+        .sin_port = 0,
+        .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+    };
+
+    socklen_t len = sizeof(sa);
+
+    if ((0 != bind(fd, (struct sockaddr *)&sa, sizeof(sa))) ||
+        ((SOCK_STREAM == type) && (0 != listen(fd, SOMAXCONN))) ||
+        (0 != getsockname(fd, (struct sockaddr *)&sa, &len)) ||
+        (0 == sa.sin_port)) {
+
+        close(fd);
+        return -1;
+    }
+
+    if (port)
+        *port = ntohs(sa.sin_port);
+
+    return fd;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -650,7 +773,8 @@ static void handle_client_connection(int fd) {
 
 /*----------------------------------------------------------------------------*/
 
-static void serve_to_kill(int fd) {
+/* parent: ends as well once it is another one, as this one died */
+static void serve_to_kill(int fd, pid_t parent) {
 
     struct sockaddr_storage sa = {0};
     socklen_t sa_len = 0;
@@ -680,6 +804,7 @@ static void serve_to_kill(int fd) {
         }
 
         if (0 == ready) {
+            if (parent != getppid()) break;
             continue;
         }
 
@@ -990,6 +1115,7 @@ static void ensure_we_die_with_parent(void) {
 #if defined __linux__
     prctl(PR_SET_PDEATHSIG, SIGHUP);
 #endif
+    // (elsewhere serve_to_kill looks for its parent)
 }
 
 /*----------------------------------------------------------------------------*/
@@ -1063,6 +1189,7 @@ bool ov_test_tcp_server(pid_t *server_pid, int *server_port,
 
     fflush(0);
 
+    const pid_t parent = getpid();
     pid_t pid = fork();
 
     if (0 > pid) {
@@ -1077,7 +1204,7 @@ bool ov_test_tcp_server(pid_t *server_pid, int *server_port,
         ensure_we_die_with_parent();
         cb_client_fd_userdata = cfg.userdata;
         cb_serve_client = cfg.serve_client_callback;
-        serve_to_kill(ss.fd);
+        serve_to_kill(ss.fd, parent);
 
         if (0 != g_log_file) {
             fflush(g_log_file);

@@ -1660,7 +1660,57 @@ static int check_comment_header_failure_stays(void) {
 
 /*----------------------------------------------------------------------------*/
 
-OV_TEST_RUN("ov_format_ogg_opus", initialize, check_chained_stream_has_headers, check_foreign_serial, check_id_header_failure_stays, check_comment_header_failure_stays,
+/* A comment header larger than the reader accepts was written, and the file
+ * could not be opened again */
+static int check_comment_header_too_large(void) {
+
+    // behind the ID: vendor, number of comments, then "K=" and the value
+    const size_t overhead = 4 + strlen("Ivaldi") + 4 + 4 + 2;
+    const size_t most = MAX_COMMENT_PACKET_OCTETS - overhead;
+
+    char *value = malloc(most + 2);
+    testrun(0 != value);
+    memset(value, 'a', most + 1);
+    value[most + 1] = 0;
+
+    ov_format *mem = ov_format_from_memory(0, 128, OV_WRITE);
+    ov_format *opus = ov_format_ogg_opus_create(mem, 0);
+    testrun(0 != opus);
+
+    testrun(!ov_format_ogg_opus_comment_set(opus, 0, "v"));
+    testrun(!ov_format_ogg_opus_comment_set(opus, "K", 0));
+    testrun(!ov_format_ogg_opus_comment_set(opus, "K", value));
+    testrun(0 == ov_format_ogg_opus_comment(opus, "K"));
+
+    // the largest one, there is no space for another one then
+    value[most] = 0;
+    testrun(ov_format_ogg_opus_comment_set(opus, "K", value));
+    testrun(!ov_format_ogg_opus_comment_set(opus, "L", ""));
+
+    ov_buffer chunk = {.start = (uint8_t *)"audio", .length = 5};
+    testrun(5 == ov_format_payload_write_chunk(opus, &chunk));
+
+    ov_buffer written = ov_format_get_memory(opus);
+    testrun(0 != written.start);
+
+    ov_format *in = ov_format_from_memory(written.start, written.length,
+                                          OV_READ);
+    ov_format *reader = ov_format_ogg_opus_create(in, 0);
+    testrun(0 != reader);
+    char const *read = ov_format_ogg_opus_comment(reader, "K");
+    testrun(0 != read);
+    testrun(0 == strcmp(value, read));
+
+    reader = ov_format_close(reader);
+    opus = ov_format_close(opus);
+    free(value);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+OV_TEST_RUN("ov_format_ogg_opus", initialize, check_comment_header_too_large, check_chained_stream_has_headers, check_foreign_serial, check_id_header_failure_stays, check_comment_header_failure_stays,
             check_headers_one_packet_each,
             check_writing, check_granule_positions, check_headers_from_outside,
             test_id_header, test_comment_header, test_ov_format_ogg_opus_create,

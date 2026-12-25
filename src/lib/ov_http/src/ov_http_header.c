@@ -247,7 +247,7 @@ ov_http_parser_state ov_http_pointer_parse_request_line(
     end = memchr(ptr, ' ', size);
     if (!end) {
 
-        if (size > PATH_MAX)
+        if (size > OV_HTTP_MAX_URI_BYTES)
             goto error;
 
         if (lineend)
@@ -257,7 +257,7 @@ ov_http_parser_state ov_http_pointer_parse_request_line(
 
     } else {
 
-        if ((end - ptr) > PATH_MAX)
+        if ((end - ptr) > OV_HTTP_MAX_URI_BYTES)
             goto error;
 
         if (lineend && ((lineend - buffer) < (end - buffer)))

@@ -534,6 +534,31 @@ int test_io_external_media(void) {
                                                 OV_EVENT_IO_IN, self));
     testrun(32 == udp_recv(udp, buffer, sizeof(buffer), true));
 
+    /* The same request at the start of a datagram larger than the buffer
+     * (MSG_TRUNC): dropped, not answered, nothing left at the socket */
+
+    uint8_t oversized[OV_UDP_PAYLOAD_OCTETS + SRTP_MAX_TRAILER_LEN + 100] = {0};
+    memcpy(oversized, request, sizeof(request));
+    testrun(sizeof(oversized) == sendto(udp, oversized, sizeof(oversized), 0,
+                                        (struct sockaddr *)&media,
+                                        sizeof(struct sockaddr_in)));
+    testrun(wait_readable(self->socket.media, 2000));
+    testrun(ov_interconnect_i_io_external_media(self->socket.media,
+                                                OV_EVENT_IO_IN, self));
+    testrun(-1 == udp_recv(udp, buffer, sizeof(buffer), false));
+    testrun(-1 == recv(self->socket.media, buffer, sizeof(buffer),
+                       MSG_DONTWAIT));
+    testrun((EAGAIN == errno) || (EWOULDBLOCK == errno));
+
+    // the request itself still is answered
+    testrun(sizeof(request) == sendto(udp, request, sizeof(request), 0,
+                                      (struct sockaddr *)&media,
+                                      sizeof(struct sockaddr_in)));
+    testrun(wait_readable(self->socket.media, 2000));
+    testrun(ov_interconnect_i_io_external_media(self->socket.media,
+                                                OV_EVENT_IO_IN, self));
+    testrun(32 == udp_recv(udp, buffer, sizeof(buffer), true));
+
     // (7) RTP of a loop: for each session, none is an error
 
     ov_value *loops = generate_loop_config();

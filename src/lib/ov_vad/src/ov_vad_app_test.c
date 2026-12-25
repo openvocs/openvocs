@@ -28,6 +28,8 @@
         ------------------------------------------------------------------------
 */
 #include "../include/ov_vad_core.h"
+#include <ov_app/ov_app.h>
+#include <ov_value/ov_value_api.h>
 #include <stdbool.h>
 
 /* A core which refuses to be freed, while core_free_refuses
@@ -38,7 +40,21 @@ static ov_vad_core *test_core_free(ov_vad_core *core) {
 }
 #define OV_VAD_APP_CORE_FREE test_core_free
 
+/* The next message of this event cannot be sent */
+static const char *event_not_sent = NULL;
+static bool test_app_send(ov_app *self, int socket, const ov_value *msg) {
+
+    if (!event_not_sent || !ov_value_api_event_is(msg, event_not_sent))
+        return ov_app_send(self, socket, msg);
+
+    event_not_sent = NULL;
+    return false;
+}
+
+#define ov_app_send test_app_send
 #include "ov_vad_app.c"
+#undef ov_app_send
+
 #include <ov_test/testrun.h>
 
 /*
@@ -52,8 +68,22 @@ static ov_vad_core *test_core_free(ov_vad_core *core) {
 static ov_event_loop *g_loop = 0;
 static ov_io *g_io = 0;
 
-#define TEST_PASSWORD_PATH "/tmp/ov_vad_app_test_password"
-#define TEST_WRONG_PASSWORD_PATH "/tmp/ov_vad_app_test_password_wrong"
+/* (with the pid: another run on this host has its own) */
+static const char *test_password_path(void) {
+
+    static char path[100];
+    snprintf(path, sizeof(path), "/tmp/ov_vad_app_test_password_%li", (long)getpid());
+    return path;
+}
+#define TEST_PASSWORD_PATH test_password_path()
+/* (with the pid: another run on this host has its own) */
+static const char *test_wrong_password_path(void) {
+
+    static char path[100];
+    snprintf(path, sizeof(path), "/tmp/ov_vad_app_test_password_wrong_%li", (long)getpid());
+    return path;
+}
+#define TEST_WRONG_PASSWORD_PATH test_wrong_password_path()
 
 static bool write_file(char const *path, char const *content) {
 
@@ -380,7 +410,7 @@ int test_cb_loops(void) {
 
 /* A manager telling `count` loops, on a unicast host which is not ours: the
  * VAD keeps such loops, without a socket */
-static ov_value *many_loops_response(size_t count) {
+static ov_value *many_loops_named(char const *prefix, size_t count) {
 
     ov_value *msg = json_from_string(
         "{\"event\":\"loops\",\"response\":{\"loops\":{}}}");
@@ -389,7 +419,7 @@ static ov_value *many_loops_response(size_t count) {
     for (size_t i = 0; (0 != loops) && (i < count); ++i) {
 
         char name[32] = {0};
-        snprintf(name, sizeof(name), "loop%zu", i);
+        snprintf(name, sizeof(name), "%s%zu", prefix, i);
 
         char str[256] = {0};
         snprintf(str, sizeof(str),
@@ -403,6 +433,11 @@ static ov_value *many_loops_response(size_t count) {
     }
 
     return msg;
+}
+
+static ov_value *many_loops_response(size_t count) {
+
+    return many_loops_named("loop", count);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -474,6 +509,20 @@ int test_cb_loops_limit(void) {
     for (size_t i = 0; i < 3; ++i) {
         testrun(ov_vad_core_has_loop(app->vad, known[i]));
     }
+
+    /* Other loops instead of the ones before: the ones which are gone do not
+     * count, though they are dropped at the end of the update */
+    size_t const many = (3 * OV_VAD_APP_MAX_LOOPS) / 4;
+    msg = many_loops_named("a", many);
+    cb_loops(app, "loops", 1, msg);
+    msg = ov_value_free(msg);
+    testrun(many == ov_vad_core_count_loops(app->vad));
+    msg = many_loops_named("b", many);
+    cb_loops(app, "loops", 1, msg);
+    msg = ov_value_free(msg);
+    testrun(many == ov_vad_core_count_loops(app->vad));
+    testrun(ov_vad_core_has_loop(app->vad, "b0"));
+    testrun(!ov_vad_core_has_loop(app->vad, "a0"));
 
     /* The limit at work: what is beyond it is told once */
 
@@ -621,6 +670,7 @@ struct manager {
     size_t registered;
     size_t loops_asked;
     bool refuse_register;
+    bool refuse_loops;
     int loop_port;
 
     size_t vads;
@@ -672,6 +722,12 @@ static void manager_loops(void *userdata, const char *name, int socket,
     UNUSED(name);
 
     ++g_manager.loops_asked;
+
+    if (g_manager.refuse_loops) {
+        manager_send(socket,
+                     ov_value_api_create_error_response(input, 1, "refused"));
+        return;
+    }
 
     char str[300] = {0};
     snprintf(str, sizeof(str),
@@ -888,6 +944,33 @@ int test_manager_misses_nothing(void) {
     g_manager.refuse_register = false;
     n = 4;
     testrun(run_until(loops_asked_at_least, &n, 5000000));
+
+    // The same if it does not tell them: it was never asked again
+    g_manager.refuse_loops = true;
+    testrun(ov_app_close(g_manager.app, g_manager.socket));
+    n = 6;
+    testrun(run_until(loops_asked_at_least, &n, 10000000));
+    testrun(1 == ov_vad_core_count_loops(app->vad));
+    g_manager.refuse_loops = false;
+    n = 7;
+    testrun(run_until(loops_asked_at_least, &n, 10000000));
+
+    // Nor if it cannot be asked: it connects again
+    size_t registered = g_manager.registered;
+    event_not_sent = OV_KEY_REGISTER;
+    testrun(ov_app_close(g_manager.app, g_manager.socket));
+    n = 8;
+    testrun(run_until(loops_asked_at_least, &n, 10000000));
+    testrun(!event_not_sent);
+    testrun(registered + 1 == g_manager.registered);
+
+    event_not_sent = OV_KEY_LOOPS;
+    testrun(ov_app_close(g_manager.app, g_manager.socket));
+    n = 9;
+    testrun(run_until(loops_asked_at_least, &n, 10000000));
+    testrun(!event_not_sent);
+    testrun(registered + 3 == g_manager.registered);
+
     g_manager.refuse_register = true;
 
     // Still knows its loops

@@ -87,6 +87,10 @@ static void fake_reset(void) {
     atomic_store(&fake.alive, 0);
 }
 
+/* The stubs replace the functions of libldap for ov_ldap: visible outside
+ * of this program, though it is built with -fvisibility=hidden */
+#pragma GCC visibility push(default)
+
 int ldap_initialize(LDAP **ldp, LDAP_CONST char *url) {
     snprintf(fake.url, sizeof(fake.url), "%s", url);
     atomic_fetch_add(&fake.inits, 1);
@@ -136,10 +140,21 @@ int ldap_sasl_bind_s(LDAP *ld, LDAP_CONST char *dn, LDAP_CONST char *mechanism,
     return fake.bind_result;
 }
 
-int ldap_search_ext_s(LDAP *ld, LDAP_CONST char *base, int scope,
-                      LDAP_CONST char *filter, char **attrs, int attrsonly,
-                      LDAPControl **s, LDAPControl **c, struct timeval *timeout,
-                      int sizelimit, LDAPMessage **res) {
+/* A search (ldap_search_ext) is read message by message (ldap_result):
+ * one for each entry, then the result */
+
+struct fake_msg {
+
+    int type;
+    struct fake_entry *entry;
+};
+
+static size_t fake_cursor = 0;
+
+int ldap_search_ext(LDAP *ld, LDAP_CONST char *base, int scope,
+                    LDAP_CONST char *filter, char **attrs, int attrsonly,
+                    LDAPControl **s, LDAPControl **c, struct timeval *timeout,
+                    int sizelimit, int *msgidp) {
     UNUSED(ld);
     UNUSED(base);
     UNUSED(scope);
@@ -150,9 +165,31 @@ int ldap_search_ext_s(LDAP *ld, LDAP_CONST char *base, int scope,
     UNUSED(c);
     UNUSED(timeout);
     UNUSED(sizelimit);
-    *res = (LDAPMessage *)calloc(1, 16);
-    atomic_fetch_add(&fake.alive, 1);
+    fake_cursor = 0;
+    *msgidp = 1;
     return LDAP_SUCCESS;
+}
+
+int ldap_result(LDAP *ld, int msgid, int all, struct timeval *timeout,
+                LDAPMessage **result) {
+    UNUSED(ld);
+    UNUSED(msgid);
+    UNUSED(all);
+    UNUSED(timeout);
+
+    struct fake_msg *msg = calloc(1, sizeof(struct fake_msg));
+    if (!msg) return -1;
+    atomic_fetch_add(&fake.alive, 1);
+
+    if (fake_cursor < fake.count) {
+        msg->type = LDAP_RES_SEARCH_ENTRY;
+        msg->entry = &fake.entries[fake_cursor++];
+    } else {
+        msg->type = LDAP_RES_SEARCH_RESULT;
+    }
+
+    *result = (LDAPMessage *)msg;
+    return msg->type;
 }
 
 int ldap_msgfree(LDAPMessage *lm) {
@@ -163,22 +200,31 @@ int ldap_msgfree(LDAPMessage *lm) {
     return LDAP_RES_SEARCH_RESULT;
 }
 
-int ldap_count_entries(LDAP *ld, LDAPMessage *chain) {
+int ldap_parse_result(LDAP *ld, LDAPMessage *res, int *errcodep,
+                      char **matcheddnp, char **diagmsgp, char ***referralsp,
+                      LDAPControl ***serverctrls, int freeit) {
     UNUSED(ld);
-    UNUSED(chain);
-    return (int)fake.count;
+    UNUSED(matcheddnp);
+    UNUSED(diagmsgp);
+    UNUSED(referralsp);
+    UNUSED(serverctrls);
+    if (errcodep) *errcodep = LDAP_SUCCESS;
+    if (freeit) ldap_msgfree(res);
+    return LDAP_SUCCESS;
+}
+
+int ldap_abandon_ext(LDAP *ld, int msgid, LDAPControl **s, LDAPControl **c) {
+    UNUSED(ld);
+    UNUSED(msgid);
+    UNUSED(s);
+    UNUSED(c);
+    return LDAP_SUCCESS;
 }
 
 LDAPMessage *ldap_first_entry(LDAP *ld, LDAPMessage *chain) {
     UNUSED(ld);
-    UNUSED(chain);
-    return fake.count ? (LDAPMessage *)&fake.entries[0] : NULL;
-}
-
-LDAPMessage *ldap_next_entry(LDAP *ld, LDAPMessage *entry) {
-    UNUSED(ld);
-    size_t i = (size_t)((struct fake_entry *)entry - fake.entries) + 1;
-    return (i < fake.count) ? (LDAPMessage *)&fake.entries[i] : NULL;
+    struct fake_msg *msg = (struct fake_msg *)chain;
+    return msg ? (LDAPMessage *)msg->entry : NULL;
 }
 
 static struct berval **fake_values(const char **values, size_t count) {
@@ -240,6 +286,8 @@ void ldap_value_free_len(struct berval **vals) {
     free(vals);
     atomic_fetch_sub(&fake.alive, 1);
 }
+
+#pragma GCC visibility pop
 
 #if defined(__APPLE__)
 
@@ -332,8 +380,110 @@ static int check_ldap_filter_users(void) {
     testrun(NULL == ov_value_object_get(users, ".hidden"));
     testrun(NULL == ov_value_object_get(users, "../esc"));
     testrun(NULL == ov_value_object_get(users, "config.json"));
-
     users = ov_value_free(users);
+
+    /* reserved names (users of the config of a service): never taken from
+     * the directory, in any ASCII case, whether in the DB or not */
+    ov_value *reserved = ov_value_array();
+    testrun(ov_value_array_push(reserved, ov_value_string("ctl_admin")));
+    testrun(ov_value_array_push(reserved, ov_value_string("ov_vocs")));
+    testrun(ov_value_array_push(reserved, ov_value_string("alice")));
+
+    ov_value *invalid = ov_value_array();
+    testrun(ov_value_array_push(invalid, ov_value_int(1)));
+    testrun(!ov_vocs_db_set_ldap_reserved_users(NULL, reserved));
+    testrun(!ov_vocs_db_set_ldap_reserved_users(db, invalid));
+    invalid = ov_value_free(invalid);
+
+    testrun(ov_vocs_db_set_ldap_reserved_users(db, reserved));
+    reserved = ov_value_free(reserved); // copied
+
+    users = ov_value_object();
+    testrun(ov_value_object_set(users, "ctl_admin", ov_value_object()));
+    testrun(ov_value_object_set(users, "OV_VOCS", ov_value_object()));
+    testrun(ov_value_object_set(users, "alice", ov_value_object()));
+    testrun(ov_value_object_set(users, "carol", ov_value_object()));
+
+    testrun(ov_vocs_db_i_ldap_filter_users(db, "dom1", users));
+    testrun(NULL == ov_value_object_get(users, "ctl_admin"));
+    testrun(NULL == ov_value_object_get(users, "OV_VOCS"));
+    testrun(NULL == ov_value_object_get(users, "alice"));
+    testrun(NULL != ov_value_object_get(users, "carol"));
+    users = ov_value_free(users);
+
+    /* Users of LDAP with a reserved name in the DB before (imported before
+     * the name was reserved): dropped when the names are set, in any case,
+     * a local one is kept (none reserved while they are injected: the
+     * inject drops them too, see below) */
+    testrun(ov_vocs_db_set_ldap_reserved_users(db, NULL));
+    testrun(ov_vocs_db_create_entity(db, OV_VOCS_DB_USER, "Ctl_Admin",
+                                     OV_VOCS_DB_SCOPE_DOMAIN, "dom1"));
+    testrun(ov_vocs_db_create_entity(db, OV_VOCS_DB_USER, "dave",
+                                     OV_VOCS_DB_SCOPE_DOMAIN, "dom1"));
+    ov_value *all = ov_vocs_db_eject(db, OV_VOCS_DB_TYPE_AUTH);
+    testrun(all);
+    const char *flagged[] = {"Ctl_Admin", "dave"};
+    for (size_t i = 0; i < 2; ++i) {
+        ov_value *u = ov_value_object_get(
+            ov_value_object_get(ov_value_object_get(all, "dom1"), "users"),
+            flagged[i]);
+        testrun(u && ov_value_object_set(u, "ldap", ov_value_true()));
+    }
+    testrun(ov_vocs_db_inject(db, OV_VOCS_DB_TYPE_AUTH, all));
+    testrun(ov_vocs_db_user_is_ldap(db, "Ctl_Admin"));
+    testrun(ov_vocs_db_user_is_ldap(db, "dave"));
+    testrun(!ov_vocs_db_user_is_ldap(db, "alice"));
+
+    reserved = ov_value_array();
+    testrun(ov_value_array_push(reserved, ov_value_string("ctl_admin")));
+    testrun(ov_value_array_push(reserved, ov_value_string("alice")));
+    testrun(ov_vocs_db_set_ldap_reserved_users(db, reserved));
+    reserved = ov_value_free(reserved);
+
+    testrun(!ov_vocs_db_entity_exists(db, OV_VOCS_DB_USER, "Ctl_Admin"));
+    testrun(ov_vocs_db_entity_exists(db, OV_VOCS_DB_USER, "dave"));
+    testrun(ov_vocs_db_entity_exists(db, OV_VOCS_DB_USER, "alice"));
+    testrun(ov_vocs_db_user_is_ldap_reserved(db, "CTL_ADMIN"));
+    testrun(ov_vocs_db_user_is_ldap_reserved(db, "alice"));
+    testrun(!ov_vocs_db_user_is_ldap_reserved(db, "dave"));
+
+    /* Injected (loaded, or replaced by somebody) with users of LDAP of a
+     * reserved name: dropped as by ov_vocs_db_set_ldap_reserved_users, a
+     * local one is kept */
+    all = ov_vocs_db_eject(db, OV_VOCS_DB_TYPE_AUTH);
+    testrun(all);
+    ov_value *dom1_users =
+        ov_value_object_get(ov_value_object_get(all, "dom1"), "users");
+    testrun(dom1_users);
+    ov_value *again = ov_value_object();
+    testrun(ov_value_object_set(again, "ldap", ov_value_true()));
+    testrun(ov_value_object_set(dom1_users, "CTL_admin", again));
+    testrun(ov_value_object_set(
+        ov_value_object_get(dom1_users, "alice"), "ldap", ov_value_false()));
+    testrun(ov_vocs_db_inject(db, OV_VOCS_DB_TYPE_AUTH, all));
+    testrun(!ov_vocs_db_entity_exists(db, OV_VOCS_DB_USER, "CTL_admin"));
+    testrun(ov_vocs_db_entity_exists(db, OV_VOCS_DB_USER, "alice"));
+    testrun(ov_vocs_db_user_is_ldap(db, "dave"));
+
+    all = ov_vocs_db_eject(db, OV_VOCS_DB_TYPE_AUTH);
+    testrun(all);
+    dom1_users =
+        ov_value_object_get(ov_value_object_get(all, "dom1"), "users");
+    testrun(ov_value_object_set(
+        ov_value_object_get(dom1_users, "alice"), "ldap", ov_value_true()));
+    testrun(ov_vocs_db_i_replace_auth(db, all));
+    testrun(!ov_vocs_db_entity_exists(db, OV_VOCS_DB_USER, "alice"));
+    testrun(ov_vocs_db_user_is_ldap(db, "dave"));
+
+    // none reserved any more
+    testrun(ov_vocs_db_set_ldap_reserved_users(db, NULL));
+    testrun(!ov_vocs_db_user_is_ldap_reserved(db, "alice"));
+    users = ov_value_object();
+    testrun(ov_value_object_set(users, "ctl_admin", ov_value_object()));
+    testrun(ov_vocs_db_i_ldap_filter_users(db, "dom1", users));
+    testrun(NULL != ov_value_object_get(users, "ctl_admin"));
+    users = ov_value_free(users);
+
     db = ov_vocs_db_free(db);
     return testrun_log_success();
 }

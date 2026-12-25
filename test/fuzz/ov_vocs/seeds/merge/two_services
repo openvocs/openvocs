@@ -1,0 +1,12 @@
+1{"event":"register","uuid":"1"}
+2{"event":"register","uuid":"1"}
+2{"event":"merges","uuid":"2"}
+m12
+2{"event":"merge","parameter":{"id":"x","active":true}}
+1{"event":"merge","parameter":{"id":"x","active":true}}
+1{"event":"merge","parameter":{"id":1,"active":1}}
+c1
+2{"event":"register","uuid":"1"}
+2{"event":"merges","uuid":"2"}
+Ux
+c2

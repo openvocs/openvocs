@@ -12,23 +12,52 @@ if [ "$1" = "configure" ]; then
             --shell /usr/sbin/nologin openvocs
     fi
 
-    if [ ! -L /var/lib/openvocs ]; then
+    # A link instead of the directory is one of root (/var/lib is root's): what
+    # it leads to is used as it is (as ov_config.sh does, see real_dir), the
+    # directories below are created there
+    if [ -L /var/lib/openvocs ]; then
+        [ -d /var/lib/openvocs ] || echo "/var/lib/openvocs is a link to no" \
+            "directory: create it, and run ov_config.sh" >&2
+    else
         install -d -m 0750 -o openvocs -g openvocs /var/lib/openvocs
-        # the directory is the one of openvocs: whatever is at ./sessions may be
-        # swapped for a link meanwhile, so it is changed to and set as "."
+    fi
+    if [ -d /var/lib/openvocs ]; then
+        # the directory is the one of openvocs: whatever is at ./NAME may be
+        # swapped for a link meanwhile, so it is changed to and set as ".". The
+        # units hide some of them from other services (InaccessiblePaths=-,
+        # which skips a missing one): they are there before. recorder and
+        # recordings (of ov_recorder) as ov_config.sh creates them, 0700.
+        for d in sessions license recorder recordings; do
+            (
+                cd -P -- /var/lib/openvocs &&
+                BASE="$(pwd -P)" &&
+                { mkdir "./$d" 2>/dev/null || true; } &&
+                cd -P -- "./$d" &&
+                [ "$(pwd -P)" = "$BASE/$d" ] &&
+                chown openvocs:openvocs . &&
+                chmod 0700 .
+            ) || echo "/var/lib/openvocs/$d is no directory of its own" \
+                "(a link?), it is left as it is" >&2
+        done
+    fi
+    if [ -L /var/log/openvocs ]; then
+        [ -d /var/log/openvocs ] || echo "/var/log/openvocs is a link to no" \
+            "directory: create it, and run ov_config.sh" >&2
+    else
+        install -d -m 0750 -o openvocs -g openvocs /var/log/openvocs
+    fi
+    if [ -d /var/log/openvocs ]; then
+        # the messages of ov_cc (ov_cc_vocs writes to /var/log/openvocs as well)
         (
-            cd -P -- /var/lib/openvocs &&
+            cd -P -- /var/log/openvocs &&
             BASE="$(pwd -P)" &&
-            { mkdir ./sessions 2>/dev/null || true; } &&
-            cd -P -- ./sessions &&
-            [ "$(pwd -P)" = "$BASE/sessions" ] &&
+            { mkdir ./messages 2>/dev/null || true; } &&
+            cd -P -- ./messages &&
+            [ "$(pwd -P)" = "$BASE/messages" ] &&
             chown openvocs:openvocs . &&
             chmod 0700 .
-        ) || echo "/var/lib/openvocs/sessions is no directory of its own" \
+        ) || echo "/var/log/openvocs/messages is no directory of its own" \
             "(a link?), it is left as it is" >&2
-    fi
-    if [ ! -L /var/log/openvocs ]; then
-        install -d -m 0750 -o openvocs -g openvocs /var/log/openvocs
     fi
 
     # up to 4.0.3 it was config.json, the units name config.yaml (JSON is YAML)
@@ -42,11 +71,23 @@ if [ "$1" = "configure" ]; then
                 mv -T ./config.json ./config.yaml
             fi
             chown -h root:openvocs .
-            chmod 1775 .
+            chmod 0755 .
             if [ -f ./ov_config.sh ] && [ ! -L ./ov_config.sh ]; then
                 chown -h root:root ./ov_config.sh
                 chmod 0755 ./ov_config.sh
             fi
+            # the directories of the package are root:root 0755 (dpkg): as
+            # those of rpm root:openvocs 0750. One of openvocs (4.5.7) is left
+            # to ov_config.sh, and one within it (it may replace that).
+            for d in services certificate ov_cc_interconnect ov_cc \
+                ov_cc/domains ov_cc_vocs ov_cc_vocs/domains; do
+                if [ -d "./$d" ] && [ ! -L "./$d" ] &&
+                    [ "$(stat -c %u -- "./$d")" = 0 ] &&
+                    [ "$(stat -c %u -- "$(dirname -- "./$d")")" = 0 ]; then
+                    chown -h root:openvocs "./$d"
+                    chmod 0750 "./$d"
+                fi
+            done
         )
     fi
 

@@ -225,6 +225,8 @@ static Connection *web_connection(ov_io *io, int *peer) {
     conn->type = OV_IO_WEB_CONNECTION;
     conn->listener = 999;
     snprintf(conn->domain, sizeof(conn->domain), "%s", TEST_DOMAIN);
+    // (a client without Origin, as the tests send most upgrades)
+    conn->https.allow_missing_origin = true;
 
     *peer = sp[1];
     return conn;
@@ -250,6 +252,18 @@ static Connection *websocket_connection(ov_io *io, int *peer) {
 static bool has_connection(ov_io *io, int socket) {
 
     return NULL != ov_dict_get(io->connections, (void *)(intptr_t)socket);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The connection of a message which was too large: the peer has time to read the
+ * Close frame, what it sends is dropped (linger_start). Closed here. */
+static bool refused_with_time(ov_io *io, Connection *conn) {
+
+    const int socket = conn->socket;
+
+    return conn->lingering && has_connection(io, socket) &&
+           ov_io_close(io, socket) && !has_connection(io, socket);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -730,8 +744,9 @@ int test_upgrade(void) {
                      "Connection: Upgrade\r\n"
                      "Sec-WebSocket-Key: " UPGRADE_KEY "\r\n"
                      "Sec-WebSocket-Version: 13\r\n\r\n",
-        REQUEST_LINE "Upgrade: websocket\r\n"
-                     "Upgrade: websocket\r\n"
+        // (Upgrade as several lines, a list: none of them websocket)
+        REQUEST_LINE "Upgrade: h2c\r\n"
+                     "Upgrade: websocket2\r\n"
                      "Connection: Upgrade\r\n"
                      "Sec-WebSocket-Key: " UPGRADE_KEY "\r\n"
                      "Sec-WebSocket-Version: 13\r\n\r\n",
@@ -1139,8 +1154,8 @@ int test_unauthenticated_limit(void) {
     int socket = conn->socket;
     testrun(input_frame(io, conn, 0x81, "{\"n\":1}"));
     testrun(1 == data.events);
-    testrun(!input_frame(io, conn, 0x81, large));
-    testrun(!has_connection(io, socket));
+    testrun(input_frame(io, conn, 0x81, large));
+    testrun(refused_with_time(io, conn));
     testrun(1 == data.events);
     close(peer);
 
@@ -1149,8 +1164,8 @@ int test_unauthenticated_limit(void) {
     testrun(conn);
     socket = conn->socket;
     testrun(input_frame(io, conn, 0x01, "{\"n\":2,\"s\":"));
-    testrun(!input_frame(io, conn, 0x80, "\"more than 20\"}"));
-    testrun(!has_connection(io, socket));
+    testrun(input_frame(io, conn, 0x80, "\"more than 20\"}"));
+    testrun(refused_with_time(io, conn));
     close(peer);
 
     // a JSON value over several messages
@@ -1160,8 +1175,8 @@ int test_unauthenticated_limit(void) {
     testrun(input_frame(io, conn, 0x81, "{\"n\":3,"));
     testrun(input_frame(io, conn, 0x81, "\"s\":\"0123"));
     testrun(has_connection(io, socket));
-    testrun(!input_frame(io, conn, 0x81, "456789\"}"));
-    testrun(!has_connection(io, socket));
+    testrun(input_frame(io, conn, 0x81, "456789\"}"));
+    testrun(refused_with_time(io, conn));
     testrun(1 == data.events);
     close(peer);
 
@@ -1419,8 +1434,8 @@ int test_fragmentation(void) {
     testrun(input_frame(io, conn, 0x00, ""));
     testrun(has_connection(io, socket));
 
-    testrun(!input_frame(io, conn, 0x80, "\"}"));
-    testrun(!has_connection(io, socket));
+    testrun(input_frame(io, conn, 0x80, "\"}"));
+    testrun(refused_with_time(io, conn));
     testrun(1 == data.events);
     testrun(1 == data.closed);
     close(peer);
@@ -1429,8 +1444,8 @@ int test_fragmentation(void) {
     conn = websocket_connection(io, &peer);
     testrun(conn);
     socket = conn->socket;
-    testrun(!input_frame(io, conn, 0x01, "{\"n\":15,\"s\":\"too large"));
-    testrun(!has_connection(io, socket));
+    testrun(input_frame(io, conn, 0x01, "{\"n\":15,\"s\":\"too large"));
+    testrun(refused_with_time(io, conn));
     testrun(2 == data.closed);
     close(peer);
 
@@ -1943,8 +1958,8 @@ int test_process_https_io(void) {
     testrun(100 == conn->io_data.in.buffer->length);
 
     // one byte more
-    testrun(!process_https_io(io, socket, conn->id, large + 100, 1));
-    testrun(!has_connection(io, socket));
+    testrun(process_https_io(io, socket, conn->id, large + 100, 1));
+    testrun(refused_with_time(io, conn));
     testrun(1 == data.closed);
     close(peer);
 
@@ -1953,8 +1968,8 @@ int test_process_https_io(void) {
     testrun(conn);
     socket = conn->socket;
 
-    testrun(!process_https_io(io, socket, conn->id, large, 101));
-    testrun(!has_connection(io, socket));
+    testrun(process_https_io(io, socket, conn->id, large, 101));
+    testrun(refused_with_time(io, conn));
     testrun(2 == data.closed);
     close(peer);
 
@@ -2368,7 +2383,7 @@ int test_ov_io_open_https(void) {
         .socket = ov_socket_load_dynamic_port(
             (ov_socket_configuration){.type = TCP, .host = "127.0.0.1"}),
         .callbacks.userdata = &data,
-        .require_origin = true};
+        .allow_missing_origin = false};
 
     testrun(-1 == ov_io_open_https(NULL, config));
     testrun(-1 == ov_io_open_https(io, config));
@@ -2409,7 +2424,7 @@ int test_ov_io_open_https(void) {
     testrun(TLS == conn->https.socket.type);
     testrun(config.socket.port == conn->https.socket.port);
     testrun(&data == conn->https.callbacks.userdata);
-    testrun(conn->https.require_origin);
+    testrun(!conn->https.allow_missing_origin);
 
     // listening (SO_ACCEPTCONN is not supported on macOS/BSD -> ENOPROTOOPT)
     int listening = 0;
@@ -2483,13 +2498,16 @@ int check_close_codes_and_utf8(void) {
         {"\x03\xec", 2, 1002},
         {"\x03\xed", 2, 1002},
         {"\x03\xee", 2, 1002},
-        // 1007 .. 1011
+        // 1007 .. 1014 (1012 .. 1014: IANA registry of RFC 6455)
         {"\x03\xef", 2, 1007},
         {"\x03\xf0", 2, 1008},
         {"\x03\xf3", 2, 1011},
-        // 1012, 1015, 2999
-        {"\x03\xf4", 2, 1002},
+        {"\x03\xf4", 2, 1012},
+        {"\x03\xf5", 2, 1013},
+        {"\x03\xf6", 2, 1014},
+        // 1015 (never sent), 1016, 2999
         {"\x03\xf7", 2, 1002},
+        {"\x03\xf8", 2, 1002},
         {"\x0b\xb7", 2, 1002},
         // 3000 .. 4999
         {"\x0b\xb8", 2, 3000},
@@ -2679,8 +2697,8 @@ int check_close_codes_and_utf8(void) {
     testrun(12 + IMPL_MAX_WEBSOCKET_FRAGMENTS - 1 ==
             conn->websocket.fragments->length);
 
-    testrun(!input_frame(io, conn, 0x80, "\"}"));
-    testrun(!has_connection(io, socket));
+    testrun(input_frame(io, conn, 0x80, "\"}"));
+    testrun(refused_with_time(io, conn));
     testrun(++closed == data.closed);
     testrun(2 == data.events);
     close(peer);
@@ -2968,12 +2986,21 @@ int test_websocket_security_hardening(void) {
         testrun(has_connection(io, socket));
 
         // Exceeding limit (28 bytes > 24) in a single unfragmented frame -> Close 1009
-        testrun(!input_frame(io, conn, 0x81,
-                             "{\"n\":2,\"s\":\"too_big_single\"}"));
-        testrun(!has_connection(io, socket));
+        testrun(input_frame(io, conn, 0x81,
+                            "{\"n\":2,\"s\":\"too_big_single\"}"));
+        testrun(conn->lingering);
         testrun(1 == data.events);
+
+        // the peer sends the rest: it gets the code, and no reset
+        char rest[1000] = {0};
+        testrun((ssize_t)sizeof(rest) == send(peer, rest, sizeof(rest), 0));
+        ov_event_loop_run(loop, 50 * 1000);
+        testrun(has_connection(io, socket));
         testrun(4 == read_sent(peer));
         testrun(0 == memcmp("\x88\x02\x03\xf1", sent, 4));
+        testrun(0 == recv(peer, rest, sizeof(rest), MSG_DONTWAIT));
+        testrun(ov_io_close(io, socket));
+        testrun(!has_connection(io, socket));
         close(peer);
 
         // Direct process_websocket() with oversized unfragmented frame also sends Close 1009
@@ -2986,7 +3013,8 @@ int test_websocket_security_hardening(void) {
         const char *big = "{\"n\":3,\"s\":\"direct_oversized_frame\"}";
         testrun(ov_websocket_set_data(frame, (const uint8_t *)big, strlen(big),
                                       true));
-        testrun(!process_websocket(io, conn, frame));
+        testrun(process_websocket(io, conn, frame));
+        testrun(conn->lingering);
         testrun(4 == read_sent(peer));
         testrun(0 == memcmp("\x88\x02\x03\xf1", sent, 4));
         testrun(ov_io_close(io, socket));

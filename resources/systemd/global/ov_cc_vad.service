@@ -10,7 +10,11 @@ ConditionPathExists=/usr/bin/ov_cc_vad
 [Service]
 User=openvocs
 Group=openvocs
-LimitNOFILE=1024
+LimitNOFILE=10000
+Type=notify
+WatchdogSec=30
+TimeoutStartSec=30
+TimeoutStopSec=30
 ExecStart=/usr/bin/ov_cc_vad -c /etc/openvocs/config.yaml
 Restart=on-failure
 # longer than 10 s / 5 starts: systemd gave up within a second if the address was
@@ -28,7 +32,15 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallFilter=@system-service
+# none of them changes owners, IDs, limits, priorities or CPU affinity (only
+# prctl, of @process); a call filtered fails with EPERM, as it would without
+# the capability, instead of killing the process
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
 SystemCallArchitectures=native
+# no SysV or POSIX IPC (shm, semaphores, message queues) between them
+PrivateIPC=yes
+RemoveIPC=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=yes
 ProtectKernelLogs=yes
@@ -37,12 +49,13 @@ ProtectHostname=yes
 ProtectProc=invisible
 UMask=0027
 CapabilityBoundingSet=
-ReadWritePaths=/var/log/openvocs
-# what fail2ban bans for is written by ov_cc and ov_cc_vocs only
-ReadOnlyPaths=-/var/log/openvocs/fail2ban.log
+# It logs to the journal: nothing below /var/log/openvocs is written by it
+# (ProtectSystem=strict), neither what fail2ban bans for nor the messages of
+# ov_cc. A file to log to is to be given here, with ReadWritePaths.
+ReadOnlyPaths=-/var/log/openvocs
 # Of the other services: the configuration and state of ov_cc and ov_cc_vocs,
 # the key of ov_cc and the password of ov_cc_vocs (all run as openvocs)
-InaccessiblePaths=-/etc/openvocs/ov_cc -/etc/openvocs/ov_cc_vocs -/etc/openvocs/services/control.key -/etc/openvocs/services/password_vocs -/var/lib/openvocs -/var/lib/openvocs-config
+InaccessiblePaths=-/etc/openvocs/ov_cc -/etc/openvocs/ov_cc_vocs -/etc/openvocs/ov_cc_interconnect -/etc/openvocs/services/control.key -/etc/openvocs/services/password_vocs -/var/lib/openvocs -/var/lib/openvocs-config -/var/log/openvocs/messages
 # (no web server, no DTLS: not the key of the certificate of this host)
 InaccessiblePaths=-/etc/openvocs/certificate
 

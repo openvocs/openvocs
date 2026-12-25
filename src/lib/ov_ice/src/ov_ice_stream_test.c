@@ -1077,6 +1077,318 @@ static size_t peer_packet(srtp_t sender, uint8_t *buf, size_t size,
 
 /*----------------------------------------------------------------------------*/
 
+static void rtp_set(uint8_t *packet, uint16_t seq, uint32_t ts) {
+
+    packet[0] = 0x80;
+    packet[1] = 100;
+    packet[2] = (uint8_t)(seq >> 8);
+    packet[3] = (uint8_t)seq;
+    packet[4] = (uint8_t)(ts >> 24);
+    packet[5] = (uint8_t)(ts >> 16);
+    packet[6] = (uint8_t)(ts >> 8);
+    packet[7] = (uint8_t)ts;
+    packet[8] = 0x12;
+    packet[9] = 0x34;
+    packet[10] = 0x56;
+    packet[11] = 0x78;
+}
+
+static uint16_t rtp_seq(const uint8_t *packet) {
+    return (uint16_t)((packet[2] << 8) | packet[3]);
+}
+
+static uint32_t rtp_ts(const uint8_t *packet) {
+    return ((uint32_t)packet[4] << 24) | ((uint32_t)packet[5] << 16) |
+           ((uint32_t)packet[6] << 8) | (uint32_t)packet[7];
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_ov_ice_rtp_sender_rebase(void) {
+
+    ov_ice_rtp_sender sender = {0};
+    uint8_t packet[12 + SRTP_MAX_TRAILER_LEN + 20] = {0};
+
+    testrun(!ov_ice_rtp_sender_rebase(NULL, packet, 12));
+    testrun(!ov_ice_rtp_sender_rebase(&sender, NULL, 12));
+    testrun(!ov_ice_rtp_sender_rebase(&sender, packet, 11));
+    testrun(!sender.started);
+
+    // the first packets are unchanged
+    rtp_set(packet, 20000, 960000);
+    testrun(ov_ice_rtp_sender_rebase(&sender, packet, 32));
+    testrun(20000 == rtp_seq(packet));
+    testrun(960000 == rtp_ts(packet));
+
+    rtp_set(packet, 20001, 960960);
+    testrun(ov_ice_rtp_sender_rebase(&sender, packet, 32));
+    testrun(20001 == rtp_seq(packet));
+    testrun(960960 == rtp_ts(packet));
+    testrun(960 == sender.ts_step);
+
+    // packets lost
+    rtp_set(packet, 20005, 964800);
+    testrun(ov_ice_rtp_sender_rebase(&sender, packet, 32));
+    testrun(20005 == rtp_seq(packet));
+    testrun(0 == sender.rebased);
+
+    // reordered, the state stays at the newest
+    rtp_set(packet, 20003, 962880);
+    testrun(ov_ice_rtp_sender_rebase(&sender, packet, 32));
+    testrun(20003 == rtp_seq(packet));
+    testrun(20005 == sender.last_out_seq);
+
+    // the sender restarted
+    rtp_set(packet, 100, 5000);
+    testrun(ov_ice_rtp_sender_rebase(&sender, packet, 32));
+    testrun(20006 == rtp_seq(packet));
+    testrun(964800 + 960 == rtp_ts(packet));
+    testrun(1 == sender.rebased);
+
+    rtp_set(packet, 101, 5960);
+    testrun(ov_ice_rtp_sender_rebase(&sender, packet, 32));
+    testrun(20007 == rtp_seq(packet));
+    testrun(964800 + 1920 == rtp_ts(packet));
+
+    // one packet far ahead
+    rtp_set(packet, 30101, 6920);
+    testrun(ov_ice_rtp_sender_rebase(&sender, packet, 32));
+    testrun(20008 == rtp_seq(packet));
+    testrun(2 == sender.rebased);
+
+    rtp_set(packet, 102, 7880);
+    testrun(ov_ice_rtp_sender_rebase(&sender, packet, 32));
+    testrun(20009 == rtp_seq(packet));
+
+    // wrap around of the sequence is no jump
+    ov_ice_rtp_sender wrap = {0};
+    rtp_set(packet, 65535, 0);
+    testrun(ov_ice_rtp_sender_rebase(&wrap, packet, 32));
+    rtp_set(packet, 0, 960);
+    testrun(ov_ice_rtp_sender_rebase(&wrap, packet, 32));
+    testrun(0 == rtp_seq(packet));
+    testrun(0 == wrap.rebased);
+
+    // wrap around of sequence and timestamp together is no jump
+    ov_ice_rtp_sender both = {0};
+    rtp_set(packet, 65534, 0xFFFFFFFFu - 959);
+    testrun(ov_ice_rtp_sender_rebase(&both, packet, 32));
+    rtp_set(packet, 65535, 0xFFFFFFFFu);
+    testrun(ov_ice_rtp_sender_rebase(&both, packet, 32));
+    rtp_set(packet, 1, 1919);
+    testrun(ov_ice_rtp_sender_rebase(&both, packet, 32));
+    testrun(1 == rtp_seq(packet));
+    testrun(1919 == rtp_ts(packet));
+    testrun(0 == both.rebased);
+    testrun(0 == (packet[1] & 0x80));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static ov_ice_rtp_sender rebase_sender_at(uint16_t seq, uint32_t ts,
+                                          uint8_t *packet) {
+
+    ov_ice_rtp_sender sender = {0};
+
+    for (uint16_t i = 0; i < 200; i++) {
+        rtp_set(packet, (uint16_t)(seq + i), ts + 960u * i);
+        ov_ice_rtp_sender_rebase(&sender, packet, 32);
+    }
+
+    return sender;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* the timestamp is judged with the sequence */
+int test_ov_ice_rtp_sender_rebase_timestamp(void) {
+
+    uint8_t packet[12 + SRTP_MAX_TRAILER_LEN + 20] = {0};
+
+    // last given: seq 1199, ts 50000 + 199 * 960
+    uint32_t last_ts = 50000 + 199 * 960;
+    ov_ice_rtp_sender sender = rebase_sender_at(1000, 50000, packet);
+    testrun(0 == sender.rebased);
+    testrun(960 == sender.ts_step);
+
+    // (A) a sender restarted landing 3 behind with a new timestamp: no
+    // reordering, rebased (marker set)
+    rtp_set(packet, 1196, 777777);
+    testrun(ov_ice_rtp_sender_rebase(&sender, packet, 32));
+    testrun(1 == sender.rebased);
+    testrun(1200 == rtp_seq(packet));
+    testrun(last_ts + 960 == rtp_ts(packet));
+    testrun(0x80 == (packet[1] & 0x80));
+
+    // and goes on continuously
+    rtp_set(packet, 1197, 777777 + 960);
+    testrun(ov_ice_rtp_sender_rebase(&sender, packet, 32));
+    testrun(1 == sender.rebased);
+    testrun(1201 == rtp_seq(packet));
+    testrun(last_ts + 1920 == rtp_ts(packet));
+    testrun(0 == (packet[1] & 0x80));
+
+    // (A) landing on the same sequence number with a new timestamp
+    sender = rebase_sender_at(1000, 50000, packet);
+    rtp_set(packet, 1199, 123);
+    testrun(ov_ice_rtp_sender_rebase(&sender, packet, 32));
+    testrun(1 == sender.rebased);
+    testrun(1200 == rtp_seq(packet));
+
+    // a restart landing 30 behind is beyond the reorder window
+    sender = rebase_sender_at(1000, 50000, packet);
+    rtp_set(packet, 1169, last_ts - 30 * 960);
+    testrun(ov_ice_rtp_sender_rebase(&sender, packet, 32));
+    testrun(1 == sender.rebased);
+    testrun(1200 == rtp_seq(packet));
+
+    // a real reordering is taken as is
+    sender = rebase_sender_at(1000, 50000, packet);
+    rtp_set(packet, 1197, last_ts - 2 * 960);
+    testrun(ov_ice_rtp_sender_rebase(&sender, packet, 32));
+    testrun(0 == sender.rebased);
+    testrun(1197 == rtp_seq(packet));
+    testrun(last_ts - 1920 == rtp_ts(packet));
+    testrun(1199 == sender.last_out_seq);
+    testrun(0 == (packet[1] & 0x80));
+
+    // (B) a sender restarted landing 500 ahead with a new timestamp
+    sender = rebase_sender_at(1000, 50000, packet);
+    rtp_set(packet, 1699, 3000000000u);
+    testrun(ov_ice_rtp_sender_rebase(&sender, packet, 32));
+    testrun(1 == sender.rebased);
+    testrun(1200 == rtp_seq(packet));
+    testrun(last_ts + 960 == rtp_ts(packet));
+    testrun(0x80 == (packet[1] & 0x80));
+
+    // (B) ahead with a timestamp behind
+    sender = rebase_sender_at(1000, 50000, packet);
+    rtp_set(packet, 1201, 1000);
+    testrun(ov_ice_rtp_sender_rebase(&sender, packet, 32));
+    testrun(1 == sender.rebased);
+    testrun(1200 == rtp_seq(packet));
+
+    // 50 packets lost, the timestamp matches: no rebase
+    sender = rebase_sender_at(1000, 50000, packet);
+    rtp_set(packet, 1250, last_ts + 51 * 960);
+    testrun(ov_ice_rtp_sender_rebase(&sender, packet, 32));
+    testrun(0 == sender.rebased);
+    testrun(1250 == rtp_seq(packet));
+    testrun(last_ts + 51 * 960 == rtp_ts(packet));
+    testrun(0 == (packet[1] & 0x80));
+
+    // a pause of the sender (timestamp runs on) is no restart
+    sender = rebase_sender_at(1000, 50000, packet);
+    rtp_set(packet, 1200, last_ts + 48000 * 10);
+    testrun(ov_ice_rtp_sender_rebase(&sender, packet, 32));
+    testrun(0 == sender.rebased);
+    testrun(last_ts + 48000 * 10 == rtp_ts(packet));
+
+    // wrap around within lost packets
+    sender = rebase_sender_at(65500, 0xFFFFFFFFu - 100 * 960, packet);
+    testrun(0 == sender.rebased);
+    uint32_t wts = 0xFFFFFFFFu - 100 * 960 + 199 * 960;
+    rtp_set(packet, (uint16_t)(65500 + 199 + 40), wts + 40 * 960);
+    testrun(ov_ice_rtp_sender_rebase(&sender, packet, 32));
+    testrun(0 == sender.rebased);
+    testrun((uint16_t)(65500 + 239) == rtp_seq(packet));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* seq 20000.. then 100: libsrtp refused the packets behind its window
+ * (srtp_err_status_replay_old), with the sender rebased it protects them */
+int test_ov_ice_rtp_sender_srtp(void) {
+
+    testrun(ov_ice_init_srtp());
+
+    uint8_t key[30] = {0};
+    memset(key, 0x33, sizeof(key));
+
+    srtp_policy_t policy = {0};
+    srtp_crypto_policy_set_rtp_default(&policy.rtp);
+    srtp_crypto_policy_set_rtcp_default(&policy.rtcp);
+    policy.ssrc.type = ssrc_any_outbound;
+    policy.key = key;
+
+    srtp_t plain = NULL;
+    testrun(srtp_err_status_ok == srtp_create(&plain, &policy));
+    srtp_t rebased = NULL;
+    testrun(srtp_err_status_ok == srtp_create(&rebased, &policy));
+
+    policy.ssrc.type = ssrc_any_inbound;
+    srtp_t receiver = NULL;
+    testrun(srtp_err_status_ok == srtp_create(&receiver, &policy));
+
+    ov_ice_rtp_sender sender = {0};
+    uint8_t packet[12 + 20 + SRTP_MAX_TRAILER_LEN] = {0};
+    int len = 0;
+
+    for (uint16_t seq = 20000; seq < 20010; seq++) {
+
+        rtp_set(packet, seq, (uint32_t)seq * 960);
+        len = 32;
+        testrun(srtp_err_status_ok == srtp_protect(plain, packet, &len));
+
+        rtp_set(packet, seq, (uint32_t)seq * 960);
+        testrun(ov_ice_rtp_sender_rebase(&sender, packet, 32));
+        len = 32;
+        testrun(srtp_err_status_ok == srtp_protect(rebased, packet, &len));
+        testrun(srtp_err_status_ok == srtp_unprotect(receiver, packet, &len));
+    }
+
+    for (uint16_t seq = 100; seq < 110; seq++) {
+
+        // without, each packet is refused
+        rtp_set(packet, seq, (uint32_t)seq * 960);
+        len = 32;
+        testrun(srtp_err_status_ok != srtp_protect(plain, packet, &len));
+
+        rtp_set(packet, seq, (uint32_t)seq * 960);
+        testrun(ov_ice_rtp_sender_rebase(&sender, packet, 32));
+        len = 32;
+        testrun(srtp_err_status_ok == srtp_protect(rebased, packet, &len));
+        testrun(srtp_err_status_ok == srtp_unprotect(receiver, packet, &len));
+        testrun(20010 + (seq - 100) == rtp_seq(packet));
+    }
+
+    srtp_dealloc(plain);
+    srtp_dealloc(rebased);
+    srtp_dealloc(receiver);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_ov_ice_rtp_sender_error_log_due(void) {
+
+    ov_ice_rtp_sender sender = {0};
+    uint64_t suppressed = 99;
+
+    testrun(ov_ice_rtp_sender_error_log_due(NULL, 1, NULL));
+
+    testrun(ov_ice_rtp_sender_error_log_due(&sender, 1000, &suppressed));
+    testrun(0 == suppressed);
+
+    for (int i = 0; i < 100; i++) {
+        testrun(!ov_ice_rtp_sender_error_log_due(&sender, 1000 + i * 1000,
+                                                 &suppressed));
+    }
+
+    testrun(ov_ice_rtp_sender_error_log_due(
+        &sender, 1000 + OV_ICE_RTP_SENDER_ERROR_LOG_USECS, &suppressed));
+    testrun(100 == suppressed);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_ov_ice_srtp_learn(void) {
 
     testrun(ov_ice_init_srtp());
@@ -2585,6 +2897,10 @@ int all_tests(void) {
     testrun_test(test_ov_ice_stream_srtp_streams_without_ssrc);
     testrun_test(test_ov_ice_stream_srtp_rekey_without_ssrc);
     testrun_test(test_ov_ice_srtp_learn);
+    testrun_test(test_ov_ice_rtp_sender_rebase);
+    testrun_test(test_ov_ice_rtp_sender_rebase_timestamp);
+    testrun_test(test_ov_ice_rtp_sender_srtp);
+    testrun_test(test_ov_ice_rtp_sender_error_log_due);
     testrun_test(test_ov_ice_stream_select_pair_dtls);
     testrun_test(test_ov_ice_stream_select_pair_unfinished_dtls);
     testrun_test(test_ov_ice_stream_default_candidate);

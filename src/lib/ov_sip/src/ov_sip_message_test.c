@@ -178,7 +178,18 @@ int test_ov_sip_message_create(void){
     testrun(msg4);
     testrun(msg != msg4);
     testrun(msg4->buffer->capacity == 100);
-    msg4 = ov_sip_message_free(msg4);
+
+    // one of the cache with more headers keeps the limit asked for
+    // (the cache of size 1 holds msg: taken out first)
+    testrun(msg == ov_registered_cache_get(g_cache));
+    ov_sip_message_free_uncached(msg);
+    ov_sip_message_free(msg4);
+    ov_sip_message *small = ov_sip_message_create((ov_sip_message_config){
+        .header.capacity = 10, .buffer.default_size = 100});
+    testrun(small == msg4);
+    testrun(10 == small->config.header.capacity);
+    testrun(100 == small->header_allocated);
+    msg4 = ov_sip_message_free(small);
 
     ov_registered_cache_free_all();
     g_cache = NULL;
@@ -512,6 +523,47 @@ int test_message_limits(void) {
     return testrun_log_success();
 }
 
+/*----------------------------------------------------------------------------*/
+
+int test_popped_message_reused_from_cache(void) {
+
+    /* A message of ov_sip_message_pop knows its header slots: once freed
+     * into the cache, it is handed out again (before, header_allocated was
+     * 0 and each one of the cache was thrown away) */
+
+    ov_sip_enable_caching(1);
+    testrun(g_cache != NULL);
+
+    ov_sip_message_config config = {0};
+    ov_sip_parser_state state = OV_SIP_PARSER_ERROR;
+
+    const char *one = "BYE sip:a@b SIP/2.0\r\n\r\n";
+    ov_buffer *input = ov_buffer_from_string(one);
+    testrun(input);
+
+    ov_sip_message *msg = ov_sip_message_pop(&input, &config, &state);
+    testrun(msg);
+    testrun(OV_SIP_PARSER_SUCCESS == state);
+    testrun(NULL == input);
+    testrun(msg->header_allocated == msg->config.header.capacity);
+
+    ov_sip_message *popped = msg;
+    msg = ov_sip_message_free(msg);
+    testrun(NULL == msg);
+
+    msg = ov_sip_message_create((ov_sip_message_config){0});
+    testrun(msg);
+    testrun(msg == popped);
+    testrun(msg->header_allocated >= msg->config.header.capacity);
+
+    msg = ov_sip_message_free(msg);
+
+    ov_registered_cache_free_all();
+    g_cache = NULL;
+
+    return testrun_log_success();
+}
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -533,6 +585,7 @@ int all_tests(void) {
     testrun_test(test_ov_sip_message_config_init);
     testrun_test(test_regression_shift_trailing_bytes);
     testrun_test(test_message_limits);
+    testrun_test(test_popped_message_reused_from_cache);
 
     return testrun_counter;
 }

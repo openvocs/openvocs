@@ -436,6 +436,20 @@ static int test_synthesis_recovery_and_dither_order(void) {
 
 /*----------------------------------------------------------------------------*/
 
+static int test_pause_saturated(void) {
+
+    testrun(0 == pause_after(0, false));
+    testrun(1 == pause_after(0, true));
+    testrun(3 == pause_after(2, true));
+    testrun(0 == pause_after(UINT_MAX, false));
+    testrun(UINT_MAX == pause_after(UINT_MAX - 1, true));
+    testrun(UINT_MAX == pause_after(UINT_MAX, true));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int all_tests(void) {
 
     testrun_init();
@@ -447,6 +461,7 @@ int all_tests(void) {
     testrun_test(test_noise);
     testrun_test(test_random);
     testrun_test(test_synthesis_recovery_and_dither_order);
+    testrun_test(test_pause_saturated);
 
     return testrun_counter;
 }

@@ -30,6 +30,10 @@
 #ifndef ov_turn_send_h
 #define ov_turn_send_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define TURN_SEND 0x006 /**< TURN Send indication method identifier (RFC 8656). */
 
 #include "ov_stun_frame.h"
@@ -59,5 +63,10 @@ bool ov_turn_create_send(uint8_t *start, size_t length, uint8_t **next,
                          const uint8_t *transaction_id,
                          const struct sockaddr_storage *address,
                          const uint8_t *buffer, size_t size, bool fingerprint);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_turn_send_h */

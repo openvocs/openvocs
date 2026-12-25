@@ -43,6 +43,10 @@
 #include <inttypes.h>
 #include <stdbool.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Overflow-safe counter tracking event counts over a time window. */
@@ -52,6 +56,7 @@ typedef struct {
     uint64_t since_usecs; /**< Start timestamp in microseconds. */
 
 } ov_counter;
+/* The layout is frozen: no member is added to it. */
 
 /** Reset counter to 0 and record the current timestamp. */
 bool ov_counter_reset(ov_counter *self);
@@ -83,4 +88,9 @@ double ov_counter_average_per_sec(ov_counter counter);
     } while (0)
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif

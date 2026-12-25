@@ -43,7 +43,7 @@ FUZZ_SECONDS ?= 60
 FUZZ_JOBS    ?= 1
 FUZZ_MAX_LEN ?= 4096
 
-TARGETS      := sdp uri rtp rtcp xml base64 utf8 stun_grammar convert
+TARGETS      := sdp uri rtp rtcp base64 utf8 stun_grammar convert
 
 OUT          := $(ROOT)/build/fuzz/ov_base/$(FUZZ_ENGINE)
 OBJ          := $(OUT)/obj
@@ -62,9 +62,9 @@ DRIVER       := $(OBJ)/standalone.o
 endif
 
 # The libraries the parsers are part of, compiled with the sanitizers
-LIBS         := ov_arch ov_log ov_base ov_value ov_xml ov_net ov_sdp ov_rtp
+LIBS         := ov_arch ov_log ov_base ov_value ov_net ov_sdp ov_rtp
 LIB_SOURCES  := $(foreach lib,$(LIBS),\
-                $(filter-out %_test.c %_test_fixture.c %_test_interface.c %/ov_mc_test_common.c %/ov_test_event_loop.c %/ov_test_net.c %/ov_vocs_test_db.c,$(shell find $(ROOT)/src/lib/$(lib) -name '*.c')))
+                $(filter-out %_test.c %_test_fixture.c %_test_interface.c %/ov_mc_test_common.c %/ov_test_event_loop.c %/ov_test_net.c %/ov_vocs_test_db.c,$(shell find $(ROOT)/src/lib/$(lib) -name '*.c' ! -path '*/test_plugin/*')))
 LIB_OBJECTS  := $(patsubst $(ROOT)/src/lib/%.c,$(OBJ)/lib/%.o,$(LIB_SOURCES))
 
 DEFINITIONS  := -D _DEFAULT_SOURCE -D _POSIX_C_SOURCE=200809 -D _XOPEN_SOURCE=500 \

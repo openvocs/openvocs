@@ -33,6 +33,10 @@
 #include <ov_value/ov_value.h>
 #include <stdbool.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Callback environment providing socket close and send operations for VOCS handlers. */
@@ -43,6 +47,14 @@ typedef struct ov_vocs_env {
     bool (*close)(void *userdata, int socket);                     /**< Close the connection associated with socket */
     bool (*send)(void *userdata, int socket, const ov_value *msg); /**< Send a JSON/value message over socket */
 
+    /** For later versions, MUST be NULL. */
+    void (*reserved[4])(void);
+
 } ov_vocs_env;
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_vocs_env_h */

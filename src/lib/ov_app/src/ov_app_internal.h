@@ -56,6 +56,7 @@
 #include "../include/ov_event_cc.h"
 #include "../include/ov_event_session.h"
 #include <ov_value/ov_value_io_json_buffer.h>
+#include <ov_net/ov_timer_keep.h>
 
 #include <errno.h>
 #include <math.h>
@@ -153,6 +154,7 @@ typedef struct AppAsyncData {
 
 typedef struct AppAsyncEntry {
 
+    struct AppAsyncEntry *next; // of the ones expired, while they are told
     uint64_t created_usec;
     uint64_t max_lifetime_usec;
     AppAsyncData data;
@@ -166,6 +168,10 @@ typedef struct AppAsyncStore {
     bool lock_init;
     ov_dict *dict;
     uint32_t invalidate_timer;
+
+    // called with each sweep, in the event loop, without a lock (or NULL)
+    void (*swept)(void *userdata);
+    void *userdata;
 
 } AppAsyncStore;
 
@@ -271,6 +277,15 @@ typedef struct AppMessage {
 
 } AppMessage;
 
+/* Wakes a worker (APP_MSG_INPUT). Part of the app, so that there is one
+ * without any memory left: free gives it back. */
+typedef struct WakeMessage {
+
+    ov_thread_message public;
+    atomic_bool used;
+
+} WakeMessage;
+
 struct ov_app {
 
     uint16_t magic_bytes;
@@ -303,6 +318,10 @@ struct ov_app {
 
         size_t workers; // which are, or will be, busy with it
         bool stop;
+
+        /* One for each worker at most is on its way: it is given back
+         * before the worker is none of workers any more */
+        WakeMessage wake[OV_APP_MAX_THREADS];
 
     } ready;
 
@@ -568,6 +587,9 @@ Connection *ov_app_i_connection_get_unlocked(ov_app *self, int socket,
 Connection *ov_app_i_ready_pop_unlocked(ov_app *self);
 bool ov_app_i_connection_push(ov_app *self, int socket, uint64_t id,
                               Input *input);
+/* Wake a worker for connections which are ready, if none could be woken when
+ * they were (called every 100 ms). Processes nothing itself. */
+void ov_app_i_ready_sweep(void *app);
 bool ov_app_i_handle_in_app_thread(ov_thread_loop *tloop,
                                    ov_thread_message *tmsg);
 bool ov_app_i_io_broadcast(ov_app *self, const char *text,
@@ -611,8 +633,10 @@ void ov_app_i_login_end_closed(ov_app *self, int socket, uint64_t connection,
  * the connection is gone. Does not lock the connections. */
 void ov_app_i_login_end_dropped(ov_app *self, const ov_value *request,
                                 ov_ldap_auth_result result);
+#include "ov_auth_internal.h"
 void ov_app_i_login_check_password(ov_app *self, const char *id,
-                                   const char *user, const char *pass);
+                                   const char *user, const char *pass,
+                                   bool use_ldap);
 /* The result of a password check which timed out (see async_timedout):
  * ends it at the throttle, a rejected one is counted as a failure.
  * @returns false if no such check is kept */

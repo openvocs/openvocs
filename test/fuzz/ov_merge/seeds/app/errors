@@ -1,0 +1,7 @@
+o2
+2{"event":"register","uuid":"$","error":{"code":1009,"description":"x"}}
+o2
+2{"event":"merges","uuid":"$","error":{"code":1,"description":"x"}}
+o2
+2{"event":"merges","response":{"merges":[]}}
+1{"event":"merges","parameter":{"merges":{}}}

@@ -33,6 +33,10 @@
 #include "ov_sip_pointer.h"
 #include <ov_base/ov_memory_pointer.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Opaque per-socket SIP stream framing and buffering context. */
@@ -52,6 +56,9 @@ typedef struct ov_sip_io_buffer_config {
         /** Invoked when framing fails or a message exceeds configured limits. */
         void (*failure)(void *userdata, int socket);
 
+        /** For later versions, MUST be 0. */
+        void (*reserved[4])(void);
+
     } callback; /**< Message delivery and error callbacks. */
 
     /**
@@ -60,6 +67,9 @@ typedef struct ov_sip_io_buffer_config {
      *  0 == default of ov_sip_message_config (1 MB).
      */
     ov_sip_message_config message;
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_sip_io_buffer_config;
 
@@ -99,8 +109,12 @@ ov_sip_io_buffer *ov_sip_io_buffer_cast(const void *self);
     In this case callback.failure is called and the buffer of the socket
     is dropped.
 
+    No more than config.message.buffer.max_size bytes are buffered for a
+    socket at any time: content is taken in slices of what is left of it.
+
     @note if callback.success drops the socket, the rest of the buffer is
-    gone, callback.failure is NOT called and the function returns true.
+    gone, the rest of content is not parsed, callback.failure is NOT called
+    and the function returns true.
 
     @note the buffer of a socket MUST be dropped with ov_sip_io_buffer_drop
     when the socket is closed, some new connection with the same id would
@@ -121,5 +135,10 @@ bool ov_sip_io_buffer_push(ov_sip_io_buffer *self, int socket,
 */
 bool ov_sip_io_buffer_drop(ov_sip_io_buffer *self, int socket);
 
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_sip_io_buffer_h */

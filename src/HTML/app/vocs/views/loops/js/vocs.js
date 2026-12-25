@@ -31,165 +31,152 @@
 import * as View from "./ui/view.js";
 
 import ov_Websocket from "/lib/ov_websocket.js";
-import * as ov_Websockets from "/lib/ov_websocket_list.js";
-import * as ov_WebRTCs from "/lib/ov_media/ov_webrtc_list.js";
+import * as ov_Connection from "/lib/ov_connection.js";
+import * as ov_WebRTC_Client from "/lib/ov_media/ov_webrtc_client.js";
 import * as ov_Auth from "/lib/ov_auth.js";
-import * as ov_DB from "/lib/ov_db.js";
-import * as ov_Vocs from "/lib/ov_vocs.js";
+import { config } from "/lib/ov_config.js";
 
 var view_container;
+var refused; // why the server gave no media connection, until this is shown
 
 export async function render(container) {
     view_container = container;
-    view_container.replaceChildren(await loadCSS());
-    view_container.appendChild(await loadHtml());
+    // (both, or nothing: a part of it was taken for the view)
+    const parts = [await loadCSS(), await loadHtml()];
+    view_container.replaceChildren(...parts);
 
     console.log("(vc) voice client loaded");
-
-    // event handling ---------------------------------------------------------
-    // window.addEventListener("resize", function () {
-    //     console.log("(vc) resize voice client");
-    //     setTimeout(async function () {
-    //         View.resize();
-    //     }, 150);
-    // });
 
     window.addEventListener("beforeunload", function () {
         // at this point the event loop (async content) is no longer available
         // console output is displayed on reloaded page
-        if (ov_Websockets.current_lead_websocket.connected && ov_WebRTCs.get_lead().connected) {
+        const ws = ov_Connection.websocket;
+        const rtc = ov_WebRTC_Client.get();
+        if (ws && ws.connected && rtc && rtc.is_connected) {
             View.talk(false);
             console.log("(vc) unload voice client");
         }
     });
 
-    ov_Websockets.addEventListener("broadcast", (event) => {
-        if (event.detail.message.type === "page_update") {
+    ov_Connection.addEventListener("broadcast", async (event) => {
+        if (event.detail?.message?.type === "page_update") {
             if ('caches' in window) {
-                caches.keys().then(function (cache_name_list) {
-                    cache_name_list.forEach(function (cache_name) {
-                        caches.delete(cache_name);
-                    });
-                });
+                try {
+                    const cache_name_list = await caches.keys();
+                    await Promise.all(cache_name_list.map((cache_name) => caches.delete(cache_name)));
+                } catch (err) {
+                    console.warn("(vc) failed to clear caches on page_update", err);
+                }
             }
-            ov_Websockets.reload_page();
-        } else if (event.detail.message.type === "server_switch") {
-            View.switch_server(ov_Websockets.get_websocket(event.detail.message.server));
+            ov_Connection.reload_page();
         }
     });
 
-
     // init app parts ---------------------------------------------------------
+    const ws = ov_Connection.websocket;
     try {
-        await ov_WebRTCs.create_local_media_stream();
-        for (let ws of ov_Websockets.list) {
-            // configure ov_Websocket -----------------------------------------
-            ws.log_incoming_events = DEBUG_LOG_INCOMING_EVENTS;
-            ws.log_outgoing_events = DEBUG_LOG_OUTGOING_EVENTS;
-            ws.resend_events_after_timeout = false;
-        }
-        ov_WebRTCs.setup_connections();
+        await ov_WebRTC_Client.create_local_media_stream();
+        ws.log_incoming_events = config.DEBUG_LOG_INCOMING_EVENTS;
+        ws.log_outgoing_events = config.DEBUG_LOG_OUTGOING_EVENTS;
+        ws.resend_events_after_timeout = false;
+        ov_WebRTC_Client.setup_connection(ws);
 
         await View.init();
         View.indicate_loading(true, "Establishing connection to server...");
     } catch (error) {
         await View.init();
         View.indicate_loading(true, "Please connect a microphone to your device and reload the page!");
+        return;
     }
 
-    ov_Websockets.addEventListener("webpage_update", (event) => {
-        console.log("webpage update", event);
-    });
-
-    ov_Websockets.on_disconnect(async (websocket, error) => {
+    ov_Connection.on_disconnect(async (websocket, error) => {
         console.error(log_prefix(websocket) + "disconnected from signaling server");
 
-        let media = ov_WebRTCs.get(websocket);
-        if (media && media.is_connected)
+        let media = ov_WebRTC_Client.get();
+        if (media && !media.disposed)
             media.disconnect();
 
-        // if disconnect from current prio server -> switch server
-        if (websocket === ov_Websockets.current_lead_websocket) {
-            let message;
-            if (!error)
-                message = "Server closed connection. Trying to reconnect..."
-            else {
-                message = "Client disconnected! Trying to repair connection...\n"
-                if (error.description)
-                    message = message + " ERROR: " + error.description;
-                if (error.code)
-                    message = message + " CODE: " + error.code;
-            }
-            View.indicate_loading(true, message);
+        let message;
+        if (refused)
+            message = "No audio connection: " + refused + ". Trying again...";
+        else if (!error)
+            message = "Server closed connection. Trying to reconnect...";
+        else {
+            message = "Client disconnected! Trying to repair connection...\n";
+            if (error.description)
+                message = message + " ERROR: " + error.description;
+            if (error.code)
+                message = message + " CODE: " + error.code;
+        }
+        refused = undefined;
+        View.indicate_loading(true, message);
 
-            ov_Websockets.find_new_authorized_server().then((ws) => {
-                if (ws !== undefined && ws !== ov_Websockets.current_lead_websocket)
-                    View.switch_server(ws);
-            });
+        if (!websocket.authorized && !ov_Auth.has_valid_session(websocket)) {
+            ov_Connection.reload_page();
+            return;
         }
 
-        let all_off = true;
-        for (let ws of ov_Websockets.list)
-            if (ws.authorized || ov_Auth.has_valid_session(ws))
-                all_off = false;
-        if (all_off)
-            ov_Websockets.reload_page();
-
         console.log(log_prefix(websocket) + "attempt relogin after time out");
-        if (!error || error.code !== 5000)
-            await ov_Websockets.sleep(PERS_ERROR_TIMEOUT, websocket);
+        const delay = ov_Connection.reconnect_delay(error, config.PERS_ERROR_TIMEOUT);
+        if (delay > 0)
+            await ov_Connection.sleep(delay);
 
         console.log(log_prefix(websocket) + "reconnect");
         await ov_Auth.connect(websocket);
 
         if (websocket.connected) {
             let session = websocket.session;
-            if (session && session.role) { //auto login with session
-                await ov_Auth.login(session.user, session.session, websocket);
+            if (session && session.role) { // auto login with session
+                let result = await ov_Auth.login(session.user, session.session, websocket);
                 if (websocket.authenticated)
-                    await ov_Auth.authorize_role(session.role, websocket);
-                if (websocket.authorized)
+                    result = await ov_Auth.authorize_role(session.role, websocket);
+                // (lost again meanwhile: this is called once more. A page loaded
+                // now would not find the server either.)
+                if (websocket.authorized || !websocket.connected)
                     return;
+                if (!ov_Auth.is_session_refused(result.error)) {
+                    websocket.disconnect(); // (tried again after a while)
+                    return;
+                }
             }
 
-            if (session) {
+            if (session && websocket.connected) {
                 console.error("Incomplete or invalid session information. Clear session.");
                 ov_Auth.clear_session(websocket);
             }
 
-            await View.ask_for_relogin();
-            if (!websocket.authorized)
-                websocket.disconnect();
+            ov_Connection.reload_page();
         }
     });
 
-    for (let ws of ov_Websockets.list) {
-        ws.addEventListener(ov_Websocket.EVENT.AUTHORIZE_ROLE, authorization_event_handler);
-        establish_media_connection(ws);
-    }
+    ov_WebRTC_Client.on_interruption(View.indicate_interruption);
+    ov_Connection.addEventListener(ov_Websocket.EVENT.AUTHORIZE_ROLE, authorization_event_handler);
+    establish_media_connection(ws);
 }
 
-const authorization_event_handler = (event) => establish_media_connection(event.target.websocket);
+const authorization_event_handler = (event) => {
+    if (event.detail && event.detail.error)
+        return;
+    establish_media_connection(event.target.websocket);
+};
 
 async function establish_media_connection(websocket) {
-    console.log(websocket)
     if (websocket.authorized) {
-        let media = ov_WebRTCs.get(websocket);
-        if (!media.is_connected)
+        let media = ov_WebRTC_Client.get();
+        if (!media || media.disposed || !media.outbound_stream)
+            media = ov_WebRTC_Client.setup_connection(websocket);
+        if (media && !media.is_connected)
             await media.init_media_connection();
-        if (media.is_connected) {
-            if (websocket === ov_Websockets.current_lead_websocket) {
-                console.log(log_prefix(websocket) + "reconnected to server - redraw frontend");
-                let media = ov_WebRTCs.get_lead();
-                media.start_playback();
-                View.draw_loops(); //otherwise the var references will be faulty
-                View.indicate_loading(false);
-                return;
-            } else {
-                View.sync_loops(websocket);
-                return;
-            }
+        if (media && media.is_connected) {
+            console.log(log_prefix(websocket) + "connected to server - redraw frontend");
+            media.start_playback();
+            View.draw_loops();
+            View.indicate_loading(false);
+            return;
         }
+        // (closed by us: the reason is a better one to show than this)
+        if (media && media.refused && media.refused.description)
+            refused = media.refused.description;
     }
     websocket.disconnect();
 }
@@ -197,21 +184,25 @@ async function establish_media_connection(websocket) {
 async function loadHtml() {
     const response = await fetch('/app/vocs/views/loops/vocs.html');
     const dom = new DOMParser().parseFromString(await response.text(), 'text/html');
-    return dom.querySelector(".view");
+    const view = dom.querySelector(".view");
+    if (!view)
+        throw new Error("no view received, status " + response.status);
+    return view;
 }
 
+// a stylesheet of the server, no <style>: the CSP allows no inline style
 async function loadCSS() {
-    const response = await fetch('/app/vocs/views/loops/vocs.css');
-    const style = document.createElement('style');
-    style.textContent = await response.text();
+    await fetch('/app/vocs/views/loops/vocs.css'); // (in the cache before it is linked)
+    const style = document.createElement('link');
+    style.rel = 'stylesheet';
+    style.href = '/app/vocs/views/loops/vocs.css';
     return style;
 }
 
 export function remove() {
     console.log("(vc) unload");
-    ov_Websockets.removeEventListeners();
-    for (let ws of ov_Websockets.list)
-        ws.removeEventListener(ov_Websocket.EVENT.AUTHORIZE_ROLE, authorization_event_handler);
+    View.remove();
+    ov_Connection.removeEventListeners();
     if (view_container)
         view_container.replaceChildren();
 }

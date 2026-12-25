@@ -35,6 +35,7 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <time.h>
@@ -68,8 +69,7 @@
 static bool monotonic_deadline_within(const struct timespec *abstime,
                                       const struct timespec *real_now,
                                       const struct timespec *mono_now,
-                                      struct timespec *deadline,
-                                      time_t limit) {
+                                      struct timespec *deadline, time_t limit) {
 
     if (!abstime || !real_now || !mono_now || !deadline)
         return false;
@@ -170,9 +170,8 @@ static bool remaining_until(clockid_t clock, const struct timespec *abstime,
         return false;
     }
 
-    if ((now.tv_sec > abstime->tv_sec) ||
-        ((now.tv_sec == abstime->tv_sec) &&
-         (now.tv_nsec >= abstime->tv_nsec))) {
+    if ((now.tv_sec > abstime->tv_sec) || ((now.tv_sec == abstime->tv_sec) &&
+                                           (now.tv_nsec >= abstime->tv_nsec))) {
         return false;
     }
 
@@ -203,6 +202,25 @@ static bool remaining_until(clockid_t clock, const struct timespec *abstime,
     }
 
     return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A lock released soon after the first try is taken without waiting a whole
+ * millisecond: the polls start with 50 us and double up to 1 ms. */
+#define POLL_SLICE_MIN_NSEC 50000L
+#define POLL_SLICE_MAX_NSEC 1000000L
+
+/* Clamp *sleep_req to slice_nsec, return the slice of the next poll. */
+static long poll_slice(struct timespec *sleep_req, long slice_nsec) {
+
+    if ((0 == sleep_req->tv_sec) && (slice_nsec < sleep_req->tv_nsec)) {
+        sleep_req->tv_nsec = slice_nsec;
+    }
+
+    slice_nsec *= 2;
+    return (POLL_SLICE_MAX_NSEC < slice_nsec) ? POLL_SLICE_MAX_NSEC
+                                              : slice_nsec;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -243,6 +261,8 @@ int ov_arch_pthread_mutex_timedlock(pthread_mutex_t *restrict mutex,
         return ETIMEDOUT;
     }
 
+    long slice_nsec = POLL_SLICE_MIN_NSEC;
+
     for (;;) {
 
         struct timespec sleep_req = {0};
@@ -251,6 +271,8 @@ int ov_arch_pthread_mutex_timedlock(pthread_mutex_t *restrict mutex,
             errno = saved_errno;
             return ETIMEDOUT;
         }
+
+        slice_nsec = poll_slice(&sleep_req, slice_nsec);
 
         struct timespec rem = sleep_req;
         while ((-1 == nanosleep(&rem, &rem)) && (EINTR == errno)) {
@@ -337,10 +359,12 @@ static void add_usec_clamped(struct timespec *ts, uint64_t usec) {
 
 int ov_arch_pthread_mutex_lock_usec(pthread_mutex_t *mutex, uint64_t usec) {
 
-    if (!mutex) return EINVAL;
+    if (!mutex)
+        return EINVAL;
 
     struct timespec until = {0};
-    if (0 != clock_gettime(LOCK_CLOCK, &until)) return errno;
+    if (0 != clock_gettime(LOCK_CLOCK, &until))
+        return errno;
 
     add_usec_clamped(&until, usec);
 
@@ -351,7 +375,8 @@ int ov_arch_pthread_mutex_lock_usec(pthread_mutex_t *mutex, uint64_t usec) {
 
 int ov_arch_pthread_cond_init(pthread_cond_t *cond) {
 
-    if (!cond) return EINVAL;
+    if (!cond)
+        return EINVAL;
 
 #if defined(__APPLE__)
 
@@ -363,10 +388,12 @@ int ov_arch_pthread_cond_init(pthread_cond_t *cond) {
     pthread_condattr_t attributes;
 
     int result = pthread_condattr_init(&attributes);
-    if (0 != result) return result;
+    if (0 != result)
+        return result;
 
     result = pthread_condattr_setclock(&attributes, CLOCK_MONOTONIC);
-    if (0 == result) result = pthread_cond_init(cond, &attributes);
+    if (0 == result)
+        result = pthread_cond_init(cond, &attributes);
 
     pthread_condattr_destroy(&attributes);
     return result;
@@ -376,16 +403,34 @@ int ov_arch_pthread_cond_init(pthread_cond_t *cond) {
 
 /*----------------------------------------------------------------------------*/
 
+#if !defined(__APPLE__)
+
+// the warning of a cond which is not one of ov_arch_pthread_cond_init
+static atomic_flag g_cond_clock_warned = ATOMIC_FLAG_INIT;
+
+static bool timespec_before(const struct timespec *a,
+                            const struct timespec *b) {
+
+    return (a->tv_sec < b->tv_sec) ||
+           ((a->tv_sec == b->tv_sec) && (a->tv_nsec < b->tv_nsec));
+}
+
+#endif
+
+/*----------------------------------------------------------------------------*/
+
 int ov_arch_pthread_cond_wait_usec(pthread_cond_t *restrict cond,
                                    pthread_mutex_t *restrict mutex,
                                    uint64_t usec) {
 
-    if (!cond || !mutex) return EINVAL;
+    if (!cond || !mutex)
+        return EINVAL;
 
 #if defined(__APPLE__)
 
     uint64_t seconds = usec / 1000000;
-    if (seconds > (uint64_t)MAX_WAIT_SECS) seconds = (uint64_t)MAX_WAIT_SECS;
+    if (seconds > (uint64_t)MAX_WAIT_SECS)
+        seconds = (uint64_t)MAX_WAIT_SECS;
 
     struct timespec time = {.tv_sec = (time_t)seconds,
                             .tv_nsec = (long)(usec % 1000000) * 1000};
@@ -395,11 +440,38 @@ int ov_arch_pthread_cond_wait_usec(pthread_cond_t *restrict cond,
 #else
 
     struct timespec until = {0};
-    if (0 != clock_gettime(CLOCK_MONOTONIC, &until)) return errno;
+    if (0 != clock_gettime(CLOCK_MONOTONIC, &until))
+        return errno;
 
     add_usec_clamped(&until, usec);
 
-    return pthread_cond_timedwait(cond, mutex, &until);
+    int result = pthread_cond_timedwait(cond, mutex, &until);
+    if (ETIMEDOUT != result)
+        return result;
+
+    /* A cond of CLOCK_MONOTONIC never times out before the deadline on
+     * that clock. One which did is no cond of ov_arch_pthread_cond_init:
+     * its clock is CLOCK_REALTIME (pthread_cond_init(cond, NULL)), on which
+     * the monotonic deadline is long past, each wait timed out at once.
+     * Such a wait is not continued on CLOCK_REALTIME: the first wait
+     * unlocked the mutex, a signal of that time was lost to a second wait,
+     * which then slept for all of usec. The timeout is returned at once,
+     * the caller checks its predicate again. Said once per process. */
+    struct timespec now = {0};
+    if ((0 != clock_gettime(CLOCK_MONOTONIC, &now)) ||
+        !timespec_before(&now, &until))
+        return result;
+
+    if (!atomic_flag_test_and_set(&g_cond_clock_warned)) {
+        static const char warning[] =
+            "ov_arch_pthread_cond_wait_usec: cond not initialized by "
+            "ov_arch_pthread_cond_init (no CLOCK_MONOTONIC), timed out at "
+            "once\n";
+        ssize_t written = write(STDERR_FILENO, warning, sizeof(warning) - 1);
+        (void)written;
+    }
+
+    return result;
 
 #endif
 }

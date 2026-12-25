@@ -212,6 +212,14 @@ int test_ov_sip_message_create_response(void) {
     testrun(!ov_sip_message_create_response(request, 700, NULL, NULL));
     testrun(!ov_sip_message_create_response(request, 0, NULL, NULL));
 
+    /* Nothing without a method: a message which is neither request nor
+     * response is not answered */
+    ov_memory_pointer method = request->request.method;
+    request->request.method = (ov_memory_pointer){0};
+    testrun(!ov_sip_message_is_response(request));
+    testrun(!ov_sip_message_create_response(request, 400, NULL, NULL));
+    request->request.method = method;
+
     /* 200 with a tag: Via (all of them, in order), From, To, Call-ID and
      * CSeq of the request (8.2.6.2), and nothing else */
 

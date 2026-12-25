@@ -38,6 +38,7 @@
 #include <ov_net/ov_thread_loop.h>
 #include <ov_base/ov_id.h>
 #include <ov_value/ov_value.h>
+#include <ov_os/ov_os.h>
 #include <ov_os/ov_os_event_loop.h>
 
 #include <ov_auth/ov_auth_throttle.h>
@@ -52,6 +53,7 @@
 #include <ov_base/ov_base64.h>
 #include <ov_base/ov_string.h>
 #include <ov_base/ov_time.h>
+#include <ov_net/ov_timer_keep.h>
 
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -86,6 +88,9 @@ typedef enum {
 #define SESSION_KEY_HASH_BYTES 32
 #define SESSION_KEY_MAX (SESSION_KEY_HASH_BYTES * 2 + 1)
 
+/* Longest clientDataJSON (base64url) of a WebAuthn response */
+#define CLIENT_DATA_MAX 16384
+
 /* Passwords could be tried without any limit. After LOGIN_FAILURES_FREE
  * failures in a row a user name is refused for 5 s, each further failure
  * doubles that, up to 5 min - whether the name exists or not. During that a
@@ -113,6 +118,10 @@ typedef enum {
 #define LOGIN_THREADS 2
 #define LOGIN_CHECKS_MAX 100
 #define LOGIN_CHECKS_PER_IP_MAX LOGIN_FAILURES_FREE
+/* A check pending longer was lost (its answer could not be queued back to
+ * the loop): dropped, the connection may log in again. As long as a check
+ * at the throttle which was never ended. */
+#define LOGIN_PENDING_MAX_USECS (2 * 60 * 1000 * 1000ULL)
 #define MFA_MSG_LOGIN_CHECK (OV_THREAD_MESSAGE_START_USER_TYPES + 1)
 
 /* Error codes of the responses */
@@ -132,6 +141,19 @@ typedef enum {
 } mfa_error;
 
 /*----------------------------------------------------------------------------*/
+
+/* A check in work (sent to a thread, not answered yet), with the IP it was
+ * begun for: the checks of a peer are limited by these, not by the pending
+ * entries of the connections, which are dropped as stale after
+ * LOGIN_PENDING_MAX_USECS while the check may still be in work. The IP is
+ * written by the loop only, while the slot is not busy; busy is cleared by
+ * whoever ends the check (loop or thread). */
+typedef struct {
+
+    _Atomic bool busy;
+    char ip[OV_HOST_NAME_MAX];
+
+} check_slot;
 
 typedef struct mfa_service {
 
@@ -159,6 +181,14 @@ typedef struct mfa_service {
     /* checks sent to the threads, not answered yet - with those of
      * connections closed meanwhile */
     _Atomic size_t checks;
+
+    /* checks whose answer was lost (not queued back by a thread), and
+     * pending entries dropped as stale for them */
+    _Atomic size_t lost;
+    size_t stale;
+
+    /* the checks in work, see check_slot */
+    check_slot check_slots[LOGIN_CHECKS_MAX];
 
 } mfa_service;
 
@@ -258,9 +288,12 @@ static bool drop_key(const char *key, ov_value *value, void *object) {
     return true;
 }
 
-/* Deletes all entries of object filter matches, the keys copied first */
-static void drop_entries(ov_value *object, entry_filter filter,
-                         const void *arg, uint64_t now) {
+/* Deletes all entries of object filter matches, the keys copied first
+ * @returns the number of entries deleted */
+static size_t drop_entries(ov_value *object, entry_filter filter,
+                           const void *arg, uint64_t now) {
+
+    size_t count = 0;
 
     drop_context ctx = {
         .filter = filter, .arg = arg, .now = now, .keys = ov_value_object()};
@@ -269,10 +302,12 @@ static void drop_entries(ov_value *object, entry_filter filter,
         goto done;
 
     ov_value_object_for_each(object, &ctx, collect_key);
+    count = ov_value_object_count(ctx.keys);
     ov_value_object_for_each(ctx.keys, object, drop_key);
 
 done:
     ctx.keys = ov_value_free(ctx.keys);
+    return count;
 }
 
 /*
@@ -536,6 +571,93 @@ static void session_drop_by_token(mfa_service *mfa, const char *token) {
     OPENSSL_cleanse(key, sizeof(key));
 }
 
+/*----------------------------------------------------------------------------*/
+
+static ov_value *session_by_token(mfa_service *mfa, const char *token) {
+
+    char key[SESSION_KEY_MAX] = {0};
+    if (!session_token_key(token, key))
+        return NULL;
+
+    ov_value *session = ov_value_object_get(mfa->sessions, key);
+    OPENSSL_cleanse(key, sizeof(key));
+    return session;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A challenge of ov_webauthn is bound to its user only: whoever has the
+ * password of the user (a session of its own) answered the challenge issued
+ * for another session of it. The challenge issued is kept with the session,
+ * the answer has to be the one of it. */
+static bool session_set_challenge(ov_value *session, const ov_value *options) {
+
+    const char *challenge =
+        ov_value_get_string(ov_value_object_get(options, "challenge"));
+
+    if (!session || !challenge)
+        return false;
+
+    ov_value *val = ov_value_string(challenge);
+    if (!val || !ov_value_object_set(session, "challenge", val)) {
+        ov_value_free(val);
+        return false;
+    }
+
+    return true;
+}
+
+/* Whether the clientDataJSON of a WebAuthn response (params) answers the
+ * challenge of the session. The challenge is used once, whatever the result. */
+static bool session_take_challenge(ov_value *session, const ov_value *params) {
+
+    bool ok = false;
+    uint8_t *padded = NULL;
+    size_t padded_len = 0;
+    uint8_t *decoded = NULL;
+    size_t decoded_len = 0;
+    ov_value *client_data = NULL;
+
+    const char *expected =
+        ov_value_get_string(ov_value_object_get(session, "challenge"));
+
+    const char *raw = ov_value_get_string(
+        ov_value_pointer_get(params, "/response/clientDataJSON"));
+
+    if (!expected || !raw)
+        goto done;
+
+    size_t raw_len = strnlen(raw, CLIENT_DATA_MAX + 1);
+    if ((0 == raw_len) || (raw_len > CLIENT_DATA_MAX))
+        goto done;
+
+    while ((raw_len > 0) && ('=' == raw[raw_len - 1]))
+        raw_len--;
+
+    if ((0 == raw_len) ||
+        !ov_base64_url_add_equals((const uint8_t *)raw, raw_len, &padded,
+                                  &padded_len) ||
+        !ov_base64_url_decode(padded, padded_len, &decoded, &decoded_len))
+        goto done;
+
+    client_data = ov_value_json_parse((const char *)decoded, decoded_len,
+                                      ov_value_config_default(), NULL);
+
+    const char *received =
+        ov_value_get_string(ov_value_object_get(client_data, "challenge"));
+
+    ok = received && (strlen(received) == strlen(expected)) &&
+         (0 == CRYPTO_memcmp(received, expected, strlen(expected)));
+
+done:
+    if (session)
+        ov_value_object_del(session, "challenge");
+    client_data = ov_value_free(client_data);
+    padded = ov_data_pointer_free(padded);
+    decoded = ov_data_pointer_free(decoded);
+    return ok;
+}
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -574,26 +696,53 @@ static void record_failure(mfa_service *mfa, int socket, const char *user,
     record_failure_of(mfa, socket, user, ip, now);
 }
 
+/* logged_in: with the second factor, or with the first one registered -
+ * not with the password alone, even of a user without a second factor: it
+ * may never get one (no allowance of an admin to register it), its
+ * connection was kept as one logged in (ov_io_set_authenticated) */
 static void record_success(mfa_service *mfa, int socket, const char *user,
-                           bool reset_user) {
+                           bool reset_user, bool logged_in) {
 
     char ip[OV_HOST_NAME_MAX] = {0};
     const char *peer_ip = ov_auth_peer_ip(socket, ip) ? ip : NULL;
     ov_auth_throttle_record_success(mfa->throttle, socket, peer_ip, user,
                                     reset_user);
 
-    // logged in (not only the password of a user with a second factor)
-    if (reset_user)
+    if (logged_in)
         ov_io_set_authenticated(mfa->io, socket, 0, true);
 }
 
 /*----------------------------------------------------------------------------*/
+
+static bool pending_stale(const ov_value *entry, const void *arg,
+                          uint64_t now) {
+
+    UNUSED(arg);
+    uint64_t since = number_of(entry, "since");
+    return (since > now) || (now - since >= LOGIN_PENDING_MAX_USECS);
+}
+
+/* A check whose answer was lost left its connection "login pending" for
+ * good: dropped after LOGIN_PENDING_MAX_USECS, counted. An answer which
+ * still comes is dropped then, as one of a connection closed meanwhile. */
+static void drop_stale_pending(mfa_service *mfa, uint64_t now) {
+
+    size_t dropped = drop_entries(mfa->pending, pending_stale, NULL, now);
+    if (0 == dropped)
+        return;
+
+    mfa->stale += dropped;
+    ov_log_error("MFA - %zu login check(s) without an answer dropped "
+                 "(%zu so far, %zu answers lost)",
+                 dropped, mfa->stale, (size_t)atomic_load(&mfa->lost));
+}
 
 static void cleanup(mfa_service *mfa) {
 
     uint64_t now = mfa_now_usecs();
 
     drop_entries(mfa->sessions, session_expired, NULL, now);
+    drop_stale_pending(mfa, now);
     ov_auth_throttle_cleanup_at(mfa->throttle, now);
 }
 
@@ -602,8 +751,8 @@ static bool cleanup_timer(uint32_t id, void *userdata) {
     UNUSED(id);
     mfa_service *mfa = userdata;
 
-    mfa->cleanup_timer = ov_event_loop_timer_set(mfa->loop, CLEANUP_TIMER_USECS,
-                                                 mfa, cleanup_timer);
+    ov_timer_keep_set(mfa->loop, CLEANUP_TIMER_USECS, mfa, cleanup_timer,
+                      &mfa->cleanup_timer);
 
     cleanup(mfa);
     return true;
@@ -681,10 +830,14 @@ static ov_value *event_register(mfa_service *mfa, int socket,
         return error_response(msg, MFA_ERROR_NOT_AUTHENTICATED,
                               "not authenticated");
 
-    if ((SESSION_AUTHENTICATED != session_state_of(session)) &&
-        ov_webauthn_user_has_credentials(mfa->auth, user))
-        return error_response(msg, MFA_ERROR_NOT_AUTHENTICATED,
-                              "second factor required to register another");
+    if (SESSION_AUTHENTICATED != session_state_of(session)) {
+        if (ov_webauthn_user_has_credentials(mfa->auth, user))
+            return error_response(msg, MFA_ERROR_NOT_AUTHENTICATED,
+                                  "second factor required to register another");
+        if (!ov_webauthn_user_may_enrol(mfa->auth, user))
+            return error_response(msg, MFA_ERROR_NOT_AUTHENTICATED,
+                                  "enrolment not allowed");
+    }
 
     ov_log_debug("MFA - REGISTER for user %s", ov_string_sanitize(user));
 
@@ -696,7 +849,8 @@ static ov_value *event_register(mfa_service *mfa, int socket,
 
     ov_value *out = success_response(msg);
 
-    if (!ov_value_object_set(ov_value_api_get_response(out), "challenge", val)) {
+    if (!session_set_challenge(session, val) ||
+        !ov_value_object_set(ov_value_api_get_response(out), "challenge", val)) {
         val = ov_value_free(val);
         out = ov_value_free(out);
         return error_response(msg, MFA_ERROR_PROCESSING, "processing error.");
@@ -722,21 +876,30 @@ static ov_value *event_mfa_register(mfa_service *mfa, int socket,
     bool require_first_enrolment =
         (SESSION_AUTHENTICATED != session_state_of(session));
 
-    if (require_first_enrolment &&
-        ov_webauthn_user_has_credentials(mfa->auth, user))
-        return error_response(msg, MFA_ERROR_NOT_AUTHENTICATED,
-                              "second factor required to register another");
+    if (require_first_enrolment) {
+        if (ov_webauthn_user_has_credentials(mfa->auth, user))
+            return error_response(msg, MFA_ERROR_NOT_AUTHENTICATED,
+                                  "second factor required to register another");
+        if (!ov_webauthn_user_may_enrol(mfa->auth, user))
+            return error_response(msg, MFA_ERROR_NOT_AUTHENTICATED,
+                                  "enrolment not allowed");
+    }
 
-    if (!ov_webauthn_process_registration_challenge_ex(
-            mfa->auth, user, ov_value_api_get_parameter(msg),
-            require_first_enrolment))
+    const ov_value *params = ov_value_api_get_parameter(msg);
+
+    if (!session_take_challenge(session, params) ||
+        !ov_webauthn_process_registration_challenge_ex(
+            mfa->auth, user, params, require_first_enrolment))
         return error_response(msg, MFA_ERROR_REGISTRATION,
                               "MFA registration failed.");
 
     /* End onboarding (password-only) session after first authenticator
-     * registration so the user must perform full two-factor login. */
-    if (SESSION_PASSWORD == session_state_of(session))
+     * registration so the user must perform full two-factor login. The
+     * connection is the one of a user now. */
+    if (SESSION_PASSWORD == session_state_of(session)) {
+        record_success(mfa, socket, user, true, true);
         session_drop(mfa, session);
+    }
 
     ov_value *out = success_response(msg);
     return out ? out
@@ -758,6 +921,9 @@ typedef struct {
     char *domain;
     char ip[OV_HOST_NAME_MAX];
     bool valid;
+
+    bool has_slot; // slot of mfa->check_slots taken while in work
+    size_t slot;
 
 } login_check;
 
@@ -822,23 +988,55 @@ static login_check *login_check_create(int socket, const ov_value *msg,
 
 /*----------------------------------------------------------------------------*/
 
-typedef struct {
+/* The checks in work begun for ip */
+static size_t checks_of_ip(mfa_service *mfa, const char *ip) {
 
-    const char *ip;
-    size_t count;
+    size_t count = 0;
 
-} checks_of_ip;
+    for (size_t i = 0; i < LOGIN_CHECKS_MAX; ++i) {
 
-static bool count_checks_of_ip(const char *key, ov_value *value, void *data) {
+        check_slot *slot = &mfa->check_slots[i];
+        if (atomic_load(&slot->busy) && (0 == strcmp(slot->ip, ip)))
+            ++count;
+    }
 
-    (void)key;
-    checks_of_ip *c = data;
+    return count;
+}
 
-    const char *ip = ov_value_get_string(ov_value_object_get(value, "ip"));
-    if (ip && (0 == strcmp(ip, c->ip)))
-        c->count++;
+/* In the loop: a slot for the check, false if none is free */
+static bool check_begin(mfa_service *mfa, login_check *check) {
 
-    return true;
+    for (size_t i = 0; i < LOGIN_CHECKS_MAX; ++i) {
+
+        check_slot *slot = &mfa->check_slots[i];
+        if (atomic_load(&slot->busy))
+            continue;
+
+        ov_string_copy(slot->ip, check->ip, sizeof(slot->ip));
+        atomic_store(&slot->busy, true);
+
+        check->has_slot = true;
+        check->slot = i;
+        atomic_fetch_add(&mfa->checks, 1);
+        return true;
+    }
+
+    return false;
+}
+
+/* The check is no more in work: answered, lost or not sent. Called in the
+ * loop or in a thread. */
+static void check_done(mfa_service *mfa, login_check *check) {
+
+    if (check->has_slot && (check->slot < LOGIN_CHECKS_MAX))
+        atomic_store(&mfa->check_slots[check->slot].busy, false);
+
+    check->has_slot = false;
+
+    size_t prev = atomic_load(&mfa->checks);
+    while (prev > 0 &&
+           !atomic_compare_exchange_weak(&mfa->checks, &prev, prev - 1)) {
+    }
 }
 
 /* Refused while too many checks are open: NULL else */
@@ -848,20 +1046,19 @@ static const char *login_check_refused(mfa_service *mfa, int socket,
     char key[32] = {0};
     snprintf(key, sizeof(key), "%i", socket);
 
+    // not to wait for the cleanup timer
+    drop_stale_pending(mfa, mfa_now_usecs());
+
     if (ov_value_object_get(mfa->pending, key))
         return "login pending, try again later";
 
     if (atomic_load(&mfa->checks) >= LOGIN_CHECKS_MAX)
         return "too many logins, try again later";
 
-    if (ip && ip[0]) {
-
-        checks_of_ip c = {.ip = ip};
-        ov_value_object_for_each(mfa->pending, &c, count_checks_of_ip);
-
-        if (c.count >= LOGIN_CHECKS_PER_IP_MAX)
-            return "too many logins, try again later";
-    }
+    /* The checks in work, not the pending entries: a stale one is dropped
+     * while its check may be in work still */
+    if (ip && ip[0] && (checks_of_ip(mfa, ip) >= LOGIN_CHECKS_PER_IP_MAX))
+        return "too many logins, try again later";
 
     return NULL;
 }
@@ -877,6 +1074,7 @@ static bool pending_set(mfa_service *mfa, login_check *check) {
 
     if (!entry || !set_new(entry, "ticket", ov_value_number(check->ticket)) ||
         !set_new(entry, "ip", ov_value_string(check->ip)) ||
+        !set_new(entry, "since", ov_value_number((double)mfa_now_usecs())) ||
         !ov_value_object_set(mfa->pending, key, entry)) {
 
         entry = ov_value_free(entry);
@@ -918,10 +1116,7 @@ static ov_value *login_finish(mfa_service *mfa, login_check *check) {
     char token[SESSION_TOKEN_MAX] = {0};
     ov_value *out = NULL;
 
-    size_t prev = atomic_load(&mfa->checks);
-    while (prev > 0 &&
-           !atomic_compare_exchange_weak(&mfa->checks, &prev, prev - 1)) {
-    }
+    check_done(mfa, check);
 
     int socket = check->public.socket;
     const ov_value *msg = check->public.json_message;
@@ -956,7 +1151,7 @@ static ov_value *login_finish(mfa_service *mfa, login_check *check) {
     /* Only reset failure count here when no second factor exists yet; when
      * MFA is enrolled, keep failure tracking until the second factor succeeds
      * so repeated password logins cannot reset MFA brute-force lockout. */
-    record_success(mfa, socket, user, !has_mfa);
+    record_success(mfa, socket, user, !has_mfa, false);
 
     if (!session_create(mfa, socket, user, token))
         return error_response(msg, MFA_ERROR_PROCESSING, "processing error.");
@@ -980,7 +1175,8 @@ static ov_value *login_finish(mfa_service *mfa, login_check *check) {
     ov_value *val =
         ov_webauthn_create_login_challenge(mfa->auth, user, domain);
 
-    if (!val || !ov_value_object_set(res, "mfa", val)) {
+    if (!val || !session_set_challenge(session_by_token(mfa, token), val) ||
+        !ov_value_object_set(res, "mfa", val)) {
 
         val = ov_value_free(val);
         out = ov_value_free(out);
@@ -1019,6 +1215,26 @@ static void send_response(mfa_service *mfa, int socket, ov_value *out) {
     str = ov_data_pointer_free(str);
 }
 
+/* In a thread: the answer of a check done could not be queued back to the
+ * loop. The connection stays "login pending" until closed or the entry is
+ * stale (drop_stale_pending), but the throttle in-flight slot is released so
+ * the user/IP is not stuck. A wrong password is counted as a failure for the
+ * user and the IP (as login_finish does, the connection is left to the loop),
+ * a right one is not counted at all: no success without its answer. */
+static void login_check_lost(mfa_service *mfa, login_check *check) {
+
+    atomic_fetch_add(&mfa->lost, 1);
+
+    ov_auth_throttle_end(mfa->throttle, check->ip[0] ? check->ip : NULL,
+                         check->user);
+
+    if (!check->valid)
+        record_failure_of(mfa, -1, check->user, check->ip, mfa_now_usecs());
+
+    check_done(mfa, check);
+    ov_log_error("MFA - result of a login check lost");
+}
+
 static bool login_check_in_thread(ov_thread_loop *tloop,
                                   ov_thread_message *msg) {
 
@@ -1035,15 +1251,7 @@ static bool login_check_in_thread(ov_thread_loop *tloop,
     if (ov_thread_loop_send_message(tloop, msg, OV_RECEIVER_EVENT_LOOP))
         return true;
 
-    /* Not answered: the connection stays "login pending" until closed,
-     * but release the throttle in-flight slot so the user/IP is not stuck. */
-    ov_auth_throttle_end(mfa->throttle, check->ip[0] ? check->ip : NULL,
-                         check->user);
-    size_t prev = atomic_load(&mfa->checks);
-    while (prev > 0 &&
-           !atomic_compare_exchange_weak(&mfa->checks, &prev, prev - 1)) {
-    }
-    ov_log_error("MFA - result of a login check lost");
+    login_check_lost(mfa, check);
     ov_thread_message_free(msg);
     return false;
 }
@@ -1131,7 +1339,14 @@ static ov_value *event_login(mfa_service *mfa, int socket,
         goto error;
     }
 
-    atomic_fetch_add(&mfa->checks, 1);
+    if (!check_begin(mfa, check)) {
+        pending_take(mfa, check);
+        ov_auth_throttle_end(mfa->throttle, check->ip[0] ? check->ip : NULL,
+                             user);
+        login_check_free(&check->public);
+        return error_response(msg, MFA_ERROR_TOO_MANY_ATTEMPTS,
+                              "too many logins, try again later");
+    }
 
     if (!mfa->tloop) {
 
@@ -1145,10 +1360,7 @@ static ov_value *event_login(mfa_service *mfa, int socket,
                                     OV_RECEIVER_THREAD))
         return NULL;
 
-    size_t prev = atomic_load(&mfa->checks);
-    while (prev > 0 &&
-           !atomic_compare_exchange_weak(&mfa->checks, &prev, prev - 1)) {
-    }
+    check_done(mfa, check);
     pending_take(mfa, check);
     ov_auth_throttle_end(mfa->throttle, check->ip[0] ? check->ip : NULL, user);
 
@@ -1186,8 +1398,11 @@ static ov_value *event_mfa_login(mfa_service *mfa, int socket,
 
     ov_string_copy(user_copy, user, sizeof(user_copy));
 
-    if (!ov_webauthn_process_login_challenge(mfa->auth, user_copy,
-                                             ov_value_api_get_parameter(msg))) {
+    const ov_value *params = ov_value_api_get_parameter(msg);
+
+    // (the challenge is checked first: one of another session is not used up)
+    if (!session_take_challenge(session, params) ||
+        !ov_webauthn_process_login_challenge(mfa->auth, user_copy, params)) {
 
         /* Counts as a failed login, the password is needed again */
         record_failure(mfa, socket, user_copy, mfa_now_usecs());
@@ -1215,7 +1430,7 @@ static ov_value *event_mfa_login(mfa_service *mfa, int socket,
         return error_response(msg, MFA_ERROR_PROCESSING, "processing error.");
     }
 
-    record_success(mfa, socket, user_copy, true);
+    record_success(mfa, socket, user_copy, true, true);
     OPENSSL_cleanse(new_token, sizeof(new_token));
     return out;
 }
@@ -1274,6 +1489,9 @@ done:
  */
 
 int main(int argc, char **argv) {
+
+    /* Block same-UID ptrace and core dumps (holds auth DB and session tokens) */
+    ov_os_protect_process();
 
     int retval = EXIT_FAILURE;
 
@@ -1388,6 +1606,11 @@ int main(int argc, char **argv) {
         goto error;
     }
 
+    if (!ov_webauthn_set_relying_party(mfa.auth, json_config)) {
+        ov_log_error("webauthn: invalid rp_id or allowed_origins");
+        goto error;
+    }
+
     mfa.loop = loop;
     mfa.io = io;
     mfa.db = db;
@@ -1441,14 +1664,15 @@ int main(int argc, char **argv) {
         goto error;
 
     /*  Run event loop */
+    ov_os_systemd_ready(loop);
     loop->run(loop, OV_RUN_MAX);
+    ov_os_systemd_stopping(loop);
 
     retval = EXIT_SUCCESS;
 
 error:
 
-    if (loop && (OV_TIMER_INVALID != mfa.cleanup_timer))
-        ov_event_loop_timer_unset(loop, mfa.cleanup_timer, NULL);
+    ov_timer_keep_unset(loop, mfa.cleanup_timer, &mfa, cleanup_timer);
 
     /* Joins the threads, which use the DB; checks not answered are freed */
     mfa.tloop = ov_thread_loop_free(mfa.tloop);
@@ -1460,8 +1684,8 @@ error:
         return EXIT_FAILURE;
     }
 
-    /* Closing the connections calls connection_closed: the sessions were
-     * freed before */
+    /* Closing the connections calls connection_closed, which drops the
+     * sessions of each connection: they are freed afterwards */
     io = ov_io_free(io);
 
     mfa.sessions = ov_value_free(mfa.sessions);

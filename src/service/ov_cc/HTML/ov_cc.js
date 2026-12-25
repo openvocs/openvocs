@@ -84,6 +84,7 @@ const ov_cc = {
                     return;
 
                 ov_cc.drop_pending(error);
+                ov_cc.asking.abort(); // (its answer would be for a login which is gone)
                 ov_cc.socket = null;
                 ov_cc.closed();
             };
@@ -96,6 +97,7 @@ const ov_cc = {
 
         const socket = ov_cc.socket;
         ov_cc.socket = null;
+        ov_cc.asking.abort();
         ov_cc.drop_pending(new Error("Signed out."));
 
         if (socket)
@@ -295,6 +297,15 @@ const ov_cc = {
 
 const page = {
 
+    // What is loaded for a page is shown unless another one, or the editor, was
+    // opened meanwhile: it replaced what was typed there
+    visits: 0,
+    visit: function () {
+
+        const number = ++page.visits;
+        return () => number === page.visits;
+    },
+
     user: null,
     signed_in: false,
 
@@ -376,15 +387,19 @@ const page = {
         page.connection("Connected");
     },
 
-    /* Run the action of a button, which is disabled meanwhile */
-    run: async function (button, action) {
+    /* Run the action of a button, which is disabled meanwhile
+     * @param view  not to be changed while the action runs, e.g. what it saves:
+     *              it is replaced or left once it is done, nor left for another
+     *              page. From the time the action calls its parameter: before,
+     *              it may set the focus. */
+    run: async function (button, action, view) {
 
         button.disabled = true;
         page.message();
 
         try {
             await page.connect();
-            await action();
+            await action(() => { if (view) view.inert = page.element("nav").inert = true; });
         } catch (error) {
             // aborted by another action, which tells its own result
             if ("AbortError" !== error.name) page.message("NotAllowedError" === error.name
@@ -392,11 +407,13 @@ const page = {
                 : error.message);
         } finally {
             button.disabled = false;
+            if (view) view.inert = page.element("nav").inert = false;
         }
     },
 
     reset: function (text) {
 
+        page.visit();
         page.user = null;
         page.signed_in = false;
         page.daemons = [];
@@ -465,6 +482,8 @@ const page = {
     },
 
     sign_out: function () {
+
+        if (!page.leave()) return;
 
         ov_cc.disconnect();
         page.connection("Not connected");
@@ -559,6 +578,7 @@ const page = {
 
     list_services: async function () {
 
+        const is_shown = page.visit();
         page.show("view_services");
         page.current("services");
 
@@ -568,6 +588,7 @@ const page = {
         try {
             await page.load();
         } catch (error) {
+            if (!is_shown()) throw error;
             table.hidden = true;
             summary.textContent = "";
             const failed = new Error("The list could not be loaded: " + error.message +
@@ -575,6 +596,8 @@ const page = {
             failed.code = error.code;
             throw failed;
         }
+
+        if (!is_shown()) return;
 
         const all = page.all_services();
         table.tBodies[0].replaceChildren(...all.map(page.service_row));
@@ -611,13 +634,20 @@ const page = {
         page.element("create_type").focus();
     },
 
+    /* As the control takes it, told before all of it is filled in.
+     * @returns what is wrong, or null */
+    wrong_name: name => !name ? "Enter the name of the service."
+        : /^[!-~]{1,255}$/.test(name) ? null
+            : "The name has letters, digits and signs of ASCII only, no blanks, 255 at most.",
+
     create_continue: function () {
 
         const type = page.element("create_type").value;
         const name = page.element("create_name").value.trim();
 
-        if (!name)
-            return page.message("Enter the name of the service.");
+        const wrong = page.wrong_name(name);
+        if (wrong)
+            return page.message(wrong);
 
         // not another one in place of one which is there
         const exists = ov_config.exists(page.configuration(type, name));
@@ -649,7 +679,8 @@ const page = {
 
         for (const [id, action] of Object.entries(actions))
             page.element(id).addEventListener("click",
-                event => page.run(event.currentTarget, action));
+                event => page.run(event.currentTarget, action,
+                    editor.remove === action ? page.element("view_editor") : undefined));
 
         page.element("sign_out").addEventListener("click", page.sign_out);
         page.element("create").addEventListener("click", page.create);
@@ -694,7 +725,9 @@ const editor = {
     form: null,     // {groups, check}: the service, a section or a file
     origin: null,   // {label, show, reload}: page it was opened by
     config: null,
+    stale: false,   // changed by somebody else since it was opened
     saved: null,    // JSON of the configuration which was opened
+    stored: null,   // the one ov_cc had then
     json: false,    // JSON shown, config is not changed before it is needed
 
     init: function () {
@@ -702,10 +735,13 @@ const editor = {
         page.element("view_form").addEventListener("click", () => editor.switch_view(false));
         page.element("view_json").addEventListener("click", () => editor.switch_view(true));
 
-        page.element("editor_cancel").addEventListener("click", () => {
+        page.element("editor_cancel").addEventListener("click", event => {
 
-            const origin = editor.origin;
+            const { origin, stale } = editor;
             if (!page.leave()) return;
+
+            // somebody else saved it: with what there is now
+            if (stale) return page.run(event.currentTarget, origin.reload);
 
             page.message();
             origin.show();
@@ -713,7 +749,8 @@ const editor = {
 
         page.element("editor").addEventListener("submit", event => {
             event.preventDefault();
-            page.run(event.submitter || event.target.querySelector("[type=submit]"), editor.save);
+            page.run(event.submitter || event.target.querySelector("[type=submit]"), editor.save,
+                page.element("view_editor"));
         });
 
         window.addEventListener("beforeunload", event => {
@@ -724,8 +761,9 @@ const editor = {
     /* A configuration may contain passwords: nothing is left of it */
     clear: function () {
 
-        editor.type = editor.name = editor.config = editor.saved = null;
+        editor.type = editor.name = editor.config = editor.saved = editor.stored = null;
         editor.form = editor.origin = null;
+        editor.stale = false;
         page.element("editor_fields").replaceChildren();
         page.element("json").value = "";
     },
@@ -745,8 +783,11 @@ const editor = {
         const known = Object.hasOwn(services, type);
         const exists = ov_config.exists(stored);
 
+        page.visit();
         editor.type = type;
         editor.name = name;
+        editor.stale = false;
+        editor.stored = exists ? structuredClone(stored) : null;
         editor.form = section || (known ? services[type] : null);
         editor.origin = origin || editor.services;
         editor.config = exists ? structuredClone(stored)
@@ -776,6 +817,7 @@ const editor = {
      * @param file  {title, label, groups, check, use, done}, see ov_cc_modules.js */
     open_file: function (file, origin) {
 
+        page.visit();
         editor.type = null;
         editor.name = location.hostname;
         editor.form = file;
@@ -1095,12 +1137,15 @@ const editor = {
         const text = config => sorted(ov_config.exists(config) ? config : {});
         const now = (await ov_cc.get_configurations())[type] || {};
 
-        if (text(now[name]) !== text(page.configuration(type, name)))
-            throw new Error("The configuration of " + name + " was changed by somebody else " +
-                "meanwhile. Go back and open it again, and enter your changes once more.");
+        if (text(now[name]) === text(editor.stored)) // (the list may be loaded again)
+            return;
+
+        editor.stale = true;
+        throw new Error("The configuration of " + name + " was changed by somebody else " +
+            "meanwhile. Go back and open it again, and enter your changes once more.");
     },
 
-    save: async function () {
+    save: async function (lock) {
 
         const { type, name, form, origin } = editor;
 
@@ -1136,11 +1181,11 @@ const editor = {
             return;
         }
 
+        lock();
         await editor.check_unchanged(type, name);
         await ov_cc.set_configuration(type, name, editor.config);
 
-        editor.clear();
-        await origin.reload();
+        await editor.done(origin);
 
         page.notice("Configuration of " + name + " (" + page.service_label(type) + ") saved. " +
             (page.daemons_of(type, name).length
@@ -1148,7 +1193,21 @@ const editor = {
                 : "The service gets it once it connects."));
     },
 
-    remove: async function () {
+    /* Back to origin. If it cannot be loaded it is shown as it was: nothing is
+     * left within the editor to go on with */
+    done: async function (origin, done = "Saved") {
+
+        editor.clear();
+
+        try {
+            await origin.reload();
+        } catch (error) {
+            if (page.signed_in) origin.show(); // (else: at the login already)
+            throw new Error(done + ", but this page could not be loaded again: " + error.message);
+        }
+    },
+
+    remove: async function (lock) {
 
         const { type, name, origin } = editor;
 
@@ -1156,10 +1215,11 @@ const editor = {
             ")?\n\nA service which runs goes on with it until it is restarted."))
             return;
 
+        lock();
+        await editor.check_unchanged(type, name);
         await ov_cc.set_configuration(type, name, {});
 
-        editor.clear();
-        await origin.reload();
+        await editor.done(origin, "Removed");
         page.notice("Configuration of " + name + " (" + page.service_label(type) + ") removed.");
     }
 };

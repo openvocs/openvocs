@@ -45,6 +45,10 @@
 #include <ov_arch/ov_arch_compile.h>
 #include <ov_log/ov_log.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Return x if non-zero, otherwise return default value y. */
@@ -307,15 +311,6 @@ void *ov_free(void *vptr);
 /*----------------------------------------------------------------------------*/
 
 /**
- * If ptr is null, prints appropriate debug message
- */
-#define ov_ptr_valid_debug(ptr, msg)                                           \
-    ov_ptr_valid_internal(__FILE__, OV_LOG_DEBUG, __FUNCTION__, __LINE__, 0,   \
-                          ptr, 0, msg)
-
-/*----------------------------------------------------------------------------*/
-
-/**
  * Like ov_cond_valid, but sets result in case of error.
  */
 #define ov_cond_valid_result(cond, res, code, msg)                             \
@@ -557,5 +552,10 @@ bool ov_ptr_valid_internal(char const *file, ov_log_level loglevel,
 #define __TO_STR_HELPER(x) #x
 
 /*----------------------------------------------------------------------------*/
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_utils_h */

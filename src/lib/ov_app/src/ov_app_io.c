@@ -247,9 +247,39 @@ static void connection_closed(ov_app *self, int socket) {
 
 #define SCHEDULE_MAX_ATTEMPTS 10
 
+static ov_thread_message *wake_message_free(ov_thread_message *msg) {
+
+    if (msg) atomic_store(&((WakeMessage *)msg)->used, false);
+    return NULL;
+}
+
+/* There is a free one: see WakeMessage */
+static WakeMessage *wake_message_get(ov_app *self) {
+
+    for (size_t i = 0; i < OV_APP_MAX_THREADS; ++i) {
+
+        WakeMessage *msg = &self->ready.wake[i];
+        if (atomic_exchange(&msg->used, true)) continue;
+
+        msg->public = (ov_thread_message){
+            .magic_bytes = OV_THREAD_MESSAGE_MAGIC_BYTES,
+            .type = APP_MSG_INPUT,
+            .free = wake_message_free,
+        };
+        return msg;
+    }
+
+    return NULL;
+}
+
+/* The caller counted one more of ready.workers.
+ *
+ * Nothing is processed here, whatever fails: the caller of ov_app_push may
+ * hold a lock which the callbacks of the events take, or be the event loop,
+ * which has no time for them. */
 static void wake_worker(ov_app *self) {
 
-    AppMessage *msg = ov_app_i_message_create(APP_MSG_INPUT, 0, 0);
+    WakeMessage *msg = wake_message_get(self);
 
     for (size_t i = 0; msg && (i < SCHEDULE_MAX_ATTEMPTS); ++i) {
 
@@ -257,19 +287,36 @@ static void wake_worker(ov_app *self) {
                                         OV_RECEIVER_THREAD))
             return;
 
-        /* (a full queue: the workers get the processor to take from it,
+        /* (a busy queue: the workers get the processor to take from it,
          * all attempts at once failed for the same reason) */
         sched_yield();
     }
 
-    // what is ready is processed by the other workers, or with the next one
-    ov_log_error("Failed to wake a worker");
-    if (msg) ov_app_i_message_free(&msg->public);
+    /* what is ready is processed by the other workers, or by the one
+     * ov_app_i_ready_sweep wakes */
+    ov_log_error("Failed to wake a worker, tried again");
+    if (msg) wake_message_free(&msg->public);
 
-    if (lock(&self->connections.lock)) {
-        self->ready.workers--;
-        unlock(&self->connections.lock);
-    }
+    if (!lock(&self->connections.lock)) return;
+    self->ready.workers--;
+    unlock(&self->connections.lock);
+}
+
+/*----------------------------------------------------------------------------*/
+
+void ov_app_i_ready_sweep(void *app) {
+
+    ov_app *self = ov_app_cast(app);
+    if (!self || !self->tloop || !lock(&self->connections.lock)) return;
+
+    const bool wake = self->ready.first && !self->ready.stop &&
+                      (0 == self->ready.workers);
+
+    if (wake) self->ready.workers++;
+
+    unlock(&self->connections.lock);
+
+    if (wake) wake_worker(self);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -655,13 +702,25 @@ static bool connection_process(Connection *conn) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Process the connections which are ready until there are none. The caller is
+ * one of ready.workers. */
+static bool process_ready(ov_app *self);
+
 bool ov_app_i_handle_in_app_thread(ov_thread_loop *tloop, ov_thread_message *tmsg){
 
-    bool ok = tloop && ov_app_i_message_cast(tmsg) && (APP_MSG_INPUT == tmsg->type);
+    bool ok = tloop && tmsg && (APP_MSG_INPUT == tmsg->type) &&
+              ((wake_message_free == tmsg->free) || ov_app_i_message_cast(tmsg));
     ov_app *self = ok ? ov_app_cast(ov_thread_loop_get_data(tloop)) : NULL;
 
     ov_thread_message_free(tmsg);
     if (!self) return false;
+
+    return process_ready(self);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool process_ready(ov_app *self) {
 
     while (true) {
 
@@ -815,7 +874,8 @@ bool ov_app_i_handle_in_app_loop(ov_thread_loop *tloop, ov_thread_message *tmsg)
                 result = true;
                 break;
             }
-            ov_app_i_login_check_password(self, amsg->id, amsg->user, amsg->password);
+            ov_app_i_login_check_password(self, amsg->id, amsg->user,
+                                          amsg->password, true);
             result = true;
             break;
 

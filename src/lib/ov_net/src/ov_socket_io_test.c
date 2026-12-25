@@ -1100,6 +1100,72 @@ int test_ov_socket_unconnect(void) {
 
 /*----------------------------------------------------------------------------*/
 
+static bool unix_connect_and_send(int server, const struct sockaddr_un *addr) {
+
+    int client = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (client < 0) return false;
+
+    struct sockaddr_storage remote = {0};
+    memcpy(&remote, addr, sizeof(*addr));
+
+    char buffer[8] = {0};
+    bool ok = ov_socket_connect(client, &remote) &&
+              (4 == send(client, "ping", 4, 0)) &&
+              (4 == recv(server, buffer, sizeof(buffer), 0)) &&
+              (0 == memcmp(buffer, "ping", 4));
+
+    close(client);
+    return ok;
+}
+
+/* AF_UNIX: a path, and on Linux an abstract name, which matches with its
+ * exact length only (up to 4.6.6 sizeof(struct sockaddr_un) was passed) */
+int test_ov_socket_connect_unix(void) {
+
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    snprintf(addr.sun_path, sizeof(addr.sun_path),
+             "/tmp/ov_socket_connect_unix_%ld", (long)getpid());
+    unlink(addr.sun_path);
+
+    int server = socket(AF_UNIX, SOCK_DGRAM, 0);
+    testrun(0 <= server);
+    testrun(0 == bind(server, (struct sockaddr *)&addr,
+                      (socklen_t)(offsetof(struct sockaddr_un, sun_path) +
+                                  strlen(addr.sun_path) + 1)));
+    testrun(unix_connect_and_send(server, &addr));
+
+    // nobody there
+    unlink(addr.sun_path);
+    int client = socket(AF_UNIX, SOCK_DGRAM, 0);
+    testrun(0 <= client);
+    struct sockaddr_storage remote = {0};
+    memcpy(&remote, &addr, sizeof(addr));
+    testrun(!ov_socket_connect(client, &remote));
+    close(client);
+    close(server);
+
+#if defined(__linux__)
+
+    struct sockaddr_un abstract = {.sun_family = AF_UNIX};
+    int len = snprintf(abstract.sun_path + 1, sizeof(abstract.sun_path) - 1,
+                       "ov_socket_connect_unix_%ld", (long)getpid());
+    testrun(0 < len);
+
+    server = socket(AF_UNIX, SOCK_DGRAM, 0);
+    testrun(0 <= server);
+    testrun(0 == bind(server, (struct sockaddr *)&abstract,
+                      (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 +
+                                  (size_t)len)));
+    testrun(unix_connect_and_send(server, &abstract));
+    close(server);
+
+#endif
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_ov_socket_get_send_buffer_size(void) {
 
     ov_socket_configuration config =
@@ -1747,14 +1813,15 @@ int check_close_local_cases(void) {
     testrun(-1 == ov_socket_close_local(-1));
     testrun(-1 == ov_socket_close_local(-100));
 
-    // a socket which is not local is not closed
+    // a socket which is not local is closed as well (it leaked)
     ov_socket_configuration config = {.type = UDP, .host = "127.0.0.1"};
     int udp = ov_socket_create(config, false, NULL);
     testrun(-1 < udp);
 
-    testrun(-1 == ov_socket_close_local(udp));
-    testrun(SOCK_DGRAM == ov_socket_get_type(udp));
-    testrun(0 == close(udp));
+    testrun(1 == ov_socket_close_local(udp));
+    errno = 0;
+    testrun(-1 == close(udp));
+    testrun(EBADF == errno);
 
     // no socket at all: closed anyway
     int fds[2] = {-1, -1};
@@ -2560,6 +2627,7 @@ OV_TEST_RUN(
     test_ov_socket_is_dgram,
     test_ov_socket_open_server,
     test_ov_socket_connect,
+    test_ov_socket_connect_unix,
     test_ov_socket_unconnect,
     test_ov_socket_get_send_buffer_size,
     test_ov_socket_get_recv_buffer_size,

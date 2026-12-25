@@ -26,7 +26,19 @@
 
         ------------------------------------------------------------------------
 */
+#include <ov_base/ov_dict.h>
+
+/* As without memory, if set */
+static bool g_dict_set_fails = false;
+
+static bool dict_set(ov_dict *self, void *key, void *value, void **replaced) {
+
+    return g_dict_set_fails ? false : ov_dict_set(self, key, value, replaced);
+}
+
+#define ov_dict_set dict_set
 #include "ov_vocs_vad.c"
+#undef ov_dict_set
 
 #include <ov_test/ov_test.h>
 
@@ -35,6 +47,11 @@
 
 #include <stdio.h>
 #include <unistd.h>
+#include <ov_base/ov_time.h>
+
+/* What only has to happen gets 10 s, counted by the clock: the turns of a loop
+ * are no time, there are many of them while a thread waits for a processor */
+#define WAIT_USEC (10ULL * 1000 * 1000)
 
 #define PASSWORD_FILE "/tmp/ov_vocs_vad_test_password"
 
@@ -143,7 +160,9 @@ static void cb_active(void *userdata, const char *loop, bool on) {
 
 #define WAIT(condition)                                                        \
     do {                                                                       \
-        for (size_t i = 0; (i < 1000) && !(condition); i++)                    \
+        for (uint64_t start_ = ov_time_get_current_time_usecs();               \
+             !(condition) && \
+             (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)         \
             ov_event_loop_run(loop, 10000);                                    \
         testrun(condition);                                                    \
     } while (0)
@@ -268,6 +287,17 @@ int test_ov_vocs_vad(void) {
     send_event(&a, OV_KEY_VAD, "{\"loop\":\"loop1\",\"on\":false}");
     WAIT(2 == told.count);
     testrun(!told.on && (0 == strcmp("loop1", told.loop)));
+
+    // no memory for the start: not told at all, as its end could not be told
+    ov_value *talk = ov_value_api_message_create(OV_KEY_VAD, NULL, 0);
+    ov_value *talk_par = ov_value_api_set_parameter(talk);
+    testrun(ov_value_object_set(talk_par, OV_KEY_LOOP, ov_value_string("loop1")));
+    testrun(ov_value_object_set(talk_par, OV_KEY_ON, ov_value_true()));
+    g_dict_set_fails = true;
+    cb_vad(self, OV_KEY_VAD, self->socket, talk);
+    g_dict_set_fails = false;
+    testrun(2 == told.count);
+    talk = ov_value_free(talk);
 
     // a loop which is deleted while somebody talks
     send_event(&a, OV_KEY_VAD, "{\"loop\":\"loop3\",\"on\":true}");

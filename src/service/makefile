@@ -30,6 +30,7 @@ OV_SERVICE_DIRS   += ov_cc_mixer
 OV_SERVICE_DIRS   += ov_cc_ice_proxy
 OV_SERVICE_DIRS   += ov_cc_interconnect
 OV_SERVICE_DIRS   += ov_cc_vad
+OV_SERVICE_DIRS   += ov_cc_merge
 OV_SERVICE_DIRS   += ov_mfa
 OV_SERVICE_DIRS   += ov_cc
 OV_SERVICE_DIRS   += ov_cc_vocs

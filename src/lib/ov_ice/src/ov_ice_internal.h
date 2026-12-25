@@ -67,6 +67,7 @@ struct ov_ice {
 
         uint32_t min;
         uint32_t max;
+        uint32_t next; // where the search for a free port starts
 
     } ports;
 
@@ -83,11 +84,19 @@ struct ov_ice {
         uint32_t dtls_key_renew;
         uint32_t transactions;
 
+        /* since when one of them, or one of a session, could not be set (0:
+         * they are), see ov_ice_i_timer_lost */
+        uint64_t lost_usec;
+        bool sessions_lost;
+
     } timer;
 
     /* > 0 while a callback of the user or the IO of a socket is processed:
      * a session MUST NOT be freed below its users */
     size_t callbacks_running;
+
+    // a user of the DTLS filter (ov_ice_dtls_filter_init succeeded)
+    bool dtls_filter;
 
     struct {
 
@@ -95,6 +104,7 @@ struct ov_ice {
         SSL_CTX *ctx;
         SSL_CTX *client_ctx;
         char fingerprint[OV_ICE_DTLS_FINGERPRINT_MAX];
+        uint64_t expiry_logged_usec; // ov_dtls_ctx_log_expiry_daily
 
     } dtls;
 
@@ -114,6 +124,9 @@ struct ov_ice {
     /* id -> transaction, and the same transactions in order of creation */
     ov_dict *transactions;
     struct Transaction *transaction_list;
+    struct Transaction *transaction_last;
+    /* userdata -> its transactions (struct TransactionUser) */
+    ov_dict *transaction_users;
 
     ov_dict *sessions;
 
@@ -156,6 +169,15 @@ bool ov_ice_transaction_set_controlling(ov_ice *self,
 
 /* 1 controlling, 0 controlled, -1 for a transaction not known */
 int ov_ice_transaction_controlling(ov_ice *self, const uint8_t *transaction_id);
+
+/* A timer of a session (or of a pair of it) could not be set: it was lost for
+ * good. It is tried again with the next checks, and each second, see
+ * ov_ice_session_i_timers_ensure. */
+void ov_ice_i_timer_lost(ov_ice *self);
+
+/* The configuration of the instance without a copy (ov_ice_get_config copies
+ * some 17 KB), a zero one for NULL. Valid as long as the instance. */
+const ov_ice_config *ov_ice_config_of(const ov_ice *self);
 
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC visibility pop

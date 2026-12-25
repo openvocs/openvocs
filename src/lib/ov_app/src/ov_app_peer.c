@@ -52,6 +52,8 @@ typedef struct PeerRetry {
  *      ------------------------------------------------------------------------
  */
 
+static bool cb_retry(uint32_t id, void *userdata);
+
 static void *retry_free(void *data) {
 
     PeerRetry *self = data;
@@ -59,8 +61,7 @@ static void *retry_free(void *data) {
 
     ov_event_loop *loop = self->app->config.loop;
 
-    if (OV_TIMER_INVALID != self->timer)
-        loop->timer.unset(loop, self->timer, NULL);
+    ov_timer_keep_unset(loop, self->timer, self, cb_retry);
 
     free(self);
     return NULL;
@@ -89,18 +90,14 @@ static bool login_send(ov_app *self, int socket) {
 
 /*----------------------------------------------------------------------------*/
 
-static bool cb_retry(uint32_t id, void *userdata);
-
 static void retry_later(PeerRetry *self) {
 
     if (OV_TIMER_INVALID != self->timer) return;
 
     ov_app *app = self->app;
-    ov_event_loop *loop = app->config.loop;
 
-    self->timer = loop->timer.set(loop, self->delay_usec, self, cb_retry);
-
-    if (OV_TIMER_INVALID == self->timer)
+    if (!ov_timer_keep_set(app->config.loop, self->delay_usec, self, cb_retry,
+                           &self->timer))
         ov_log_error("%s: login at %i not tried again", app->config.name,
                      self->socket);
 

@@ -78,12 +78,16 @@ OV_TEMPDIR         := /tmp
 
 OV_INSTALL_PREFIX  := /usr/local
 
-OV_TEST_CERT        := $(OPENVOCS_ROOT)/resources/certificate/openvocs.test.crt
-OV_TEST_CERT_KEY   := $(OPENVOCS_ROOT)/resources/certificate/openvocs.test.key
-OV_TEST_CERT_ONE       := $(OPENVOCS_ROOT)/resources/certificate/one.crt
-OV_TEST_CERT_ONE_KEY   := $(OPENVOCS_ROOT)/resources/certificate/one.key
-OV_TEST_CERT_TWO       := $(OPENVOCS_ROOT)/resources/certificate/two.crt
-OV_TEST_CERT_TWO_KEY   := $(OPENVOCS_ROOT)/resources/certificate/two.key
+# The tests use copies which belong to who runs them, made by the test program
+# as it starts (test/certificate/ov_test_certificate.c)
+OV_TEST_CERT_SOURCE_DIR := $(OPENVOCS_ROOT)/resources/certificate
+OV_TEST_CERT_DIR   := $(OV_TESTDIR)/certificate
+OV_TEST_CERT        := $(OV_TEST_CERT_DIR)/openvocs.test.crt
+OV_TEST_CERT_KEY   := $(OV_TEST_CERT_DIR)/openvocs.test.key
+OV_TEST_CERT_ONE       := $(OV_TEST_CERT_DIR)/one.crt
+OV_TEST_CERT_ONE_KEY   := $(OV_TEST_CERT_DIR)/one.key
+OV_TEST_CERT_TWO       := $(OV_TEST_CERT_DIR)/two.crt
+OV_TEST_CERT_TWO_KEY   := $(OV_TEST_CERT_DIR)/two.key
 
 
 # # dependencies
@@ -120,14 +124,16 @@ BUILD_DEFINITIONS = -D OPENVOCS_ROOT='"$(OPENVOCS_ROOT)"' \
                     -D OV_VERSION_COMPILER='"$(OV_VERSION_COMPILER)"' \
                     -D OV_PLUGINS_INSTALLDIR='"$(OV_PLUGINS_INSTALLDIR)"' \
 
-# Directory of the password files ov_cc may name for the login of mixer,
-# ice_proxy, vad and interconnect at their manager (default
-# /etc/openvocs/services/). For local development with the example config of
-# src/service/config: make OV_SERVICE_PASSWORD_DIR=$OPENVOCS_ROOT/src/service/config/
+# Directory of the password files ov_cc may name for the interconnect, and of
+# password_media, the default of control/service/login/path of mixer, ice_proxy,
+# vad and merge (default /etc/openvocs/services/). For local development make
+# OV_SERVICE_PASSWORD_DIR=<directory>/ with a copy of
+# src/service/config/proxy_password named password_media there.
 ifdef OV_SERVICE_PASSWORD_DIR
 BUILD_DEFINITIONS += \
     -D OV_MIXER_DAEMON_PASSWORD_DIR='"$(OV_SERVICE_PASSWORD_DIR)"' \
     -D OV_VAD_DAEMON_PASSWORD_DIR='"$(OV_SERVICE_PASSWORD_DIR)"' \
+    -D OV_MERGE_DAEMON_PASSWORD_DIR='"$(OV_SERVICE_PASSWORD_DIR)"' \
     -D OV_ICE_PROXY_VOCS_DAEMON_PASSWORD_DIR='"$(OV_SERVICE_PASSWORD_DIR)"' \
     -D OV_INTERCONNECT_DAEMON_PASSWORD_DIR='"$(OV_SERVICE_PASSWORD_DIR)"'
 endif
@@ -139,9 +145,6 @@ endif
 # make OV_SERVICE_CONFIG_DIR=/etc/openvocs
 ifeq ($(OV_BUILD_MODE), STRIP)
 OV_SERVICE_CONFIG_DIR ?= /etc/openvocs
-# Reproducible packages: the directory the sources were built in is not in
-# the binaries (__FILE__, debug information), see OV_SOURCE_DATE_EPOCH too
-CFLAGS                += -ffile-prefix-map=$(OPENVOCS_ROOT)/=
 endif
 ifdef OV_SERVICE_CONFIG_DIR
 BUILD_DEFINITIONS += -D OV_SERVICE_CONFIG_DIR='"$(OV_SERVICE_CONFIG_DIR)"'
@@ -150,6 +153,7 @@ endif
 #.............................................................................
 
 TEST_DEFINITIONS =  -D OV_TEST_RESOURCE_DIR='"$(OV_TEST_RESOURCE_DIR)"' \
+                    -D OV_TEST_CERT_DIR='"$(OV_TEST_CERT_DIR)"' \
                     -D OV_TEST_CERT='"$(OV_TEST_CERT)"' \
                     -D OV_TEST_CERT_KEY='"$(OV_TEST_CERT_KEY)"' \
                     -D OV_TEST_CERT_ONE='"$(OV_TEST_CERT_ONE)"' \
@@ -189,7 +193,7 @@ OV_PLUGINS_LOCAL_DIST_DIR=$(OV_BUILDDIR)/localdist_plugins
 
 OV_LIBS_TO_PACKAGE = arch log base value xml net sdp rtp pcm16s mp3 amr_wb \
     encryption codec os pcm_gen format http sip io media \
-    auth loop worm ice ice_proxy ldap vocs_db interconnect vad webauthn \
+    auth loop worm ice ice_proxy ldap vocs_db interconnect vad merge webauthn \
     license app core vocs mixer
 ifeq ($(OV_UNAME), Linux)
     OV_LIBS_TO_PACKAGE += os_linux
@@ -199,7 +203,7 @@ ifeq ($(OV_UNAME), Darwin)
 endif
 
 OV_BINARIES_TO_PACKAGE = stun_server stun_client \
-    cc cc_vocs cc_ice_proxy cc_mixer cc_vad cc_interconnect \
+    cc cc_vocs cc_ice_proxy cc_mixer cc_vad cc_merge cc_interconnect \
     mc_socket_debug test_mc mc_cli \
     domain_config_verify \
     ldap_user_import ldap_role_import \
@@ -212,49 +216,16 @@ OV_SIP_BINARIES_TO_PACKAGE=sip_gateway
 
 #.............................................................................
 
-# CLANG specifics
-CFLAGS             += -fstrict-aliasing -Wno-trigraphs
+# Shared compiler, warning, hardening, sanitizer, and coverage flags
+OV_FLAGS_UNAME       := $(OV_UNAME)
+OV_FLAGS_MACHINE     := $(OV_MACHINE)
+OV_FLAGS_BUILD_MODE  := $(OV_BUILD_MODE)
+OV_FLAGS_PREFIX_ROOT := $(OPENVOCS_ROOT)
+OV_FLAGS_EXTERN_LIBS := openssl libsrtp2 opus
+include $(OPENVOCS_ROOT)/makefiles/makefile_flags.mk
 
-#.............................................................................
-#
-# these _must_ not be prefixed ...
-# -Wno-missing-braces is disabled with GCC by default, but clang still uses it
-#
-
-CFLAGS             += -Wall -Wextra -Wformat=2 -Wformat-security -Wnull-dereference -Wstrict-prototypes -fPIC $(OV_INC)
-
-# Warnings are errors of the development and of CI. Builds of the packages
-# (OV_BUILD_MODE=STRIP) keep the ones which are a danger only: a new warning of
-# the compiler of a distribution does not stop its package. OV_WERROR=1 or 0
-# chooses either.
-ifeq ($(OV_BUILD_MODE), STRIP)
-    OV_WERROR ?= 0
-else
-    OV_WERROR ?= 1
-endif
-
-ifeq ($(OV_WERROR), 1)
-    CFLAGS         += -Werror
-else
-    CFLAGS         += -Werror=format-security -Werror=implicit-function-declaration -Werror=return-type
-endif
-CFLAGS             += -std=c11 -D _DEFAULT_SOURCE -D _POSIX_C_SOURCE=200809
-CFLAGS             += -D _XOPEN_SOURCE=500
-# To make clang accept C11 '{0}' initialisation ...
-CFLAGS             +=  -Wno-missing-braces
-
-ifeq ($(OV_UNAME), Darwin)
-    CFLAGS         +=  -D _DARWIN_C_SOURCE=__DARWIN_C_FULL
-endif
-
-# On macOS the libraries are not within the default search paths (e.g.
-# /opt/homebrew): headers of other modules include them as well, so the paths
-# are required everywhere.
-ifeq ($(OV_UNAME), Darwin)
-    OV_EXTERN_LIBS   := openssl libsrtp2 opus
-    CFLAGS         += $(shell pkg-config --cflags $(OV_EXTERN_LIBS) 2>/dev/null)
-    OV_EXTERN_LPATH := $(shell pkg-config --libs-only-L $(OV_EXTERN_LIBS) 2>/dev/null)
-endif
+OV_EXTERN_LIBS      := $(OV_FLAGS_EXTERN_LIBS)
+OV_EXTERN_LPATH     := $(OV_COMMON_EXTERN_LPATH)
 
 # macOS comes with LDAP (marked as deprecated), without a file for pkg-config
 ifeq ($(OV_UNAME), Darwin)
@@ -262,102 +233,14 @@ ifeq ($(OV_UNAME), Darwin)
     OV_LDAP_LIBS    = -lldap -llber
 else
     OV_LDAP_CFLAGS  = `pkg-config --cflags ldap 2>/dev/null`
-    # (OpenLDAP before 2.5 has no file for pkg-config, e.g. the one of Leap 15)
+    # (OpenLDAP before 2.5 has no file for pkg-config)
     OV_LDAP_LIBS    = `pkg-config --libs ldap 2>/dev/null || echo -lldap -llber`
 endif
 
-# when clang is used write some compile_command.json per file
-ifeq ($(CC), clang)
-    CFLAGS         +=  -MJ $@.json
-endif
-
-# Debug / Release / Sanitizer optimization & hardening flags:
-#   default:        Release (-O2 -g -D_FORTIFY_SOURCE=3 -fstack-protector-strong ...)
-#   DEBUG=1:        Debug   (-O0 -DDEBUG -g)
-#   OV_SANITIZE=..: Sanitizer (-O1 -g -fsanitize=...)
-#   OV_COVERAGE=1:  Coverage  (-O0 -g --coverage, see scripts/ci.sh coverage)
-
-ifdef DEBUG
-
-CFLAGS             += -O0 -DDEBUG -g
-
-else ifdef OV_COVERAGE
-
-CFLAGS             += -O0 -g
-
-else ifdef OV_SANITIZE
-
-CFLAGS             += -O1 -g
-
-else
-
-# -U first: some distributions predefine _FORTIFY_SOURCE, a redefinition would
-# be a warning, which -Werror turns into an error. glibc before 2.34 treats
-# level 3 as level 2.
-CFLAGS             += -O2 -g -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 \
-                      -fstack-protector-strong -fno-strict-overflow \
-                      -fno-delete-null-pointer-checks \
-                      -ftrivial-auto-var-init=zero
-
-# Not supported by Apple clang, nor by gcc for 32 bit ARM (Raspbian)
-ifeq ($(OV_UNAME), Linux)
-ifneq ($(filter x86_64 aarch64,$(OV_MACHINE)),)
-CFLAGS             += -fstack-clash-protection
-endif
-ifeq ($(OV_MACHINE), x86_64)
-CFLAGS             += -fcf-protection=full
-endif
-ifeq ($(OV_MACHINE), aarch64)
-CFLAGS             += -mbranch-protection=standard
-endif
-endif
-
-endif
-
-OV_STRIP            ?= strip
-LFLAGS              = $(OV_EXTERN_LPATH)
-
-ifdef DEBUG
-LFLAGS             += -rdynamic
-endif
-
-ifeq ($(OV_UNAME), Linux)
-ifndef DEBUG
-ifndef OV_COVERAGE
-ifndef OV_SANITIZE
-LFLAGS             += -Wl,-z,relro,-z,now,-z,noexecstack
-OV_EXEC_LFLAGS     += -pie
-endif
-endif
-endif
-endif
-
-# Sanitizer builds - switch on on command line like
-# OV_SANITIZE=address,undefined make -j 4
-# OV_SANITIZE=thread make -j 4
-# (see scripts/ci.sh; do not mix objects of builds with different values)
-
-ifdef OV_SANITIZE
-
-CFLAGS             += -fsanitize=$(OV_SANITIZE) -fno-omit-frame-pointer
-ifneq (,$(findstring undefined,$(OV_SANITIZE)))
-CFLAGS             += -fno-sanitize-recover=undefined
-endif
-LFLAGS             += -fsanitize=$(OV_SANITIZE)
-
-endif
-
-# Coverage builds: each object counts which lines and branches ran (.gcda
-# next to the object), scripts/ci.sh coverage sums them up
-
-ifdef OV_COVERAGE
-
-# atomic: the counters of code run by several threads got negative, which gcovr
-# refuses
-CFLAGS             += --coverage -fprofile-update=atomic
-LFLAGS             += --coverage
-
-endif
+CFLAGS             += $(OV_COMMON_CFLAGS) $(OV_COMMON_CFLAGS_MJ) $(OV_INC)
+OV_STRIP            ?= $(OV_COMMON_STRIP)
+LFLAGS              = $(OV_COMMON_LFLAGS)
+OV_EXEC_LFLAGS     += $(OV_COMMON_EXEC_LFLAGS)
 
 #.............................................................................
 

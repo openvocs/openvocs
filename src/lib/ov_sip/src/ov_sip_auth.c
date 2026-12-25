@@ -34,8 +34,10 @@
 
 #include <inttypes.h>
 #include <limits.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -56,6 +58,12 @@
  *
  *      <16 hex digits time> "." <32 hex digits random> "." <43 chars mac>
  *
+ *      The random part begins with where the nonce is from: 4 bytes chosen
+ *      at random by the process, and the number of the nonce within the
+ *      process (6 bytes). The replay tracker needs them to tell the nonces
+ *      created before the clock was set back from the ones created after:
+ *      their times do not.
+ *
  *      The mac is the HMAC-SHA-256 over all in front of the second dot,
  *      base64 encoded without padding.
  */
@@ -63,6 +71,8 @@
 #define IMPL_NONCE_TIME_LEN 16
 #define IMPL_NONCE_RANDOM_BYTES 16
 #define IMPL_NONCE_RANDOM_LEN (2 * IMPL_NONCE_RANDOM_BYTES)
+#define IMPL_NONCE_ORIGIN_BYTES 4
+#define IMPL_NONCE_NUMBER_BYTES 6
 #define IMPL_NONCE_MAC_BYTES 32
 #define IMPL_NONCE_MAC_LEN 43
 #define IMPL_NONCE_SIGNED_LEN (IMPL_NONCE_TIME_LEN + 1 + IMPL_NONCE_RANDOM_LEN)
@@ -1954,10 +1964,47 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+/* The process the nonces are from (upper half), chosen at random for its PID
+ * (lower half): a child of a fork chooses its own. 0: not chosen yet. */
+static _Atomic uint64_t g_nonce_origin = 0;
+
+/* The number of the next nonce of the process */
+static _Atomic uint64_t g_nonce_number = 1;
+
+static bool nonce_origin(uint32_t *origin) {
+
+    const uint32_t pid = (uint32_t)getpid();
+    uint64_t known = atomic_load(&g_nonce_origin);
+
+    while ((uint32_t)known != pid) {
+
+        uint8_t bytes[IMPL_NONCE_ORIGIN_BYTES] = {0};
+
+        if (!ov_random_bytes(bytes, sizeof(bytes)))
+            return false;
+
+        uint32_t chosen = 0;
+        for (size_t i = 0; i < sizeof(bytes); i++)
+            chosen = (chosen << 8) | bytes[i];
+
+        const uint64_t next = ((uint64_t)chosen << 32) | pid;
+
+        // (another thread may have been faster: known is what it chose)
+        if (atomic_compare_exchange_strong(&g_nonce_origin, &known, next))
+            known = next;
+    }
+
+    *origin = (uint32_t)(known >> 32);
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
 bool ov_sip_auth_nonce_create(const uint8_t *secret, size_t secret_len,
                               uint64_t now_sec, char *out, size_t size) {
 
     uint8_t random[IMPL_NONCE_RANDOM_BYTES] = {0};
+    uint32_t origin = 0;
 
     if (!out || (0 == size))
         return false;
@@ -1970,8 +2017,18 @@ bool ov_sip_auth_nonce_create(const uint8_t *secret, size_t secret_len,
     if (size < OV_SIP_AUTH_NONCE_SIZE)
         goto error;
 
-    if (!ov_random_bytes(random, sizeof(random)))
+    if (!ov_random_bytes(random, sizeof(random)) || !nonce_origin(&origin))
         goto error;
+
+    const uint64_t number = atomic_fetch_add(&g_nonce_number, 1);
+
+    for (size_t i = 0; i < IMPL_NONCE_ORIGIN_BYTES; i++)
+        random[i] =
+            (uint8_t)(origin >> (8 * (IMPL_NONCE_ORIGIN_BYTES - 1 - i)));
+
+    for (size_t i = 0; i < IMPL_NONCE_NUMBER_BYTES; i++)
+        random[IMPL_NONCE_ORIGIN_BYTES + i] =
+            (uint8_t)(number >> (8 * (IMPL_NONCE_NUMBER_BYTES - 1 - i)));
 
     snprintf(out, size, "%016" PRIx64 ".", now_sec);
 
@@ -2081,6 +2138,11 @@ error:
 #define IMPL_REPLAY_DEFAULT_MAX_AGE_SEC 300
 #define IMPL_REPLAY_MAX_NONCE_LEN 256
 
+/* A time this much before the latest one is no clock set back: the caller got
+ * it before it waited for its lock, or the clock is adjusted. The latest one
+ * is used then. */
+#define IMPL_REPLAY_CLOCK_BACK_SEC 10
+
 typedef struct ReplayEntry {
 
     struct ReplayEntry *hash_next;
@@ -2115,6 +2177,22 @@ struct ov_sip_auth_replay {
     bool evicted;
     uint64_t evicted_seen_sec;
     uint64_t evicted_created_sec;
+
+    /* The latest time given */
+    uint64_t latest_sec;
+
+    /* The clock was set back, and the table started anew. A nonce created
+     * before is refused as stale: it may be one of the table which is gone,
+     * or one which left its window by the former clock and is within it
+     * by the new one. */
+    struct {
+
+        bool set;
+        uint64_t number;     // the first nonce of this process after it
+        uint64_t latest_sec; // the time of the former clock
+        uint64_t since_sec;  // the time of the new one
+
+    } former;
 };
 
 /*----------------------------------------------------------------------------*/
@@ -2153,6 +2231,92 @@ static bool replay_expired(const ov_sip_auth_replay *self, uint64_t seen_sec,
                            uint64_t now_sec) {
 
     return (now_sec >= seen_sec) && ((now_sec - seen_sec) > self->max_age_sec);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The number of a nonce this process created. false for any other one. */
+static bool replay_nonce_number(const uint8_t *nonce, size_t length,
+                                uint64_t *number) {
+
+    uint64_t created = 0;
+    const uint64_t known = atomic_load(&g_nonce_origin);
+
+    if ((0 == known) || !replay_nonce_created(nonce, length, &created))
+        return false;
+
+    const uint8_t *hex = nonce + IMPL_NONCE_TIME_LEN + 1;
+
+    if (!is_lower_hex(hex, IMPL_NONCE_RANDOM_LEN))
+        return false;
+
+    uint64_t from = 0;
+    uint64_t value = 0;
+
+    for (size_t i = 0; i < 2 * IMPL_NONCE_ORIGIN_BYTES; i++)
+        from = (from << 4) | (uint64_t)hex_value(hex[i]);
+
+    hex += 2 * IMPL_NONCE_ORIGIN_BYTES;
+
+    for (size_t i = 0; i < 2 * IMPL_NONCE_NUMBER_BYTES; i++)
+        value = (value << 4) | (uint64_t)hex_value(hex[i]);
+
+    if (from != (known >> 32))
+        return false;
+
+    *number = value;
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The clock was set back: nothing tells any more what is within its window,
+ * so the table starts anew. */
+static void replay_clock_set_back(ov_sip_auth_replay *self, uint64_t now_sec) {
+
+    if (!self->former.set || (self->latest_sec > self->former.latest_sec))
+        self->former.latest_sec = self->latest_sec;
+
+    self->former.set = true;
+    self->former.number = atomic_load(&g_nonce_number);
+    self->former.since_sec = now_sec;
+    self->latest_sec = now_sec;
+
+    memset(self->buckets, 0, self->num_buckets * sizeof(ReplayEntry *));
+    memset(self->pool, 0, self->capacity * sizeof(ReplayEntry));
+    self->used = 0;
+    self->lru_head = NULL;
+    self->lru_tail = NULL;
+    self->evicted = false;
+    self->evicted_seen_sec = 0;
+    self->evicted_created_sec = 0;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Whether a nonce that is not in the table can be one created before the
+ * clock was set back */
+static bool replay_maybe_former(const ov_sip_auth_replay *self,
+                                ov_memory_pointer nonce, uint64_t now_sec) {
+
+    uint64_t number = 0;
+    uint64_t created = 0;
+
+    if (!self->former.set)
+        return false;
+
+    if (replay_nonce_number(nonce.start, nonce.length, &number))
+        return number < self->former.number;
+
+    /* Of another process (with the same secret): there is its time only.
+     * (Its clock may be some seconds ahead.) */
+
+    if (replay_nonce_created(nonce.start, nonce.length, &created))
+        return created <= self->former.latest_sec + IMPL_NONCE_CLOCK_SKEW_SEC;
+
+    /* Of any other form: as long as an entry of the table is kept */
+
+    return !replay_expired(self, self->former.since_sec, now_sec);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -2350,6 +2514,14 @@ ov_sip_auth_replay_check_nonce(ov_sip_auth_replay *self,
         (nonce.length > IMPL_REPLAY_MAX_NONCE_LEN) || (0 == nonce_count))
         return OV_SIP_AUTH_REPLAY_REFUSED;
 
+    if (now_sec >= self->latest_sec) {
+        self->latest_sec = now_sec;
+    } else if (self->latest_sec - now_sec > IMPL_REPLAY_CLOCK_BACK_SEC) {
+        replay_clock_set_back(self, now_sec);
+    } else {
+        now_sec = self->latest_sec;
+    }
+
     size_t b = replay_bucket(self, nonce.start, nonce.length);
 
     for (ReplayEntry *e = self->buckets[b]; e; e = e->hash_next) {
@@ -2378,7 +2550,8 @@ ov_sip_auth_replay_check_nonce(ov_sip_auth_replay *self,
      * request with it can be a replay: it is not recorded (it evicts
      * nobody), the client has to get a new nonce. */
 
-    if (replay_maybe_evicted(self, nonce, now_sec))
+    if (replay_maybe_evicted(self, nonce, now_sec) ||
+        replay_maybe_former(self, nonce, now_sec))
         return OV_SIP_AUTH_REPLAY_STALE;
 
     /* Created before the window: its requests may have been recorded by an
@@ -2421,4 +2594,84 @@ bool ov_sip_auth_replay_check(ov_sip_auth_replay *self,
 
     return OV_SIP_AUTH_REPLAY_ACCEPTED ==
            ov_sip_auth_replay_check_nonce(self, nonce, nonce_count, now_sec);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool pointer_is(ov_memory_pointer pointer, const char *string) {
+
+    if (!pointer.start || !string)
+        return false;
+
+    size_t length = strlen(string);
+
+    return (pointer.length == length) &&
+           (0 == memcmp(pointer.start, string, length));
+}
+
+/*----------------------------------------------------------------------------*/
+
+ov_sip_auth_verify_result
+ov_sip_auth_verify_request(const ov_sip_auth_verify_config *config,
+                           const ov_sip_auth_credentials *credentials) {
+
+    if (!config || !credentials || !config->realm || !config->secret ||
+        (0 == config->max_age_sec) || !config->replay || !config->method ||
+        !config->password || !config->request_uri.start ||
+        (0 == config->request_uri.length))
+        return OV_SIP_AUTH_VERIFY_REFUSED;
+
+    /* The credentials of another realm, or of another request */
+
+    if (!pointer_is(credentials->realm, config->realm))
+        return OV_SIP_AUTH_VERIFY_REFUSED;
+
+    if (!credentials->uri.start ||
+        (credentials->uri.length != config->request_uri.length) ||
+        (0 != memcmp(credentials->uri.start, config->request_uri.start,
+                     config->request_uri.length)))
+        return OV_SIP_AUTH_VERIFY_REFUSED;
+
+    if (config->require_qop && (OV_SIP_AUTH_QOP_NONE == credentials->qop))
+        return OV_SIP_AUTH_VERIFY_REFUSED;
+
+    ov_sip_auth_nonce_state nonce = ov_sip_auth_nonce_check(
+        config->secret, config->secret_len, credentials->nonce,
+        config->now_sec, config->max_age_sec);
+
+    if (OV_SIP_AUTH_NONCE_INVALID == nonce)
+        return OV_SIP_AUTH_VERIFY_REFUSED;
+
+    /* (the algorithm, then the response) */
+
+    if (!ov_sip_auth_credentials_verify_offered(
+            credentials, config->weakest_offered, config->username,
+            config->password, config->method, config->body))
+        return OV_SIP_AUTH_VERIFY_REFUSED;
+
+    /* Right, but with an old nonce: the client asks again with a new one
+     * without asking its user (RFC 7616 3.3) */
+
+    if (OV_SIP_AUTH_NONCE_VALID != nonce)
+        return OV_SIP_AUTH_VERIFY_STALE;
+
+    /* Without qop there is no count: such a response may be sent again as
+     * long as its nonce lives (see require_qop) */
+
+    if (OV_SIP_AUTH_QOP_NONE == credentials->qop)
+        return OV_SIP_AUTH_VERIFY_ACCEPTED;
+
+    switch (ov_sip_auth_replay_check_nonce(config->replay, credentials->nonce,
+                                           credentials->nonce_count,
+                                           config->now_sec)) {
+
+    case OV_SIP_AUTH_REPLAY_ACCEPTED:
+        return OV_SIP_AUTH_VERIFY_ACCEPTED;
+
+    case OV_SIP_AUTH_REPLAY_STALE:
+        return OV_SIP_AUTH_VERIFY_STALE;
+
+    default:
+        return OV_SIP_AUTH_VERIFY_REFUSED;
+    }
 }

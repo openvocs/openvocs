@@ -101,6 +101,10 @@
 #include <ov_value/ov_value.h>
 #include <ov_base/ov_memory_pointer.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define OV_HTTP_MESSAGE_MAGIC_BYTE 0xF0D0
 
 /** Default max bytes of a HTTP body (see ov_http_message_config.body) */
@@ -109,6 +113,11 @@
 /** Default max bytes of the head of a HTTP message: start line and header (see
  *  ov_http_message_config.header) */
 #define OV_HTTP_DEFAULT_MAX_HEAD_BYTES (64 * 1024)
+
+/** Max bytes of the URI of a request line, parsed or created, the same on
+ *  each platform (it was PATH_MAX before, 1024 on macOS). A longer one is
+ *  refused (OV_HTTP_LIMIT_URI, status 414). */
+#define OV_HTTP_MAX_URI_BYTES 8192
 
 /*
  *      METHODS
@@ -215,6 +224,8 @@ typedef enum {
 
 /**
  * HTTP protocol version number (major.minor).
+ *
+ * The layout is frozen: no member is added within version 4.
  */
 typedef struct {
 
@@ -227,6 +238,8 @@ typedef struct {
 
 /**
  * HTTP response status code and reason phrase.
+ *
+ * The layout is frozen: no member is added within version 4.
  */
 typedef struct {
 
@@ -240,6 +253,8 @@ typedef struct {
 
 /**
  * HTTP request line method and target URI.
+ *
+ * The layout is frozen: no member is added within version 4.
  */
 typedef struct {
 
@@ -252,6 +267,8 @@ typedef struct {
 
 /**
  * Single HTTP header field name/value pair referencing the message buffer.
+ *
+ * The layout is frozen: no member is added within version 4.
  */
 typedef struct {
 
@@ -314,6 +331,8 @@ typedef struct ov_http_message_config {
 
     } body; /**< HTTP message body size limits. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 } ov_http_message_config;
 
 /*----------------------------------------------------------------------------*/
@@ -322,7 +341,7 @@ typedef struct ov_http_message_config {
 typedef enum {
 
     OV_HTTP_LIMIT_NONE = 0, ///< refused for another reason, or not at all
-    OV_HTTP_LIMIT_URI,      ///< URI of more than PATH_MAX bytes (status 414)
+    OV_HTTP_LIMIT_URI,      ///< URI of more than OV_HTTP_MAX_URI_BYTES (status 414)
     OV_HTTP_LIMIT_BODY      ///< body or chunk too large (status 413)
 
 } ov_http_limit;
@@ -352,12 +371,18 @@ typedef struct {
     /** To be read: set by the last call, if it returned an error */
     ov_http_limit limit;
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 } ov_http_parser_progress;
 
 /*----------------------------------------------------------------------------*/
 
 /**
  * Parsed or constructed HTTP message with semantic pointer views into its buffer.
+ *
+ * Allocated by ov_http_message_create(), or a copy of one on the stack of the
+ * libraries of openvocs. The layout is frozen, as header[] has to be
+ * the last member: what is to be added takes the reserved room of config.
  */
 typedef struct {
 
@@ -571,7 +596,7 @@ ov_http_message *ov_http_create_request(ov_http_message_config config,
     @note returns NULL if strlen(method) >
     msg->config.header.max_bytes_method_name
 
-    @note returns NULL if strlen(uri) > PATH_MAX
+    @note returns NULL if strlen(uri) > OV_HTTP_MAX_URI_BYTES
 */
 ov_http_message *ov_http_create_request_string(ov_http_message_config config,
                                                ov_http_version version,
@@ -1064,5 +1089,10 @@ ov_http_message *ov_http_message_pop_at(const ov_buffer *input, size_t *offset,
                                         const ov_http_message_config *config,
                                         ov_http_parser_progress *progress,
                                         ov_http_parser_state *state);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_http_pointer_h */

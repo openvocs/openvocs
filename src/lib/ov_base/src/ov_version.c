@@ -22,11 +22,11 @@
 #include "../include/ov_version.h"
 #include <string.h>
 
-/* The external definitions of the inline functions of the header. Without
- * them a call which is not inlined (as with -O0) has nothing to link to. */
-extern inline const char *ov_version(void);
-extern inline const char *ov_version_build_id(void);
-extern inline const char *ov_version_build_date(void);
+/* No inline functions of the header: a module got the version it was built with
+ * or the one of the library, as the compiler liked. */
+const char *ov_version(void) { return OV_VERSION; }
+const char *ov_version_build_id(void) { return OV_VERSION_BUILD_ID; }
+const char *ov_version_build_date(void) { return OV_VERSION_BUILD_DATE; }
 /*----------------------------------------------------------------------------*/
 static char g_additional_info[1000] = {0};
 /*----------------------------------------------------------------------------*/

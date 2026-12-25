@@ -28,10 +28,16 @@
         ------------------------------------------------------------------------
 */
 #include "../include/ov_mixer_loop.h"
-#include <unistd.h>
+#include <errno.h>
+#include <inttypes.h>
+#include <ov_arch/ov_arch_compile.h>
 #include <ov_base/ov_time.h>
 #include <ov_base/ov_utils.h>
 #include <ov_net/ov_mc_socket.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <unistd.h>
 
 #define OV_MIXER_LOOP_MAGIC_BYTES 0x3101
 
@@ -49,6 +55,15 @@ struct ov_mixer_loop {
         uint64_t last_usec; // the last time it was, 0: never
 
     } reopen;
+
+    struct {
+
+        uint64_t count;     // errors of recvmsg (not EAGAIN / EINTR)
+        uint64_t logged;    // of them logged
+        uint64_t last_usec; // the last one logged, 0: none
+        uint64_t since;     // not logged since the last one logged
+
+    } recv_error;
 };
 
 /* A group which cannot be joined again is tried again after this time. So is
@@ -57,6 +72,38 @@ struct ov_mixer_loop {
 
 // to be shortened by the test
 static uint64_t g_reopen_interval_usecs = REOPEN_INTERVAL_USECS;
+
+/* An error of recvmsg is logged at most once per this time, with the number
+ * of those not logged since */
+#define RECV_ERROR_LOG_INTERVAL_USECS (10ULL * 1000 * 1000)
+
+/*----------------------------------------------------------------------------*/
+
+static void recv_error(ov_mixer_loop *self, int error) {
+
+    self->recv_error.count++;
+
+    char errbuf[128] = {0};
+    const uint64_t now = ov_time_get_current_time_usecs();
+
+    if ((0 != self->recv_error.last_usec) &&
+        (now >= self->recv_error.last_usec) &&
+        (now - self->recv_error.last_usec < RECV_ERROR_LOG_INTERVAL_USECS)) {
+        self->recv_error.since++;
+        return;
+    }
+
+    ov_log_error("loop %s|%s:%i - receive failed: %s (%i), %" PRIu64
+                 " more not logged",
+                 self->config.data.name, self->config.data.socket.host,
+                 self->config.data.socket.port,
+                 ov_arch_strerror(error, errbuf, sizeof(errbuf)), error,
+                 self->recv_error.since);
+
+    self->recv_error.logged++;
+    self->recv_error.last_usec = now;
+    self->recv_error.since = 0;
+}
 
 /*----------------------------------------------------------------------------*/
 
@@ -83,13 +130,38 @@ static bool io_multicast(int sfd, uint8_t events, void *userdata) {
     }
 
     ov_socket_data in = {0};
-    socklen_t in_len = sizeof(in.sa);
 
-    ssize_t bytes = recvfrom(sfd, buffer, OV_UDP_PAYLOAD_OCTETS, 0,
-                             (struct sockaddr *)&in.sa, &in_len);
+    /* recvmsg: a datagram larger than the buffer is cut, which recvfrom
+     * does not tell. A cut one is dropped, it is no RTP frame of a loop. */
 
-    if (-1 == bytes)
+    struct iovec iov = {.iov_base = buffer, .iov_len = OV_UDP_PAYLOAD_OCTETS};
+    struct msghdr msg = {0};
+
+    ssize_t bytes = 0;
+    do {
+        memset(&msg, 0, sizeof(msg));
+        msg.msg_name = &in.sa;
+        msg.msg_namelen = (socklen_t)sizeof(in.sa);
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        bytes = recvmsg(sfd, &msg, 0);
+    } while ((bytes < 0) && (EINTR == errno));
+
+    if (bytes < 0) {
+
+        // EAGAIN / EWOULDBLOCK: nothing there (any more), no error
+        const int error = errno;
+        if ((EAGAIN != error) && (EWOULDBLOCK != error))
+            recv_error(loop, error);
+
         goto done;
+    }
+
+    if (msg.msg_flags & MSG_TRUNC) {
+        ov_log_debug("loop %s - dropped datagram larger than %i bytes",
+                     loop->config.data.name, OV_UDP_PAYLOAD_OCTETS);
+        goto done;
+    }
 
     in = ov_socket_data_from_sockaddr_storage(&in.sa);
 
@@ -167,7 +239,7 @@ static void reopen_later(ov_mixer_loop *self) {
 
     if (OV_TIMER_INVALID == self->reopen.timer)
         ov_log_error("No timer to join loop %s again: nothing is received "
-                     "until somebody joins it again",
+                     "until it is tried again with the next check",
                      self->config.data.name);
 }
 
@@ -225,6 +297,31 @@ static void reopen(ov_mixer_loop *self) {
 
     if (OV_TIMER_INVALID == self->reopen.timer)
         cb_reopen(OV_TIMER_INVALID, self);
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_mixer_loop_check(ov_mixer_loop *self) {
+
+    if (!ov_mixer_loop_cast(self))
+        return false;
+
+    if (-1 == self->rtp_fhd) {
+
+        if (OV_TIMER_INVALID == self->reopen.timer)
+            cb_reopen(OV_TIMER_INVALID, self);
+
+    } else if (ov_mc_socket_membership_lost(self->rtp_fhd)) {
+
+        ov_log_warning("Loop %s|%s:%i - its interface was created again, "
+                       "joining again",
+                       self->config.data.name, self->config.data.socket.host,
+                       self->config.data.socket.port);
+
+        reopen(self);
+    }
+
+    return -1 != self->rtp_fhd;
 }
 
 /*----------------------------------------------------------------------------*/

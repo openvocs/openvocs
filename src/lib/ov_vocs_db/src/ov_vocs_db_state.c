@@ -43,31 +43,49 @@
  *      ------------------------------------------------------------------------
  */
 
+struct copy_without {
+
+    const char *const *keys; // NULL terminated
+    ov_value *out;
+};
+
 static bool copy_member(const char *key, ov_value *value, void *data) {
 
-    if ((0 == strcmp(key, OV_KEY_USERS)) || (0 == strcmp(key, OV_KEY_ROLES)))
-        return true;
+    struct copy_without *self = data;
+
+    for (const char *const *skip = self->keys; *skip; skip++) {
+        if (0 == strcmp(key, *skip))
+            return true;
+    }
 
     ov_value *copy = NULL;
 
     if (ov_value_copy((void **)&copy, value) &&
-        ov_value_object_set(data, key, copy))
+        ov_value_object_set(self->out, key, copy))
         return true;
 
     ov_value_free(copy);
     return false;
 }
 
-/* Copy of a loop, without its users and roles: with a lot of them these are
- * most of it, and were copied to be deleted again */
+/* Copied and deleted again, the members left out took most of the time, with
+ * the DB locked */
+ov_value *ov_vocs_db_copy_without(const ov_value *src,
+                                  const char *const *keys) {
+
+    struct copy_without self = {.keys = keys, .out = ov_value_object()};
+
+    if (self.out && !ov_value_object_for_each(src, &self, copy_member))
+        self.out = ov_value_free(self.out);
+
+    return self.out;
+}
+
+/* Copy of a loop, without its users and roles */
 static ov_value *copy_without_members(const ov_value *loop) {
 
-    ov_value *out = ov_value_object();
-
-    if (out && !ov_value_object_for_each((ov_value *)loop, out, copy_member))
-        out = ov_value_free(out);
-
-    return out;
+    static const char *const members[] = {OV_KEY_USERS, OV_KEY_ROLES, NULL};
+    return ov_vocs_db_copy_without(loop, members);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -87,11 +105,10 @@ static bool add_role_for_export(const void *key, void *value, void *data) {
     if (!ov_value_object_get(users, c->id))
         goto done;
 
-    ov_value *copy = NULL;
-    if (!ov_value_copy((void **)&copy, role_data))
+    static const char *const members[] = {OV_KEY_USERS, NULL};
+    ov_value *copy = ov_vocs_db_copy_without(role_data, members);
+    if (!copy)
         goto error;
-
-    ov_value_object_del(copy, OV_KEY_USERS);
 
     if (!ov_value_object_set(c->out, key, copy)) {
         copy = ov_value_free(copy);
@@ -1298,19 +1315,22 @@ bool ov_vocs_db_sip_allow_callend(ov_vocs_db *self, const char *loop,
 
 /*----------------------------------------------------------------------------*/
 
+/* Copy of a loop as an admin gets it: without its roles, users and SIP */
+static ov_value *copy_loop(const ov_value *loop) {
+
+    static const char *const members[] = {OV_KEY_ROLES, OV_KEY_USERS,
+                                          OV_KEY_SIP, NULL};
+    return ov_vocs_db_copy_without(loop, members);
+}
+
 static bool add_loop_to_result(const void *key, void *val, void *data) {
 
     if (!key)
         return true;
 
-    ov_value *value = NULL;
-
-    if (!ov_value_copy((void **)&value, val))
+    ov_value *value = copy_loop(val);
+    if (!value)
         return false;
-
-    ov_value_object_del(value, OV_KEY_ROLES);
-    ov_value_object_del(value, OV_KEY_USERS);
-    ov_value_object_del(value, OV_KEY_SIP);
 
     ov_value *out = ov_value_cast(data);
 
@@ -1347,7 +1367,53 @@ struct container_loops {
     ov_value *out;
     ov_value *domains;
     const db_index *index;
+
+    /* A domain or project to its copy without the entities in it, NULL value
+     * (ov_value_null) for a domain which is not wanted. Made once: of each
+     * loop, all users of its domain were copied, to be deleted again. */
+    ov_dict *scopes;
+
+    bool (*want)(const char *domain, void *data);
+    void *data;
 };
+
+static void *free_scope(void *scope) { return ov_value_free(scope); }
+
+static ov_value *scope_without_entities(struct container_loops *c,
+                                        const ov_value *scope, bool domain) {
+
+    static const char *const entities[] = {OV_KEY_PROJECTS, OV_KEY_LOOPS,
+                                           OV_KEY_ROLES, OV_KEY_USERS, NULL};
+
+    ov_value *copy = ov_dict_get(c->scopes, scope);
+    if (copy)
+        return copy;
+
+    if (domain && c->want &&
+        !c->want(ov_value_get_string(ov_value_object_get(scope, OV_KEY_ID)),
+                 c->data))
+        copy = ov_value_null();
+    else
+        copy = ov_vocs_db_copy_without(scope, entities);
+
+    if (copy && !ov_dict_set(c->scopes, (void *)scope, copy, NULL))
+        copy = ov_value_free(copy);
+
+    return copy;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool add_scope(ov_value *loop, const char *key, const ov_value *scope) {
+
+    ov_value *copy = ov_value_clone(scope);
+
+    if (copy && ov_value_object_set(loop, key, copy))
+        return true;
+
+    ov_value_free(copy);
+    return false;
+}
 
 static bool add_loop_and_domain_to_result(const void *key, void *val,
                                           void *data) {
@@ -1355,113 +1421,104 @@ static bool add_loop_and_domain_to_result(const void *key, void *val,
     if (!key)
         return true;
 
-    ov_value *copy = NULL;
-    const ov_value *project = NULL;
-    const ov_value *domain = NULL;
-
-    if (!ov_value_copy((void **)&copy, val))
-        goto error;
-
-    ov_value_object_del(copy, OV_KEY_ROLES);
-    ov_value_object_del(copy, OV_KEY_USERS);
-    ov_value_object_del(copy, OV_KEY_SIP);
-
     struct container_loops *c = data;
 
-    if (!ov_value_object_set(c->out, key, copy)) {
-        copy = ov_value_free(copy);
-        goto error;
-    }
+    ov_value *copy = NULL;
+    ov_value *project = NULL;
+    ov_value *domain = NULL;
 
-    ov_value *loop = ov_value_cast(val);
-
-    ov_value *loops = ov_vocs_db_index_get_parent(c->index, loop);
-    if (!loops)
-        goto done;
-
-    ov_value *project_or_domain = ov_vocs_db_index_get_parent(c->index, loops);
-    if (!project_or_domain)
-        goto done;
+    ov_value *loops = ov_vocs_db_index_get_parent(c->index, val);
+    ov_value *scope = ov_vocs_db_index_get_parent(c->index, loops);
 
     /* A domain has a parent too, the domains: every loop was taken for
      * one of a project, its domain for the project */
 
-    if (ov_vocs_db_index_get_parent(c->index, project_or_domain) != c->domains) {
+    if (scope &&
+        (ov_vocs_db_index_get_parent(c->index, scope) != c->domains)) {
 
-        project = project_or_domain;
+        project = scope;
 
-        ov_value *domain_projects = ov_vocs_db_index_get_parent(c->index, project);
-        if (!domain_projects)
+        ov_value *projects = ov_vocs_db_index_get_parent(c->index, project);
+        if (!projects)
             goto error;
 
-        domain = ov_vocs_db_index_get_parent(c->index, domain_projects);
+        domain = ov_vocs_db_index_get_parent(c->index, projects);
 
     } else {
 
-        project = NULL;
-        domain = project_or_domain;
+        domain = scope;
     }
 
     if (domain) {
 
-        ov_value *dom = NULL;
-        if (!ov_value_copy((void **)&dom, domain) || !dom)
+        domain = scope_without_entities(c, domain, true);
+        if (!domain)
             goto error;
 
-        ov_value_object_del(dom, OV_KEY_PROJECTS);
-        ov_value_object_del(dom, OV_KEY_LOOPS);
-        ov_value_object_del(dom, OV_KEY_ROLES);
-        ov_value_object_del(dom, OV_KEY_USERS);
+        if (ov_value_is_null(domain))
+            return true;
 
-        if (!ov_value_object_set(copy, OV_KEY_DOMAIN, dom)) {
-            ov_value_free(dom);
-            goto error;
-        }
+    } else if (c->want) {
+
+        return true;
     }
 
     if (project) {
 
-        ov_value *pro = NULL;
-        if (!ov_value_copy((void **)&pro, project) || !pro)
+        project = scope_without_entities(c, project, false);
+        if (!project)
             goto error;
-
-        ov_value_object_del(pro, OV_KEY_PROJECTS);
-        ov_value_object_del(pro, OV_KEY_LOOPS);
-        ov_value_object_del(pro, OV_KEY_ROLES);
-        ov_value_object_del(pro, OV_KEY_USERS);
-
-        if (!ov_value_object_set(copy, OV_KEY_PROJECT, pro)) {
-            ov_value_free(pro);
-            goto error;
-        }
     }
 
-done:
+    copy = copy_loop(val);
+
+    if (!copy || (domain && !add_scope(copy, OV_KEY_DOMAIN, domain)) ||
+        (project && !add_scope(copy, OV_KEY_PROJECT, project)) ||
+        !ov_value_object_set(c->out, key, copy))
+        goto error;
+
     return true;
 error:
+    copy = ov_value_free(copy);
     return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
+ov_value *ov_vocs_db_i_get_loops_of_domains(
+    ov_vocs_db *self, bool (*want)(const char *domain, void *data),
+    void *data) {
+
+    DB_LOCK(self);
+
+    if (!self)
+        return NULL;
+
+    ov_dict_config config = ov_dict_intptr_key_config(255);
+    config.value.data_function.free = free_scope;
+
+    struct container_loops c = {
+        .out = ov_value_object(),
+        .domains = self->data.domains,
+        .index = &self->index,
+        .scopes = ov_dict_create(config),
+        .want = want,
+        .data = data,
+    };
+
+    if (!c.out || !c.scopes ||
+        !ov_dict_for_each(self->index.loops, &c, add_loop_and_domain_to_result))
+        c.out = ov_value_free(c.out);
+
+    c.scopes = ov_dict_free(c.scopes);
+    return c.out;
 }
 
 /*----------------------------------------------------------------------------*/
 
 ov_value *ov_vocs_db_get_all_loops_incl_domain(ov_vocs_db *self) {
 
-    DB_LOCK(self);
-
-    ov_value *result = NULL;
-    if (!self)
-        goto error;
-
-    result = ov_value_object();
-
-    struct container_loops c = {
-        .out = result, .domains = self->data.domains, .index = &self->index};
-
-    if (!ov_dict_for_each(self->index.loops, &c, add_loop_and_domain_to_result))
-        result = ov_value_free(result);
-
-error:
-    return result;
+    return ov_vocs_db_i_get_loops_of_domains(self, NULL, NULL);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -1573,6 +1630,29 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+/* Permissions which ended are of no use, but each one granted for a call
+ * stayed for good. Only some time after their end: the clock of this host may
+ * be ahead. With the DB locked. */
+#define PERMISSION_KEPT_SEC (7 * 24 * 60 * 60)
+
+static void drop_ended_permissions(ov_value *whitelist, const char *loop) {
+
+    const uint64_t now = (uint64_t)time(NULL);
+
+    for (size_t i = ov_value_array_count(whitelist); i > 0; i--) {
+
+        bool ok = false;
+        const ov_sip_permission perm = parse_whitelist_entry(
+            ov_value_array_get(whitelist, i - 1), loop, &ok);
+
+        if (ok && (0 < perm.until_epoch) && (perm.until_epoch < now) &&
+            (PERMISSION_KEPT_SEC < now - perm.until_epoch))
+            ov_value_array_del(whitelist, i - 1);
+    }
+}
+
+/*----------------------------------------------------------------------------*/
+
 bool ov_vocs_db_add_permission(ov_vocs_db *self, ov_sip_permission permission) {
 
     /* The whitelist was changed without the lock: concurrently with
@@ -1609,6 +1689,8 @@ bool ov_vocs_db_add_permission(ov_vocs_db *self, ov_sip_permission permission) {
     } else if (!ov_value_is_array(whitelist)) {
         goto error;
     }
+
+    drop_ended_permissions(whitelist, permission.loop);
 
     size_t count = ov_value_array_count(whitelist);
     bool found = false;

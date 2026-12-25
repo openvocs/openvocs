@@ -39,14 +39,57 @@
 #include "../../ov_vocs_db/src/ov_vocs_test_db.c"
 
 #include <dlfcn.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+// built by the makefile of ov_vocs as well, see there
 #define PLUGINS OPENVOCS_ROOT "/build/test/ov_app/plugins"
-#define PASSWORD_FILE "/tmp/ov_vocs_api_plugin_test_password"
-#define SESSIONS "/tmp/ov_vocs_api_plugin_test_sessions"
+
+#include "../../ov_app/test_plugin/ov_app_test_plugin_trust.h"
+
+#define PLUGIN_LOADABLE()                                                      \
+    ov_app_test_plugin_loadable(PLUGINS, "ov_app_test_plugin", __func__)
+
+/* The files of an env: in a directory of its own (mkdtemp), not at fixed
+ * names of /tmp another run (or user) has */
+static char g_dir[PATH_MAX] = {0};
+static char g_password[PATH_MAX] = {0};
+static char g_sessions[PATH_MAX] = {0};
+
+#define PASSWORD_FILE g_password
+#define SESSIONS g_sessions
+
+static bool temp_dir_create(void) {
+
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !tmp[0]) tmp = "/tmp";
+
+    int n = snprintf(g_dir, sizeof(g_dir), "%s/ov_vocs_api_plugin_test_XXXXXX",
+                     tmp);
+    if ((n < 0) || ((size_t)n >= sizeof(g_dir)) || !mkdtemp(g_dir)) {
+        g_dir[0] = 0;
+        return false;
+    }
+
+    snprintf(g_password, sizeof(g_password), "%s/password", g_dir);
+    snprintf(g_sessions, sizeof(g_sessions), "%s/sessions", g_dir);
+    return true;
+}
+
+static void temp_dir_remove(void) {
+
+    if (!g_dir[0]) return;
+    unlink(g_password);
+    ov_dir_tree_remove(g_sessions);
+    rmdir(g_dir);
+    g_dir[0] = 0;
+    g_password[0] = 0;
+    g_sessions[0] = 0;
+}
 
 typedef struct Env {
 
@@ -102,7 +145,8 @@ static ov_socket_configuration any_port(void) {
 static bool env_open(Env *env, const char *plugins) {
 
     *env = (Env){.socket = -1};
-    if (!write_password()) return false;
+    temp_dir_remove();
+    if (!temp_dir_create() || !write_password()) return false;
 
     /* Never closed: its counters are read after the API was freed, and ASan
      * takes a library which is loaded again for a second one */
@@ -161,7 +205,8 @@ static bool env_open(Env *env, const char *plugins) {
                                                 .events_in_loop = true,
                                                 .name = "client"});
 
-    const char *names[] = {"login", "test_event", "test_public"};
+    const char *names[] = {"login", "test_event", "test_public",
+                           "is_module_enabled"};
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
         if (!ov_app_register(env->client, names[i], env, cb_answer))
             return false;
@@ -178,13 +223,13 @@ static bool env_close(Env *env) {
     ok = (NULL == ov_vocs_db_free(env->db)) && ok;
     ok = (NULL == ov_event_loop_free(env->loop)) && ok;
     env->answer = ov_value_free(env->answer);
-    unlink(PASSWORD_FILE);
-    ov_dir_tree_remove(SESSIONS);
+    temp_dir_remove();
     return ok;
 }
 
 /* @returns the error code, 0 for success, -1 without answer */
-static int64_t ask(Env *env, const char *event, const char *user) {
+static int64_t ask_with(Env *env, const char *event, const char *user,
+                        const char *module) {
 
     env->answer = ov_value_free(env->answer);
 
@@ -197,6 +242,8 @@ static int64_t ask(Env *env, const char *event, const char *user) {
         ov_value_object_set(par, OV_KEY_PASSWORD, ov_value_string(user));
     }
 
+    if (module) ov_value_object_set(par, OV_KEY_NAME, ov_value_string(module));
+
     ov_app_send(env->client, env->socket, msg);
     ov_value_free(msg);
 
@@ -207,12 +254,33 @@ static int64_t ask(Env *env, const char *event, const char *user) {
     return env->answer ? (int64_t)ov_value_api_get_error_code(env->answer) : -1;
 }
 
+static int64_t ask(Env *env, const char *event, const char *user) {
+
+    return ask_with(env, event, user, NULL);
+}
+
+/* Whether the answer tells this of the module */
+static bool module_is(Env *env, const char *module, bool enabled) {
+
+    if (0 != ask_with(env, "is_module_enabled", NULL, module)) return false;
+
+    const ov_value *is = ov_value_pointer_get(env->answer, "/response/enabled");
+    const char *name = ov_value_get_string(
+        ov_value_pointer_get(env->answer, "/response/name"));
+
+    return name && (0 == strcmp(name, module)) &&
+           (enabled ? ov_value_is_true(is) : ov_value_is_false(is));
+}
+
 /*----------------------------------------------------------------------------*/
 
 int test_events(void) {
 
     // plugins are refused then, and the tests have no license
     if (ov_license_is_key_embedded()) return testrun_log_success();
+
+    // a build tree others may write to (e.g. umask 002): refused as well
+    if (!PLUGIN_LOADABLE()) return testrun_log_success();
 
     Env env = {0};
     testrun(env_open(&env, "{'ov_app_test_plugin':"
@@ -228,6 +296,8 @@ int test_events(void) {
     testrun(0 == atomic_load(&env.db_changes));
     testrun(0 == ask(&env, "test_public", NULL));
     testrun(1 == atomic_load(&env.db_changes));
+    testrun(OV_ERROR_CODE_AUTH ==
+            ask_with(&env, "is_module_enabled", NULL, "ov_app_test_plugin"));
 
     // the login works as before, and the plugin is told without the password
     testrun(0 == atomic_load(env.told));
@@ -237,6 +307,15 @@ int test_events(void) {
            (ov_time_get_abs_timeout_usec(0) < end))
         ov_event_loop_run(env.loop, 2000);
     testrun(1 == atomic_load(env.told));
+
+    // logged in, without a role
+    testrun(module_is(&env, "ov_app_test_plugin", true));
+    testrun(module_is(&env, "ov_app_test", false));
+    testrun(module_is(&env, "missing", false));
+    testrun(OV_ERROR_CODE_PARAMETER_ERROR ==
+            ask(&env, "is_module_enabled", NULL));
+    testrun(OV_ERROR_CODE_PARAMETER_ERROR ==
+            ask_with(&env, "is_module_enabled", NULL, ""));
 
     // nor does the app replace events
     testrun(!ov_app_register(env.api->app, "login", &env, cb_answer));
@@ -267,6 +346,10 @@ int test_left_out(void) {
     // plugins are refused then, and the tests have no license
     if (ov_license_is_key_embedded()) return testrun_log_success();
 
+    /* in a build tree others may write to (e.g. umask 002) the plugin is
+     * not even opened: nothing to call */
+    const bool loadable = PLUGIN_LOADABLE();
+
     const char *plugins[] = {
 
         // nothing to be loaded
@@ -294,10 +377,14 @@ int test_left_out(void) {
         testrun(env_open(&env, plugins[i]));
         testrun(0 == ov_app_plugins_count(env.api->plugins));
         testrun(!ov_app_is_registered(env.api->app, "test_event"));
-        testrun(((7 <= i) ? 1 : 0) == env.calls[0]);
+        testrun(((loadable && (7 <= i)) ? 1 : 0) == env.calls[0]);
 
         // the API works without
         testrun(0 == ask(&env, "login", "user1"));
+
+        // configured is not enabled
+        testrun(module_is(&env, "ov_app_test_plugin", false));
+        testrun(module_is(&env, "missing", false));
         testrun(env_close(&env));
     }
 

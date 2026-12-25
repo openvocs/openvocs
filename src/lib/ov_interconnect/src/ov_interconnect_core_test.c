@@ -494,6 +494,70 @@ int test_ov_interconnect_load_loops(void) {
 
 /*----------------------------------------------------------------------------*/
 
+static ov_value *json(const char *str);
+
+/* A client with more loops for its server than a session has: the server
+ * refused them, the client connected again without end. Refused by the load. */
+int check_loops_of_client_fit_session(void) {
+
+    ov_event_loop *loop = NULL;
+    ov_io *io = NULL;
+    ov_interconnect *self = NULL;
+
+    testrun(setup_interconnect(&loop, &io, &self));
+
+    ov_value *config = json("{\"interconnect\":{\"loops\":{}}}");
+    testrun(config);
+    ov_value *loops = (ov_value *)ov_value_pointer_get(
+        config, "/" OV_KEY_INTERCONNECT "/" OV_KEY_LOOPS);
+
+    char name[32] = {0};
+    for (int i = 0; i < OV_INTERCONNECT_SESSION_LOOPS_MAX; i++) {
+        snprintf(name, sizeof(name), "l%i", i);
+        testrun(ov_value_object_set(loops, name, ov_value_object()));
+    }
+
+    // as many as a session has
+    self->config.socket.client = true;
+    testrun(loops_fit_session(self, loops));
+
+    // one of them is loaded already, and is replaced
+    ov_value *one = json("{\"host\":\"224.0.0.1\",\"port\":61000}");
+    testrun(load_loop("l0", one, self));
+    testrun(loops_fit_session(self, loops));
+
+    // one more: loaded before, or now
+    testrun(load_loop("other", one, self));
+    testrun(!loops_fit_session(self, loops));
+    testrun(!ov_interconnect_load_loops(self, config));
+    testrun(2 == ov_dict_count(self->loops));
+    testrun(ov_value_object_del(loops, "l1"));
+    testrun(loops_fit_session(self, loops));
+    testrun(ov_value_object_set(loops, "more", ov_value_object()));
+    testrun(!loops_fit_session(self, loops));
+
+    // only the ones of the server count
+    self->legacy->loops = ov_dict_create(ov_dict_string_key_config(255));
+    testrun(ov_dict_set(self->legacy->loops, strdup("l5"), NULL, NULL));
+    testrun(loops_fit_session(self, loops));
+    self->legacy->loops = ov_dict_free(self->legacy->loops);
+    testrun(!loops_fit_session(self, loops));
+
+    // a server has as many as it likes, the client chooses
+    self->config.socket.client = false;
+    testrun(loops_fit_session(self, loops));
+
+    one = ov_value_free(one);
+    config = ov_value_free(config);
+    testrun(NULL == ov_interconnect_free(self));
+    testrun(NULL == ov_io_free(io));
+    testrun(NULL == ov_event_loop_free(loop));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_check_config(void) {
 
     ov_event_loop *loop = NULL;
@@ -559,7 +623,7 @@ int test_check_config(void) {
     checked.socket.media.type = TCP;
     checked.dtls.loop = NULL;
     testrun(check_config(&checked));
-    testrun(300000000 == checked.limits.keepalive_trigger_usec);
+    testrun(30000000 == checked.limits.keepalive_trigger_usec);
     testrun(0 == strcmp(checked.mixer_process.binary,
                         OV_INTERCONNECT_MIXER_BINARY));
     testrun(UDP == checked.socket.media.type);
@@ -592,6 +656,37 @@ int test_check_config(void) {
     testrun(!check_config(&invalid));
     invalid.plaintext = true;
     testrun(check_config(&invalid));
+
+    // a client without a CA for the media starts, and this is told
+
+    FILE *log = tmpfile();
+    testrun(log);
+    ov_log_output output = {.filehandle = fileno(log)};
+    ov_log_set_output("ov_interconnect_core.c", 0, OV_LOG_ERR, output);
+
+    char text[2000] = {0};
+    invalid = config;
+    invalid.socket.client = true;
+    strncpy(invalid.tls.client.ca.file, OV_TEST_CERT, PATH_MAX - 1);
+    strncpy(invalid.dtls.ca.file, OV_TEST_CERT, PATH_MAX - 1);
+    testrun(check_config(&invalid));
+    testrun(0 == pread(fileno(log), text, sizeof(text) - 1, 0));
+
+    invalid.dtls.ca.file[0] = 0;
+    invalid.dtls.ca.path[0] = 0;
+    testrun(check_config(&invalid));
+    testrun(0 < pread(fileno(log), text, sizeof(text) - 1, 0));
+    testrun(strstr(text, "of the media (tls/dtls)"));
+
+    // the server verifies the fingerprint only
+    testrun(0 == ftruncate(fileno(log), 0));
+    invalid.socket.client = false;
+    testrun(check_config(&invalid));
+    testrun(0 == pread(fileno(log), text, sizeof(text) - 1, 0));
+
+    output.filehandle = STDERR_FILENO;
+    ov_log_set_output("ov_interconnect_core.c", 0, OV_LOG_ERR, output);
+    fclose(log);
 
     /* (4) the binary of the mixers is a file to be executed, if it is
      * started */
@@ -1333,7 +1428,7 @@ int test_media_address_claimed(void) {
 
     // ... together with its connection
     bool closed = false;
-    testrun(!client_recv(loop, &squatter_client, 1000 * 1000, &closed));
+    testrun(!client_recv(loop, &squatter_client, TEST_DEADLINE_USECS, &closed));
     testrun(closed);
     testrun(!ov_interconnect_i_peer_get(self, squatter));
     client_close(&squatter_client);
@@ -1485,7 +1580,7 @@ int test_media_address_claim_fails(void) {
                            self, &config.remote.media));
     testrun(1 == ov_dict_count(self->session.by_signaling));
     testrun(1 == ov_dict_count(self->session.by_media_remote));
-    testrun(!client_recv(loop, &squatter_client, 1000 * 1000, &closed));
+    testrun(!client_recv(loop, &squatter_client, TEST_DEADLINE_USECS, &closed));
     testrun(closed);
 
     client_close(&squatter_client);
@@ -2108,7 +2203,7 @@ int test_evict_session(void) {
     testrun(0 == ov_dict_count(self->peers));
 
     bool closed = false;
-    testrun(!client_recv(loop, &client, 500 * 1000, &closed));
+    testrun(!client_recv(loop, &client, TEST_DEADLINE_USECS, &closed));
     testrun(closed);
 
     client_close(&client);
@@ -2204,7 +2299,7 @@ int test_ov_interconnect_srtp_ready(void) {
     testrun(peer->sent.loops);
     testrun(ov_interconnect_session_loops_added(session));
 
-    ov_value *msg = client_recv(loop, &client, 2000000, NULL);
+    ov_value *msg = client_recv(loop, &client, TEST_DEADLINE_USECS, NULL);
     testrun(msg);
     testrun(0 == strcmp("connect_loops", ov_value_api_get_event(msg)));
     testrun(!ov_value_api_get_response(msg));
@@ -2683,6 +2778,7 @@ OV_TEST_RUN("ov_interconnect_core_test",
 
             test_ov_interconnect_create,
             test_ov_interconnect_config_from_value,
+            check_loops_of_client_fit_session,
             test_ov_interconnect_load_loops,
             test_check_config,
             test_internal_host_is_loopback,

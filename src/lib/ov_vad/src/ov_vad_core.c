@@ -29,11 +29,13 @@
 */
 #include "../include/ov_vad_core.h"
 
+#include <inttypes.h>
 #include <errno.h>
 #include <math.h>
 #include <netinet/in.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -67,6 +69,9 @@
 /* A loop which lost its socket tries to open it again that often */
 #define REOPEN_INTERVAL_USECS 5000000
 
+/* An error of recvmsg of a loop is logged at most once per this time */
+#define RECV_ERROR_LOG_INTERVAL_USECS (10ULL * 1000 * 1000)
+
 /* Whoever sends with a new SSRC becomes a talker. To limit what a flood of
  * SSRCs costs us, the silent talker we did not hear for the longest time is
  * replaced if there are more. If all of them are on, the sender holding most
@@ -88,8 +93,11 @@
 /* The limit above is one for the whole loop: a single sender with a new SSRC
  * in each of its frames took all the new talkers of each window, and
  * somebody else who started to talk was not listened to for as long as that
- * went on. One sender address gets no more than this share of a window. */
-#define MAX_NEW_TALKERS_PER_SENDER (MAX_TALKERS_PER_LOOP / 2)
+ * went on. One sender address gets no more than this share of a window: a
+ * quarter, so that one or two flooding addresses still leave most of the
+ * window to the senders without a talker. */
+#define MAX_NEW_TALKERS_PER_SENDER                                             \
+    ((MAX_TALKERS_PER_LOOP / 4) > 0 ? (MAX_TALKERS_PER_LOOP / 4) : 1)
 
 /* The longest frame opus knows: 120 ms */
 #define MAX_FRAME_SAMPLES ((OV_DEFAULT_SAMPLERATE / 1000) * 120)
@@ -185,6 +193,14 @@ typedef struct vad_loop {
 
     /* When the socket was opened */
     uint64_t opened_usecs;
+
+    /* When it was last seen to be a member of its group */
+    uint64_t member_usecs;
+
+    /* When an error of recvmsg was logged last (0: never), and how many were
+     * not since */
+    uint64_t recv_error_usecs;
+    uint64_t recv_errors;
 
     /* New talkers since the start of the current window */
     uint64_t new_talkers_since_usecs;
@@ -282,6 +298,23 @@ static void talkers_drop_outdated(vad_loop *loop, uint64_t now) {
 
             link = &t->next;
         }
+    }
+}
+
+/*---------------------------------------------------------------------------*/
+
+static void talker_drop(vad_loop *loop, talker *self) {
+
+    talker **link = &loop->talkers;
+
+    while ((0 != *link) && (self != *link)) {
+        link = &(*link)->next;
+    }
+
+    if (0 != *link) {
+        *link = self->next;
+        talker_free(self);
+        --loop->num_talkers;
     }
 }
 
@@ -426,15 +459,23 @@ static bool sender_id_from_sockaddr(sender_id *id,
 
 /*---------------------------------------------------------------------------*/
 
+/* (Tests: no codec for a new talker, as if out of memory) */
+static bool g_test_codec_fails = false;
+
+/*---------------------------------------------------------------------------*/
+
 /**
  * @param from the sender of the frame. 0 (or an address which is neither
  * IPv4 nor IPv6) if not known: all of those are one sender.
+ * @param charge false: only checked, nothing counted. true: the new talker
+ * is counted - called so once it is there (its codec created), a talker
+ * which could not be created costs nothing of the budget.
  * @return true if the loop may get one more new talker of that sender at
- * `now`, which is counted then
+ * `now`
  */
 static bool new_talker_allowed(vad_loop *loop,
                                struct sockaddr_storage const *from,
-                               uint64_t now) {
+                               uint64_t now, bool charge) {
 
     /* (a clock which was set back starts a window as well) */
     if ((now < loop->new_talkers_since_usecs) ||
@@ -463,6 +504,10 @@ static bool new_talker_allowed(vad_loop *loop,
 
     if (i == loop->num_senders) {
 
+        if (!charge) {
+            return true;
+        }
+
         /* There is room: each sender in there got a new talker, and there
          * are less than MAX_TALKERS_PER_LOOP of those */
         loop->new_talkers_of[i].id = id;
@@ -472,6 +517,10 @@ static bool new_talker_allowed(vad_loop *loop,
 
     if (loop->new_talkers_of[i].new_talkers >= MAX_NEW_TALKERS_PER_SENDER) {
         return false;
+    }
+
+    if (!charge) {
+        return true;
     }
 
     ++loop->new_talkers_of[i].new_talkers;
@@ -518,20 +567,25 @@ static talker *talker_get(vad_loop *loop, uint32_t ssrc,
         }
     }
 
-    if (!new_talker_allowed(loop, from, now)) {
+    if (!new_talker_allowed(loop, from, now, false)) {
         return 0;
     }
 
     /* All streams are opus at the internal sample rate - the payload type
      * of our RTP does not tell the codec */
-    ov_codec *codec = ov_codec_factory_get_codec(loop->core->factory,
-                                                 ov_codec_opus_id(), ssrc, 0);
+    ov_codec *codec = g_test_codec_fails
+                          ? 0
+                          : ov_codec_factory_get_codec(loop->core->factory,
+                                                       ov_codec_opus_id(),
+                                                       ssrc, 0);
 
     if (0 == codec) {
         return 0;
     }
 
     if (0 != replace) {
+
+        new_talker_allowed(loop, from, now, true);
 
         t = replace;
 
@@ -551,6 +605,8 @@ static talker *talker_get(vad_loop *loop, uint32_t ssrc,
         codec = ov_codec_free(codec);
         return 0;
     }
+
+    new_talker_allowed(loop, from, now, true);
 
     t->ssrc = ssrc;
     t->codec = codec;
@@ -671,6 +727,7 @@ static bool loop_open_socket(ov_vad_core *self, vad_loop *loop,
 
     loop->socket = socket;
     loop->opened_usecs = now;
+    loop->member_usecs = now;
     return true;
 }
 
@@ -833,14 +890,24 @@ static bool handle_loop_io(ov_vad_core *self, vad_loop *loop,
 
     /* A talker is the one of the address its first frame came from: else
      * anybody would talk (and keep it on) for a talker counted for another
-     * sender. The talkers of an ICE proxy all come from its address. */
+     * sender. The talkers of an ICE proxy all come from its address.
+     * Once he is silent another address takes over: who talks in one of two
+     * loops which are merged is heard in the other one with the address of
+     * the merge service, until he talks there himself. */
     talker *known = talker_find(loop, frame->expanded.ssrc);
     sender_id id;
     sender_id_from_sockaddr(&id, from);
 
     if ((0 != known) && !sender_id_equal(&known->sender, &id)) {
-        log_dropped(loop, "SSRC of another sender", frame->expanded.ssrc, now);
-        goto done;
+
+        if ((now < known->last_frame_usecs) ||
+            (now - known->last_frame_usecs <= TALKER_SILENT_USECS)) {
+            log_dropped(loop, "SSRC of another sender", frame->expanded.ssrc,
+                        now);
+            goto done;
+        }
+
+        talker_drop(loop, known);
     }
 
     talker *t = talker_get(loop, frame->expanded.ssrc, from, now);
@@ -914,6 +981,26 @@ static void loop_socket_lost(ov_vad_core *self, vad_loop *loop, uint64_t now) {
 
 /*---------------------------------------------------------------------------*/
 
+/* At most once per RECV_ERROR_LOG_INTERVAL_USECS, as the mixer does */
+static void log_recv_error(vad_loop *loop, int error, uint64_t now) {
+
+    if ((0 != loop->recv_error_usecs) && (now >= loop->recv_error_usecs) &&
+        (now - loop->recv_error_usecs < RECV_ERROR_LOG_INTERVAL_USECS)) {
+        loop->recv_errors++;
+        return;
+    }
+
+    ov_log_error("VAD recv failed on loop %s (fd %d): errno %d, %" PRIu64
+                 " more not logged",
+                 loop->name ? loop->name : "(null)", loop->socket, error,
+                 loop->recv_errors);
+
+    loop->recv_error_usecs = now;
+    loop->recv_errors = 0;
+}
+
+/*---------------------------------------------------------------------------*/
+
 static bool callback_io_loop(int socket, uint8_t events, void *userdata) {
 
     vad_loop *loop = loop_cast(userdata);
@@ -934,18 +1021,33 @@ static bool callback_io_loop(int socket, uint8_t events, void *userdata) {
     timers_ensure(self);
 
     struct sockaddr_storage from = {0};
-    socklen_t from_len = sizeof(from);
 
-    ssize_t bytes = recvfrom(socket, self->rx_buf, sizeof(self->rx_buf), 0,
-                             (struct sockaddr *)&from, &from_len);
+    /* recvmsg: a datagram larger than the buffer is cut, which recvfrom
+     * does not tell. A cut one is dropped, it is no RTP frame of a loop. */
 
-    if (0 < bytes) {
+    struct iovec iov = {.iov_base = self->rx_buf,
+                        .iov_len = sizeof(self->rx_buf)};
+    struct msghdr msg = {0};
+
+    ssize_t bytes = 0;
+    do {
+        memset(&msg, 0, sizeof(msg));
+        msg.msg_name = &from;
+        msg.msg_namelen = (socklen_t)sizeof(from);
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        bytes = recvmsg(socket, &msg, 0);
+    } while ((bytes < 0) && (EINTR == errno));
+
+    if ((0 < bytes) && (msg.msg_flags & MSG_TRUNC)) {
+        ov_log_debug("VAD loop %s - dropped datagram larger than %zu bytes",
+                     loop->name ? loop->name : "(null)", sizeof(self->rx_buf));
+    } else if (0 < bytes) {
         handle_loop_io(self, loop, self->rx_buf, (size_t)bytes, &from,
                        now_usecs());
     } else if ((0 > bytes) && (EINTR != errno) && (EAGAIN != errno) &&
                (EWOULDBLOCK != errno)) {
-        ov_log_error("VAD recv failed on loop %s (fd %d): errno %d",
-                     loop->name ? loop->name : "(null)", socket, errno);
+        log_recv_error(loop, errno, now_usecs());
     }
 
     return true;
@@ -1047,6 +1149,18 @@ static bool check_idle(const void *key, void *val, void *data) {
         } else {
             loop->reopen_usecs = now + REOPEN_INTERVAL_USECS;
         }
+
+    } else if ((0 <= loop->socket) &&
+               ((now < loop->member_usecs) ||
+                (now - loop->member_usecs >= REOPEN_INTERVAL_USECS))) {
+
+        /* The interface may have been deleted and created again, the socket
+         * tells nothing of it */
+
+        loop->member_usecs = now;
+
+        if (ov_mc_socket_membership_lost(loop->socket))
+            loop_socket_lost(loop->core, loop, now);
     }
 
     return true;
@@ -1306,6 +1420,35 @@ bool ov_vad_core_has_loop(const ov_vad_core *self, const char *loop) {
 
 /*---------------------------------------------------------------------------*/
 
+static bool find_stale(const void *key, void *val, void *data) {
+
+    vad_loop *loop = loop_cast(val);
+
+    if ((0 == key) || (0 == loop) || !loop->stale) {
+        return true;
+    }
+
+    *(vad_loop **)data = loop;
+    return false;
+}
+
+/* A loop more: During an update, the ones not told yet make room for it. They
+ * are dropped at its end anyway, but counted until then - of 600 others told
+ * instead of 600 loops 176 were refused. */
+static bool make_room(ov_vad_core *self) {
+
+    if (ov_dict_count(self->loops) < OV_VAD_CORE_MAX_LOOPS) {
+        return true;
+    }
+
+    vad_loop *stale = 0;
+    ov_dict_for_each(self->loops, &stale, find_stale);
+
+    return (0 != stale) && loop_remove(self, stale);
+}
+
+/*---------------------------------------------------------------------------*/
+
 bool ov_vad_core_add_loop(ov_vad_core *self, const char *name,
                           ov_socket_configuration config) {
 
@@ -1324,7 +1467,7 @@ bool ov_vad_core_add_loop(ov_vad_core *self, const char *name,
         return true;
     }
 
-    if ((0 == known) && (ov_dict_count(self->loops) >= OV_VAD_CORE_MAX_LOOPS)) {
+    if ((0 == known) && !make_room(self)) {
         ov_log_error("VAD reached maximum loop limit (%u)",
                      OV_VAD_CORE_MAX_LOOPS);
         goto error;

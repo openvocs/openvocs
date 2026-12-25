@@ -2547,6 +2547,182 @@ static int test_files(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Headers of pages of maximum size each 40 octets, 250 of them and a page:
+ * each header let up to 64 kB be read again, without an end */
+static void stream_add_bait(stream *s, size_t blocks, uint32_t *sequence) {
+
+    uint8_t bait[40] = {'O', 'g', 'g', 'S'};
+    memset(bait + 26, 0xff, sizeof(bait) - 26);
+    char const *packet[] = {"x", 0};
+
+    for (size_t i = 0; i < blocks; ++i) {
+        for (size_t k = 0; k < 250; ++k) {
+            stream_add(s, bait, sizeof(bait));
+        }
+        stream_add_packets(s, 0, 3, (*sequence)++, packet);
+    }
+}
+
+static size_t packets_of(ov_format *ogg) {
+
+    size_t packets = 0;
+    while (0 != ov_format_payload_read_chunk_nocopy(ogg, 0).start) {
+        ++packets;
+    }
+    return packets;
+}
+
+static OggIn *decoder_of(ov_format *ogg) {
+
+    return as_ogg_in(ov_format_get_custom_data(ogg));
+}
+
+static int test_resync_budget(void) {
+
+    char const *packets[] = {"found", 0};
+    enum { BLOCKS = 100, PAGES = 400 };
+
+    stream s = {0};
+    uint32_t sequence = 0;
+    uint8_t *content = pattern(FULL_PAGE_CONTENT, 5);
+    uint8_t table[255] = {0};
+    memset(table, 255, sizeof(table));
+
+    stream_add_packets(&s, FLAG_BOS, 3, sequence++, packets);
+    stream_add_bait(&s, BLOCKS, &sequence);
+    for (size_t i = 0; i < 2; ++i) {
+        stream_add(&s, content, FULL_PAGE_CONTENT);
+    }
+
+    ov_format *ogg = ogg_reading(s.data, s.length, 0);
+    testrun(0 != ogg);
+    const size_t found = packets_of(ogg);
+    OggIn *decoder = decoder_of(ogg);
+    testrun(0 != decoder);
+
+    testrun(1 < found);
+    testrun(found < BLOCKS);
+    testrun(decoder->resync.exhausted);
+    testrun(decoder->octets_refused);
+
+    const uint64_t limit =
+        RESYNC_OCTETS_FREE + RESYNC_OCTETS_PER_READ * s.length;
+    testrun(decoder->resync.octets_read <= s.length);
+    testrun(decoder->resync.octets_reread <= limit + MAX_LEN_PAGE_OCTETS);
+
+    // it stays at its end, and costs nothing more
+    const uint64_t reread = decoder->resync.octets_reread;
+    for (size_t i = 0; i < 5; ++i) {
+        testrun(no_packet(ogg));
+    }
+    testrun(reread == decoder->resync.octets_reread);
+    testrun(!ov_format_ogg_end_reached(ogg));
+    testrun(!ov_format_has_more_data(ogg));
+    ogg = ov_format_close(ogg);
+
+    // the loop "while there is more data" ends, with the same packets
+    ogg = ogg_reading(s.data, s.length, 0);
+    testrun(0 != ogg);
+    size_t packets_read = 0;
+    for (size_t reads = 0; ov_format_has_more_data(ogg); ++reads) {
+        testrun(reads < s.length);
+        if (0 != ov_format_payload_read_chunk_nocopy(ogg, 0).start) {
+            ++packets_read;
+        }
+    }
+    testrun(found == packets_read);
+    ogg = ov_format_close(ogg);
+    stream_free(&s);
+
+    /* Damaged, but no attack: large pages, each second one with a wrong
+     * octet. All of the others are read, far below the limit. */
+
+    char const *good[] = {"good", 0};
+    sequence = 0;
+    stream_add_packets(&s, FLAG_BOS, 3, sequence++, packets);
+
+    table[254] = 254; // the packet ends with the page
+
+    for (size_t i = 0; i < PAGES; ++i) {
+        size_t at = stream_add_page(&s, 0, 0, -1, 3, sequence++, 255, table,
+                                    content);
+        s.data[at + 30000] ^= 1;
+        stream_add_packets(&s, (PAGES - 1 == i) ? FLAG_EOS : 0, 3, sequence++,
+                           good);
+    }
+
+    ogg = ogg_reading(s.data, s.length, 0);
+    testrun(0 != ogg);
+    testrun(PAGES + 1 == packets_of(ogg));
+    decoder = decoder_of(ogg);
+    testrun(!decoder->resync.exhausted);
+    testrun(decoder->resync.octets_read == s.length);
+    testrun(decoder->resync.octets_reread <= s.length);
+    testrun(!ov_format_ogg_end_reached(ogg)); // (some were refused)
+    ogg = ov_format_close(ogg);
+
+    stream_free(&s);
+    free(content);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* One line of the log for a search, not for each page refused on the way */
+static int test_resync_log(void) {
+
+    char const *packets[] = {"found", 0};
+    char path[] = "/tmp/ov_format_ogg_log_XXXXXX";
+    int fd = mkstemp(path);
+    testrun(0 <= fd);
+
+    stream s = {0};
+    uint32_t sequence = 0;
+    stream_add_packets(&s, FLAG_BOS, 3, sequence++, packets);
+    stream_add_bait(&s, 1, &sequence);
+    uint8_t *content = pattern(FULL_PAGE_CONTENT, 5);
+    for (size_t i = 0; i < 2; ++i) {
+        stream_add(&s, content, FULL_PAGE_CONTENT);
+    }
+    free(content);
+
+    ov_log_output output = {.filehandle = fd, .format = OV_LOG_TEXT};
+    int before = ov_log_set_output(0, 0, OV_LOG_WARNING, output);
+
+    ov_format *ogg = ogg_reading(s.data, s.length, 0);
+    ov_buffer first = {0};
+    ov_buffer second = {0};
+    if (0 != ogg) {
+        first = ov_format_payload_read_chunk_nocopy(ogg, 0);
+        first.start = (0 != first.start) ? (uint8_t *)"" : 0;
+        second = ov_format_payload_read_chunk_nocopy(ogg, 0);
+        second.start = (0 != second.start) ? (uint8_t *)"" : 0;
+    }
+
+    output.filehandle = (0 <= before) ? before : 1;
+    ov_log_set_output(0, 0, OV_LOG_DEBUG, output);
+    ov_format_close(ogg);
+    stream_free(&s);
+
+    FILE *file = fdopen(fd, "r");
+    testrun(0 != file);
+    rewind(file);
+    size_t lines = 0;
+    for (int c = fgetc(file); EOF != c; c = fgetc(file)) {
+        lines += ('\n' == c);
+    }
+    fclose(file);
+    testrun(0 == unlink(path));
+
+    testrun(0 != first.start);
+    testrun(0 != second.start);
+    testrun(1 == lines, "%zu lines", lines);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 static int tear_down(void) {
 
     ov_format_registry_clear(0);
@@ -2563,6 +2739,6 @@ OV_TEST_RUN("ov_format_ogg_decode", set_up, test_ov_format_ogg_i_in_create,
             test_ov_format_ogg_i_impl_next_chunk, test_packets_and_pages,
             test_sequence_numbers, test_pages_refused, test_truncated_streams,
             test_resync_limits, test_lower_layers, test_oversized_packets,
-            test_files, tear_down);
+            test_files, test_resync_budget, test_resync_log, tear_down);
 
 /*----------------------------------------------------------------------------*/

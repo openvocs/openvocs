@@ -68,12 +68,21 @@
  * (e.g. the process was stopped) */
 #define MIX_LATE_MAX_USECS (5 * MIX_INTERVAL_USECS)
 
+/* How often the spare timer looks for a mix timer which is missing */
+#define SPARE_INTERVAL_USECS (1000 * 1000)
+
+/* The loops are asked whether their groups are still joined */
+#define LOOPS_CHECK_INTERVAL_USECS (5ULL * 1000 * 1000)
+
 /* A stream at the limit of streams is replaced, if unused this long */
 #define STREAM_IDLE_SECS 2
 
-/* A stream unused this long is taken over by a frame of its SSRC from
- * another address (a sender which moved): as long as VAD keeps a talker */
-#define STREAM_TAKEOVER_SECS 5
+/* A stream without frames for this long is taken over by a frame of its SSRC
+ * from another address. Not longer: who talks in a loop which is merged with
+ * another one (ov_merge) is heard there with the address of the merge service,
+ * and with the one of his ICE proxy as soon as he talks there himself. With 5
+ * seconds nobody heard him for that long, if these are two hosts. */
+#define STREAM_TAKEOVER_USECS (100 * 1000)
 
 /* At most one message within, about frames of a known SSRC from another
  * address which are dropped */
@@ -139,6 +148,32 @@ typedef struct {
 
 /*----------------------------------------------------------------------------*/
 
+/* Whose frame it is */
+typedef enum {
+
+    FRAME_DROPPED, // no stream for it
+    FRAME_OF_STREAM,
+    FRAME_OF_ANOTHER_SENDER,
+
+} frame_owner;
+
+/*----------------------------------------------------------------------------*/
+
+/* A copy which came before the frame it is one of, see raise_volume */
+#define EARLY_COPIES_MAX 8
+
+typedef struct {
+
+    bool used;
+    uint8_t volume;
+    uint16_t sequence_number;
+    uint32_t timestamp;
+    uint64_t hash; // of the payload
+
+} EarlyCopy;
+
+/*----------------------------------------------------------------------------*/
+
 typedef struct {
 
     ov_codec *codec;
@@ -150,6 +185,7 @@ typedef struct {
     double volume;
 
     uint64_t last_used_secs;
+    uint64_t last_frame_usecs; // the last frame of its sender arrived
 
     uint32_t ssrc;
     sender_id sender; // the address its first frame came from
@@ -166,6 +202,16 @@ typedef struct {
     bool heard;    // the last frame was decoded, and is not muted
     size_t concealed; // mixes in a row without frame
     bool undecodable_logged;
+
+    /* The last copies of other senders which came before the frame of the
+     * stream itself, see raise_volume. The frames are not kept. */
+    struct {
+
+        EarlyCopy copies[EARLY_COPIES_MAX];
+        size_t next;  // the oldest one
+        size_t count; // those used
+
+    } early;
 
 } RtpStream;
 
@@ -184,6 +230,16 @@ struct ov_mixer_core {
         void *userdata;
 
     } filter;
+
+    /* The SSRCs which are not mixed: open addressing, a slot which is 0 is
+     * free. It is asked for each frame, of each loop. */
+    struct {
+
+        uint32_t *slots; // NULL: none
+        size_t mask;     // slots - 1
+        size_t count;    // slots used
+
+    } ignored;
 
     struct {
 
@@ -205,6 +261,8 @@ struct ov_mixer_core {
     ov_rtp_frame_buffer *frame_buffer;
 
     uint32_t mix_timer;
+    uint32_t spare_timer; // see spare_timer_set
+    uint64_t loops_checked_usecs;
     uint64_t next_mix_usecs;
 
     struct {
@@ -254,6 +312,10 @@ struct ov_mixer_core {
         stream_holder of[OV_MIXER_CORE_MAX_STREAMS];
         size_t count;
 
+        // the stream to be replaced (takeover) does not count
+        bool skip;
+        intptr_t skip_key;
+
     } holders;
 
     uint64_t ticks; // mixes done
@@ -270,7 +332,7 @@ struct ov_mixer_core {
 static uint64_t now_secs(void) {
 
     struct timespec ts = {0};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    if (0 != clock_gettime(OV_CLOCK_ID, &ts)) return 0;
     return (uint64_t)ts.tv_sec;
 }
 
@@ -279,7 +341,7 @@ static uint64_t now_secs(void) {
 static uint64_t now_usecs(void) {
 
     struct timespec ts = {0};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    if (0 != clock_gettime(OV_CLOCK_ID, &ts)) return 0;
     return (uint64_t)ts.tv_sec * 1000000 + (uint64_t)ts.tv_nsec / 1000;
 }
 
@@ -312,8 +374,8 @@ static void set_frame_volume(ov_rtp_frame *frame, uint8_t volume) {
 /*----------------------------------------------------------------------------*/
 
 static bool set_mix_timer(ov_mixer_core *self);
-static RtpStream *rtp_stream_for_ssrc(ov_mixer_core *self, uint32_t ssrc,
-                                      const sender_id *from);
+static RtpStream *rtp_stream_create(ov_mixer_core *self, uint32_t ssrc,
+                                    const sender_id *from, bool takeover);
 
 /*----------------------------------------------------------------------------*/
 
@@ -350,9 +412,10 @@ static bool sender_id_equal(const sender_id *a, const sender_id *b) {
 /*----------------------------------------------------------------------------*/
 
 /* @returns true if one more new stream of the sender `id` is allowed at
- * `now`, which is counted then */
+ * `now`. With `charge`, it is counted then: only once the stream is there,
+ * a frame refused for want of room costs nothing of the budget. */
 static bool new_stream_allowed(ov_mixer_core *self, const sender_id *id,
-                               uint64_t now) {
+                               uint64_t now, bool charge) {
 
     // (a clock set back starts a window as well)
     if ((now < self->new_streams.since_usecs) ||
@@ -371,9 +434,12 @@ static bool new_stream_allowed(ov_mixer_core *self, const sender_id *id,
         if (sender_id_equal(id, &self->new_streams.of[i].id)) break;
     }
 
-    // there is room: each sender in there got a new stream
+    // a sender not in there has got no new stream yet
     if (i == self->new_streams.senders) {
 
+        if (!charge) return true;
+
+        // there is room: each sender in there got a new stream
         self->new_streams.of[i].id = *id;
         self->new_streams.of[i].count = 0;
         ++self->new_streams.senders;
@@ -381,6 +447,8 @@ static bool new_stream_allowed(ov_mixer_core *self, const sender_id *id,
 
     if (self->new_streams.of[i].count >= MAX_NEW_STREAMS_PER_SENDER)
         return false;
+
+    if (!charge) return true;
 
     ++self->new_streams.of[i].count;
     ++self->new_streams.count;
@@ -410,11 +478,10 @@ static void log_foreign_frame(ov_mixer_core *self, uint32_t ssrc,
 /* The stream of the frame, created for a new SSRC if its sender may have one
  * more. A frame of a known SSRC from another address is dropped: else anybody
  * would talk in a stream (and keep it) which is counted for its first sender.
- * Once the stream is unused for STREAM_TAKEOVER_SECS, the other address gets
+ * Once it got no frame for STREAM_TAKEOVER_USECS, the other address gets
  * it as a new stream, counted for it: a sender which moved is heard again.
- * The streams of an ICE proxy all come from its address.
- * @returns false if the frame is to be dropped. */
-static bool stream_for_frame(ov_mixer_core *self, uint32_t ssrc,
+ * The streams of an ICE proxy all come from its address. */
+static frame_owner stream_for_frame(ov_mixer_core *self, uint32_t ssrc,
                              const struct sockaddr_storage *from) {
 
     sender_id id;
@@ -422,26 +489,183 @@ static bool stream_for_frame(ov_mixer_core *self, uint32_t ssrc,
 
     const uint64_t now = now_usecs();
 
-    const RtpStream *stream =
+    RtpStream *stream =
         ov_dict_get(self->codec.codecs, (void *)(intptr_t)ssrc);
 
-    if (stream && sender_id_equal(&stream->sender, &id)) return true;
-
-    if (stream &&
-        (stream->last_used_secs + STREAM_TAKEOVER_SECS > now_secs())) {
-        log_foreign_frame(self, ssrc, now);
-        return false;
+    if (stream && sender_id_equal(&stream->sender, &id)) {
+        stream->last_frame_usecs = now;
+        return FRAME_OF_STREAM;
     }
 
-    if (!new_stream_allowed(self, &id, now)) return false;
+    if (stream && (stream->last_frame_usecs + STREAM_TAKEOVER_USECS > now))
+        return FRAME_OF_ANOTHER_SENDER;
 
-    if (stream) {
-        ov_dict_del(self->codec.codecs, (void *)(intptr_t)ssrc);
-        ov_log_info("Mixer %s: SSRC %" PRIu32 " taken over by another sender",
+    /* The budget is checked first (no stream is given up for a frame the
+     * budget refuses), but charged only once the stream is there: a frame
+     * refused for want of room (make_room_for_stream) costs nothing */
+    if (!new_stream_allowed(self, &id, now, false)) return FRAME_DROPPED;
+
+    /* A takeover replaces the old stream only once the new one is there: a
+     * new stream refused (no room, out of memory) leaves the old one */
+    RtpStream *created = rtp_stream_create(self, ssrc, &id, NULL != stream);
+    if (!created) return FRAME_DROPPED;
+
+    created->last_frame_usecs = now;
+
+    // (with each word of somebody in two merged loops: no more than debug)
+    if (stream)
+        ov_log_debug("Mixer %s: SSRC %" PRIu32 " taken over by another sender",
                     self->name ? self->name : "-", ssrc);
+
+    new_stream_allowed(self, &id, now, true);
+    return FRAME_OF_STREAM;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* FNV-1a */
+static uint64_t payload_hash(const ov_rtp_frame *frame) {
+
+    uint64_t hash = UINT64_C(14695981039346656037);
+
+    for (size_t i = 0; i < frame->expanded.payload.length; ++i) {
+        hash ^= frame->expanded.payload.data[i];
+        hash *= UINT64_C(1099511628211);
     }
 
-    return NULL != rtp_stream_for_ssrc(self, ssrc, &id);
+    return hash;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool same_audio(const ov_rtp_frame *a, const ov_rtp_frame *b) {
+
+    return (a->expanded.timestamp == b->expanded.timestamp) &&
+           (a->expanded.payload.length == b->expanded.payload.length) &&
+           ((0 == a->expanded.payload.length) ||
+            (0 == memcmp(a->expanded.payload.data, b->expanded.payload.data,
+                         a->expanded.payload.length)));
+}
+
+/*----------------------------------------------------------------------------*/
+
+typedef enum {
+
+    FOREIGN_FRAME, // of somebody else
+    FOREIGN_COPY,  // of a frame which is buffered
+    FOREIGN_EARLY  // the frame of the stream may still come
+
+} foreign_result;
+
+/* Who talks in one of two merged loops arrives in the other one from the
+ * address of the merge service. If this is another host, its frames are not
+ * mixed - but the listener hears this loop as well, maybe louder: without, who
+ * had muted the loop of the talker did not hear him in the other one.
+ *
+ * Nothing of the frame is taken. Its volume is the one the listener set for
+ * the loop it came from, and it counts only if the frame is the one of the
+ * stream, octet by octet: nobody gets louder than he is in this loop.
+ *
+ * @returns FOREIGN_EARLY if there is nothing to compare the frame with yet: it
+ *          may be a copy, which is no reason to warn of another sender */
+static foreign_result raise_volume(ov_mixer_core *self,
+                                   const ov_rtp_frame *foreign, uint8_t volume) {
+
+    const uint32_t ssrc = foreign->expanded.ssrc;
+    const uint16_t sequence_number = foreign->expanded.sequence_number;
+
+    ov_rtp_frame *frame =
+        ov_rtp_frame_buffer_find(self->frame_buffer, ssrc, sequence_number);
+
+    if (frame) {
+
+        if (!same_audio(frame, foreign)) return FOREIGN_FRAME;
+
+        if (frame->expanded.payload_type < volume)
+            set_frame_volume(frame, volume);
+
+        return FOREIGN_COPY;
+    }
+
+    /* The sockets of the loops are not read in the order the frames arrived:
+     * the one of the stream may come next */
+    RtpStream *stream =
+        ov_dict_get(self->codec.codecs, (void *)(intptr_t)ssrc);
+
+    if (!stream) return FOREIGN_FRAME;
+
+    EarlyCopy *copy = &stream->early.copies[stream->early.next];
+    stream->early.next = (stream->early.next + 1) % EARLY_COPIES_MAX;
+
+    /* Nobody came for the one which was here: a sender of its own, with frames
+     * the stream never has */
+    const bool unclaimed = copy->used;
+
+    if (!copy->used) ++stream->early.count;
+
+    *copy = (EarlyCopy){
+        .used = true,
+        .volume = volume,
+        .sequence_number = sequence_number,
+        .timestamp = foreign->expanded.timestamp,
+        .hash = payload_hash(foreign),
+    };
+
+    return unclaimed ? FOREIGN_FRAME : FOREIGN_EARLY;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Copies of other senders came first: the loudest one counts */
+static void take_early_volume(ov_mixer_core *self, ov_rtp_frame *frame) {
+
+    RtpStream *stream = ov_dict_get(
+        self->codec.codecs, (void *)(intptr_t)frame->expanded.ssrc);
+
+    if (!stream || (0 == stream->early.count)) return;
+
+    for (size_t i = 0; i < EARLY_COPIES_MAX; ++i) {
+
+        EarlyCopy *copy = &stream->early.copies[i];
+
+        if (!copy->used ||
+            (copy->sequence_number != frame->expanded.sequence_number))
+            continue;
+
+        copy->used = false;
+        --stream->early.count;
+
+        if ((copy->volume > frame->expanded.payload_type) &&
+            (copy->timestamp == frame->expanded.timestamp) &&
+            (copy->hash == payload_hash(frame)))
+            set_frame_volume(frame, copy->volume);
+    }
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The slot of ssrc, or the free one it belongs to. There is always a free
+ * one (ov_mixer_core_set_ignored). */
+static size_t ignored_slot(const uint32_t *slots, size_t mask, uint32_t ssrc) {
+
+    size_t slot = ((ssrc * UINT32_C(2654435769)) >> 16) & mask;
+
+    while ((0 != slots[slot]) && (ssrc != slots[slot]))
+        slot = (slot + 1) & mask;
+
+    return slot;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool is_ignored(const ov_mixer_core *self, uint32_t ssrc) {
+
+    if (!self->ignored.slots || (0 == ssrc))
+        return false;
+
+    return ssrc ==
+           self->ignored.slots[ignored_slot(self->ignored.slots,
+                                            self->ignored.mask, ssrc)];
 }
 
 /*----------------------------------------------------------------------------*/
@@ -480,12 +704,28 @@ static void cb_io_multicast(void *userdata, const ov_mc_loop_data *data,
         (frame->expanded.ssrc == mixer->forward.ssrc))
         goto done;
 
+    if (is_ignored(mixer, frame->expanded.ssrc))
+        goto done;
+
     if (mixer->filter.accept &&
         !mixer->filter.accept(mixer->filter.userdata, frame->expanded.ssrc))
         goto done;
 
-    if (!stream_for_frame(mixer, frame->expanded.ssrc, &remote->sa))
+    switch (stream_for_frame(mixer, frame->expanded.ssrc, &remote->sa)) {
+
+    case FRAME_OF_STREAM:
+        break;
+
+    case FRAME_OF_ANOTHER_SENDER:
+
+        if (FOREIGN_FRAME == raise_volume(mixer, frame, data->volume))
+            log_foreign_frame(mixer, frame->expanded.ssrc, now_usecs());
         goto done;
+
+    case FRAME_DROPPED:
+    default:
+        goto done;
+    }
 
     /* Who talks within several loops sends the same frame to each of them. It
      * is mixed once, as loud as in the loudest loop: the volume of the loop
@@ -502,6 +742,7 @@ static void cb_io_multicast(void *userdata, const ov_mc_loop_data *data,
         goto done;
     }
 
+    take_early_volume(mixer, frame);
     frame = ov_rtp_frame_buffer_add(mixer->frame_buffer, frame);
 
 done:
@@ -544,6 +785,9 @@ static bool count_stream_of_holder(const void *key, void *value,
     ov_mixer_core *self = data;
     RtpStream *stream = value;
     if (!stream) return true;
+
+    if (self->holders.skip && (self->holders.skip_key == (intptr_t)key))
+        return true;
 
     size_t i = 0;
     for (; i < self->holders.count; ++i) {
@@ -590,16 +834,31 @@ static bool count_stream_of_holder(const void *key, void *value,
  * replaced if idle, else the sender holding most streams gives up its stream
  * unused longest - if it holds more than the new sender would. So a flood of
  * SSRCs of one sender does not lock out other senders. */
+/* (Tests: the stream is not created, as if out of memory) */
+static bool g_test_stream_create_fails = false;
+
+/* The room is only chosen: with *evict, *key is the stream to be given up
+ * for it, which is done once the new stream is there - a stream which could
+ * not be created costs no other one. */
 static bool make_room_for_stream(ov_mixer_core *self, const sender_id *from,
-                                 uint64_t now) {
+                                 uint64_t now, const intptr_t *replace,
+                                 bool *evict, intptr_t *key) {
+
+    *evict = false;
 
     size_t streams = ov_dict_count(self->codec.codecs);
     size_t share = self->config.mixer.limit.streams_per_sender;
 
+    // the stream replaced makes room as if it was gone already
+    if (replace && (streams > 0)) --streams;
+
     if (streams < share) return true;
 
     self->holders.count = 0;
+    self->holders.skip = (NULL != replace);
+    self->holders.skip_key = replace ? *replace : 0;
     ov_dict_for_each(self->codec.codecs, self, count_stream_of_holder);
+    self->holders.skip = false;
 
     const stream_holder *own = NULL;
     const stream_holder *oldest = NULL;
@@ -646,31 +905,40 @@ static bool make_room_for_stream(ov_mixer_core *self, const sender_id *from,
         return false;
     }
 
-    return ov_dict_del(self->codec.codecs, (void *)drop->oldest_key);
+    *evict = true;
+    *key = drop->oldest_key;
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
 
 /* `from` NULL: the sender is not known, the stream counts for the pseudo
  * sender {0} */
-static RtpStream *rtp_stream_for_ssrc(ov_mixer_core *self, uint32_t ssrc,
-                                      const sender_id *from) {
-
+/* With takeover, a stream of the SSRC there is replaced by a new one of
+ * `from` - only once that is created: else the old one stays. */
+static RtpStream *rtp_stream_create(ov_mixer_core *self, uint32_t ssrc,
+                                    const sender_id *from, bool takeover) {
 
     intptr_t key = ssrc;
     uint64_t now = now_secs();
 
     RtpStream *stream = ov_dict_get(self->codec.codecs, (void *)key);
+    if (takeover) stream = NULL;
 
     if (!stream) {
 
         sender_id unknown = {0};
         if (!from) from = &unknown;
 
-        if (!make_room_for_stream(self, from, now))
+        bool evict = false;
+        intptr_t evict_key = 0;
+
+        if (!make_room_for_stream(self, from, now, takeover ? &key : NULL,
+                                  &evict, &evict_key))
             return NULL;
 
-        stream = calloc(1, sizeof(RtpStream));
+        stream = g_test_stream_create_fails ? NULL
+                                            : calloc(1, sizeof(RtpStream));
         if (!stream)
             return NULL;
 
@@ -680,11 +948,16 @@ static RtpStream *rtp_stream_for_ssrc(ov_mixer_core *self, uint32_t ssrc,
         stream->codec = ov_codec_factory_get_codec(self->codec.factory,
                                                    ov_codec_opus_id(), ssrc, 0);
 
+        /* ov_dict_set frees a stream of the key replaced (takeover); the
+         * stream to be given up is another one (it did not count) */
         if (!stream->codec ||
             !ov_dict_set(self->codec.codecs, (void *)key, stream, 0)) {
             stream = rtp_stream_free(stream);
             return NULL;
         }
+
+        if (evict && (evict_key != key))
+            ov_dict_del(self->codec.codecs, (void *)evict_key);
     }
 
     stream->last_used_secs = now;
@@ -1020,6 +1293,10 @@ static bool conceal(ov_mixer_core *mixer, RtpStream *stream) {
     if (!stream->heard || (CONCEALED_MAX <= stream->concealed))
         return false;
 
+    // enough for this mix is there: nothing to conceal
+    if (FRAME_SAMPLES <= stream->pending_samples)
+        return false;
+
     // the ones before were concealed already
     const uint16_t lost = (uint16_t)(stream->pending_sequence_number + 1 +
                                      stream->concealed);
@@ -1107,12 +1384,15 @@ static ov_frame_data *frame_data_extract(ov_mixer_core *mixer,
         next = ov_rtp_frame_free(next);
     }
 
+    const bool enough = (FRAME_SAMPLES <= rtp_stream->pending_samples);
+
     ov_frame_data *data = take_pending(mixer, rtp_stream);
 
     /* A frame which cannot be decoded: concealed as one which is lost, else
      * there was a gap with hard edges (add_pending skips the stream, it had a
-     * frame for this mix). A short one decoded waits for its follower. */
-    if (!data && !decoded && conceal(mixer, rtp_stream))
+     * frame for this mix). A short one decoded waits for its follower. What was
+     * there, but is not mixed for lack of voice (drop_no_va), is no gap. */
+    if (!enough && !decoded && conceal(mixer, rtp_stream))
         data = take_pending(mixer, rtp_stream);
 
     return data;
@@ -1181,8 +1461,15 @@ static double frame_energy(const ov_frame_data *frame) {
 /* Drop the quietest until `count` of the `used` frames are left */
 static void keep_loudest(ov_frame_data_list *list, size_t used, size_t count) {
 
-    double *energy = calloc(list->capacity, sizeof(double));
-    if (!energy) return; // all of them are mixed
+    double stack_energy[64] = {0};
+    double *heap_energy = NULL;
+    double *energy = stack_energy;
+
+    if (list->capacity > (sizeof(stack_energy) / sizeof(stack_energy[0]))) {
+        heap_energy = calloc(list->capacity, sizeof(double));
+        if (!heap_energy) return; // all of them are mixed
+        energy = heap_energy;
+    }
 
     for (size_t i = 0; i < list->capacity; i++)
         if (list->frames[i]) energy[i] = frame_energy(list->frames[i]);
@@ -1200,7 +1487,7 @@ static void keep_loudest(ov_frame_data_list *list, size_t used, size_t count) {
         list->frames[quietest] = ov_frame_data_free(list->frames[quietest]);
     }
 
-    free(energy);
+    free(heap_energy);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -1491,6 +1778,16 @@ static bool set_mix_timer(ov_mixer_core *self) {
     self->mix_timer =
         ov_event_loop_timer_set(self->config.loop, wait, self, cb_mix);
 
+    if ((OV_TIMER_INVALID == self->mix_timer) &&
+        (OV_TIMER_INVALID != self->spare_timer)) {
+
+        ov_event_loop_timer_unset(self->config.loop, self->spare_timer, NULL);
+        self->spare_timer = OV_TIMER_INVALID;
+
+        self->mix_timer =
+            ov_event_loop_timer_set(self->config.loop, wait, self, cb_mix);
+    }
+
     if (OV_TIMER_INVALID == self->mix_timer)
         return false;
 
@@ -1498,6 +1795,66 @@ static bool set_mix_timer(ov_mixer_core *self) {
      * was moved by 20 ms each time, seconds into the future */
     self->next_mix_usecs = next;
     return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool cb_spare(uint32_t id, void *data);
+
+/* A timer which is there when the event loop has no other one for the next
+ * mix (set_mix_timer), and which sets the mix timer if there was none: with
+ * nobody talking no frame comes which does it. */
+static void spare_timer_set(ov_mixer_core *self) {
+
+    if (OV_TIMER_INVALID == self->spare_timer)
+        self->spare_timer = ov_event_loop_timer_set(
+            self->config.loop, SPARE_INTERVAL_USECS, self, cb_spare);
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool cb_spare(uint32_t id, void *data) {
+
+    UNUSED(id);
+
+    ov_mixer_core *self = ov_mixer_core_cast(data);
+    if (!self)
+        return false;
+
+    self->spare_timer = OV_TIMER_INVALID;
+
+    if (OV_TIMER_INVALID == self->mix_timer)
+        set_mix_timer(self);
+
+    spare_timer_set(self);
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool check_loop(const void *key, void *value, void *data) {
+
+    UNUSED(data);
+
+    if (key && value)
+        ov_mixer_loop_check(value);
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Are the groups still joined? One system call each. */
+static void check_loops_if_required(ov_mixer_core *self) {
+
+    const uint64_t now = ov_time_get_current_time_usecs();
+
+    if ((now >= self->loops_checked_usecs) &&
+        (now - self->loops_checked_usecs < LOOPS_CHECK_INTERVAL_USECS))
+        return;
+
+    self->loops_checked_usecs = now;
+    ov_dict_for_each(self->loops, NULL, check_loop);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -1510,12 +1867,16 @@ static bool cb_mix(uint32_t id, void *data) {
     if (!mixer)
         return false;
 
+    // (the one which fired is gone, whether there is another one or not)
+    mixer->mix_timer = OV_TIMER_INVALID;
+
     if (!set_mix_timer(mixer)) {
         ov_log_error("Mixer %s: failed to set the mix timer, tried again with "
                      "the next frame received",
                      mixer->name ? mixer->name : "-");
     }
 
+    spare_timer_set(mixer);
     run_gc_if_required(mixer);
 
     ov_list *frame_list =
@@ -1523,6 +1884,8 @@ static bool cb_mix(uint32_t id, void *data) {
 
     /* without frames, comfort noise is sent */
     process_frames(mixer, frame_list);
+
+    check_loops_if_required(mixer);
 
     return true;
 }
@@ -1770,6 +2133,7 @@ ov_mixer_core *ov_mixer_core_create(ov_mixer_core_config config) {
     mixer->output.mark = true;
     mixer->socket = -1;
     mixer->mix_timer = OV_TIMER_INVALID;
+    mixer->spare_timer = OV_TIMER_INVALID;
 
     ov_dict_config d_config = ov_dict_string_key_config(255);
     d_config.value.data_function.free = ov_mixer_loop_free_void;
@@ -1923,11 +2287,17 @@ static void core_free(ov_mixer_core *self) {
 
     self->mix_timer = OV_TIMER_INVALID;
 
+    if (OV_TIMER_INVALID != self->spare_timer)
+        ov_event_loop_timer_unset(self->config.loop, self->spare_timer, NULL);
+
+    self->spare_timer = OV_TIMER_INVALID;
+
     close_forward(self);
 
     if (self->frame_buffer)
         self->frame_buffer = ov_rtp_frame_buffer_free(self->frame_buffer);
 
+    self->ignored.slots = ov_data_pointer_free(self->ignored.slots);
     self->name = ov_data_pointer_free(self->name);
     self->loops = ov_dict_free(self->loops);
     self->codec.codecs = ov_dict_free(self->codec.codecs);
@@ -2102,6 +2472,8 @@ bool ov_mixer_core_release(ov_mixer_core *self) {
     self->filter.accept = NULL;
     self->filter.userdata = NULL;
 
+    ov_mixer_core_set_ignored(self, NULL, 0);
+
     self->sink.pcm = NULL;
     self->sink.userdata = NULL;
 
@@ -2170,6 +2542,55 @@ bool ov_mixer_core_set_filter(ov_mixer_core *self,
 
     self->filter.accept = accept;
     self->filter.userdata = userdata;
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_mixer_core_set_ignored(ov_mixer_core *self, const uint32_t *ssrcs,
+                               size_t count) {
+
+    if (!ov_mixer_core_cast(self) || (count > OV_MIXER_MSG_IGNORE_MAX) ||
+        (!ssrcs && (0 < count)))
+        return false;
+
+    uint32_t *slots = NULL;
+    size_t mask = 0;
+    size_t used = 0;
+
+    if (0 < count) {
+
+        // one of four slots is used at most: a few steps for a miss
+        size_t size = 8;
+        while (size < 4 * count)
+            size *= 2;
+
+        slots = calloc(size, sizeof(uint32_t));
+        if (!slots)
+            return false;
+
+        mask = size - 1;
+    }
+
+    for (size_t i = 0; i < count; i++) {
+
+        if (0 == ssrcs[i]) {
+            free(slots);
+            return false;
+        }
+
+        const size_t slot = ignored_slot(slots, mask, ssrcs[i]);
+
+        if (0 == slots[slot])
+            used++;
+
+        slots[slot] = ssrcs[i];
+    }
+
+    free(self->ignored.slots);
+    self->ignored.slots = slots;
+    self->ignored.mask = mask;
+    self->ignored.count = used;
     return true;
 }
 
@@ -2334,6 +2755,10 @@ ov_value *ov_mixer_core_state(ov_mixer_core *self) {
 
     val = ov_value_string(self->forward.socket.host);
     if (!ov_value_object_set(temp, OV_KEY_HOST, val))
+        goto error;
+
+    val = ov_value_number((double)self->ignored.count);
+    if (!ov_value_object_set(out, "ignored", val))
         goto error;
 
     val = ov_value_object();

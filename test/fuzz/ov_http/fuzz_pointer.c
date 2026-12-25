@@ -24,6 +24,10 @@
 #include <ov_http/ov_http_pointer.h>
 #include <ov_value/ov_value.h>
 
+/* The streaming differential runs for inputs up to this size: above the
+ * max_len of the fuzz runs (FUZZ_MAX_LEN, 8192), i.e. for each input. */
+#define FUZZ_STREAM_MAX 65536
+
 static void exercise_message_helpers(ov_http_message *msg) {
 
     if (!msg)
@@ -69,10 +73,19 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         .buffer.max_bytes_recache = 4096,
     };
 
+    /* How a parse of the input ended: all of it consumed by complete
+     * messages, waiting for more (PROGRESS), refused (ERROR), or stopped at
+     * the cap of messages parsed (FUZZ_POP_MAX). */
+    enum { END_CONSUMED, END_PROGRESS, END_ERROR, END_CAP };
+
     // 1. Direct message pop on whole input (may contain multiple pipelined msgs)
     size_t pop_count = 0;
     size_t pop_body_lens[8] = {0};
+    int pop_end = END_CAP;
+    if (0 == size)
+        pop_end = END_CONSUMED;
     ov_buffer *buf = ov_buffer_create(size ? size : 1);
+    const bool buf_ok = (NULL != buf);
     if (buf) {
         if (size) {
             memcpy(buf->start, data, size);
@@ -87,10 +100,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
                 pop_body_lens[pop_count++] = msg->body.length;
                 exercise_message_helpers(msg);
                 msg = ov_http_message_free(msg);
-                if (!buf || (0 == buf->length))
+                if (!buf || (0 == buf->length)) {
+                    pop_end = END_CONSUMED;
                     break;
+                }
             } else {
                 msg = ov_http_message_free(msg);
+                pop_end = (OV_HTTP_PARSER_PROGRESS == st) ? END_PROGRESS
+                                                          : END_ERROR;
                 break;
             }
         }
@@ -127,49 +144,67 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         at_buf = ov_buffer_free(at_buf);
     }
 
-    // 2. Streaming / chunked pop_resume (differential against whole-buffer pop)
-    if (size > 0 && size <= 2048) {
+    /* 2. Streaming pop_resume, differential against the whole-buffer pop:
+     * the same input fed in slices MUST give the same messages and end the
+     * same way (refused where the whole input is refused, not elsewhere).
+     * The only limit is the cap of 8 messages of both. */
+    if (buf_ok && (size > 0) && (size <= FUZZ_STREAM_MAX)) {
         size_t step = (data[0] % 17) + 1;
         ov_buffer *stream = ov_buffer_create(64);
-        if (stream) {
-            ov_http_parser_progress prog = {0};
-            size_t stream_count = 0;
-            for (size_t off = 0; off < size; off += step) {
-                size_t chunk = (size - off < step) ? (size - off) : step;
-                if (!ov_buffer_push(stream, (uint8_t *)(data + off), chunk))
-                    break;
+        FUZZ_CHECK(stream != NULL);
 
-                bool failed = false;
-                while (stream && stream->length > 0 && stream_count < 8) {
-                    ov_http_parser_state st = OV_HTTP_PARSER_ERROR;
-                    ov_http_message *msg =
-                        ov_http_message_pop_resume(&stream, &cfg, &prog, &st);
-                    if (OV_HTTP_PARSER_SUCCESS == st) {
-                        FUZZ_CHECK(msg != NULL);
-                        if (stream_count < pop_count)
-                            FUZZ_CHECK(msg->body.length ==
-                                       pop_body_lens[stream_count]);
-                        stream_count++;
-                        exercise_message_helpers(msg);
-                        msg = ov_http_message_free(msg);
-                        if (!stream)
-                            stream = ov_buffer_create(64);
-                        if (!stream) {
-                            failed = true;
-                            break;
-                        }
-                    } else {
-                        msg = ov_http_message_free(msg);
-                        if (OV_HTTP_PARSER_PROGRESS != st)
-                            failed = true;
-                        break;
-                    }
-                }
-                if (failed)
+        ov_http_parser_progress prog = {0};
+        size_t stream_count = 0;
+        int stream_end = END_CONSUMED;
+
+        for (size_t off = 0; (off < size) && (END_CONSUMED == stream_end ||
+                                              END_PROGRESS == stream_end);
+             off += step) {
+
+            size_t chunk = (size - off < step) ? (size - off) : step;
+            FUZZ_CHECK(ov_buffer_push(stream, (uint8_t *)(data + off), chunk));
+
+            stream_end = END_CONSUMED;
+            while (stream->length > 0) {
+
+                if (stream_count >= 8) {
+                    stream_end = END_CAP;
                     break;
+                }
+
+                ov_http_parser_state st = OV_HTTP_PARSER_ERROR;
+                ov_http_message *msg =
+                    ov_http_message_pop_resume(&stream, &cfg, &prog, &st);
+
+                if (OV_HTTP_PARSER_SUCCESS == st) {
+                    FUZZ_CHECK(msg != NULL);
+                    if (stream_count < pop_count)
+                        FUZZ_CHECK(msg->body.length ==
+                                   pop_body_lens[stream_count]);
+                    stream_count++;
+                    exercise_message_helpers(msg);
+                    msg = ov_http_message_free(msg);
+                    if (!stream)
+                        stream = ov_buffer_create(64);
+                    FUZZ_CHECK(stream != NULL);
+                } else {
+                    msg = ov_http_message_free(msg);
+                    stream_end = (OV_HTTP_PARSER_PROGRESS == st) ? END_PROGRESS
+                                                                 : END_ERROR;
+                    break;
+                }
             }
-            stream = ov_buffer_free(stream);
         }
+
+        if ((END_CAP != pop_end) && (END_CAP != stream_end)) {
+            FUZZ_CHECK(stream_count == pop_count);
+            FUZZ_CHECK(stream_end == pop_end);
+        } else {
+            FUZZ_CHECK(stream_count == 8);
+            FUZZ_CHECK(pop_count == 8);
+        }
+
+        stream = ov_buffer_free(stream);
     }
 
     // 3. Fuzz builder hardening on short slices (no CRLF injection / overflow)

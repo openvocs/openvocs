@@ -35,6 +35,10 @@
 #ifndef ov_turn_attr_channel_number_h
 #define ov_turn_attr_channel_number_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define TURN_CHANNEL_NUMBER 0x000C /**< TURN CHANNEL-NUMBER attribute type (RFC 8656). */
 
 #include "ov_stun_attribute.h"
@@ -91,5 +95,10 @@ bool ov_turn_attr_channel_number_encode(uint8_t *buffer, size_t length,
 */
 bool ov_turn_attr_channel_number_decode(const uint8_t *buffer, size_t length,
                                         uint16_t *number);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_turn_attr_channel_number_h */

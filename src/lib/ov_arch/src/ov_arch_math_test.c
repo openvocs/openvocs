@@ -189,4 +189,29 @@ static int test_OV_MAX(void) {
 
 /*----------------------------------------------------------------------------*/
 
-RUN_TESTS("ov_arch_math", test_OV_MIN, test_OV_MAX);
+static int test_ov_arch_min_max_typed(void) {
+
+    testrun(-4 == ov_arch_min_i(3, -4));
+    testrun(3 == ov_arch_max_i(3, -4));
+    testrun(0u == ov_arch_min_u(0u, UINT_MAX));
+    testrun(UINT_MAX == ov_arch_max_u(0u, UINT_MAX));
+    testrun(LONG_MIN == ov_arch_min_l(LONG_MAX, LONG_MIN));
+    testrun(LONG_MAX == ov_arch_max_l(LONG_MAX, LONG_MIN));
+    testrun(1ul == ov_arch_min_ul(ULONG_MAX, 1ul));
+    testrun(ULONG_MAX == ov_arch_max_ul(ULONG_MAX, 1ul));
+    testrun(LLONG_MIN == ov_arch_min_ll(LLONG_MIN, 0ll));
+    testrun(0ll == ov_arch_max_ll(LLONG_MIN, 0ll));
+    testrun(2ull == ov_arch_min_ull(2ull, ULLONG_MAX));
+    testrun(ULLONG_MAX == ov_arch_max_ull(2ull, ULLONG_MAX));
+
+    /* deprecated macro aliases still work */
+    testrun(1 == __OV_MIN(1, 2));
+    testrun(2 == __OV_MAX(1, 2));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+RUN_TESTS("ov_arch_math", test_OV_MIN, test_OV_MAX,
+          test_ov_arch_min_max_typed);

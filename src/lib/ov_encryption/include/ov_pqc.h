@@ -40,6 +40,10 @@
 #include <openssl/ssl.h>
 #include <stdbool.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Hybrid PQC KEM groups preferred, followed by classical ECDHE fallback. */
 #define OV_PQC_HYBRID_GROUPS                                                   \
     "X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024:X25519:P-256:P-384"
@@ -160,5 +164,10 @@ const char *ov_pqc_get_negotiated_group_name(const SSL *ssl);
  * post-quantum KEM group (e.g. contains "MLKEM").
  */
 bool ov_pqc_is_group_pqc(const char *group_name);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_pqc_h */

@@ -1274,10 +1274,10 @@ int check_thread_loop_casts_and_handlers(void) {
     no_loop->to_loop.catch = -1;
     no_loop->to_loop.trigger = -1;
 
-    testrun(!msg_to_loop_handler(-1, OV_EVENT_IO_IN, 0));
-    testrun(!msg_to_loop_handler(-1, OV_EVENT_IO_IN, no_loop)); // no lock
+    testrun(msg_to_loop_handler(-1, OV_EVENT_IO_IN, 0));
+    testrun(msg_to_loop_handler(-1, OV_EVENT_IO_IN, no_loop)); // no lock
     no_loop->magic_bytes = 0;
-    testrun(!msg_to_loop_handler(-1, OV_EVENT_IO_IN, no_loop));
+    testrun(msg_to_loop_handler(-1, OV_EVENT_IO_IN, no_loop));
     testrun(0 == g_cnt_handled);
 
     /* no thread loop, no loop: no signalling */
@@ -1377,7 +1377,7 @@ int check_thread_loop_handler_queue(void) {
 
     /* empty queue: nothing is handled */
 
-    testrun(!msg_to_loop_handler(tpp->to_loop.catch, OV_EVENT_IO_IN, tpp));
+    testrun(msg_to_loop_handler(tpp->to_loop.catch, OV_EVENT_IO_IN, tpp));
     testrun(0 == g_cnt_handled);
 
     /* the lock is held (by this thread): nothing is taken out of the queue,
@@ -1391,7 +1391,7 @@ int check_thread_loop_handler_queue(void) {
     ov_thread_message *second = cnt_msg();
 
     testrun(ov_thread_lock_lock(&tpp->to_loop.lock));
-    testrun(!msg_to_loop_handler(tpp->to_loop.catch, OV_EVENT_IO_IN, tpp));
+    testrun(msg_to_loop_handler(tpp->to_loop.catch, OV_EVENT_IO_IN, tpp));
     testrun(0 == g_cnt_handled);
     testrun(1 == tpp->to_loop.queued);
     testrun(
@@ -1402,7 +1402,7 @@ int check_thread_loop_handler_queue(void) {
     /* the trigger is still there, the message is handled once the lock is
      * free, and the trigger is gone with the last message */
 
-    testrun(!msg_to_loop_handler(tpp->to_loop.catch, OV_EVENT_IO_IN, tpp));
+    testrun(msg_to_loop_handler(tpp->to_loop.catch, OV_EVENT_IO_IN, tpp));
     testrun(1 == g_cnt_handled);
     testrun(msg == g_cnt_last);
     testrun(0 == tpp->to_loop.queued);
@@ -1412,7 +1412,7 @@ int check_thread_loop_handler_queue(void) {
 
     testrun(tpp->to_loop.queue->insert(tpp->to_loop.queue, second));
     testrun(0 == tpp->to_loop.queued);
-    testrun(!msg_to_loop_handler(tpp->to_loop.catch, OV_EVENT_IO_IN, tpp));
+    testrun(msg_to_loop_handler(tpp->to_loop.catch, OV_EVENT_IO_IN, tpp));
     testrun(2 == g_cnt_handled);
     testrun(second == g_cnt_last);
     testrun(0 == tpp->to_loop.queued);
@@ -1444,7 +1444,7 @@ int check_thread_loop_handler_queue(void) {
     tpp->to_loop.queue->insert = insert;
 
     // (the handler of the loop finds nothing, and removes the trigger)
-    testrun(!msg_to_loop_handler(tpp->to_loop.catch, OV_EVENT_IO_IN, tpp));
+    testrun(msg_to_loop_handler(tpp->to_loop.catch, OV_EVENT_IO_IN, tpp));
     testrun(2 == g_cnt_handled);
     testrun(socket_is_empty(tpp->to_loop.catch));
 
@@ -1515,7 +1515,7 @@ int check_thread_loop_direct_messages(void) {
     testrun(0 == g_cnt_handled);
 
     // the last one is still there, the handler of the loop gets it
-    testrun(!msg_to_loop_handler(tpp->to_loop.catch, OV_EVENT_IO_IN, tpp));
+    testrun(msg_to_loop_handler(tpp->to_loop.catch, OV_EVENT_IO_IN, tpp));
     testrun(1 == g_cnt_handled);
     testrun(g_cnt_last);
     ov_thread_message_free(g_cnt_last);
@@ -1525,7 +1525,7 @@ int check_thread_loop_direct_messages(void) {
     /* What is no pointer is not handled */
 
     testrun(1 == send(tpp->to_loop.trigger, "x", 1, 0));
-    testrun(!msg_to_loop_handler(tpp->to_loop.catch, OV_EVENT_IO_IN, tpp));
+    testrun(msg_to_loop_handler(tpp->to_loop.catch, OV_EVENT_IO_IN, tpp));
     testrun(1 == g_cnt_handled);
 
     /* The lock is held: nothing is sent */

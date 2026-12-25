@@ -38,6 +38,10 @@
 #include "ov_format.h"
 #include "ov_format_registry.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -61,6 +65,7 @@ typedef struct {
 
     bool crc_present : 1; /**< True if frames include a trailing 4-byte FCS. */
 
+    uint64_t reserved[8]; /**< For later versions, MUST be 0. */
 } ov_format_option_ethernet;
 
 /*****************************************************************************
@@ -82,6 +87,7 @@ typedef struct {
     };
 
 } ov_format_ethernet_header;
+/* The layout is frozen: no member is added to it. */
 
 /*****************************************************************************
                     INSTALL function for the format registry
@@ -186,6 +192,11 @@ ov_format_ethernet_dispatcher_get_network_layer(ov_format const *f);
 
 #ifdef __cplusplus
 }
+#endif
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
 #endif
 
 #endif

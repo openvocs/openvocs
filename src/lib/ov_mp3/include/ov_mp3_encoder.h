@@ -35,6 +35,10 @@
 
 #include "ov_mp3_frame.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /**
@@ -65,6 +69,7 @@ typedef struct {
      * most, as not all decoders know more there. */
     uint16_t bitrate_kbps;
 
+    uint64_t reserved[8]; /**< For later versions, MUST be 0. */
 } ov_mp3_encoder_config;
 
 /*----------------------------------------------------------------------------*/
@@ -98,4 +103,9 @@ bool ov_mp3_encoder_encode(ov_mp3_encoder *self, int16_t const *pcm,
                            size_t *octets);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif /* ov_mp3_encoder_h */

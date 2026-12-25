@@ -159,7 +159,7 @@ error:
 bool ov_socket_json_set(ov_socket_json *self, int socket,
                         ov_value **value) {
 
-    if (!self || !socket || !value)
+    if (!self || (socket < 0) || !value)
         goto error;
     if (!ov_thread_lock_lock(&self->lock))
         goto error;
@@ -202,9 +202,7 @@ static bool add_data_to_out(const void *key, void *val, void *data) {
     char *k = NULL;
     size_t l = 0;
 
-    if (!key)
-        return true;
-
+    // (the key is the socket: NULL is socket 0)
     ov_value *out = ov_value_cast(data);
     ov_value *self = ov_value_cast(val);
 

@@ -30,6 +30,10 @@
 #ifndef ov_turn_attr_reservation_token_h
 #define ov_turn_attr_reservation_token_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define TURN_RESERVATION_TOKEN 0x0022 /**< TURN RESERVATION-TOKEN attribute type (RFC 8656). */
 
 #include "ov_stun_attribute.h"
@@ -91,5 +95,10 @@ bool ov_turn_attr_reservaton_token_encode(uint8_t *buffer, size_t length,
 bool ov_turn_attr_reservaton_token_decode(const uint8_t *buffer, size_t length,
                                           const uint8_t **reservaton_token,
                                           size_t *len);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_turn_attr_reservation_token_h */

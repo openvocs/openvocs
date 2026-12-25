@@ -37,6 +37,10 @@
 
 #include <ov_loop/ov_mc_loop_data.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Opaque VOCS ICE proxy instance managing internal/external media sessions. */
@@ -80,6 +84,8 @@ typedef struct ov_ice_proxy_vocs_config {
 
     } callback; /**< Signaling callbacks invoked by the VOCS ICE proxy. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 } ov_ice_proxy_vocs_config;
 
 /*
@@ -159,5 +165,10 @@ bool ov_ice_proxy_vocs_end_of_candidates_in(ov_ice_proxy_vocs *self,
 /** Enable or disable outbound audio forwarding (talk) from a session to a multicast loop. */
 bool ov_ice_proxy_vocs_talk(ov_ice_proxy_vocs *self, const char *session_id,
                             bool on, ov_mc_loop_data data);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_ice_proxy_vocs_h */

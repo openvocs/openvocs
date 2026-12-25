@@ -30,6 +30,10 @@
 #ifndef ov_stun_attr_userhash_h
 #define ov_stun_attr_userhash_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define STUN_ATTR_USERHASH 0x001E /**< STUN USERHASH attribute type (RFC 8489). */
 
 #include "ov_stun_attribute.h"
@@ -89,5 +93,10 @@ bool ov_stun_attr_userhash_encode(uint8_t *buffer, size_t length,
 */
 bool ov_stun_attr_userhash_decode(const uint8_t *buffer, size_t length,
                                   uint8_t **data, size_t *len);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_stun_attr_userhash_h */

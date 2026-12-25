@@ -26,9 +26,13 @@
 
         WebAuthn as second factor: registration of authenticators (ES256
         keys, attestation "none") and login with them.
+        An authenticator without ES256 (RS256 only), or one which answers with
+        another attestation than the "none" it is asked for (as "packed" of
+        itself), cannot be registered.
 
         The relying party ID is the domain given, the origin of the browser
-        must be `https://<domain>[:port]`.
+        must be `https://<domain>[:port]`. ov_webauthn_set_relying_party
+        restricts both to the ones configured.
 
         A challenge is valid once, for the purpose and the user it was created
         for, for challenge_timeout_usecs. Both registration and login are
@@ -63,9 +67,14 @@
 #define ov_webauthn_h
 
 #include <limits.h>
+#include <stdint.h>
 #include <ov_net/ov_event_loop.h>
 #include <ov_value/ov_value.h>
 #include <ov_vocs_db/ov_vocs_db.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 /*----------------------------------------------------------------------------*/
 
@@ -117,6 +126,9 @@ typedef struct ov_webauthn_config {
      */
     bool require_user_verification;
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
+
 } ov_webauthn_config;
 
 /*
@@ -150,6 +162,30 @@ ov_webauthn *ov_webauthn_cast(const void *data);
  * rp_name points into input. loop and db are to be set by the caller.
  */
 ov_webauthn_config ov_webauthn_config_from_value(const ov_value *input);
+
+/**
+ * Restricts the relying party (optional): reads the object "webauthn" of
+ * input (or input itself):
+ *
+ *      { "rp_id"           : "example.com" | [ "a.example", "b.example" ],
+ *        "allowed_origins" : [ "https://example.com",
+ *                              "https://example.com:8443" ] }
+ *
+ * Without them (the default) the RP ID is whatever domain the caller
+ * gives, the origin has to be https://DOMAIN[:PORT].
+ *
+ * With "rp_id", a challenge is created only for a domain which is one of
+ * them (without regard to case). With "allowed_origins", a challenge is
+ * created only for a domain one of them is of, and the origin of the
+ * browser has to be one of them (exactly, besides the case).
+ *
+ * A key which is absent removes its restriction. Each call replaces the
+ * former restrictions; to be called before the first challenge best.
+ *
+ * @return false for a value which is no host name / https origin (or a
+ *         list of them): nothing changed then.
+ */
+bool ov_webauthn_set_relying_party(ov_webauthn *self, const ov_value *input);
 
 /*----------------------------------------------------------------------------*/
 
@@ -257,5 +293,10 @@ bool ov_webauthn_user_has_credentials(ov_webauthn *self, const char *user);
  * it could not be saved: the authenticators are kept then
  */
 bool ov_webauthn_remove_credentials(ov_webauthn *self, const char *user);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_webauthn_h */

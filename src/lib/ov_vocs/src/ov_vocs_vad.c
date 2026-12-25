@@ -37,6 +37,7 @@
 #include <ov_log/ov_log.h>
 
 #include <ov_app/ov_app.h>
+#include <ov_app/ov_app_protocol.h>
 #include <ov_value/ov_value_api.h>
 
 #include <stdlib.h>
@@ -64,17 +65,18 @@ struct ov_vocs_vad {
  *      ------------------------------------------------------------------------
  */
 
-static void set_active(ov_vocs_vad *self, const char *loop, bool on) {
+/* @returns false if loop could not be kept as active (no memory) */
+static bool set_active(ov_vocs_vad *self, const char *loop, bool on) {
 
     // told again after each connect
-    if (on == ov_dict_is_set(self->active, loop)) return;
+    if (on == ov_dict_is_set(self->active, loop)) return true;
 
     if (on) {
 
         char *key = ov_string_dup(loop);
         if (!key || !ov_dict_set(self->active, key, (void *)1, NULL)) {
             free(key);
-            return;
+            return false;
         }
 
     } else {
@@ -82,6 +84,8 @@ static void set_active(ov_vocs_vad *self, const char *loop, bool on) {
         // loop may be the key itself, see get_one
         ov_dict_del(self->active, loop);
     }
+
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -178,8 +182,10 @@ static void cb_register(void *userdata, const char *name, int socket,
         return;
     }
 
-    if (socket != self->socket)
+    if (socket != self->socket) {
+        ov_app_protocol_check(input, "voice detection", socket);
         ov_log_info("voice detection registered at socket %i", socket);
+    }
 
     self->socket = socket;
 
@@ -242,7 +248,14 @@ static void cb_vad(void *userdata, const char *name, int socket,
         return;
     }
 
-    set_active(self, loop, on);
+    /* The end is told for loops which are kept only: a voice told without
+     * would never end */
+    if (!set_active(self, loop, on)) {
+        ov_log_error("no memory, voice not told in loop %s",
+                     ov_string_sanitize(loop));
+        return;
+    }
+
     tell(self, loop, on);
 }
 

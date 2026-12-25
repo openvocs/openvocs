@@ -32,6 +32,10 @@
 
 #include <ov_value/ov_value.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Return the string value of the "id" member of val, or NULL if absent. */
 const char *ov_vocs_json_get_id(const ov_value *val);
 
@@ -50,5 +54,10 @@ const char *ov_vocs_json_get_domain_id(const ov_value *domains,
 
 /** Return true if user is listed in val["roles"]["admin"]["users"]. */
 bool ov_vocs_json_is_admin_user(const ov_value *val, const char *user);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_vocs_json_h */

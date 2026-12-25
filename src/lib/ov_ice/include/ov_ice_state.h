@@ -30,6 +30,10 @@
 #ifndef ov_ice_state_h
 #define ov_ice_state_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** State of an ICE session, stream, or sub-layer (STUN, DTLS, SRTP). */
@@ -68,5 +72,10 @@ typedef enum {
 const char *ov_ice_state_to_string(ov_ice_state state);
 /** Parse an ov_ice_state value from a string. */
 ov_ice_state ov_ice_state_from_string(const char *state);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_ice_state_h */

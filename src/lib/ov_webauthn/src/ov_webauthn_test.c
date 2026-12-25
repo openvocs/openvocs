@@ -399,6 +399,16 @@ static int test_check_origin(void) {
     testrun(!check_origin("https://example.com/path", "example.com"));
     testrun(!check_origin("https://exam", "example.com"));
 
+    char norm[64] = {0};
+    testrun(normalize_origin("HTTPS://Example.COM:443", norm, sizeof(norm)));
+    testrun(0 == strcmp("https://example.com", norm));
+    testrun(normalize_origin("https://example.com:8443", norm, sizeof(norm)));
+    testrun(0 == strcmp("https://example.com:8443", norm));
+    testrun(normalize_origin("https://example.com:4430", norm, sizeof(norm)));
+    testrun(0 == strcmp("https://example.com:4430", norm));
+    testrun(!normalize_origin(NULL, norm, sizeof(norm)));
+    testrun(!normalize_origin("https://example.com", norm, 5));
+
     return testrun_log_success();
 }
 
@@ -2208,10 +2218,6 @@ static int test_client_data_and_challenge(void) {
         "\"origin\":\"" ORIGIN ":65536\"}"));
     testrun(!register_with_client_data(
         e, &next[1],
-        "{\"type\":\"webauthn.create\",\"challenge\":\"%s\","
-        "\"origin\":\"https://EXAMPLE.com\"}"));
-    testrun(!register_with_client_data(
-        e, &next[1],
         "{\"type\":\"webauthn.get\",\"challenge\":\"%s\","
         "\"origin\":\"" ORIGIN "\"}"));
     testrun(register_with_client_data(
@@ -2274,6 +2280,331 @@ static int test_client_data_and_challenge(void) {
 
     for (size_t i = 0; i < 8; i++)
         authenticator_clear(&next[i]);
+
+    authenticator_clear(&a);
+    env_free(e);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The index of the challenges of each user follows the store */
+static int test_user_challenge_index(void) {
+
+    env e = env_create((ov_webauthn_config){0});
+    testrun(e.auth);
+
+    ov_value *a1 =
+        ov_webauthn_create_registration_challenge(e.auth, "alice", DOMAIN);
+    ov_value *a2 = ov_webauthn_create_login_challenge(e.auth, "alice", DOMAIN);
+    ov_value *b1 =
+        ov_webauthn_create_registration_challenge(e.auth, "bob", DOMAIN);
+    testrun(a1 && b1);
+    testrun(NULL == a2); // no credentials: no login challenge
+
+    char *ca = challenge_of(a1);
+    char *cb = challenge_of(b1);
+
+    testrun(1 == ov_value_object_count(
+                     ov_value_object_get(e.auth->user_challenges, "alice")));
+    testrun(ov_value_pointer_get(e.auth->user_challenges, "/bob"));
+    testrun(2 == ov_value_object_count(e.auth->user_challenges));
+
+    // a challenge used (even a wrong answer) leaves the index
+    authenticator a = {0};
+    testrun(authenticator_create(&a, 0xa1));
+    ov_value *response = registration_response(&a, ca, ORIGIN, (reg_opts){0});
+    testrun(ov_webauthn_process_registration_challenge(e.auth, "alice",
+                                                       response));
+    response = ov_value_free(response);
+    testrun(!ov_value_object_get(e.auth->user_challenges, "alice"));
+    testrun(ov_value_object_get(e.auth->user_challenges, "bob"));
+
+    // the limit of a user, without scan of the others
+    for (size_t i = 0; i < 3 * MAX_CHALLENGES_PER_USER; i++) {
+        ov_value *o =
+            ov_webauthn_create_registration_challenge(e.auth, "alice", DOMAIN);
+        testrun(o);
+        ov_value_free(o);
+    }
+    testrun(MAX_CHALLENGES_PER_USER ==
+            ov_value_object_count(
+                ov_value_object_get(e.auth->user_challenges, "alice")));
+    testrun(MAX_CHALLENGES_PER_USER + 1 ==
+            ov_value_object_count(e.auth->challenges));
+
+    // outdated ones leave it as well
+    drop_outdated_challenges_now(e.auth);
+    testrun(MAX_CHALLENGES_PER_USER + 1 ==
+            ov_value_object_count(e.auth->challenges));
+
+    authenticator_clear(&a);
+    ov_data_pointer_free(ca);
+    ov_data_pointer_free(cb);
+    ov_value_free(a1);
+    ov_value_free(b1);
+    env_free(e);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* An entry of allowed_origins with the default port :443 is replaced by the
+ * origin without it, as a string of its own (its length the one of the
+ * string), at its place; the others are kept as they are */
+static int test_allowed_origins_default_port(void) {
+
+    env e = env_create((ov_webauthn_config){0});
+    testrun(e.auth);
+
+    ov_value *conf = ov_value_json_decode(
+        "{\"allowed_origins\":[\"https://a.example.com:8443\","
+        "\"https://example.com:443\",\"https://b.example.com\","
+        "\"https://c.example.com:443\"]}");
+    testrun(conf);
+    testrun(ov_webauthn_set_relying_party(e.auth, conf));
+    conf = ov_value_free(conf);
+
+    const char *expect[] = {"https://a.example.com:8443", "https://example.com",
+                            "https://b.example.com", "https://c.example.com"};
+
+    testrun(4 == ov_value_array_count(e.auth->allowed_origins));
+
+    for (size_t i = 0; i < 4; i++) {
+
+        const ov_value *v = ov_value_array_get(e.auth->allowed_origins, i);
+        const char *str = ov_value_get_string(v);
+        testrun(str);
+        testrun(0 == strcmp(expect[i], str));
+        testrun(strlen(expect[i]) == ov_value_get_string_len(v));
+
+        ov_value *same = ov_value_string(expect[i]);
+        testrun(ov_value_equals(v, same));
+        same = ov_value_free(same);
+    }
+
+    // valid_origin of the array itself: the element is replaced in place
+    ov_value *origins = ov_value_array();
+    testrun(origins);
+    testrun(ov_value_array_push(origins, ov_value_string("https://x.org:443")));
+    testrun(
+        ov_value_array_push(origins, ov_value_string("https://y.org:4430")));
+    testrun(valid_origin(0, ov_value_array_get(origins, 0), origins));
+    testrun(valid_origin(1, ov_value_array_get(origins, 1), origins));
+    testrun(2 == ov_value_array_count(origins));
+    testrun(0 == strcmp("https://x.org",
+                        ov_value_get_string(ov_value_array_get(origins, 0))));
+    testrun(strlen("https://x.org") ==
+            ov_value_get_string_len(ov_value_array_get(origins, 0)));
+    testrun(0 == strcmp("https://y.org:4430",
+                        ov_value_get_string(ov_value_array_get(origins, 1))));
+    origins = ov_value_free(origins);
+
+    env_free(e);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* rp_id and allowed_origins: optional restrictions */
+static int test_relying_party(void) {
+
+    env e = env_create((ov_webauthn_config){0});
+    testrun(e.auth);
+
+    testrun(!ov_webauthn_set_relying_party(NULL, NULL));
+
+    // nothing configured: as before
+    testrun(ov_webauthn_set_relying_party(e.auth, NULL));
+    testrun(NULL == e.auth->rp_ids);
+    testrun(NULL == e.auth->allowed_origins);
+
+    ov_value *o =
+        ov_webauthn_create_registration_challenge(e.auth, "alice", "other.org");
+    testrun(o);
+    o = ov_value_free(o);
+
+    // invalid values change nothing
+    const char *invalid[] = {
+        "{\"rp_id\":1}",
+        "{\"rp_id\":\"\"}",
+        "{\"rp_id\":[]}",
+        "{\"rp_id\":[\"a b\"]}",
+        "{\"rp_id\":\"example.com/x\"}",
+        "{\"allowed_origins\":\"http://example.com\"}",
+        "{\"allowed_origins\":[\"https://\"]}",
+        "{\"allowed_origins\":[\"https://example.com:0\"]}",
+        "{\"allowed_origins\":[\"https://example.com/\"]}",
+        "{\"allowed_origins\":[\"https://example.com:443x\"]}",
+        NULL};
+
+    for (size_t i = 0; invalid[i]; i++) {
+        ov_value *conf = ov_value_json_decode(invalid[i]);
+        testrun(conf);
+        testrun(!ov_webauthn_set_relying_party(e.auth, conf));
+        testrun(NULL == e.auth->rp_ids);
+        testrun(NULL == e.auth->allowed_origins);
+        ov_value_free(conf);
+    }
+
+    // rp_id: challenges for it only (without regard to case)
+    ov_value *conf = ov_value_json_decode(
+        "{\"webauthn\":{\"rp_id\":[\"EXAMPLE.com\",\"b.example\"]}}");
+    testrun(ov_webauthn_set_relying_party(e.auth, conf));
+    conf = ov_value_free(conf);
+
+    testrun(NULL == ov_webauthn_create_registration_challenge(
+                        e.auth, "alice", "other.org"));
+    o = ov_webauthn_create_registration_challenge(e.auth, "alice", "Example.COM");
+    testrun(o);
+    o = ov_value_free(o);
+    o = ov_webauthn_create_registration_challenge(e.auth, "alice", "b.example");
+    testrun(o);
+    o = ov_value_free(o);
+
+    // allowed_origins: a domain one of them is of, the origin one of them
+    conf = ov_value_json_decode(
+        "{\"rp_id\":\"example.com\","
+        "\"allowed_origins\":[\"https://example.com:8443\"]}");
+    testrun(ov_webauthn_set_relying_party(e.auth, conf));
+    conf = ov_value_free(conf);
+
+    testrun(NULL == ov_webauthn_create_registration_challenge(
+                        e.auth, "alice", "b.example"));
+
+    authenticator a = {0};
+    testrun(authenticator_create(&a, 0xa1));
+
+    o = ov_webauthn_create_registration_challenge(e.auth, "alice", DOMAIN);
+    testrun(o);
+    char *challenge = challenge_of(o);
+    o = ov_value_free(o);
+
+    // https://example.com is of the domain, but no allowed origin
+    ov_value *response =
+        registration_response(&a, challenge, ORIGIN, (reg_opts){0});
+    testrun(!ov_webauthn_process_registration_challenge(e.auth, "alice",
+                                                        response));
+    response = ov_value_free(response);
+    challenge = ov_data_pointer_free(challenge);
+
+    o = ov_webauthn_create_registration_challenge(e.auth, "alice", DOMAIN);
+    testrun(o);
+    challenge = challenge_of(o);
+    o = ov_value_free(o);
+
+    response = registration_response(&a, challenge, "https://example.com:8443",
+                                     (reg_opts){0});
+    testrun(ov_webauthn_process_registration_challenge(e.auth, "alice",
+                                                       response));
+    response = ov_value_free(response);
+    challenge = ov_data_pointer_free(challenge);
+
+    /* an entry with the default port is the origin without it, and the
+     * origin of the browser is compared without regard to case and to
+     * the default port, as against the domain */
+    conf = ov_value_json_decode(
+        "{\"allowed_origins\":[\"https://EXAMPLE.com:443\"]}");
+    testrun(ov_webauthn_set_relying_party(e.auth, conf));
+    conf = ov_value_free(conf);
+    testrun(0 == strcmp("https://example.com",
+                        ov_value_get_string(
+                            ov_value_array_get(e.auth->allowed_origins, 0))));
+
+    const char *spellings[] = {ORIGIN, "https://Example.COM",
+                               "https://example.com:443", "HTTPS://EXAMPLE.COM:443"};
+    for (size_t i = 0; i < sizeof(spellings) / sizeof(spellings[0]); i++) {
+
+        // (a credential is registered once: one of its own each time)
+        authenticator other = {0};
+        testrun(authenticator_create(&other, (uint8_t)(0xb0 + i)));
+
+        o = ov_webauthn_create_registration_challenge(e.auth, "alice", DOMAIN);
+        testrun(o);
+        challenge = challenge_of(o);
+        o = ov_value_free(o);
+
+        response = registration_response(&other, challenge, spellings[i],
+                                         (reg_opts){0});
+        bool ok = ov_webauthn_process_registration_challenge(e.auth, "alice",
+                                                             response);
+        response = ov_value_free(response);
+        challenge = ov_data_pointer_free(challenge);
+        authenticator_clear(&other);
+        testrun(ok);
+    }
+
+    // another port is another origin
+    o = ov_webauthn_create_registration_challenge(e.auth, "alice", DOMAIN);
+    testrun(o);
+    challenge = challenge_of(o);
+    o = ov_value_free(o);
+    response = registration_response(&a, challenge, "https://example.com:8443",
+                                     (reg_opts){0});
+    testrun(!ov_webauthn_process_registration_challenge(e.auth, "alice",
+                                                        response));
+    response = ov_value_free(response);
+    challenge = ov_data_pointer_free(challenge);
+
+    /* a challenge created for an rp_id which is no longer one of them when
+     * it is answered: refused (and gone), whatever its origin */
+    conf = ov_value_json_decode("{\"rp_id\":[\"example.com\",\"b.example\"]}");
+    testrun(ov_webauthn_set_relying_party(e.auth, conf));
+    conf = ov_value_free(conf);
+
+    o = ov_webauthn_create_registration_challenge(e.auth, "alice", DOMAIN);
+    testrun(o);
+    challenge = challenge_of(o);
+    o = ov_value_free(o);
+    testrun(ov_value_object_get(e.auth->challenges, challenge));
+
+    conf = ov_value_json_decode("{\"rp_id\":\"b.example\"}");
+    testrun(ov_webauthn_set_relying_party(e.auth, conf));
+    conf = ov_value_free(conf);
+
+    authenticator later = {0};
+    testrun(authenticator_create(&later, 0xc1));
+    response = registration_response(&later, challenge, ORIGIN, (reg_opts){0});
+    testrun(!ov_webauthn_process_registration_challenge(e.auth, "alice",
+                                                        response));
+    response = ov_value_free(response);
+    testrun(NULL == ov_value_object_get(e.auth->challenges, challenge));
+    challenge = ov_data_pointer_free(challenge);
+
+    // the same for a login (alice has credentials of a by now)
+    conf = ov_value_json_decode("{\"rp_id\":\"example.com\"}");
+    testrun(ov_webauthn_set_relying_party(e.auth, conf));
+    conf = ov_value_free(conf);
+    testrun(do_login(e, "alice", &a, (login_opts){.sign_count = 1}));
+    o = ov_webauthn_create_login_challenge(e.auth, "alice", DOMAIN);
+    testrun(o);
+    challenge = challenge_of(o);
+    o = ov_value_free(o);
+    testrun(ov_value_object_get(e.auth->challenges, challenge));
+
+    conf = ov_value_json_decode("{\"rp_id\":\"b.example\"}");
+    testrun(ov_webauthn_set_relying_party(e.auth, conf));
+    conf = ov_value_free(conf);
+
+    response = login_response(&a, challenge, (login_opts){.sign_count = 2});
+    testrun(!ov_webauthn_process_login_challenge(e.auth, "alice", response));
+    response = ov_value_free(response);
+    testrun(NULL == ov_value_object_get(e.auth->challenges, challenge));
+    challenge = ov_data_pointer_free(challenge);
+    authenticator_clear(&later);
+
+    // absent keys: no restriction any more
+    conf = ov_value_json_decode("{}");
+    testrun(ov_webauthn_set_relying_party(e.auth, conf));
+    conf = ov_value_free(conf);
+    testrun(NULL == e.auth->rp_ids);
+    testrun(NULL == e.auth->allowed_origins);
+
+    o = ov_webauthn_create_registration_challenge(e.auth, "alice", "other.org");
+    testrun(o);
+    o = ov_value_free(o);
 
     authenticator_clear(&a);
     env_free(e);
@@ -3542,6 +3873,17 @@ static int test_save_fails(void) {
     testrun(!ov_webauthn_user_has_credentials(e.auth, "bob"));
     testrun(NULL == ov_webauthn_create_login_challenge(e.auth, "bob", DOMAIN));
 
+    // ... and a first one which an admin allowed keeps the allowance
+    authenticator a4 = {0};
+    testrun(authenticator_create(&a4, 0x54));
+    testrun(ov_vocs_db_create_entity(e.db, OV_VOCS_DB_USER, "carol",
+                                     OV_VOCS_DB_SCOPE_DOMAIN, DOMAIN));
+    testrun(allow_enrol(e, "carol"));
+    testrun(ov_webauthn_user_may_enrol(e.auth, "carol"));
+    testrun(!register_ex(e, "carol", &a4, true));
+    testrun(!ov_webauthn_user_has_credentials(e.auth, "carol"));
+    testrun(ov_webauthn_user_may_enrol(e.auth, "carol"));
+
     /* A counter which cannot be saved is not counted, and the login
      * fails */
 
@@ -3568,6 +3910,9 @@ static int test_save_fails(void) {
     testrun(stored_has(e, "alice", &a2));
     testrun(do_register(e, "bob", &a3, (reg_opts){0}));
     testrun(ov_webauthn_user_has_credentials(e.auth, "bob"));
+    testrun(register_ex(e, "carol", &a4, true));
+    testrun(!ov_webauthn_user_may_enrol(e.auth, "carol"));
+    authenticator_clear(&a4);
     testrun(do_login(e, "bob", &a3, (login_opts){.sign_count = 1}));
     testrun(1 == stored_sign_count(e, "bob", &a3));
 
@@ -3708,6 +4053,87 @@ static bool do_meddled(env e, store *s, const char *user,
 
     *meddled = m.locked && m.seen && m.changed;
     return result;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A snapshot holds the persistance and waits for the DB (auth_eject) */
+typedef struct {
+
+    env e;
+    store *s;
+    const authenticator *a;
+
+    atomic_bool ready;
+    bool locked;
+    bool seen;
+    uint64_t waited_usecs; // for the DB, with the persistance held
+
+} snapshot;
+
+static void *snapshot_run(void *arg) {
+
+    snapshot *snap = arg;
+
+    snap->locked = ov_thread_lock_lock(&snap->s->persistance->lock);
+    atomic_store(&snap->ready, true);
+    if (!snap->locked) return NULL;
+
+    uint64_t start = ov_time_get_current_time_usecs();
+
+    // at most 3 seconds
+    for (size_t i = 0; (i < 15000) && !snap->seen; i++) {
+        snap->seen = stored_has(snap->e, "dave", snap->a);
+        if (!snap->seen) nap_usecs(200);
+    }
+
+    snap->waited_usecs = ov_time_get_current_time_usecs() - start;
+    ov_thread_lock_unlock(&snap->s->persistance->lock);
+    return NULL;
+}
+
+/* The first enrolment does not save with the DB locked: a snapshot, which
+ * holds the persistance and waits for the DB, would wait for it, and it for
+ * the snapshot (until the timeout of the persistance, 5 seconds here) */
+static int test_first_enrolment_lock_order(void) {
+
+    env e = env_create((ov_webauthn_config){0});
+    testrun(e.auth);
+
+    store s = {0};
+    testrun(store_create(e, &s));
+    testrun(ov_vocs_db_set_persistance(e.db, s.persistance));
+
+    authenticator a = {0};
+    testrun(authenticator_create(&a, 0x71));
+    testrun(ov_vocs_db_create_entity(e.db, OV_VOCS_DB_USER, "dave",
+                                     OV_VOCS_DB_SCOPE_DOMAIN, DOMAIN));
+    testrun(allow_enrol(e, "dave"));
+
+    snapshot snap = {.e = e, .s = &s, .a = &a};
+    atomic_init(&snap.ready, false);
+
+    pthread_t thread;
+    testrun(0 == pthread_create(&thread, NULL, snapshot_run, &snap));
+    while (!atomic_load(&snap.ready)) nap_usecs(100);
+
+    bool registered = register_ex(e, "dave", &a, true);
+    testrun(0 == pthread_join(thread, NULL));
+
+    testrun(snap.locked);
+    testrun(snap.seen);
+    testrun(snap.waited_usecs < 2 * 1000 * 1000);
+    testrun(registered);
+    testrun(stored_has(e, "dave", &a));
+    testrun(!ov_webauthn_user_may_enrol(e.auth, "dave"));
+    testrun(store_has_state(&s));
+
+    authenticator_clear(&a);
+    testrun(ov_vocs_db_set_persistance(e.db, NULL));
+    testrun(store_free(&s));
+    env_free(e);
+
+    return testrun_log_success();
 }
 
 /*----------------------------------------------------------------------------*/
@@ -3960,13 +4386,16 @@ static int test_timer_not_set(void) {
     testrun(drop_outdated_challenges == spy.set_callback);
 
     /* The timer which cannot be set again: the outdated challenges are
-     * dropped nevertheless, and the next one tries again */
+     * dropped nevertheless, and it is tried again */
 
     testrun(outdated_challenge_add(self, "old"));
 
     spy_reset(SPY_PLAIN, OV_TIMER_INVALID);
     testrun(drop_outdated_challenges(11, self));
-    testrun(1 == spy.set_calls);
+    // (tried again by a thread, until it is unset)
+    ov_timer_keep_unset(&spy.loop, OV_TIMER_INVALID, self,
+                        drop_outdated_challenges);
+    testrun(1 <= spy.set_calls);
     testrun(0 == spy.unset_calls);
     testrun(OV_TIMER_INVALID == self->timer.challenge_drop);
     testrun(0 == self->active_callbacks);
@@ -4099,6 +4528,21 @@ static int test_timer_not_set(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The entry of key in store is (a copy of) entry, then it is scanned */
+static bool scan_one(ov_value *store, const char *key, const ov_value *entry,
+                     struct user_challenge_scan *scan) {
+
+    ov_value *copy = NULL;
+    if (!ov_value_copy((void **)&copy, entry) ||
+        !ov_value_object_set(store, key, copy)) {
+        ov_value_free(copy);
+        return false;
+    }
+    return scan_user_challenges(key, NULL, scan);
+}
+
+/*----------------------------------------------------------------------------*/
+
 static int test_unusable_values(void) {
 
     /* b64url_decode: nothing but padding */
@@ -4127,10 +4571,14 @@ static int test_unusable_values(void) {
                     ov_value_number(18446744073709551616.0)));
     testrun(challenge_expired(&expiring, entry, UINT64_MAX));
 
-    /* scan_user_challenges: counts the challenges of the user, and finds
-     * the oldest one - one without usable time is the oldest */
+    /* scan_user_challenges: counts the challenges of the user (of the
+     * index, as they are in the store), and finds the oldest one - one
+     * without usable time is the oldest */
 
-    struct user_challenge_scan scan = {.user = "alice"};
+    ov_value *store = ov_value_object();
+    testrun(store);
+    ov_webauthn fake = {.challenges = store};
+    struct user_challenge_scan scan = {.self = &fake, .user = "alice"};
 
     testrun(set_new(entry, "user", ov_value_string("alice")));
     testrun(set_new(entry, "created_usecs", ov_value_number(100)));
@@ -4145,14 +4593,14 @@ static int test_unusable_values(void) {
     const char *k2 = "k2";
     const char *k3 = "k3";
 
-    testrun(scan_user_challenges(k1, entry, &scan));
+    testrun(scan_one(store, k1, entry, &scan));
     testrun(1 == scan.count);
     testrun(k1 == scan.oldest_key);
     testrun(100 == scan.oldest_usecs);
 
     // younger
     testrun(set_new(entry, "created_usecs", ov_value_number(200)));
-    testrun(scan_user_challenges(k2, entry, &scan));
+    testrun(scan_one(store, k2, entry, &scan));
     testrun(2 == scan.count);
     testrun(k1 == scan.oldest_key);
     testrun(100 == scan.oldest_usecs);
@@ -4160,11 +4608,11 @@ static int test_unusable_values(void) {
     // of another user, of none
     testrun(set_new(entry, "user", ov_value_string("bob")));
     testrun(set_new(entry, "created_usecs", ov_value_number(1)));
-    testrun(scan_user_challenges(k3, entry, &scan));
+    testrun(scan_one(store, k3, entry, &scan));
     ov_value_object_del(entry, "user");
-    testrun(scan_user_challenges(k3, entry, &scan));
+    testrun(scan_one(store, k3, entry, &scan));
     testrun(set_new(entry, "user", ov_value_number(1)));
-    testrun(scan_user_challenges(k3, entry, &scan));
+    testrun(scan_one(store, k3, entry, &scan));
     testrun(2 == scan.count);
     testrun(k1 == scan.oldest_key);
 
@@ -4175,27 +4623,28 @@ static int test_unusable_values(void) {
 
     for (size_t i = 0; i < sizeof(no_time) / sizeof(no_time[0]); i++) {
 
-        scan = (struct user_challenge_scan){.user = "alice"};
+        scan = (struct user_challenge_scan){.self = &fake, .user = "alice"};
 
         testrun(set_new(entry, "created_usecs", ov_value_number(100)));
-        testrun(scan_user_challenges(k1, entry, &scan));
+        testrun(scan_one(store, k1, entry, &scan));
         testrun(k1 == scan.oldest_key);
 
         testrun(set_new(entry, "created_usecs", ov_value_number(no_time[i])));
-        testrun(scan_user_challenges(k2, entry, &scan));
+        testrun(scan_one(store, k2, entry, &scan));
         testrun(2 == scan.count);
         testrun(k2 == scan.oldest_key);
         testrun(0 == scan.oldest_usecs);
     }
 
     // without any time
-    scan = (struct user_challenge_scan){.user = "alice"};
+    scan = (struct user_challenge_scan){.self = &fake, .user = "alice"};
     ov_value_object_del(entry, "created_usecs");
-    testrun(scan_user_challenges(k3, entry, &scan));
+    testrun(scan_one(store, k3, entry, &scan));
     testrun(1 == scan.count);
     testrun(k3 == scan.oldest_key);
     testrun(0 == scan.oldest_usecs);
 
+    store = ov_value_free(store);
     entry = ov_value_free(entry);
 
     /* check_origin: a domain which is longer than any origin */
@@ -4382,15 +4831,15 @@ static int test_unusable_values(void) {
 /*----------------------------------------------------------------------------*/
 
 OV_TEST_RUN("ov_webauthn", test_check_origin, test_create,
-            test_register_and_login, test_login_refused,
-            test_user_verification,
+            test_register_and_login, test_login_refused, test_user_verification,
             test_registration_refused, test_challenges_limited,
             test_replay_and_malformed_inputs, test_registration_extensions,
             test_helpers, test_parse_auth_data, test_keys,
             test_challenge_expired_and_config, test_login_response_members,
             test_login_stored_credential, test_client_data_and_challenge,
-            test_challenge_caps, test_challenge_timer, test_attestation_objects,
-            test_registration_limits, test_remove_credentials,
-            test_save_fails,
-            test_save_fails_after_change, test_timer_not_set,
+            test_challenge_caps, test_user_challenge_index, test_relying_party,
+            test_allowed_origins_default_port, test_challenge_timer,
+            test_attestation_objects, test_registration_limits,
+            test_remove_credentials, test_first_enrolment_lock_order,
+            test_save_fails, test_save_fails_after_change, test_timer_not_set,
             test_unusable_values);

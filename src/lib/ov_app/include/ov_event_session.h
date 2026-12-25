@@ -36,6 +36,12 @@
 #include <ov_base/ov_id.h>
 #include <ov_net/ov_event_loop.h>
 
+#include <stdint.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define OV_EVENT_SESSIONS_PATH "/var/lib/openvocs/sessions" /**< Default directory path for persisted session files. */
 #define OV_EVENT_SESSIONS_FILE "sessions.json"      /**< Default filename for persisted session data. */
 
@@ -65,6 +71,9 @@ typedef struct ov_event_session_config {
 
     } limit; /**< Session lifetime and concurrency limits. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
+
 } ov_event_session_config;
 
 /*
@@ -88,6 +97,14 @@ ov_event_session *ov_event_session_cast(const void *data);
         Thread-safe session creation that copies the new session id into out
         while holding the internal lock (avoids returning a raw pointer into
         internal session storage).
+
+        The sessions are saved by a thread (no wait for the disk). So they are
+        by each function which changes them: ov_event_session_renew_id,
+        ov_event_session_delete, ov_event_session_delete_user and the ones
+        which find a session expired. If the process or the host crashes
+        before that save is done (some milliseconds, longer with a busy
+        disk), a session which was deleted is there again after the start,
+        until it expires. ov_event_session_free saves what is not saved.
 */
 bool ov_event_session_init_id(ov_event_session *self, const char *client,
                               const char *user, ov_id out);
@@ -119,9 +136,25 @@ bool ov_event_session_renew_id(ov_event_session *self, const char *client,
 
         @param self     sessions
         @param user     user of the sessions
-        @returns number of sessions deleted
+        @returns number of sessions deleted. 0 is also returned if they could
+        not be deleted (logged), see ov_event_session_delete_user_checked
 */
 size_t ov_event_session_delete_user(ov_event_session *self, const char *user);
+
+/**
+        ov_event_session_delete_user, which tells whether the sessions are
+        gone.
+
+        @param self     sessions
+        @param user     user of the sessions
+        @param deleted  if not NULL: number of sessions deleted
+        @returns false if the user may have sessions still, which are valid.
+        A failed save is no such failure: it is logged and tried again (with
+        the next change, each minute and with ov_event_session_free), only
+        after a crash before that the sessions would be there again.
+*/
+bool ov_event_session_delete_user_checked(ov_event_session *self,
+                                          const char *user, size_t *deleted);
 
 /*----------------------------------------------------------------------------*/
 
@@ -159,5 +192,10 @@ bool ov_event_session_save(ov_event_session *self);
 
 /** Load previously persisted sessions from disk at the configured path. */
 bool ov_event_session_load(ov_event_session *self);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_event_session_h */

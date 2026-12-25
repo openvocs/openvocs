@@ -590,15 +590,23 @@ int check_wall_clock_steps(void) {
     testrun(0 == ov_dict_count(timed->dict));
     testrun(0 == timer_mock.unset_calls);
 
-    // within the slack of the time: called
+    /* half a millisecond early: not called. It was, and a daily callback
+     * which added itself again was due in the same second again. */
     timer_mock.result = 4;
     mock_now = 0;
     timed_now_usecs = wall_clock_usecs;
     testrun(ov_timed_add(timed, time, id, &counted, counted_callback));
     entry = timer_mock.data;
     timed_now_usecs = mock_now_usecs;
-    mock_now = entry->due_usecs - TIMED_SLACK_USECS / 2;
+    mock_now = entry->due_usecs - 500;
+    timer_mock.result = 6;
     testrun(cb_timed(4, entry));
+    testrun(1 == counted.called);
+    testrun(500 == timer_mock.usec);
+    testrun(6 == entry->timer);
+
+    mock_now = entry->due_usecs;
+    testrun(cb_timed(6, entry));
     testrun(2 == counted.called);
 
     // no timer left for the rest: called now, rather than never

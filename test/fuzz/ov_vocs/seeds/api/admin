@@ -7,3 +7,5 @@
 2{"event":"db_set_layout","uuid":"1","parameter":{"role":"role1","layout":{"loop1":1}}}
 2{"event":"db_get_layout","uuid":"1","parameter":{"role":"role1"}}
 0{"event":"is_ldap_enabled","uuid":"1"}
+1{"event":"is_module_enabled","uuid":"1","parameter":{"name":"ov_recorder_plugin"}}
+1{"event":"is_module_enabled","uuid":"1","parameter":{"name":1}}

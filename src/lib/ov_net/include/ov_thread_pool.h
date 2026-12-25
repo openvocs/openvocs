@@ -25,29 +25,22 @@ Copyright   2018        German Aerospace Center DLR e.V.,
 
      @ingroup        ov_net
 
-     Provides a thread object that keeps taking elements out of
-     queue 1, process each element into some different element and
-     putting it into queue 2.
+     A pool of worker threads which keep taking elements out of one
+     incoming queue (ov_thread_queue) and hand each to process_func.
 
-     If locks are provided, they are used to lock down on the queues before
-     using them.
+     Both process_func and incoming.lock are required: ov_thread_pool_create()
+     fails without either (ov_ringbuffer is not thread-safe, also with a
+     single worker). There is no second (outgoing) queue, no default
+     processing and no notification of the creator (no signal is sent).
 
-     By default, this pool just shifts the elements from queue 1 to
-     queue 2 performing no further processing.
-
-     However, by providing a function `process_function` to
-     ov_thread_pool_create(),
-     arbitrary processing can take place.
-     `process_function` is called for each received element.
-     The elements are not managed in any ways, thus the process_function will
-     have to free them if necessary.
-
-     Either process_func and notify_func are optional.
-     If either one is not supplied, default implementations are set up.
-     If no process_func is supplied, the received element will be sent back.
-     If no notify_func is supplied, NOTIFY_SIGNAL signal will be sent to the
-     thread that
-     created the pool.
+     A producer pushes elements into incoming.queue with incoming.lock held
+     and notifies the lock afterwards (the workers wait on it while the queue
+     is empty). process_func is called on a worker thread, without the lock
+     held, with config.userdata and the element. The elements are not
+     managed in any way: process_func owns each element it is given and
+     frees it if necessary; its result counts the element as processed
+     (true) or not (false). Elements left in the queue at stop are not
+     touched.
 
      Some basic statistical counters are maintained (see
      ov_thread_pool_statistics).
@@ -63,12 +56,9 @@ Copyright   2018        German Aerospace Center DLR e.V.,
 #include <ov_base/ov_ringbuffer.h>
 #include <ov_base/ov_thread_lock.h>
 
-/******************************************************************************
- *                                 CONSTANTS
- ******************************************************************************/
-
-/** Default signal number used to notify the creator thread when no custom notify callback is set. */
-extern const int OV_THREADPOOL_NOTIFY_SIGNAL;
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 /******************************************************************************
  *
@@ -78,6 +68,8 @@ extern const int OV_THREADPOOL_NOTIFY_SIGNAL;
 
 /**
  * Statistical counters for ov_thread_pool.
+ *
+ * The layout is frozen: no member is added within version 4.
  */
 typedef struct {
 
@@ -98,17 +90,24 @@ typedef struct {
 /*---------------------------------------------------------------------------*/
 
 /**
+ * Upper safety bound on worker threads per ov_thread_pool instance.
+ */
+#define OV_THREAD_POOL_MAX_THREADS 256
+
+/**
  * Configuration parameters for creating an ov_thread_pool.
  */
 typedef struct {
 
     /**
-     * 0 denotes: Choose at will. More than 10 are cut down to 10 (logged
-     * as a notice).
+     * 0 denotes: Choose at will (OV_DEFAULT_NUM_THREADS). Values above
+     * OV_THREAD_POOL_MAX_THREADS are clamped (logged as a notice).
      */
     size_t num_threads;
     void *userdata; /**< Opaque user pointer passed to the worker processing function. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 } ov_thread_pool_config;
 
 /*---------------------------------------------------------------------------*/
@@ -117,6 +116,9 @@ typedef struct ov_thread_pool_struct ov_thread_pool;
 
 /**
  * Thread pool object interface managing worker threads over an incoming queue.
+ *
+ * Allocated by the library only: members are appended in later versions,
+ * sizeof is no contract.
  */
 struct ov_thread_pool_struct {
 
@@ -135,6 +137,8 @@ struct ov_thread_pool_struct {
 
 /**
  * Thread-safe ringbuffer queue paired with its synchronization lock.
+ *
+ * The layout is frozen: no member is added within version 4.
  */
 typedef struct {
 
@@ -160,5 +164,10 @@ ov_thread_pool *ov_thread_pool_create(ov_thread_queue incoming_queue,
                                       ov_thread_pool_config config);
 
 /*---------------------------------------------------------------------------*/
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_thread_pool_h */

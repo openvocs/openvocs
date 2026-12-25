@@ -35,6 +35,7 @@
 #include <ov_log/ov_log_forward.h>
 #include <ov_value/ov_config_log.h>
 #include <ov_value/ov_value.h>
+#include <ov_os/ov_os.h>
 #include <ov_os/ov_os_event_loop.h>
 
 #include <ov_io/ov_io.h>
@@ -89,6 +90,10 @@ int main(int argc, char **argv) {
     // kept together with the ones of the daemons, see ov_core_log.h
     ov_log_forward_start(argv[0]);
 
+    // no other process of openvocs (the same user) looks into this one
+
+    ov_os_protect_process();
+
     config = ov_config_load(path);
     if (!config) {
         ov_log_error("Failed to load config from %s", path);
@@ -120,6 +125,8 @@ int main(int argc, char **argv) {
 
     ov_io_config io_config = ov_io_config_from_value(config);
     io_config.loop = loop;
+
+    io_config = ov_core_io_config(io_config);
 
     io = ov_io_create(io_config);
 
@@ -175,8 +182,16 @@ int main(int argc, char **argv) {
     ov_arch_explicit_bzero(control_config.ldap.config.pass,
                            sizeof(control_config.ldap.config.pass));
 
+    // and the one of the config, kept for the run (nothing reads it again)
+    ov_core_config_wipe_secrets(config);
+
     if (!control) {
         ov_log_error("Failed to create control");
+        goto error;
+    }
+
+    if (!ov_core_set_webauthn_relying_party(control, config)) {
+        ov_log_error("webauthn: invalid rp_id or allowed_origins");
         goto error;
     }
 
@@ -197,7 +212,9 @@ int main(int argc, char **argv) {
 
 
     /*  Run event loop */
+    ov_os_systemd_ready(loop);
     loop->run(loop, OV_RUN_MAX);
+    ov_os_systemd_stopping(loop);
 
     retval = EXIT_SUCCESS;
 
@@ -207,6 +224,7 @@ error:
         ov_io_close_userdata(io, control);
     control = ov_core_free(control);
     io = ov_io_free(io);
+    ov_core_config_wipe_secrets(config); // (if it failed before)
     config = ov_value_free(config);
     if (db)
         ov_vocs_db_set_persistance(db, NULL);

@@ -31,6 +31,7 @@
 #include "../include/ov_ldap_import.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <lber.h>
@@ -39,8 +40,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <ov_arch/ov_arch_memory.h>
@@ -384,68 +387,167 @@ void ov_ldap_import_unbind(void *ldap_handle) {
  * Generous: an import of more users or roles than this is refused, not cut
  * off - a cut off list of users would be an import which removes users.
  *
- * Memory: a search is synchronous and complete (ldap_search_ext_s), so
- * all its entries are held at once - up to this many LDAPMessages with
- * their attributes, and the ov_value built from them next to it until
- * the messages are freed. At a kilobyte an entry that is some 100 MB at
+ * Memory: the entries of a search are read one by one (ldap_search_ext,
+ * ldap_result) and counted while they come: one more than the limit
+ * abandons the search, so a server which does not keep to the sizelimit
+ * sent is not read whole. What is read is held as the ov_value built from
+ * it until the search is complete - at a kilobyte an entry some 100 MB at
  * the limit, more for roles of many members; the limits of the server
- * (sizelimit, a timeout) are the other bound. Paged results
- * (RFC 2696) would hold one page only - not done: the import of the
- * whole tree has to be read before it is applied anyway. */
+ * (sizelimit, a timeout) are the other bound. Paged results (RFC 2696)
+ * are not used: the import of the whole tree has to be read before it is
+ * applied anyway. */
 #define IMPL_MAX_SEARCH_ENTRIES 100000
 
+// the files of the DB: <root>/auth/<domain>/config.json and
+// <root>/auth/<domain>/<project>/config.json (ov_vocs_db_persistance)
+#define DOMAIN_FILE_NAME "config.json"
+#define DOMAIN_TREE_NAME "auth"
+
 // the most the DB writes to a file (ov_vocs_db_persistance)
-#define DOMAIN_FILE_MAX_BYTES (512ULL * 1024ULL * 1024ULL)
+#define DOMAIN_FILE_MAX_BYTES (256ULL * 1024ULL * 1024ULL)
+
+// version of the format of the DB, see db_format_known
+#define DB_FORMAT_FILE "format"
+#define DB_FORMAT 1
 
 /* Replaced by the tests */
 static int g_max_search_entries = IMPL_MAX_SEARCH_ENTRIES;
 
-static LDAPMessage *ldap_search_sync(LDAP *ld, const char *base,
-                                     const char *filter, char **attrs,
-                                     uint64_t timeout_usec) {
+/* Called for each entry of a search, false aborts it. */
+typedef bool (*search_entry_cb)(LDAP *ld, LDAPMessage *entry, void *data);
 
-    if (!ld || !base || !base[0] || !filter)
-        return NULL;
+static uint64_t monotonic_usec(void) {
 
-    LDAPMessage *res = NULL;
+    struct timespec ts = {0};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
+static struct timeval timeval_of(uint64_t usec) {
+
+    return (struct timeval){.tv_sec = (time_t)(usec / 1000000ULL),
+                            .tv_usec = (suseconds_t)(usec % 1000000ULL)};
+}
+
+/* A search of the subtree at base: each entry is given to cb as it is
+ * read, at most g_max_search_entries of them (one more: the search is
+ * abandoned and refused). timeout_usec bounds the whole search. *count
+ * is the number of entries given to cb. */
+static bool ldap_search_each(LDAP *ld, const char *base, const char *filter,
+                             char **attrs, uint64_t timeout_usec,
+                             search_entry_cb cb, void *data, int *count) {
+
+    if (count)
+        *count = 0;
+
+    if (!ld || !base || !base[0] || !filter || !cb)
+        return false;
+
     uint64_t effective_timeout =
         (0 == timeout_usec) ? OV_LDAP_DEFAULT_NETWORK_TIMEOUT_USEC
                             : timeout_usec;
-    struct timeval timeout = {
-        .tv_sec = (time_t)(effective_timeout / 1000000ULL),
-        .tv_usec = (suseconds_t)(effective_timeout % 1000000ULL)};
+    struct timeval timeout = timeval_of(effective_timeout);
+    uint64_t now_us = monotonic_usec();
+    uint64_t deadline = (effective_timeout > (UINT64_MAX - now_us))
+                            ? UINT64_MAX
+                            : (now_us + effective_timeout);
 
-    int err = ldap_search_ext_s(ld, base, LDAP_SCOPE_SUBTREE, filter, attrs, 0,
-                                NULL, NULL, &timeout, g_max_search_entries,
-                                &res);
-
-    if (LDAP_SIZELIMIT_EXCEEDED == err) {
-        ov_log_error("LDAP search at %s: more than %d entries (or more than "
-                     "the server returns) - refused, not cut off",
-                     base, g_max_search_entries);
-        if (res)
-            ldap_msgfree(res);
-        return NULL;
-    }
+    int msgid = -1;
+    int err =
+        ldap_search_ext(ld, base, LDAP_SCOPE_SUBTREE, filter, attrs, 0, NULL,
+                        NULL, &timeout, g_max_search_entries, &msgid);
 
     if (LDAP_SUCCESS != err) {
         ov_log_error("LDAP search at %s failed: %s", base,
                      ldap_err2string(err));
-        if (res)
-            ldap_msgfree(res);
-        return NULL;
+        return false;
     }
 
-    // a server which does not keep to the limit
-    if (ldap_count_entries(ld, res) > g_max_search_entries) {
-        ov_log_error("LDAP search at %s: more than %d entries - refused, "
-                     "not cut off",
-                     base, g_max_search_entries);
-        ldap_msgfree(res);
-        return NULL;
+    int entries = 0;
+
+    while (true) {
+
+        uint64_t now = monotonic_usec();
+        if (now >= deadline) {
+            ov_log_error("LDAP search at %s failed: %s", base,
+                         ldap_err2string(LDAP_TIMEOUT));
+            goto abandon;
+        }
+
+        struct timeval wait = timeval_of(deadline - now);
+        LDAPMessage *msg = NULL;
+
+        int type = ldap_result(ld, msgid, LDAP_MSG_ONE, &wait, &msg);
+
+        if (0 == type) {
+            if (msg)
+                ldap_msgfree(msg);
+            continue; // the deadline is checked above
+        }
+
+        if (type < 0) {
+            int code = LDAP_OTHER;
+            ldap_get_option(ld, LDAP_OPT_RESULT_CODE, &code);
+            ov_log_error("LDAP search at %s failed: %s", base,
+                         ldap_err2string(code));
+            if (msg)
+                ldap_msgfree(msg);
+            goto abandon;
+        }
+
+        if (LDAP_RES_SEARCH_ENTRY == type) {
+
+            if (entries >= g_max_search_entries) {
+                ov_log_error("LDAP search at %s: more than %d entries - "
+                             "refused, not cut off",
+                             base, g_max_search_entries);
+                ldap_msgfree(msg);
+                goto abandon;
+            }
+
+            entries++;
+            if (count)
+                *count = entries;
+
+            bool ok = cb(ld, ldap_first_entry(ld, msg), data);
+            ldap_msgfree(msg);
+            if (!ok)
+                goto abandon;
+
+            continue;
+        }
+
+        if (LDAP_RES_SEARCH_RESULT != type) {
+            // references and anything else: not followed
+            ldap_msgfree(msg);
+            continue;
+        }
+
+        int code = LDAP_OTHER;
+        err = ldap_parse_result(ld, msg, &code, NULL, NULL, NULL, NULL, 1);
+
+        if (LDAP_SUCCESS != err)
+            code = err;
+
+        if (LDAP_SIZELIMIT_EXCEEDED == code) {
+            ov_log_error("LDAP search at %s: more than %d entries (or more "
+                         "than the server returns) - refused, not cut off",
+                         base, g_max_search_entries);
+            return false;
+        }
+
+        if (LDAP_SUCCESS != code) {
+            ov_log_error("LDAP search at %s failed: %s", base,
+                         ldap_err2string(code));
+            return false;
+        }
+
+        return true;
     }
 
-    return res;
+abandon:
+    ldap_abandon_ext(ld, msgid, NULL, NULL);
+    return false;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -500,6 +602,37 @@ static bool is_reserved_role(const char *cn) {
 
     return ascii_equal_nocase(cn, OV_KEY_ADMIN) ||
            ascii_equal_nocase(cn, OV_KEY_DATA);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Names of files of the DB and keys of its JSON objects, see the header */
+bool ov_ldap_import_valid_id(const char *id) {
+
+    if (!id)
+        return false;
+
+    size_t len = strnlen(id, OV_LDAP_IMPORT_ID_MAX + 1);
+
+    if ((0 == len) || (OV_LDAP_IMPORT_ID_MAX < len))
+        return false;
+
+    /* ".", ".." - and every name starting with '.', which the persistance
+     * of the DB does not load */
+    if ('.' == id[0])
+        return false;
+
+    /* Reserve config.json so no domain/project collides with its config file */
+    if (0 == strcasecmp(id, DOMAIN_FILE_NAME))
+        return false;
+
+    for (const unsigned char *p = (const unsigned char *)id; *p; ++p) {
+
+        if ((*p < 0x20) || (0x7f == *p) || ('/' == *p) || ('\\' == *p))
+            return false;
+    }
+
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -591,68 +724,73 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+struct fetch_users {
+
+    ov_value *out;
+    ov_ldap_import_id_filter valid_id;
+};
+
+static bool fetch_user_entry_cb(LDAP *ld, LDAPMessage *entry, void *data) {
+
+    struct fetch_users *f = data;
+
+    if (!entry)
+        return true;
+
+    char *uid = entry_first_value(ld, entry, "uid");
+    char *cn = entry_first_value(ld, entry, "cn");
+    bool ok = true;
+
+    if (uid && is_reserved_user(uid)) {
+        ov_log_warning("LDAP: reserved user id %s ignored",
+                       ov_string_sanitize(uid));
+    } else if (uid &&
+               (!id_is_utf8(uid) || (f->valid_id && !f->valid_id(uid)))) {
+        ov_log_error("LDAP: user id %s invalid, ignored",
+                     ov_string_sanitize(uid));
+    } else if (uid && !users_add_entry(f->out, uid, cn)) {
+        ok = false;
+    }
+
+    free(uid);
+    free(cn);
+    return ok;
+}
+
 static ov_value *fetch_users_bound(LDAP *ld, const char *base,
                                    uint64_t timeout_usec,
                                    ov_ldap_import_id_filter valid_id) {
 
-    ov_value *out = NULL;
-    LDAPMessage *res = NULL;
-    char *uid = NULL;
-    char *cn = NULL;
+    struct fetch_users f = {.valid_id = valid_id};
+    int entries = 0;
 
     if (!ld || !base || !base[0])
         goto error;
 
-    char *attrs[] = {"cn", "uid", NULL};
-
-    res = ldap_search_sync(ld, base, "(objectClass=posixAccount)", attrs,
-                           timeout_usec);
-    if (!res)
+    f.out = ov_value_object();
+    if (!f.out)
         goto error;
 
-    if (0 >= ldap_count_entries(ld, res)) {
+    char *attrs[] = {"cn", "uid", NULL};
+
+    if (!ldap_search_each(ld, base, "(objectClass=posixAccount)", attrs,
+                          timeout_usec, fetch_user_entry_cb, &f, &entries))
+        goto error;
+
+    if (0 >= entries) {
         ov_log_error("LDAP: no users found at %s", base);
         goto error;
     }
 
-    out = ov_value_object();
-    if (!out)
-        goto error;
-
-    for (LDAPMessage *entry = ldap_first_entry(ld, res); entry;
-         entry = ldap_next_entry(ld, entry)) {
-
-        uid = entry_first_value(ld, entry, "uid");
-        cn = entry_first_value(ld, entry, "cn");
-
-        if (uid && is_reserved_user(uid)) {
-            ov_log_warning("LDAP: reserved user id %s ignored",
-                           ov_string_sanitize(uid));
-        } else if (uid && (!id_is_utf8(uid) || (valid_id && !valid_id(uid)))) {
-            ov_log_error("LDAP: user id %s invalid, ignored",
-                         ov_string_sanitize(uid));
-        } else if (uid && !users_add_entry(out, uid, cn)) {
-            goto error;
-        }
-
-        uid = ov_data_pointer_free(uid);
-        cn = ov_data_pointer_free(cn);
-    }
-
-    if (0 == ov_value_object_count(out)) {
+    if (0 == ov_value_object_count(f.out)) {
         ov_log_error("LDAP: no usable user entries at %s", base);
         goto error;
     }
 
-    ldap_msgfree(res);
-    return out;
+    return f.out;
 
 error:
-    free(uid);
-    free(cn);
-    ov_value_free(out);
-    if (res)
-        ldap_msgfree(res);
+    ov_value_free(f.out);
     return NULL;
 }
 
@@ -911,6 +1049,42 @@ error:
 
 /*----------------------------------------------------------------------------*/
 
+struct fetch_roles {
+
+    ov_value *out;
+    const char *user_base;
+    ov_ldap_import_id_filter valid_id;
+    const ov_value *known_users;
+};
+
+static bool fetch_role_entry_cb(LDAP *ld, LDAPMessage *entry, void *data) {
+
+    struct fetch_roles *f = data;
+
+    if (!entry)
+        return true;
+
+    char *cn = entry_first_value(ld, entry, "cn");
+    if (!cn)
+        return true;
+
+    if (is_reserved_role(cn) || !id_is_utf8(cn) ||
+        (f->valid_id && !f->valid_id(cn))) {
+        ov_log_error("LDAP: role %s ignored", ov_string_sanitize(cn));
+        free(cn);
+        return true;
+    }
+
+    struct berval **members = ldap_get_values_len(ld, entry, "member");
+    bool ok = roles_add_entry(f->out, cn, members, f->user_base, f->valid_id,
+                              f->known_users);
+    if (members)
+        ldap_value_free_len(members);
+
+    free(cn);
+    return ok;
+}
+
 static ov_value *fetch_roles_bound(LDAP *ld, const char *base,
                                    const char *filter_spec,
                                    const char *user_base,
@@ -918,10 +1092,11 @@ static ov_value *fetch_roles_bound(LDAP *ld, const char *base,
                                    ov_ldap_import_id_filter valid_id,
                                    const ov_value *known_users) {
 
-    ov_value *out = NULL;
-    LDAPMessage *res = NULL;
-    char *cn = NULL;
+    struct fetch_roles f = {.user_base = user_base,
+                            .valid_id = valid_id,
+                            .known_users = known_users};
     char filter[1088] = {0};
+    int entries = 0;
 
     if (!ld || !base || !base[0])
         goto error;
@@ -932,60 +1107,30 @@ static ov_value *fetch_roles_bound(LDAP *ld, const char *base,
         goto error;
     }
 
-    char *attrs[] = {"cn", "member", NULL};
-
-    res = ldap_search_sync(ld, base, filter, attrs, timeout_usec);
-    if (!res)
+    f.out = ov_value_object();
+    if (!f.out)
         goto error;
 
-    if (0 >= ldap_count_entries(ld, res)) {
+    char *attrs[] = {"cn", "member", NULL};
+
+    if (!ldap_search_each(ld, base, filter, attrs, timeout_usec,
+                          fetch_role_entry_cb, &f, &entries))
+        goto error;
+
+    if (0 >= entries) {
         ov_log_error("LDAP: no roles found at %s", base);
         goto error;
     }
 
-    out = ov_value_object();
-    if (!out)
-        goto error;
-
-    for (LDAPMessage *entry = ldap_first_entry(ld, res); entry;
-         entry = ldap_next_entry(ld, entry)) {
-
-        cn = entry_first_value(ld, entry, "cn");
-        if (!cn)
-            continue;
-
-        if (is_reserved_role(cn) || !id_is_utf8(cn) ||
-            (valid_id && !valid_id(cn))) {
-            ov_log_error("LDAP: role %s ignored", ov_string_sanitize(cn));
-            cn = ov_data_pointer_free(cn);
-            continue;
-        }
-
-        struct berval **members = ldap_get_values_len(ld, entry, "member");
-        bool ok = roles_add_entry(out, cn, members, user_base, valid_id,
-                                  known_users);
-        if (members)
-            ldap_value_free_len(members);
-
-        if (!ok)
-            goto error;
-
-        cn = ov_data_pointer_free(cn);
-    }
-
-    if (0 == ov_value_object_count(out)) {
+    if (0 == ov_value_object_count(f.out)) {
         ov_log_error("LDAP: no usable role entries at %s", base);
         goto error;
     }
 
-    ldap_msgfree(res);
-    return out;
+    return f.out;
 
 error:
-    free(cn);
-    ov_value_free(out);
-    if (res)
-        ldap_msgfree(res);
+    ov_value_free(f.out);
     return NULL;
 }
 
@@ -1128,15 +1273,57 @@ typedef struct ldap_merge {
     bool protect_data;
     size_t added;
 
+    // names never taken from LDAP (array of strings, any ASCII case), or NULL
+    const ov_value *reserved;
+
 } ldap_merge;
+
+struct reserved_name {
+    const char *id;
+    bool found;
+};
+
+static bool reserved_name_cb(size_t index, ov_value *item, void *data) {
+
+    UNUSED(index);
+    struct reserved_name *r = data;
+    const char *name = ov_value_get_string(item);
+
+    if (name && ascii_equal_nocase(name, r->id)) {
+        r->found = true;
+        return false;
+    }
+
+    return true;
+}
+
+/* "admin", or one of the names reserved for the merge */
+static bool merge_reserved(const ldap_merge *m, const char *id) {
+
+    if (is_reserved_user(id))
+        return true;
+
+    if (!m->reserved || (0 == ov_value_array_count(m->reserved)))
+        return false;
+
+    struct reserved_name r = {.id = id};
+    ov_value_array_for_each(m->reserved, &r, reserved_name_cb);
+    return r.found;
+}
 
 static bool add_new_user_cb(const char *key, ov_value *val, void *data) {
 
-    // of LDAP: in any case
-    if (!key || is_reserved_user(key))
-        return true;
-
     ldap_merge *m = data;
+
+    // of LDAP: in any case
+    if (!key || merge_reserved(m, key)) {
+        if (key && !is_reserved_user(key))
+            ov_log_error("LDAP: user %s is reserved (a user of the config "
+                         "of the service), ignored",
+                         ov_string_sanitize(key));
+        return true;
+    }
+
     ov_value *copy = NULL;
 
     if (ov_value_object_get(m->active, key))
@@ -1167,6 +1354,26 @@ static bool find_outdated_cb(const char *key, ov_value *val, void *data) {
         return true;
 
     ldap_merge *m = data;
+
+    /* A reserved name: one LDAP imported before is dropped, whatever LDAP
+     * lists now (its owner logged in with the rights of the user of the
+     * config); a local one is kept, also with drop_unflagged */
+    if (!is_reserved_user(key) && merge_reserved(m, key)) {
+
+        if (!is_from_ldap(ov_value_cast(val)))
+            return true;
+
+        ov_log_error("LDAP: user %s imported before is reserved (a user of "
+                     "the config of the service), dropped",
+                     ov_string_sanitize(key));
+
+        ov_value *str = ov_value_string(key);
+        if (!str || !ov_value_array_push(m->outdated, str)) {
+            ov_value_free(str);
+            return false;
+        }
+        return true;
+    }
 
     if (!m->drop_unflagged && !is_from_ldap(ov_value_cast(val)))
         return true;
@@ -1200,10 +1407,33 @@ static bool drop_outdated_cb(size_t index, ov_value *item, void *data) {
     return true;
 }
 
+static bool is_string_cb(size_t index, ov_value *item, void *data) {
+
+    UNUSED(index);
+    UNUSED(data);
+    return NULL != ov_value_get_string(item);
+}
+
+static bool reserved_valid(const ov_value *reserved) {
+
+    return !reserved || (ov_value_is_array(reserved) &&
+                         ov_value_array_for_each(reserved, NULL,
+                                                 is_string_cb));
+}
+
 bool ov_ldap_import_merge_users(ov_value *domain, const ov_value *ldap_users,
                                 bool drop_unflagged) {
 
-    if (!domain || !ldap_users)
+    return ov_ldap_import_merge_users_reserved(domain, ldap_users,
+                                               drop_unflagged, NULL);
+}
+
+bool ov_ldap_import_merge_users_reserved(ov_value *domain,
+                                         const ov_value *ldap_users,
+                                         bool drop_unflagged,
+                                         const ov_value *reserved) {
+
+    if (!domain || !ldap_users || !reserved_valid(reserved))
         return false;
 
     ldap_merge m = {
@@ -1212,6 +1442,7 @@ bool ov_ldap_import_merge_users(ov_value *domain, const ov_value *ldap_users,
         .outdated = ov_value_array(),
         .drop_unflagged = drop_unflagged,
         .protect_data = false,
+        .reserved = reserved,
     };
 
     bool ok = m.active && m.outdated &&
@@ -1247,6 +1478,125 @@ static bool add_member_cb(const char *key, ov_value *val, void *data) {
     return true;
 }
 
+/* The members LDAP gave a local role are listed in its "ldap_users": they
+ * are the ones a later import takes away again, if LDAP has them no more.
+ * A member the role had before LDAP had it is not listed: it stays. */
+
+typedef struct ldap_local_role {
+
+    ov_value *users;          // role["users"]
+    const ov_value *previous; // role["ldap_users"] of the last import, or NULL
+    const ov_value *current;  // members of the role in LDAP now, or NULL
+    ov_value *next;           // role["ldap_users"] of this import
+
+} ldap_local_role;
+
+static bool add_ldap_member_cb(const char *key, ov_value *val, void *data) {
+
+    UNUSED(val);
+    if (!key)
+        return true;
+
+    ldap_local_role *r = data;
+    bool from_ldap = (NULL != ov_value_object_get(r->previous, key)) ||
+                     (NULL == ov_value_object_get(r->users, key));
+
+    if (!add_member_cb(key, NULL, r->users))
+        return false;
+
+    if (!from_ldap)
+        return true;
+
+    ov_value *null_val = ov_value_null();
+    if (!null_val || !ov_value_object_set(r->next, key, null_val)) {
+        ov_value_free(null_val);
+        return false;
+    }
+    return true;
+}
+
+static bool drop_old_ldap_member_cb(const char *key, ov_value *val,
+                                    void *data) {
+
+    UNUSED(val);
+    if (!key)
+        return true;
+
+    ldap_local_role *r = data;
+    if (ov_value_object_get(r->current, key))
+        return true;
+
+    ov_log_debug("LDAP: member %s of a local role revoked", key);
+    ov_value_object_del(r->users, key);
+    return true;
+}
+
+static bool sync_local_role(ov_value *role, const ov_value *ldap_users) {
+
+    if (ldap_users && !ov_value_is_object(ldap_users))
+        ldap_users = NULL;
+
+    ov_value *previous =
+        ov_value_object_get(role, OV_LDAP_IMPORT_KEY_LDAP_USERS);
+    if (previous && !ov_value_is_object(previous))
+        previous = NULL;
+
+    if (!ldap_users && !previous) {
+        ov_value_object_del(role, OV_LDAP_IMPORT_KEY_LDAP_USERS);
+        return true;
+    }
+
+    ldap_local_role r = {
+        .users = object_get_or_create(role, OV_KEY_USERS),
+        .previous = previous,
+        .current = ldap_users,
+        .next = ov_value_object(),
+    };
+
+    bool ok = r.users && r.next;
+
+    if (ok && previous)
+        ok = ov_value_object_for_each(previous, &r, drop_old_ldap_member_cb);
+
+    if (ok && ldap_users)
+        ok = ov_value_object_for_each(ldap_users, &r, add_ldap_member_cb);
+
+    if (!ok) {
+        ov_value_free(r.next);
+        return false;
+    }
+
+    if (0 == ov_value_object_count(r.next)) {
+        ov_value_free(r.next);
+        ov_value_object_del(role, OV_LDAP_IMPORT_KEY_LDAP_USERS);
+        return true;
+    }
+
+    if (!ov_value_object_set(role, OV_LDAP_IMPORT_KEY_LDAP_USERS, r.next)) {
+        ov_value_free(r.next);
+        return false;
+    }
+    return true;
+}
+
+/* A local role LDAP does not know (any more) loses the members it had of
+ * LDAP. */
+static bool revoke_absent_role_cb(const char *key, ov_value *val, void *data) {
+
+    if (!key || is_reserved_role(key))
+        return true;
+
+    ldap_merge *m = data;
+    if (ov_value_object_get(m->ldap, key) || !ov_value_is_object(val) ||
+        is_from_ldap(val))
+        return true;
+
+    if (!ov_value_object_get(val, OV_LDAP_IMPORT_KEY_LDAP_USERS))
+        return true;
+
+    return sync_local_role(val, NULL);
+}
+
 static bool add_or_update_role_cb(const char *key, ov_value *val, void *data) {
 
     if (!key)
@@ -1279,14 +1629,7 @@ static bool add_or_update_role_cb(const char *key, ov_value *val, void *data) {
             return true;
         }
 
-        if (!ldap_users || !ov_value_is_object(ldap_users))
-            return true;
-
-        ov_value *users = object_get_or_create(active, OV_KEY_USERS);
-        if (!users)
-            goto error;
-
-        return ov_value_object_for_each(ldap_users, users, add_member_cb);
+        return sync_local_role(active, ldap_users);
     }
 
     if (!ov_value_copy((void **)&copy, ldap_role))
@@ -1324,6 +1667,7 @@ bool ov_ldap_import_merge_roles(ov_value *domain, const ov_value *ldap_roles,
 
     bool ok = m.active && m.outdated &&
               ov_value_object_for_each(ldap_roles, &m, add_or_update_role_cb) &&
+              ov_value_object_for_each(m.active, &m, revoke_absent_role_cb) &&
               ov_value_object_for_each(m.active, &m, find_outdated_cb) &&
               ov_value_array_for_each(m.outdated, &m, drop_outdated_cb);
 
@@ -1454,16 +1798,459 @@ static bool keep_owner(int fd, const char *path) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The content of a file of the DB, NULL if it is no regular file, too big or
+ * no JSON */
+static ov_value *read_domain_file(const char *path) {
+
+    /* Written by the DB, which reads it with these limits: with the ones for
+     * the input of others a big domain was not imported any more */
+    ov_value_config limits = ov_value_config_default();
+    limits.limits.max_depth = OV_VALUE_MAX_DEPTH_LIMIT;
+    limits.limits.max_nodes = DOMAIN_FILE_MAX_BYTES;
+    limits.limits.max_string_length = DOMAIN_FILE_MAX_BYTES;
+    limits.limits.max_input_size = DOMAIN_FILE_MAX_BYTES;
+
+    ov_value *out = NULL;
+    char *fbuf = NULL;
+    size_t total = 0;
+
+    int rfd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (rfd < 0) {
+        ov_log_error("%s cannot be opened: %s", path,
+                     ov_arch_strerror(errno, (char[128]){0}, 128));
+        return NULL;
+    }
+
+    struct stat st = {0};
+
+    if ((0 != fstat(rfd, &st)) || !S_ISREG(st.st_mode)) {
+        ov_log_error("%s is not a regular file", path);
+        goto done;
+    }
+
+    if ((st.st_size < 0) || ((uint64_t)st.st_size > DOMAIN_FILE_MAX_BYTES)) {
+        ov_log_error("%s exceeds maximum domain file size", path);
+        goto done;
+    }
+
+    size_t fsize = (size_t)st.st_size;
+    fbuf = malloc(fsize + 1);
+    if (!fbuf)
+        goto done;
+
+    while (total < fsize) {
+        ssize_t n = read(rfd, fbuf + total, fsize - total);
+        if (n > 0) {
+            total += (size_t)n;
+        } else if (0 == n) {
+            break;
+        } else if (EINTR != errno) {
+            ov_log_error("%s cannot be read: %s", path,
+                         ov_arch_strerror(errno, (char[128]){0}, 128));
+            goto done;
+        }
+    }
+
+    fbuf[total] = 0;
+    out = ov_value_json_parse(fbuf, total, limits, NULL);
+
+done:
+    if (fbuf) {
+        ov_arch_explicit_bzero(fbuf, total);
+        free(fbuf);
+    }
+    close(rfd);
+    return out;
+}
+
+/*
+ *      ------------------------------------------------------------------------
+ *
+ *      IDS WHICH ARE USED ELSEWHERE IN THE DB
+ *
+ *      Users, roles and loops have ids which are unique in all of the DB. One
+ *      used twice, or one which is no id, and ov_cc does not load any of it.
+ *
+ *      ------------------------------------------------------------------------
+ */
+
+struct used_ids {
+
+    ov_value *users; // id : where it is used
+    ov_value *roles;
+    const char *domain_id;
+};
+
+struct used_add {
+
+    ov_value *out;
+    const char *file;
+};
+
+static bool used_add_cb(const char *key, ov_value *val, void *data) {
+
+    UNUSED(val);
+    struct used_add *add = data;
+
+    ov_value *file = ov_value_string(add->file);
+    if (file && ov_value_object_set(add->out, key, file))
+        return true;
+
+    ov_value_free(file);
+    return false;
+}
+
+static bool used_add_file(struct used_ids *used, const char *file,
+                          bool is_domain) {
+
+    ov_value *content = read_domain_file(file);
+    bool ok = false;
+
+    if (!ov_value_is_object(content)) {
+        ov_log_error("LDAP: the ids of %s cannot be read, the DB would not "
+                     "load - nothing imported",
+                     file);
+        goto done;
+    }
+
+    const char *id = ov_value_get_string(ov_value_object_get(content, OV_KEY_ID));
+
+    if (is_domain && id && (0 == strcmp(id, used->domain_id))) {
+        ov_log_error("LDAP: domain %s is there already, in %s",
+                     ov_string_sanitize(id), file);
+        goto done;
+    }
+
+    struct used_add users = {.out = used->users, .file = file};
+    struct used_add roles = {.out = used->roles, .file = file};
+
+    const ov_value *u = ov_value_object_get(content, OV_KEY_USERS);
+    const ov_value *r = ov_value_object_get(content, OV_KEY_ROLES);
+
+    ok = (!ov_value_is_object(u) ||
+          ov_value_object_for_each(u, &users, used_add_cb)) &&
+         (!ov_value_is_object(r) ||
+          ov_value_object_for_each(r, &roles, used_add_cb));
+
+done:
+    cleanse_domain_secrets(content);
+    ov_value_free(content);
+    return ok;
+}
+
+/* The directories the DB loads: no links, nothing starting with '.'.
+ * 1: is one, 0: is none, -1: error */
+static int is_entity_dir(const char *dir, const char *name, char *out,
+                         size_t size) {
+
+    if ('.' == name[0])
+        return 0;
+
+    int n = snprintf(out, size, "%s/%s", dir, name);
+    if ((n < 0) || ((size_t)n >= size))
+        return -1;
+
+    struct stat st = {0};
+    if (0 != lstat(out, &st))
+        return -1;
+
+    return S_ISDIR(st.st_mode) ? 1 : 0;
+}
+
+/* Adds the ids of each directory in dir: the projects of a domain, or the
+ * domains with their projects. Of the domain skip only the projects: its own
+ * file is the one which is written. */
+static bool used_add_dir(struct used_ids *used, const char *dir,
+                         const char *skip, bool domains) {
+
+    DIR *d = opendir(dir);
+    if (!d) {
+        ov_log_error("LDAP: %s cannot be read: %s", dir,
+                     ov_arch_strerror(errno, (char[128]){0}, 128));
+        return false;
+    }
+
+    bool ok = true;
+
+    while (ok) {
+
+        errno = 0;
+        struct dirent *entry = readdir(d);
+        if (!entry) {
+            ok = (0 == errno);
+            break;
+        }
+
+        char sub[PATH_MAX] = {0};
+        char file[PATH_MAX] = {0};
+
+        int is_dir = is_entity_dir(dir, entry->d_name, sub, sizeof(sub));
+        if (0 == is_dir)
+            continue;
+
+        ok = (0 < is_dir);
+
+        if (ok && !(skip && (0 == strcmp(skip, entry->d_name)))) {
+            int n = snprintf(file, sizeof(file), "%s/" DOMAIN_FILE_NAME, sub);
+            ok = (0 < n) && ((size_t)n < sizeof(file)) &&
+                 used_add_file(used, file, domains);
+        }
+
+        if (ok && domains)
+            ok = used_add_dir(used, sub, NULL, false);
+    }
+
+    closedir(d);
+    return ok;
+}
+
+/* Whether the DB is one this version knows: its version is in <root>/format,
+ * see ov_disk_format.h of ov_vocs_db (which is above this library). None is 1.
+ *
+ * @param auth_dir  <root>/auth */
+static bool db_format_known(const char *auth_dir) {
+
+    char file[PATH_MAX] = {0};
+    struct stat st = {0};
+    uint64_t format = 0;
+
+    int n = snprintf(file, sizeof(file), "%s/../" DB_FORMAT_FILE, auth_dir);
+    if ((n < 0) || ((size_t)n >= sizeof(file)))
+        return false;
+
+    if (0 != lstat(file, &st)) {
+        if (ENOENT == errno)
+            return true;
+        ov_log_error("%s cannot be read: %s", file,
+                     ov_arch_strerror(errno, (char[128]){0}, 128));
+        return false;
+    }
+
+    ov_value *content = read_domain_file(file);
+    const bool ok =
+        ov_value_get_uint64(ov_value_object_get(content, DB_FORMAT_FILE),
+                            UINT32_MAX, &format) &&
+        (0 < format) && (DB_FORMAT >= format);
+    ov_value_free(content);
+
+    if (!ok)
+        ov_log_error("LDAP: the format of the DB of %s is unknown (%s is of a "
+                     "later version, or damaged) - nothing imported",
+                     auth_dir, file);
+
+    return ok;
+}
+
+/* The ids used by other files of the DB path is in, if it is the file of a
+ * domain in one (.../auth/<domain>/config.json). None for any other path:
+ * nothing is known of the DB the file is copied to. */
+static bool used_ids_read(struct used_ids *used, const char *path,
+                          const char *dir) {
+
+    const char *file = strrchr(path, '/');
+    file = file ? file + 1 : path;
+
+    if (0 != strcmp(file, DOMAIN_FILE_NAME))
+        return true;
+
+    // (dir may be ".", or a link)
+    char *domain_dir = realpath(dir, NULL);
+    char *slash = domain_dir ? strrchr(domain_dir, '/') : NULL;
+    bool ok = true;
+
+    if (!slash || (slash == domain_dir))
+        goto done;
+
+    *slash = 0;
+
+    const char *tree = strrchr(domain_dir, '/');
+    if (tree && (0 == strcmp(tree + 1, DOMAIN_TREE_NAME)))
+        ok = db_format_known(domain_dir) &&
+             used_add_dir(used, domain_dir, slash + 1, true);
+
+done:
+    free(domain_dir);
+    return ok;
+}
+
+/*----------------------------------------------------------------------------*/
+
+struct id_drop {
+
+    bool roles; // else users
+    const char *type;
+    const ov_value *used;   // ids used elsewhere
+    const ov_value *active; // users or roles of the file
+    const char *path;
+    ov_value *drop;
+    bool conflict;
+};
+
+static bool drop_push(ov_value *drop, const char *key) {
+
+    ov_value *str = ov_value_string(key);
+    if (str && ov_value_array_push(drop, str))
+        return true;
+
+    ov_value_free(str);
+    return false;
+}
+
+static bool find_unusable_id_cb(const char *key, ov_value *val, void *data) {
+
+    UNUSED(val);
+    struct id_drop *d = data;
+
+    if (!ov_ldap_import_valid_id(key)) {
+        ov_log_error("LDAP: %s id %s invalid, ignored", d->type,
+                     ov_string_sanitize(key));
+        return drop_push(d->drop, key);
+    }
+
+    // reserved: never taken from LDAP (each domain has its role "admin")
+    if (d->roles ? is_reserved_role(key) : is_reserved_user(key))
+        return true;
+
+    const char *file = ov_value_get_string(ov_value_object_get(d->used, key));
+    if (!file)
+        return true;
+
+    const ov_value *active = ov_value_object_get(d->active, key);
+
+    if (active && !is_from_ldap(active)) {
+
+        /* Not of LDAP, but of somebody who has a password here: not ours to
+         * decide which one of the two goes */
+        ov_log_error("LDAP: %s %s is in %s and in %s, the DB does not load: "
+                     "remove one of them - nothing imported",
+                     d->type, ov_string_sanitize(key), d->path, file);
+        d->conflict = true;
+        return false;
+    }
+
+    ov_log_error("LDAP: %s %s is used in %s already, ignored", d->type,
+                 ov_string_sanitize(key), file);
+    return drop_push(d->drop, key);
+}
+
+/* A copy of the entities of LDAP without the ones the DB refuses. NULL on
+ * error, and if none is left of some: written, this would remove all there
+ * are. */
+static ov_value *usable_entities(const ov_value *entities, bool roles,
+                                 const ov_value *used, const ov_value *active,
+                                 const char *path) {
+
+    ov_value *copy = NULL;
+    struct id_drop d = {.roles = roles,
+                        .type = roles ? OV_KEY_ROLE : OV_KEY_USER,
+                        .used = used,
+                        .active = active,
+                        .path = path,
+                        .drop = ov_value_array()};
+
+    bool ok = d.drop && ov_value_copy((void **)&copy, entities) &&
+              ov_value_object_for_each(copy, &d, find_unusable_id_cb) &&
+              !d.conflict;
+
+    size_t drops = ov_value_array_count(d.drop);
+
+    // also if there was none at all: that would remove all which are there
+    if (ok && (drops == ov_value_object_count(copy))) {
+        ov_log_error("LDAP: no usable %s ids - nothing imported", d.type);
+        ok = false;
+    }
+
+    for (size_t i = 0; ok && (i < drops); ++i)
+        ov_value_object_del(copy,
+                            ov_value_get_string(ov_value_array_get(d.drop, i)));
+
+    ov_value_free(d.drop);
+    return ok ? copy : ov_value_free(copy);
+}
+
+/*----------------------------------------------------------------------------*/
+
+struct foreign_members {
+
+    const ov_value *used;  // users used elsewhere
+    const ov_value *users; // users of the domain
+    ov_value *drop;
+};
+
+static bool find_foreign_member_cb(const char *key, ov_value *val, void *data) {
+
+    UNUSED(val);
+    struct foreign_members *m = data;
+
+    /* A member which is no user at all is no error: the DB drops it, and the
+     * users may be imported after the roles */
+    if (ov_ldap_import_valid_id(key) &&
+        (ov_value_object_get(m->users, key) ||
+         !ov_value_object_get(m->used, key)))
+        return true;
+
+    ov_log_warning("LDAP: member %s of a role is no user of the domain, "
+                   "ignored",
+                   ov_string_sanitize(key));
+    return drop_push(m->drop, key);
+}
+
+/* The DB takes any user it has as the member of a role: one of another domain
+ * got the role */
+static bool drop_foreign_members_cb(const char *key, ov_value *role,
+                                    void *data) {
+
+    UNUSED(key);
+    struct foreign_members m = *(struct foreign_members *)data;
+
+    ov_value *members = ov_value_object_get(role, OV_KEY_USERS);
+    if (!ov_value_is_object(members))
+        return true;
+
+    m.drop = ov_value_array();
+    bool ok = m.drop &&
+              ov_value_object_for_each(members, &m, find_foreign_member_cb);
+
+    for (size_t i = 0; ok && (i < ov_value_array_count(m.drop)); ++i)
+        ov_value_object_del(members, ov_value_get_string(
+                                         ov_value_array_get(m.drop, i)));
+
+    ov_value_free(m.drop);
+    return ok;
+}
+
+/*----------------------------------------------------------------------------*/
+
 bool ov_ldap_import_write_domain_file(const char *path, const char *domain_id,
                                       const ov_value *ldap_users,
                                       const ov_value *ldap_roles) {
 
+    return ov_ldap_import_write_domain_file_reserved(path, domain_id,
+                                                     ldap_users, ldap_roles,
+                                                     NULL);
+}
+
+bool ov_ldap_import_write_domain_file_reserved(const char *path,
+                                               const char *domain_id,
+                                               const ov_value *ldap_users,
+                                               const ov_value *ldap_roles,
+                                               const ov_value *reserved) {
+
     ov_value *current = NULL;
     ov_value *id_val = NULL;
+    ov_value *users = NULL;
+    ov_value *roles = NULL;
+    struct used_ids used = {.domain_id = domain_id};
 
     if (!path || !path[0] || !domain_id || !domain_id[0] ||
-        (!ldap_users && !ldap_roles))
+        (!ldap_users && !ldap_roles) || !reserved_valid(reserved))
         goto error;
+
+    if (!ov_ldap_import_valid_id(domain_id)) {
+        ov_log_error("LDAP: invalid domain id %s",
+                     ov_string_sanitize(domain_id));
+        goto error;
+    }
 
     char dir[PATH_MAX] = {0};
     if (!parent_dir_of(path, dir, sizeof(dir)))
@@ -1481,27 +2268,8 @@ bool ov_ldap_import_write_domain_file(const char *path, const char *domain_id,
         goto error;
     }
 
-    /* Written by the DB, which reads it with these limits: with the ones for
-     * the input of others a big domain was not imported any more */
-    ov_value_config limits = ov_value_config_default();
-    limits.limits.max_depth = OV_VALUE_MAX_DEPTH_LIMIT;
-    limits.limits.max_nodes = DOMAIN_FILE_MAX_BYTES;
-    limits.limits.max_string_length = DOMAIN_FILE_MAX_BYTES;
-    limits.limits.max_input_size = DOMAIN_FILE_MAX_BYTES;
-
-    if (existing_present) {
-        int rfd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
-        if (rfd < 0)
-            goto error;
-        struct stat rfd_st = {0};
-        bool reg_ok = (0 == fstat(rfd, &rfd_st)) && S_ISREG(rfd_st.st_mode);
-        close(rfd);
-        if (!reg_ok) {
-            ov_log_error("%s is not a regular file - not overwritten", path);
-            goto error;
-        }
-        current = ov_value_json_read_file(path, limits, NULL);
-    }
+    if (existing_present)
+        current = read_domain_file(path);
 
     if (!current) {
 
@@ -1532,11 +2300,42 @@ bool ov_ldap_import_write_domain_file(const char *path, const char *domain_id,
         }
     }
 
-    if (ldap_users && !ov_ldap_import_merge_users(current, ldap_users, true))
+    /* What the DB refuses is left out: ov_cc loads all of the DB or, with one
+     * such id, nothing, and does not start */
+    used.users = ov_value_object();
+    used.roles = ov_value_object();
+    if (!used.users || !used.roles || !used_ids_read(&used, path, dir))
         goto error;
 
-    if (ldap_roles && !ov_ldap_import_merge_roles(current, ldap_roles, true))
-        goto error;
+    if (ldap_users) {
+
+        users = usable_entities(ldap_users, false, used.users,
+                                ov_value_object_get(current, OV_KEY_USERS),
+                                path);
+
+        if (!users ||
+            !ov_ldap_import_merge_users_reserved(current, users, true,
+                                                 reserved))
+            goto error;
+    }
+
+    if (ldap_roles) {
+
+        struct foreign_members members = {
+            .used = used.users,
+            .users = ov_value_object_get(current, OV_KEY_USERS),
+        };
+
+        roles = usable_entities(ldap_roles, true, used.roles,
+                                ov_value_object_get(current, OV_KEY_ROLES),
+                                path);
+
+        if (!roles ||
+            !ov_value_object_for_each(roles, &members,
+                                      drop_foreign_members_cb) ||
+            !ov_ldap_import_merge_roles(current, roles, true))
+            goto error;
+    }
 
     /* Write atomically via a 0600 temporary file + fsync + rename + dir sync
      * so crashes never corrupt domain JSON and preserved local password hashes
@@ -1546,6 +2345,15 @@ bool ov_ldap_import_write_domain_file(const char *path, const char *domain_id,
         goto error;
 
     size_t json_len = strlen(json_str);
+
+    if (DOMAIN_FILE_MAX_BYTES < json_len) {
+        ov_log_error("%s of %zu bytes not written: it could not be loaded",
+                     path, json_len);
+        ov_arch_explicit_bzero(json_str, json_len);
+        free(json_str);
+        goto error;
+    }
+
     char tmp_path[PATH_MAX] = {0};
     int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.XXXXXX", path);
     if ((tn < 0) || ((size_t)tn >= sizeof(tmp_path))) {
@@ -1593,11 +2401,19 @@ bool ov_ldap_import_write_domain_file(const char *path, const char *domain_id,
 
     (void)ov_dir_sync(dir);
 
+    ov_value_free(users);
+    ov_value_free(roles);
+    ov_value_free(used.users);
+    ov_value_free(used.roles);
     cleanse_domain_secrets(current);
     ov_value_free(current);
     return true;
 
 error:
+    ov_value_free(users);
+    ov_value_free(roles);
+    ov_value_free(used.users);
+    ov_value_free(used.roles);
     ov_value_free(id_val);
     cleanse_domain_secrets(current);
     ov_value_free(current);

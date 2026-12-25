@@ -47,6 +47,10 @@
 #include "ov_format.h"
 #include "ov_format_registry.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -68,6 +72,7 @@ typedef struct {
     float output_gain_db;     /**< Output gain in dB stored in the OpusHead header. */
     uint32_t samplerate_hz;   /**< Original input sample rate in Hz (informational). */
 
+    uint64_t reserved[8]; /**< For later versions, MUST be 0. */
 } ov_format_ogg_opus_options;
 
 /*****************************************************************************
@@ -119,6 +124,9 @@ char const *ov_format_ogg_opus_comment(ov_format *self, char const *key);
  * data and inserting data in the middle of a large file is expensive.
  *
  * Keys must not be empty, and consist of ASCII 0x20 to 0x7D except '='.
+ *
+ * There may be 4096 comments, and all of them with the vendor string may take
+ * 1 MiB: one more is refused, no file with it could be opened again.
  */
 bool ov_format_ogg_opus_comment_set(ov_format *self, char const *key,
                                     char const *value);
@@ -126,6 +134,11 @@ bool ov_format_ogg_opus_comment_set(ov_format *self, char const *key,
 /*----------------------------------------------------------------------------*/
 #ifdef __cplusplus
 }
+#endif
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
 #endif
 
 #endif

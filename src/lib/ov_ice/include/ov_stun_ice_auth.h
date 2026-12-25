@@ -38,6 +38,10 @@
 
 #include <ov_net/ov_socket.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Authentication and validation outcome for an incoming ICE STUN request. */
@@ -53,7 +57,12 @@ typedef enum ov_stun_ice_auth_status {
 
 /*----------------------------------------------------------------------------*/
 
-/** Local ICE stream credentials returned by ov_stun_ice_auth_lookup. */
+/**
+ * Local ICE stream credentials returned by ov_stun_ice_auth_lookup.
+ *
+ * Allocated by the library only: members are appended in later versions,
+ * sizeof is no contract.
+ */
 typedef struct ov_stun_ice_auth_credentials {
 
     const char *local_pass; /**< Local ICE password for MESSAGE-INTEGRITY. */
@@ -86,6 +95,8 @@ typedef struct ov_stun_ice_auth_request {
     bool role_change_needed; /**< True if local agent must switch ICE role. */
     uint64_t peer_tiebreaker;/**< Peer tiebreaker from CONTROLLING/CONTROLLED. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 } ov_stun_ice_auth_request;
 
 /*----------------------------------------------------------------------------*/
@@ -185,5 +196,10 @@ size_t ov_stun_ice_encode_error_response(uint8_t *buffer, size_t size,
                                          size_t request_len,
                                          ov_stun_ice_auth_status status,
                                          const char *local_pass);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_stun_ice_auth_h */

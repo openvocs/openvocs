@@ -46,6 +46,16 @@ void ov_ice_session_i_fail(ov_ice_session *session);
  * Nothing is done if the checks run already. */
 bool ov_ice_session_i_checks_schedule(ov_ice_session *session);
 
+/* Set the timers of the session (and of its pairs) which are not set, but
+ * should be: the start of trickling and nomination, the consent checks and
+ * keepalives of the pairs selected, the TURN permissions. Nothing else is
+ * done, no check is sent.
+ * @returns false if one could not be set */
+bool ov_ice_session_i_timers_ensure(ov_ice_session *session);
+
+/* ... the ones of a pair */
+bool ov_ice_pair_i_timers_ensure(ov_ice_pair *pair);
+
 /* The peer answered a check of the pair: its consent is fresh (RFC 7675) */
 void ov_ice_pair_i_consent_granted(ov_ice_pair *pair);
 

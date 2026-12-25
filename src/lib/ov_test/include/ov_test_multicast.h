@@ -47,6 +47,10 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /* OV_TEST_MULTICAST_SENT(), if defined before this header is included, is
@@ -149,4 +153,9 @@ done:
 }
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif

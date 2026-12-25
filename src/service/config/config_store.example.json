@@ -58,6 +58,16 @@
         "password": {
           "path": "/etc/openvocs/services/password_media"
         }
+      },
+      "merge": {
+        "socket": {
+          "host": "127.0.0.1",
+          "port": 11614,
+          "type": "TCP"
+        },
+        "password": {
+          "path": "/etc/openvocs/services/password_media"
+        }
       }
     }
   },
@@ -150,6 +160,20 @@
         "limits": {
           "activate": 3,
           "deactivate": 25
+        }
+      }
+    }
+  },
+  "merge": {
+    "<hostname>": {
+      "merge": {
+        "socket": {
+          "host": "127.0.0.1",
+          "port": 11614,
+          "type": "TCP"
+        },
+        "login": {
+          "path": "/etc/openvocs/services/password_media"
         }
       }
     }

@@ -34,6 +34,10 @@
 #ifndef ov_error_codes_h
 #define ov_error_codes_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Error code OV_ERROR_IS_CRITICAL. */
 #define OV_ERROR_IS_CRITICAL(error_code)                                       \
     ((OV_ERROR_NON_CRITICAL > error_code) ||                                   \
@@ -329,5 +333,10 @@
 #define OV_ERROR_DESC_ALREADY_IN_STATE "System already in desired state" /**< Error description "System already in desired state". */
 
 #define OV_ERROR_NON_CRITICAL_END 59000 /**< Error code OV_ERROR_NON_CRITICAL_END. */
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_error_codes_h */

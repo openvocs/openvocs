@@ -37,6 +37,10 @@
 #include <ov_codec/ov_codec_factory.h>
 #include <stdbool.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /**
  * Talkers (SSRCs) listened to in one loop at once. Beyond, the silent talker
  * heard least recently is replaced; if all are on, the sender address
@@ -97,7 +101,13 @@ typedef struct ov_vad_core_config {
          */
         void (*vad)(void *userdata, const char *loop, bool on);
 
+        /** For later versions, MUST be 0. */
+        void (*reserved[4])(void);
+
     } callbacks; /**< State-change callbacks. */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_vad_core_config;
 
@@ -165,7 +175,7 @@ ov_vad_core_config ov_vad_core_config_from_value(const ov_value *in);
  * the loop is never reported as on. false if the loop was not added: invalid
  * arguments, no host in `socket`, or out of memory.
  *
- * At most 32 new talkers (SSRCs) are taken per loop and second, at most 16
+ * At most 32 new talkers (SSRCs) are taken per loop and second, at most 8
  * of them from the same sender address.
  */
 bool ov_vad_core_add_loop(ov_vad_core *self, const char *loop,
@@ -192,6 +202,10 @@ bool ov_vad_core_remove_loop(ov_vad_core *self, const char *loop);
  * `ov_vad_core_update_loops_end` removes all loops which were not added
  * since `ov_vad_core_update_loops_begin`. Loops contained in both sets
  * are not touched and keep their state.
+ *
+ * At most 1024 loops are listened to, at any time: A new one beyond replaces
+ * one which was not added since `ov_vad_core_update_loops_begin`. So add the
+ * loops the VAD has already (`ov_vad_core_has_loop`) before the new ones.
  */
 bool ov_vad_core_update_loops_begin(ov_vad_core *self);
 /** Finish a loop-set update, removing any loop not re-added since begin. */
@@ -218,5 +232,10 @@ bool ov_vad_core_set_vad(ov_vad_core *self, ov_vad_config config);
  * @return the thresholds in use
  */
 ov_vad_config ov_vad_core_get_vad(const ov_vad_core *self);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_vad_core_h */

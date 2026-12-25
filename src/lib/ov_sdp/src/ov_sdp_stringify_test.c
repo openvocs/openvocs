@@ -27,6 +27,20 @@
 
         ------------------------------------------------------------------------
 */
+/* What ov_sdp_string_free_wiped frees: each byte of it MUST be 0 */
+#include <stdbool.h>
+#include <stdlib.h>
+static size_t wiped_frees = 0;
+static size_t wiped_nonzero = 0;
+static void wiped_free(char *string, size_t size) {
+    for (size_t i = 0; i < size; i++) {
+        if (0 != string[i])
+            wiped_nonzero++;
+    }
+    wiped_frees++;
+    free(string);
+}
+#define OV_SDP_STRING_FREE(string, size) wiped_free((string), (size))
 #include "ov_sdp_stringify.c"
 #include <ov_test/testrun.h>
 #include "../include/ov_sdp_attribute.h"
@@ -1692,6 +1706,48 @@ int check_stringify_buffer_limits(void) {
 
 /*----------------------------------------------------------------------------*/
 
+static int check_stringify_wipes_buffer(void) {
+
+    /* The buffer which was too small held a part of the session: it is set
+     * to 0 before it is freed, as the one of a write which failed. */
+
+    char in[4096] = {0};
+    char pwd[2000] = {0};
+    memset(pwd, 'p', sizeof(pwd) - 1);
+
+    snprintf(in, sizeof(in),
+             "v=0\r\no=- 1 2 IN IP4 1.2.3.4\r\ns=x\r\nt=0 0\r\n"
+             "a=ice-pwd:%s\r\n",
+             pwd);
+
+    ov_sdp_session *session = ov_sdp_parse(in, strlen(in));
+    testrun(session);
+
+    wiped_frees = 0;
+    wiped_nonzero = 0;
+
+    char *out = ov_sdp_stringify(session, false);
+    testrun(out);
+    testrun(0 == strcmp(in, out));
+
+    // 1024 -> 2048 -> 4096: two buffers were too small
+    testrun(2 == wiped_frees);
+    testrun(0 == wiped_nonzero);
+
+    free(out);
+
+    // a write which fails (invalid version) frees its buffer wiped
+    session->version = 1;
+    testrun(NULL == ov_sdp_stringify(session, false));
+    testrun(3 == wiped_frees);
+    testrun(0 == wiped_nonzero);
+
+    ov_sdp_session_free(session);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int check_stringify_grows_buffer(void) {
 
     /* The buffer starts with 1024 bytes and is doubled, whenever one of the
@@ -1819,6 +1875,7 @@ int all_tests(void) {
     testrun_test(check_stringify_rejects_invalid_description);
     testrun_test(check_stringify_buffer_limits);
     testrun_test(check_stringify_grows_buffer);
+    testrun_test(check_stringify_wipes_buffer);
 
     return testrun_counter;
 }

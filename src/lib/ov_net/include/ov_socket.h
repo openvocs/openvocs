@@ -44,6 +44,10 @@
 #include <ov_base/ov_list.h>
 #include <ov_value/ov_value.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Maximum buffer length for a formatted socket 5-tuple string. */
 #define OV_5TUPLE_LEN 2 * OV_HOST_NAME_MAX + 20
 
@@ -68,6 +72,8 @@ typedef enum {
 
 /**
  * Socket endpoint configuration specifying host, port, and transport protocol.
+ *
+ * The layout is frozen: no member is added within version 4.
  */
 typedef struct {
 
@@ -82,6 +88,8 @@ typedef struct {
 
 /**
  * Error container carrying getaddrinfo and system errno codes from socket operations.
+ *
+ * The layout is frozen: no member is added within version 4.
  */
 typedef struct {
 
@@ -95,7 +103,9 @@ typedef struct {
 /**
         ov_socket_data may be used to pass the sockaddr_storage,
         as well as parsed host and port data as pointer between functions.
-*/
+ *
+ * The layout is frozen: no member is added within version 4.
+ */
 typedef struct {
 
     struct sockaddr_storage sa; /**< Raw socket address storage. */
@@ -334,9 +344,17 @@ bool ov_socket_fill_sockaddr_storage(struct sockaddr_storage *sa,
 int ov_socket_close(int fd);
 
 /**
-        Close an unlink a local socket.
+        Close a socket and unlink its path if it is a listening local one.
 
-        This function will close a local socket and unlink the socket path.
+        The descriptor is closed whatever it is (a local socket, a socket of
+        another family, no socket at all). The path of a local socket is
+        removed only if the socket listens at it: a connection accepted
+        there, or a client, has the same name.
+
+        @returns 0 if the socket was closed and its path removed,
+                 1 if it was closed and no path removed (no listening local
+                   socket, an abstract one, or unlink failed),
+                -1 if socket < 0 or close failed (e.g. not open).
 */
 int ov_socket_close_local(int socket);
 
@@ -455,7 +473,11 @@ bool ov_socket_destination_address_type(const char *host, int *type);
 /**
         Connect a socket to a remote destination.
         @param fd            socket fd
-        @param remote   remote address
+        @param remote   remote address. AF_UNIX: a path (NUL terminated
+                        unless it fills sun_path), or on Linux an abstract
+                        name (sun_path[0] is 0), which ends with the first
+                        NUL after the leading one (a name with a NUL
+                        within cannot be given).
  */
 bool ov_socket_connect(int fd, const struct sockaddr_storage *remote);
 
@@ -531,6 +553,8 @@ ov_socket_configuration_to_socket_data(const ov_socket_configuration in);
 
 /**
  * Snapshot of a socket's local endpoint, remote peer, and connection state.
+ *
+ * The layout is frozen: no member is added within version 4.
  */
 typedef struct {
 
@@ -605,4 +629,9 @@ int ov_socket_connect_nonblocking_local(const char *path,
                                         ov_socket_error *err_return);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif /* ov_socket_h */

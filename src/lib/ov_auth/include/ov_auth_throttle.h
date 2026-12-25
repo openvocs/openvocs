@@ -41,6 +41,10 @@
 #include <ov_net/ov_socket.h>
 #include <ov_value/ov_value.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Default consecutive failures allowed before backoff starts. */
@@ -106,6 +110,9 @@ typedef struct ov_auth_throttle_config {
      * while the network of the IP is in backoff. 0 = 4 times the free
      * failures. */
     uint32_t ip_pending_max;
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_auth_throttle_config;
 
@@ -321,8 +328,16 @@ void ov_auth_throttle_record_failure_at(ov_auth_throttle *self, int socket,
         Shared peer_ip counters are never cleared on single-user success and
         decay via forget_usec.
 
-        User names are keys without regard to case and to leading or
-        trailing blanks, in each function of this throttle.
+        User names are keys, in each function of this throttle, by tables
+        of its own, independent of the locale: default ignorable code points
+        (zero width characters, soft hyphen, bidi controls, variation
+        selectors, BOM) and controls are dropped, combining marks are
+        dropped, letters of Latin, Greek and Cyrillic and fullwidth ASCII
+        are taken without regard to case and accents (full case folding,
+        final sigma is sigma, "é" and "e" + U+0301 are "e"), leading and
+        trailing white space is dropped and inner runs of it are one space.
+        The key is coarser than RFC 4518: spellings a directory might take
+        as one name share a bucket, and so might some it takes as two.
 */
 void ov_auth_throttle_record_success(ov_auth_throttle *self, int socket,
                                      const char *peer_ip, const char *user,
@@ -386,5 +401,10 @@ ov_value *ov_auth_sanitize_request(const ov_value *msg);
         /parameter/current_password and /parameter/session from msg in-place.
 */
 void ov_auth_cleanse_request_secrets(ov_value *msg);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_auth_throttle_h */

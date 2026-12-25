@@ -26,8 +26,14 @@
         ------------------------------------------------------------------------
 */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE // pthread_getattr_np
+#endif
+
 #include "../include/ov_arch_compile.h"
 #include <limits.h>
+#include <pthread.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -122,6 +128,82 @@ static char *backtrace_to_string(void *const *addresses, char *const *symbols,
 
 /*----------------------------------------------------------------------------*/
 
+#if defined(__linux__) && defined(__aarch64__)
+
+/* backtrace() ended the process with SIGILL on processors which check signed
+ * return addresses (PAC): the unwinder of gcc took the wrong state of the
+ * signature of a frame. OV_ASSERT, which is to log and to go on, stopped a
+ * service this way. The calling convention has a chain of the frames there:
+ * the record of the caller and the return address.
+ *
+ * The register is no such record in code without frame pointers, or if the stack
+ * is damaged: only what is within the stack of the thread is read. */
+
+/* End of the stack of this thread, 0 if the address is not within it (as of a
+ * signal handler with a stack of its own) */
+static uintptr_t stack_end(uintptr_t address) {
+
+    pthread_attr_t attr;
+    void *start = NULL;
+    size_t bytes = 0;
+
+    if (0 != pthread_getattr_np(pthread_self(), &attr))
+        return 0;
+
+    const bool ok = (0 == pthread_attr_getstack(&attr, &start, &bytes));
+    pthread_attr_destroy(&attr);
+
+    if (!ok || (address < (uintptr_t)start) ||
+        (address - (uintptr_t)start >= bytes))
+        return 0;
+
+    return (uintptr_t)start + bytes;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static __attribute__((noinline)) int get_backtrace(void **addresses,
+                                                   int max_frames) {
+
+    const uintptr_t *record = __builtin_frame_address(0);
+    const uintptr_t end = stack_end((uintptr_t)record);
+    int count = 0;
+
+    while ((count < max_frames) && record &&
+           (0 == ((uintptr_t)record % (2 * sizeof(uintptr_t))))) {
+
+        // without the signature (xpaclri, no operation where there is none)
+        register uintptr_t address __asm__("x30") = record[1];
+        __asm__("hint #7" : "+r"(address));
+
+        if (0 == address) {
+            break;
+        }
+
+        addresses[count++] = (void *)address;
+
+        // the callers are above, within the same stack
+        const uintptr_t next = record[0];
+
+        if ((next <= (uintptr_t)record) || (next >= end) ||
+            (end - next < 2 * sizeof(uintptr_t))) {
+            break;
+        }
+
+        record = (const uintptr_t *)next;
+    }
+
+    return count;
+}
+
+#else
+
+#define get_backtrace backtrace
+
+#endif
+
+/*----------------------------------------------------------------------------*/
+
 char *ov_arch_compile_backtrace(size_t max_frames) {
 
     if (0 == max_frames) {
@@ -138,7 +220,7 @@ char *ov_arch_compile_backtrace(size_t max_frames) {
         return 0;
     }
 
-    int actual_no_frames = backtrace(addresses, (int)max_frames);
+    int actual_no_frames = get_backtrace(addresses, (int)max_frames);
 
     if (0 >= actual_no_frames) {
         free(addresses);

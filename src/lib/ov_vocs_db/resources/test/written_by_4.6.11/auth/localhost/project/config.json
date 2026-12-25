@@ -1,0 +1,13 @@
+{
+  "id": "project",
+  "roles": {
+    "operator": {
+      "id": "operator"
+    }
+  },
+  "loops": {
+    "loop": {
+      "id": "loop"
+    }
+  }
+}

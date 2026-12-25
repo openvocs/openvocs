@@ -33,6 +33,7 @@
 #include <ov_base/ov_config_keys.h>
 #include <ov_base/ov_error_codes.h>
 #include <ov_base/ov_utils.h>
+#include <ov_ldap/ov_ldap_import.h>
 #include <ov_log/ov_log.h>
 
 #include <ov_value/ov_value_api.h>
@@ -70,6 +71,8 @@ const char *ov_vocs_db_api_error_desc(uint64_t code) {
             return OV_ERROR_DESC_SESSION_UNKNOWN;
         case OV_ERROR_CODE_ALREADY_SET:
             return OV_ERROR_DESC_ALREADY_SET;
+        case OV_ERROR_CODE_NOT_FOUND:
+            return OV_ERROR_DESC_NOT_FOUND;
         case OV_ERROR_CODE_NOT_ENABLED_ERROR:
             return OV_ERROR_DESC_NOT_ENABLED_ERROR;
         case OV_ERROR_CODE_NOT_IMPLEMENTED:
@@ -117,6 +120,36 @@ static uint64_t respond(ov_vocs_db_api_call *call, const char *key,
 static uint64_t changed(bool ok) {
 
     return ok ? 0 : OV_ERROR_CODE_PROCESSING_ERROR;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A change of id the DB refused (refused: ov_vocs_db_refused, NULL if it does
+ * not tell): { "errors" : { id : reason } } as with db_update */
+static uint64_t change_refused(ov_vocs_db_api_call *call, const char *id,
+                               const char *refused) {
+
+    if (refused) {
+
+        ov_value *errors = ov_value_object();
+        set(errors, id, ov_value_string(refused));
+        set(call->out, OV_KEY_ERRORS, errors);
+    }
+
+    return OV_ERROR_CODE_PROCESSING_ERROR;
+}
+
+/* Save a change at once. It is made and stays if this fails (tried again with
+ * the next snapshot), which whoever made it has to know: until then a restart
+ * loses it. */
+static void save(ov_vocs_db_api_call *call) {
+
+    if (ov_vocs_db_i_save_auth(call->db)) return;
+
+    ov_value *errors = ov_value_object();
+    set(errors, OV_KEY_DB,
+        ov_value_string("changed, but not written to the disk yet"));
+    set(call->out, OV_KEY_ERRORS, errors);
 }
 
 /*
@@ -343,7 +376,19 @@ static uint64_t run_get(ov_vocs_db_api_call *call) {
 
     if (!may_read(call, entity.type, entity.id)) return OV_ERROR_CODE_AUTH;
 
-    ov_value *data = ov_vocs_db_get_entity(call->db, entity.type, entity.id);
+    /* Non-admin project members may read project metadata (name, layout, ...),
+     * not the full list of peer users, roles (including admin) or loops they
+     * have no permission to access. */
+    static const char *const members[] = {OV_KEY_USERS, OV_KEY_ROLES,
+                                          OV_KEY_LOOPS, NULL};
+
+    const bool metadata = (OV_VOCS_DB_PROJECT == entity.type) &&
+                          !is_admin_of(call, entity.type, entity.id);
+
+    ov_value *data =
+        metadata ? ov_vocs_db_i_get_entity_without(call->db, entity.type,
+                                                   entity.id, members)
+                 : ov_vocs_db_get_entity(call->db, entity.type, entity.id);
 
     if (data && (OV_VOCS_DB_USER == entity.type))
         set(data, OV_KEY_ORIGIN,
@@ -368,6 +413,12 @@ static uint64_t run_get_key(ov_vocs_db_api_call *call) {
 
     if ((0 == strcmp(key, OV_KEY_PASSWORD)) ||
         !may_read(call, entity.type, entity.id))
+        return OV_ERROR_CODE_AUTH;
+
+    if ((OV_VOCS_DB_PROJECT == entity.type) &&
+        !is_admin_of(call, entity.type, entity.id) &&
+        ((0 == strcmp(key, OV_KEY_USERS)) || (0 == strcmp(key, OV_KEY_ROLES)) ||
+         (0 == strcmp(key, OV_KEY_LOOPS))))
         return OV_ERROR_CODE_AUTH;
 
     ov_value *data =
@@ -420,24 +471,48 @@ static uint64_t run_admin_projects(ov_vocs_db_api_call *call) {
 
 /* IDs are unique within all domains: whether one is free tells whether some
  * other domain has it. An admin needs it for a few names, not for a list of
- * all of them: a token bucket per user (slots of its name), ID_EXISTS_BURST at
- * once, one per ID_EXISTS_REFILL_USEC. */
+ * all of them: a token bucket per user, ID_EXISTS_BURST at once, one per
+ * ID_EXISTS_REFILL_USEC. A user has the slot of its name among two of its
+ * hash: another one takes it only once it is full again (unused). Users share
+ * a bucket only with more than ID_EXISTS_SLOTS of them busy at once. */
 #define ID_EXISTS_SLOTS 256
 #define ID_EXISTS_BURST 30U
 #define ID_EXISTS_REFILL_USEC 500000ULL
+#define ID_EXISTS_NAME 64
+
+typedef struct {
+    uint64_t refill_usec;
+    uint32_t tokens;
+    char user[ID_EXISTS_NAME];
+} Id_Exists_Slot;
 
 static struct {
 
     pthread_mutex_t lock;
-
-    struct {
-        uint64_t refill_usec;
-        uint32_t tokens;
-    } slot[ID_EXISTS_SLOTS];
+    Id_Exists_Slot slot[ID_EXISTS_SLOTS];
 
 } g_id_exists = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
-static bool id_exists_allowed(const char *user) {
+static void id_exists_refill(Id_Exists_Slot *slot, uint64_t now) {
+
+    if (0 == slot->refill_usec) {
+        slot->refill_usec = now;
+        slot->tokens = ID_EXISTS_BURST;
+    } else if (now > slot->refill_usec) {
+        uint64_t add = (now - slot->refill_usec) / ID_EXISTS_REFILL_USEC;
+        if (add > 0) {
+            if (add > ID_EXISTS_BURST) add = ID_EXISTS_BURST;
+            slot->tokens += (uint32_t)add;
+            if (slot->tokens > ID_EXISTS_BURST) slot->tokens = ID_EXISTS_BURST;
+            slot->refill_usec = now;
+        }
+    }
+}
+
+/* Takes up to take tokens of the bucket of user, returns how many it had */
+static uint32_t id_exists_take(const char *user, uint32_t take) {
+
+    if (!user) return 0;
 
     uint64_t hash = 0xcbf29ce484222325ULL;
     for (const unsigned char *c = (const unsigned char *)user; *c; c++) {
@@ -445,34 +520,74 @@ static bool id_exists_allowed(const char *user) {
         hash *= 0x100000001b3ULL;
     }
 
-    size_t i = (size_t)(hash % ID_EXISTS_SLOTS);
+    /* (names longer than a slot are told apart by their start and hash) */
+    char name[ID_EXISTS_NAME] = {0};
+    snprintf(name, sizeof(name), "%s", user);
+
     uint64_t now = ov_time_get_current_time_usecs();
-    bool ok = false;
 
     pthread_mutex_lock(&g_id_exists.lock);
 
-    if (0 == g_id_exists.slot[i].refill_usec) {
-        g_id_exists.slot[i].refill_usec = now;
-        g_id_exists.slot[i].tokens = ID_EXISTS_BURST;
-    } else if (now > g_id_exists.slot[i].refill_usec) {
-        uint64_t add = (now - g_id_exists.slot[i].refill_usec) /
-                       ID_EXISTS_REFILL_USEC;
-        if (add > 0) {
-            if (add > ID_EXISTS_BURST) add = ID_EXISTS_BURST;
-            g_id_exists.slot[i].tokens += (uint32_t)add;
-            if (g_id_exists.slot[i].tokens > ID_EXISTS_BURST)
-                g_id_exists.slot[i].tokens = ID_EXISTS_BURST;
-            g_id_exists.slot[i].refill_usec = now;
-        }
+    Id_Exists_Slot *a = &g_id_exists.slot[hash % ID_EXISTS_SLOTS];
+    Id_Exists_Slot *b = &g_id_exists.slot[(hash >> 32) % ID_EXISTS_SLOTS];
+    id_exists_refill(a, now);
+    id_exists_refill(b, now);
+
+    Id_Exists_Slot *slot = NULL;
+
+    if (0 == strcmp(a->user, name)) {
+        slot = a;
+    } else if (0 == strcmp(b->user, name)) {
+        slot = b;
+    } else if ((ID_EXISTS_BURST == a->tokens) || (0 == a->user[0])) {
+        slot = a;
+    } else if ((ID_EXISTS_BURST == b->tokens) || (0 == b->user[0])) {
+        slot = b;
+    } else {
+        // both busy: the one with less left, not one with more for nothing
+        slot = (a->tokens < b->tokens) ? a : b;
     }
 
-    if (g_id_exists.slot[i].tokens > 0) {
-        g_id_exists.slot[i].tokens--;
-        ok = true;
+    if (0 != strcmp(slot->user, name)) {
+        // (a full bucket is taken over as it is, a busy one stays shared)
+        if (ID_EXISTS_BURST == slot->tokens)
+            memcpy(slot->user, name, sizeof(name));
     }
+
+    uint32_t had = slot->tokens;
+    slot->tokens -= (take < had) ? take : had;
 
     pthread_mutex_unlock(&g_id_exists.lock);
-    return ok;
+    return had;
+}
+
+static bool id_exists_allowed(const char *user) {
+
+    return id_exists_take(user, 1) > 0;
+}
+
+/* Creations, updates and verifications tell whether an id of another scope
+ * is in use as well: each id found costs a token of the bucket of
+ * db_check_id_exists. Ids of the own scope cost nothing, and neither do ids
+ * found free - a change which takes them is real, and for a verification
+ * only the first id in use of each request is told. With no token left the
+ * requests are refused before they look, whatever they would find. To be
+ * called with the DB locked, which counts the ids (id_collisions). */
+static bool id_collisions_allowed(const ov_vocs_db_api_call *call,
+                                  size_t *before) {
+
+    *before = call->db->id_collisions;
+    return id_exists_take(call->user, 0) > 0;
+}
+
+static void id_collisions_charge(const ov_vocs_db_api_call *call,
+                                 size_t before) {
+
+    size_t found = call->db->id_collisions - before;
+    if (found > 0)
+        id_exists_take(call->user,
+                       (found > ID_EXISTS_BURST) ? ID_EXISTS_BURST
+                                                 : (uint32_t)found);
 }
 
 /* The response itself is true or false. IDs are unique within all domains: an
@@ -570,24 +685,11 @@ static uint64_t run_highest_port(ov_vocs_db_api_call *call) {
 
 /*----------------------------------------------------------------------------*/
 
-struct loops_of_admin {
+static bool is_admin_of_domain(const char *domain, void *data) {
 
-    const ov_vocs_db_api_call *call;
-    ov_value *out;
-};
-
-static bool add_loop_of_admin(const char *id, ov_value *loop, void *data) {
-
-    struct loops_of_admin *loops = data;
-
-    const char *domain = ov_value_get_string(
-        ov_value_pointer_get(loop, "/" OV_KEY_DOMAIN "/" OV_KEY_ID));
-
-    if (!domain || !ov_vocs_db_authorize_domain_admin(
-                       loops->call->db, loops->call->user, domain))
-        return true;
-
-    return set(loops->out, id, ov_value_clone(loop));
+    const ov_vocs_db_api_call *call = data;
+    return domain &&
+           ov_vocs_db_authorize_domain_admin(call->db, call->user, domain);
 }
 
 /* All loops of the domains the user is admin of */
@@ -596,15 +698,9 @@ static uint64_t run_all_loops(ov_vocs_db_api_call *call) {
     if (!ov_vocs_db_api_is_domain_admin(call->db, call->user))
         return OV_ERROR_CODE_AUTH;
 
-    struct loops_of_admin loops = {.call = call, .out = ov_value_object()};
-    ov_value *all = ov_vocs_db_get_all_loops_incl_domain(call->db);
-    bool ok = ov_value_object_for_each(all, &loops, add_loop_of_admin);
-    ov_value_free(all);
-
-    if (ok) return respond(call, OV_KEY_LOOPS, loops.out);
-
-    ov_value_free(loops.out);
-    return OV_ERROR_CODE_PROCESSING_ERROR;
+    return respond(call, OV_KEY_LOOPS,
+                   ov_vocs_db_i_get_loops_of_domains(
+                       call->db, is_admin_of_domain, call));
 }
 
 /*
@@ -721,10 +817,20 @@ static uint64_t run_create(ov_vocs_db_api_call *call) {
         return OV_ERROR_CODE_AUTH;
     }
 
+    size_t collisions = 0;
+    if (!id_collisions_allowed(call, &collisions)) {
+        ov_vocs_db_unlock(call->db);
+        return OV_ERROR_CODE_AUTH_RATE;
+    }
+
+    call->db->refused = NULL;
+
     if (!ov_vocs_db_create_entity(call->db, entity.type, entity.id, db_scope,
                                   id)) {
+        const char *refused = call->db->refused;
+        id_collisions_charge(call, collisions);
         ov_vocs_db_unlock(call->db);
-        return OV_ERROR_CODE_PROCESSING_ERROR;
+        return change_refused(call, entity.id, refused);
     }
 
     // a domain needs an admin, else nobody would be able to change it
@@ -736,7 +842,7 @@ static uint64_t run_create(ov_vocs_db_api_call *call) {
     ov_vocs_db_unlock(call->db);
 
     // saved at once as with each other change, not with the next snapshot
-    if (added) ov_vocs_db_i_save_auth(call->db);
+    if (added) save(call);
     return changed(added);
 }
 
@@ -851,11 +957,35 @@ struct add {
 
 /* The users of a scope are merged with the ones stored, the projects of a
  * domain replace the ones stored, users included */
+/* The allowance of the first authenticator of a user who is there already,
+ * set or removed with the users of a scope (their keys are copied onto the
+ * user): by whoever may set it at the user, see may_allow_enrolment. A user
+ * which is new is created by the caller, with its password. */
+static bool may_change_enrolment(const ov_vocs_db_api_call *call,
+                                 const char *user, const ov_value *value,
+                                 bool merged) {
+
+    const ov_value *now = ov_value_object_get(value, OV_VOCS_DB_KEY_MFA_ENROL);
+    if ((merged && !now) ||
+        !ov_vocs_db_entity_exists(call->db, OV_VOCS_DB_USER, user))
+        return true;
+
+    ov_value *stored = ov_vocs_db_get_entity_key(call->db, OV_VOCS_DB_USER,
+                                                 user, OV_VOCS_DB_KEY_MFA_ENROL);
+    const bool same =
+        ((NULL != now && ov_value_is_true(now)) == ov_value_is_true(stored));
+    ov_value_free(stored);
+
+    return same || is_admin_of_user_scopes(call, user);
+}
+
 static bool may_add_user(const char *key, ov_value *value, void *data) {
 
     const struct add *self = data;
     const ov_value *old = ov_value_object_get(self->old, key);
 
+    if (!may_change_enrolment(self->call, key, value, self->merged))
+        return false;
     if (may_change_user(self->call, key)) return true;
     if (!old) return false;
 
@@ -1056,7 +1186,7 @@ static uint64_t run_delete(ov_vocs_db_api_call *call) {
     if (deleted && !call->users && (OV_VOCS_DB_USER == entity.type))
         report_user(call, entity.id);
 
-    if (deleted) ov_vocs_db_i_save_auth(call->db);
+    if (deleted) save(call);
     return changed(deleted);
 }
 
@@ -1099,14 +1229,25 @@ static uint64_t run_update_key(ov_vocs_db_api_call *call) {
         return OV_ERROR_CODE_AUTH;
     }
 
+    size_t collisions = 0;
+    if (!id_collisions_allowed(call, &collisions)) {
+        ov_vocs_db_unlock(call->db);
+        return OV_ERROR_CODE_AUTH_RATE;
+    }
+
     ov_value *before = users_before(call, &entity);
+    call->db->refused = NULL;
     bool updated = ov_vocs_db_i_update_entity_key(call->db, entity.type,
                                                   entity.id, key, data);
+    const char *refused = call->db->refused;
     users_after(call, before, updated);
+    id_collisions_charge(call, collisions);
     ov_vocs_db_unlock(call->db);
 
-    if (updated) ov_vocs_db_i_save_auth(call->db);
-    return changed(updated);
+    if (!updated) return change_refused(call, entity.id, refused);
+
+    save(call);
+    return 0;
 }
 
 static uint64_t run_delete_key(ov_vocs_db_api_call *call) {
@@ -1122,6 +1263,7 @@ static uint64_t run_delete_key(ov_vocs_db_api_call *call) {
     if (!is_admin_for(call, entity.type, entity.id) ||
         ((OV_VOCS_DB_USER == entity.type) &&
          !may_change_user(call, entity.id)) ||
+        !may_allow_enrolment(call, &entity, key, NULL) ||
         !may_replace_users(call, &entity, key, NULL)) {
         ov_vocs_db_unlock(call->db);
         return OV_ERROR_CODE_AUTH;
@@ -1133,7 +1275,7 @@ static uint64_t run_delete_key(ov_vocs_db_api_call *call) {
     users_after(call, before, deleted);
     ov_vocs_db_unlock(call->db);
 
-    if (deleted) ov_vocs_db_i_save_auth(call->db);
+    if (deleted) save(call);
     return changed(deleted);
 }
 
@@ -1183,15 +1325,22 @@ static uint64_t change_item(ov_vocs_db_api_call *call,
         }
     }
 
+    size_t collisions = 0;
+    if (!id_collisions_allowed(call, &collisions)) {
+        ov_vocs_db_unlock(call->db);
+        return OV_ERROR_CODE_AUTH_RATE;
+    }
+
     // a verification changes nothing
     ov_value *before = save_auth ? users_before(call, &entity) : NULL;
     ov_value *errors = NULL;
     bool ok = change(call->db, entity.type, entity.id, data, &errors);
     users_after(call, before, ok);
+    id_collisions_charge(call, collisions);
     ov_vocs_db_unlock(call->db);
 
-    if (ok && save_auth) ov_vocs_db_i_save_auth(call->db);
     if (errors) set(call->out, OV_KEY_ERRORS, errors);
+    if (ok && save_auth) save(call);
     return changed(ok);
 }
 
@@ -1339,7 +1488,7 @@ static uint64_t run_add_domain_admin(ov_vocs_db_api_call *call) {
     bool added = ov_vocs_db_i_add_domain_admin(call->db, domain, admin);
     ov_vocs_db_unlock(call->db);
 
-    if (added) ov_vocs_db_i_save_auth(call->db);
+    if (added) save(call);
     return changed(added);
 }
 
@@ -1365,7 +1514,7 @@ static uint64_t run_add_project_admin(ov_vocs_db_api_call *call) {
     bool added = ov_vocs_db_i_add_project_admin(call->db, project, admin);
     ov_vocs_db_unlock(call->db);
 
-    if (added) ov_vocs_db_i_save_auth(call->db);
+    if (added) save(call);
     return changed(added);
 }
 
@@ -1452,13 +1601,217 @@ static bool may_change(const ov_vocs_db_api_call *call, const ov_value *path) {
         return true;
 
     // a new domain, as with "db_create"
-    if ((1 == count) && !ov_vocs_db_check_id_exists(call->db, key[0]))
+    // (one which differs from another only in case is refused with its reason)
+    if ((1 == count) && !ov_vocs_db_i_id_in_use(call->db, key[0]))
         return ov_vocs_db_api_is_domain_admin(call->db, call->user) &&
                may_create_domain(call);
 
-    return (3 < count) && key[1] && key[2] &&
-           (0 == strcmp(key[1], OV_KEY_PROJECTS)) &&
-           ov_vocs_db_authorize_project_admin(call->db, call->user, key[2]);
+    if ((3 < count) && key[1] && key[2] &&
+        (0 == strcmp(key[1], OV_KEY_PROJECTS)) &&
+        ov_vocs_db_authorize_project_admin(call->db, call->user, key[2])) {
+        ov_vocs_db_parent parent =
+            ov_vocs_db_get_parent(call->db, OV_VOCS_DB_PROJECT, key[2]);
+        bool same_domain = (OV_VOCS_DB_SCOPE_DOMAIN == parent.scope) &&
+                           parent.id && (0 == strcmp(parent.id, key[0]));
+        ov_vocs_db_parent_clear(&parent);
+        return same_domain;
+    }
+
+    return false;
+}
+
+struct changes_policy_check {
+    const ov_vocs_db_api_call *call;
+    const ov_value *old;
+    const ov_value *domain_val;
+    const char *domain_id;
+};
+
+struct batch_admin_check {
+    const ov_vocs_db_api_call *call;
+    const ov_value *old_admin_users;
+    const ov_value *scope_users;
+    const ov_value *domain_users;
+    const ov_value *domain_projects; // of the batch, for a domain only
+    const char *domain_id;
+    const char *scope;
+    bool is_project;
+};
+
+struct batch_project_user {
+    const char *user;
+    bool found;
+};
+
+static bool batch_project_has_user(const char *key, ov_value *value,
+                                   void *data) {
+
+    struct batch_project_user *self = data;
+    if (!key) return true;
+
+    if (ov_value_object_get(ov_value_object_get(value, OV_KEY_USERS),
+                            self->user)) {
+        self->found = true;
+        return false; // found, stop
+    }
+
+    return true;
+}
+
+/* Whether user is one of the users of any of the projects (of a domain) */
+static bool batch_projects_have_user(const ov_value *projects,
+                                     const char *user) {
+
+    struct batch_project_user self = {.user = user};
+
+    if (0 == ov_value_object_count(projects)) return false;
+
+    ov_value_object_for_each((ov_value *)projects, &self,
+                             batch_project_has_user);
+    return self.found;
+}
+
+static bool batch_admin_in_scope(const char *key, ov_value *value, void *data) {
+
+    (void)value;
+    const struct batch_admin_check *self = data;
+    if (!key) return true;
+
+    if (ov_value_object_get(self->old_admin_users, key)) return true;
+
+    if (self->is_project &&
+        ov_vocs_db_entity_exists(self->call->db, OV_VOCS_DB_PROJECT,
+                                 self->scope)) {
+        if (ov_vocs_db_i_user_in_scope(self->call->db, true, self->scope, key))
+            return true;
+    } else if (self->domain_id &&
+               ov_vocs_db_entity_exists(self->call->db, OV_VOCS_DB_DOMAIN,
+                                        self->domain_id)) {
+        if (ov_vocs_db_i_user_in_scope(self->call->db, false, self->domain_id,
+                                       key))
+            return true;
+    }
+
+    /* Brand-new user created in the same batch inside this scope (or its
+     * parent domain for a project, or one of its projects for a domain, as
+     * ov_vocs_db_i_user_in_scope): allowed only if it does not already exist
+     * in another domain in call->db. */
+    bool in_batch =
+        (NULL != ov_value_object_get(self->scope_users, key)) ||
+        (NULL != ov_value_object_get(self->domain_users, key)) ||
+        (!self->is_project &&
+         batch_projects_have_user(self->domain_projects, key));
+    if (in_batch &&
+        !ov_vocs_db_entity_exists(self->call->db, OV_VOCS_DB_USER, key))
+        return true;
+
+    return false;
+}
+
+static bool check_user_enrol_authorized(const char *key, ov_value *val,
+                                        void *data) {
+
+    const struct changes_policy_check *chk = data;
+    const ov_value *old_user = ov_value_object_get(chk->old, key);
+    const ov_value *old_enrol =
+        ov_value_object_get(old_user, OV_VOCS_DB_KEY_MFA_ENROL);
+    const ov_value *now_enrol =
+        ov_value_object_get(val, OV_VOCS_DB_KEY_MFA_ENROL);
+
+    if (same_optional_value(old_enrol, now_enrol)) return true;
+
+    /* Brand-new user created in this batch inside an authorized scope has no
+     * other scopes in call->db yet. */
+    if (!old_user &&
+        !ov_vocs_db_entity_exists(chk->call->db, OV_VOCS_DB_USER, key))
+        return true;
+
+    return is_admin_of_user_scopes(chk->call, key);
+}
+
+static bool check_scope_policy(const char *key, ov_value *val, void *data,
+                               bool is_project) {
+
+    const struct changes_policy_check *scopes = data;
+    const ov_value *old_scope = ov_value_object_get(scopes->old, key);
+
+    /* New or modified roles/admin must only contain users within scope */
+    const ov_value *now_roles = ov_value_object_get(val, OV_KEY_ROLES);
+    const ov_value *old_roles = ov_value_object_get(old_scope, OV_KEY_ROLES);
+    const ov_value *admin_users = ov_value_object_get(
+        ov_value_object_get(now_roles, OV_KEY_ADMIN), OV_KEY_USERS);
+
+    if (0 < ov_value_object_count(admin_users)) {
+        struct batch_admin_check adm = {
+            .call = scopes->call,
+            .old_admin_users = ov_value_object_get(
+                ov_value_object_get(old_roles, OV_KEY_ADMIN), OV_KEY_USERS),
+            .scope_users = ov_value_object_get(val, OV_KEY_USERS),
+            .domain_users =
+                ov_value_object_get(scopes->domain_val, OV_KEY_USERS),
+            .domain_projects =
+                is_project ? NULL : ov_value_object_get(val, OV_KEY_PROJECTS),
+            .domain_id = is_project ? scopes->domain_id : key,
+            .scope = key,
+            .is_project = is_project,
+        };
+        if (!ov_value_object_for_each((ov_value *)admin_users, &adm,
+                                      batch_admin_in_scope))
+            return false;
+    }
+
+    ov_value *users = ov_value_object_get(val, OV_KEY_USERS);
+    struct changes_policy_check user_chk = {
+        .call = scopes->call,
+        .old = ov_value_object_get(old_scope, OV_KEY_USERS),
+        .domain_val = scopes->domain_val,
+        .domain_id = is_project ? scopes->domain_id : key,
+    };
+
+    if ((0 < ov_value_object_count(users)) &&
+        !ov_value_object_for_each(users, &user_chk, check_user_enrol_authorized))
+        return false;
+
+    return true;
+}
+
+static bool check_project_policy(const char *key, ov_value *val, void *data) {
+
+    return check_scope_policy(key, val, data, true);
+}
+
+static bool check_domain_policy(const char *key, ov_value *val, void *data) {
+
+    const struct changes_policy_check *scopes = data;
+    struct changes_policy_check dom_chk = {
+        .call = scopes->call,
+        .old = scopes->old,
+        .domain_val = val,
+        .domain_id = key,
+    };
+
+    if (!check_scope_policy(key, val, &dom_chk, false)) return false;
+
+    const ov_value *old_scope = ov_value_object_get(scopes->old, key);
+    ov_value *projects = ov_value_object_get(val, OV_KEY_PROJECTS);
+
+    struct changes_policy_check proj_chk = {
+        .call = scopes->call,
+        .old = ov_value_object_get(old_scope, OV_KEY_PROJECTS),
+        .domain_val = val,
+        .domain_id = key,
+    };
+
+    return (0 == ov_value_object_count(projects)) ||
+           ov_value_object_for_each(projects, &proj_chk, check_project_policy);
+}
+
+static bool changes_policy_allowed(const ov_vocs_db_api_call *call,
+                                   const ov_value *old, const ov_value *now) {
+
+    struct changes_policy_check chk = {.call = call, .old = old};
+    return (0 == ov_value_object_count(now)) ||
+           ov_value_object_for_each((ov_value *)now, &chk, check_domain_policy);
 }
 
 struct ldap_check {
@@ -1478,6 +1831,18 @@ static bool check_user_ldap_unchanged(const char *key, ov_value *val,
                                now_ldap);
 }
 
+/* The members LDAP gave a role are changed by the import only */
+static bool check_role_ldap_unchanged(const char *key, ov_value *val,
+                                      void *data) {
+
+    const struct ldap_check *chk = data;
+    const ov_value *old_role = ov_value_object_get(chk->old, key);
+
+    return same_optional_value(
+        ov_value_object_get(old_role, OV_LDAP_IMPORT_KEY_LDAP_USERS),
+        ov_value_object_get(val, OV_LDAP_IMPORT_KEY_LDAP_USERS));
+}
+
 static bool check_scope_ldap_unchanged(const char *key, ov_value *val,
                                        void *data) {
 
@@ -1485,6 +1850,7 @@ static bool check_scope_ldap_unchanged(const char *key, ov_value *val,
     const ov_value *old_scope = ov_value_object_get(scopes->old, key);
 
     ov_value *users = ov_value_object_get(val, OV_KEY_USERS);
+    ov_value *roles = ov_value_object_get(val, OV_KEY_ROLES);
     ov_value *projects = ov_value_object_get(val, OV_KEY_PROJECTS);
 
     struct ldap_check user_chk = {
@@ -1492,6 +1858,13 @@ static bool check_scope_ldap_unchanged(const char *key, ov_value *val,
 
     if ((0 < ov_value_object_count(users)) &&
         !ov_value_object_for_each(users, &user_chk, check_user_ldap_unchanged))
+        return false;
+
+    struct ldap_check role_chk = {
+        .old = ov_value_object_get(old_scope, OV_KEY_ROLES)};
+
+    if ((0 < ov_value_object_count(roles)) &&
+        !ov_value_object_for_each(roles, &role_chk, check_role_ldap_unchanged))
         return false;
 
     struct ldap_check proj_chk = {
@@ -1531,7 +1904,8 @@ static uint64_t apply_changes(const ov_vocs_db_api_call *call, bool trusted,
         goto done;
     }
 
-    if (!trusted && !ldap_flags_unchanged(old, now)) {
+    if (!trusted && (!ldap_flags_unchanged(old, now) ||
+                     !changes_policy_allowed(call, old, now))) {
         code = OV_ERROR_CODE_AUTH;
         goto done;
     }
@@ -1575,6 +1949,8 @@ uint64_t ov_vocs_db_api_apply_changes(ov_vocs_db *db, bool trusted,
 
     // nobody changes the DB between the checks and the change
     if (!ov_vocs_db_lock(db)) return OV_ERROR_CODE_PROCESSING_ERROR;
+
+    db->refused = NULL;
 
     ov_value *list = NULL;
     const ov_vocs_db_api_call call = {.db = db, .user = user};
@@ -1730,7 +2106,7 @@ static uint64_t run_update_password(ov_vocs_db_api_call *call) {
     // whoever is logged in with the former password, no copy needed for it
     report_user(call, user);
 
-    ov_vocs_db_i_save_auth(call->db);
+    save(call);
     return 0;
 }
 

@@ -42,6 +42,10 @@
 #ifndef ov_stun_error_code_h
 #define ov_stun_error_code_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define STUN_ERROR_CODE 0x0009 /**< STUN ERROR-CODE attribute type (RFC 5389). */
 
 #include "ov_stun_attribute.h"
@@ -270,5 +274,10 @@ size_t ov_stun_error_code_generate_response(
     size_t response_size,
     bool (*function)(uint8_t *attribute_frame, size_t max_size,
                      uint8_t **next));
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_stun_error_code_h */

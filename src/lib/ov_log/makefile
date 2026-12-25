@@ -38,19 +38,8 @@ include $(OPENVOCS_ROOT)/makefiles/makefile_const.mk
 
 #-----------------------------------------------------------------------------
 
-ifeq ($(OV_UNAME), Linux)
-	OV_FLAGS    = `pkg-config --cflags libsystemd`
-endif
-
-#-----------------------------------------------------------------------------
-
 OV_LIBS     = -L$(OV_LIBDIR)
 OV_LIBS    += -l ov_arch$(OV_EDITION)
-
-ifeq ($(OV_UNAME), Linux)
-	OV_LIBS += `pkg-config --libs libsystemd`
-endif
-
 
 #-----------------------------------------------------------------------------
 

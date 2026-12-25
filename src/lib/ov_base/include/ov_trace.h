@@ -32,6 +32,10 @@
 
 #include <stdbool.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Compile-time flag enabling function execution tracing macros. */
 #define OV_TRACE_ACTIVE true
 
@@ -86,5 +90,10 @@ extern bool ov_trace_active;
 
 /** Enable runtime function tracing. */
 void ov_trace_activate(void);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif

@@ -36,6 +36,10 @@
 
 #include "ov_list.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -70,5 +74,10 @@ bool ov_vector_list_set_shrink(ov_list *list, bool shrink);
         the use case of the list.
 */
 bool ov_vector_list_set_rate(ov_list *list, size_t rate);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_vector_list_h */

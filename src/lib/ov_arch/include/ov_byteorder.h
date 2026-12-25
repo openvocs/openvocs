@@ -38,6 +38,10 @@
 
 #include "ov_arch.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /**
  * Swaps 2 bytes
  */
@@ -264,6 +268,11 @@ bool ov_byteorder_to_big_endian_16_bit(int16_t *array,
 
 #error "Unsupported architecture"
 
+#endif
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
 #endif
 
 #endif /* ov_byteorder_h */

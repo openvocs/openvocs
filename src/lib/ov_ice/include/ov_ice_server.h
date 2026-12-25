@@ -30,6 +30,10 @@
 #ifndef ov_ice_server_h
 #define ov_ice_server_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Forward declaration of a STUN/TURN server descriptor. */
 typedef struct ov_ice_server ov_ice_server;
 
@@ -78,6 +82,9 @@ struct ov_ice_server {
         uint32_t keepalive; /**< Event loop timer ID for server keepalives. */
 
     } timer; /**< Event loop timer IDs. */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 };
 
 /*
@@ -114,5 +121,10 @@ ov_ice_server_type ov_ice_server_type_from_string(const char *string);
 
 /** Convert an ov_ice_server_type to its string representation. */
 const char *ov_ice_server_type_to_string(ov_ice_server_type type);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_ice_server_h */

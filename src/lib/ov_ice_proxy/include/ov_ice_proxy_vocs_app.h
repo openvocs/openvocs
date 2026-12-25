@@ -37,6 +37,10 @@
 
 #include "ov_ice_proxy_vocs.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Opaque VOCS ICE proxy application connecting an ov_ice_proxy_vocs to signaling/manager control. */
@@ -70,6 +74,8 @@ typedef struct ov_ice_proxy_vocs_app_config {
 
     } login; /**< Login password file configuration for manager authentication. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 } ov_ice_proxy_vocs_app_config;
 
 /*
@@ -93,5 +99,10 @@ ov_ice_proxy_vocs_app *ov_ice_proxy_vocs_app_cast(const void *userdata);
 /** Parse an ov_ice_proxy_vocs_app_config from an ov_value configuration object. */
 ov_ice_proxy_vocs_app_config
 ov_ice_proxy_vocs_app_config_from_value(const ov_value *v);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_ice_proxy_vocs_app_h */

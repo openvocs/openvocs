@@ -31,6 +31,10 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 #define OV_TEST_FILE_TMP_PATH_LEN 20
@@ -38,6 +42,11 @@
 /**
  * Creates temporary file and write  `content` into it.
  * Returns name of temp file in `file_name`.
+ * The file is created as $TMPDIR/openvocsXXXXXX if that path fits into
+ * OV_TEST_FILE_TMP_PATH_LEN (20) chars, else as /tmp/openvocsXXXXXX: as a
+ * $TMPDIR longer than "/tmp" mostly does not fit, the file mostly is in
+ * /tmp. Use ov_test_file_tmp_write_checked with a larger buffer (e.g.
+ * PATH_MAX) for a file in $TMPDIR.
  * The file stays open after the function returns, thus be sure to close the
  * file descriptor when done.
  * @param file_name must have been allocated with at least
@@ -51,6 +60,9 @@ int ov_test_file_tmp_write(uint8_t const *content, size_t length,
 /**
  * ov_test_file_tmp_write with the size of file_name: -1 (and nothing
  * written to file_name) if it is smaller than OV_TEST_FILE_TMP_PATH_LEN.
+ * The file is $TMPDIR/openvocsXXXXXX (trailing slashes of $TMPDIR dropped)
+ * if $TMPDIR is set, not empty and the path fits into file_name_size, else
+ * /tmp/openvocsXXXXXX.
  */
 int ov_test_file_tmp_write_checked(uint8_t const *content, size_t length,
                                    char *file_name, size_t file_name_size);
@@ -61,10 +73,17 @@ int ov_test_file_tmp_write_checked(uint8_t const *content, size_t length,
  * Create temp dir.
  *
  * @param prefix of the path, "." and 6 random characters are added. If not
- *               set, defaults to '/tmp/tmp'
+ *               set, defaults to "$TMPDIR/tmp" ($TMPDIR set and not empty,
+ *               trailing slashes dropped, path shorter than PATH_MAX),
+ *               else to "/tmp/tmp"
  * @return       path of the directory, to be freed by the caller, 0 on error
  */
 char *ov_test_temp_dir(char const *prefix);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif

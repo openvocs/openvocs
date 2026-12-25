@@ -29,8 +29,9 @@
         Daemons connect to the socket of the control, log in with a user of
         the DB (event "login") and register themselves (event "register"): an
         admin of the control, or one of the users of the config "daemon_users" (default:
-        ov_services). Others are refused. With "vocs_users" a daemon of type
-        "vocs" has to be one of these instead.
+        ov_services). Others are refused. A daemon of type "vocs" has to be
+        an admin of the control or one of "vocs_users" (default: ov_vocs,
+        OV_CORE_DEFAULT_VOCS_USER), never one of "daemon_users" only.
         Nothing but the login is accepted from a daemon not logged in.
         With a socket of type TLS a daemon needs a certificate in addition.
 
@@ -50,7 +51,8 @@
         a daemon with others is refused.
 
         Admins of the control are the users of the config "admins". Without it
-        these are the admins of any domain. The admin of a project is none.
+        there is none (up to 4.6.3 the admins of any domain were), ov_core_create
+        logs an error. The admin of a project is none.
 
         Web clients use websockets (see ov_core_enable_websocket_events).
         They log in with password and MFA. The daemons registered are told to
@@ -90,7 +92,7 @@
         this project. With an error the response has "errors", which tell what
         is wrong with the data. A user of "admins", "daemon_users" or
         "vocs_users" logs in with rights of the control: only one of "admins"
-        (without "admins": an admin of a domain) changes, creates or deletes
+        (without "admins": nobody) changes, creates or deletes
         one, sets its password or resets its authenticators. The own password
         is changed by each user.
 
@@ -109,9 +111,10 @@
             }
 
         The password hashes of all users are within: they are sent only if
-        the user of the daemon may register a vocs (an admin, or one of
-        "vocs_users", without them one of "daemon_users": then any service can
-        claim to be a vocs), and should be sent over TLS. The state of the users
+        the user of the daemon may register a vocs (an admin of the control,
+        or one of "vocs_users" - without them the user ov_vocs, not one of
+        "daemon_users": else any service could claim to be a vocs), and
+        should be sent over TLS. The state of the users
         (e.g. their authenticators) is not sent.
 
         What a plugin of a vocs changed is sent by the vocs:
@@ -136,6 +139,10 @@
             -   a user of "admins", "daemon_users" or "vocs_users",
             -   the admins of a domain or project (its role "admin"),
             -   a user who is the admin of some domain or project.
+
+        Without TLS changes which create a domain are refused unless the user
+        of the vocs is one of "admins" (as at the web: a domain is a tenant of
+        its own, not created by the admin of some other domain).
 
         These are changed at the control itself. The changes of the plugins of
         the control (db_changed of ov_app_plugin.h) are saved and sent to each
@@ -229,6 +236,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Opaque control instance. */
 typedef struct ov_core ov_core;
 
@@ -302,9 +313,13 @@ typedef struct ov_core_config {
     bool plaintext;
 
     /** Users of the DB which are admins of the control (config "admins", an
-     * array of names). Without any: the admins of each domain. */
+     * array of names). Without any: none (up to 4.6.3 the admins of each
+     * domain). */
     char admins[OV_CORE_MAX_DAEMON_USERS][256];
-    /** There is an "admins" in the config: none within it are none. */
+    /** There is an "admins" in the config (set by
+     * ov_core_config_from_value). Informational only: the rights depend on
+     * the names within admins alone, without any there is no admin of the
+     * control whatever admins_set is. */
     bool admins_set;
 
     /** Users of the DB which may register daemons, in addition to the admins
@@ -329,11 +344,11 @@ typedef struct ov_core_config {
      * daemon_users and vocs_users. Unused entries have an empty user. */
     struct {
 
-        char user[256];
-        char type[OV_CORE_DAEMON_TYPE_SIZE];
-        char name[OV_CORE_DAEMON_NAME_SIZE];
+        char user[256];                      /**< User, empty: unused. */
+        char type[OV_CORE_DAEMON_TYPE_SIZE]; /**< Type, empty: any. */
+        char name[OV_CORE_DAEMON_NAME_SIZE]; /**< Name, empty: any. */
 
-    } daemon_identities[OV_CORE_MAX_DAEMON_IDENTITIES];
+    } daemon_identities[OV_CORE_MAX_DAEMON_IDENTITIES]; /**< See above. */
 
     /** Set by ov_core_config_from_value if some entry of "daemon_identities"
      * is not usable, or if there are too many: ov_core_create refuses such a
@@ -408,6 +423,9 @@ typedef struct ov_core_config {
 
     } license; /**< Licensing */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
+
 } ov_core_config;
 
 /*
@@ -417,6 +435,17 @@ typedef struct ov_core_config {
  *
  *      ------------------------------------------------------------------------
  */
+
+/** The configuration of an ov_io for a control. Each change of the DB is sent to
+    the vocs as a whole: if limits.max_send_queue_bytes is 0 it is set to the
+    longest one (OV_CORE_CLIENT_MESSAGE_MAX) and the default of ov_io. With the
+    latter alone a large one closed the connection if anything else was waiting
+    to be sent, e.g. the change before it.
+
+    @param config   as configured, everything else is left as it is */
+ov_io_config ov_core_io_config(ov_io_config config);
+
+/*----------------------------------------------------------------------------*/
 
 /**
     Create the control and open its socket for daemons. To be called on the
@@ -429,6 +458,14 @@ ov_core *ov_core_create(ov_core_config config);
 
 /** Free a control: NULL on success, self if self is no ov_core. */
 ov_core *ov_core_free(ov_core *self);
+
+/**
+    Optional relying party of the WebAuthn MFA of the web logins:
+    "webauthn"/"rp_id" and "allowed_origins" of the control's config (or of
+    input itself), see ov_webauthn_set_relying_party. To be called after
+    ov_core_create with the config ov_core_config_from_value read.
+*/
+bool ov_core_set_webauthn_relying_party(ov_core *self, const ov_value *input);
 
 /** data as ov_core, NULL if it is none. */
 ov_core *ov_core_cast(const void *data);
@@ -458,5 +495,20 @@ void (*ov_core_get_close_callback(ov_core *self))(void *userdata,
     instead of using the default path.
 */
 ov_core_config ov_core_config_from_value(const ov_value *input);
+
+/**
+    Wipe and delete the bind password of LDAP ("ldap/password" of "control",
+    "central" or the top level, the ones ov_core_config_from_value reads)
+    from input: the caller keeps the config it read for the run, the
+    password has no business there once ov_core_create has its own copy.
+
+    @returns the number of passwords wiped
+*/
+size_t ov_core_config_wipe_secrets(ov_value *input);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_core_h */

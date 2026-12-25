@@ -34,6 +34,10 @@
 #ifndef ov_stun_software_h
 #define ov_stun_software_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define STUN_SOFTWARE 0x8022 /**< STUN SOFTWARE attribute type (RFC 5389). */
 
 #include <string.h>
@@ -110,5 +114,10 @@ bool ov_stun_software_encode(uint8_t *buffer, size_t length, uint8_t **next,
 */
 bool ov_stun_software_decode(const uint8_t *buffer, size_t length,
                              uint8_t **software, size_t *size);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_stun_software_h */

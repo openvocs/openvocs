@@ -37,6 +37,10 @@
 #ifndef ov_config_keys_h
 #define ov_config_keys_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -794,6 +798,8 @@
 
 #define OV_KEY_LOOP "loop" /**< Configuration/JSON key 'loop'. */
 #define OV_KEY_LOOPS "loops" /**< Configuration/JSON key 'loops'. */
+#define OV_KEY_MERGE "merge" /**< Configuration/JSON key 'merge'. */
+#define OV_KEY_MERGES "merges" /**< Configuration/JSON key 'merges'. */
 
 #define OV_KEY_CALLEE "callee" /**< Configuration/JSON key 'callee'. */
 #define OV_KEY_CALLER "caller" /**< Configuration/JSON key 'caller'. */
@@ -1137,5 +1143,10 @@
  */
 
 #define OV_EVENT_RESET "reset" /**< Reset event. */
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_config_keys_h */

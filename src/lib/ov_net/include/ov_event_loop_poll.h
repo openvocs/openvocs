@@ -50,11 +50,20 @@
 #include "ov_event_loop.h"
 #include <poll.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /**
         Create a poll based ov_event_loop.
 */
 ov_event_loop *ov_event_loop_poll(ov_event_loop_config config);
 
 /*---------------------------------------------------------------------------*/
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_event_loop_poll_h */

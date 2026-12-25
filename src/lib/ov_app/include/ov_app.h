@@ -62,6 +62,12 @@
 #include <ov_vocs_db/ov_vocs_db.h>
 #include <ov_value/ov_value.h>
 
+#include <stdint.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Opaque multithreaded application instance handle. */
@@ -152,6 +158,9 @@ typedef struct ov_app_config {
         bool require_user_verification;
 
     } webauthn; /**< Optional WebAuthn MFA verification policy */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_app_config;
 
@@ -277,7 +286,9 @@ typedef enum ov_app_login_result {
 
 } ov_app_login_result;
 
-/** Outcome of a login, see ov_app_subscribe_login */
+/** Outcome of a login, see ov_app_subscribe_login.
+ * Allocated by the library only: members are
+ * appended in later versions. */
 typedef struct ov_app_login {
 
     ov_app_login_step step;     /**< what the client logged in with */
@@ -480,7 +491,8 @@ bool ov_app_logout(ov_app *self, int socket);
 
     @param self app
     @param user id of the user
-    @returns number of sessions dropped
+    @returns number of sessions dropped, 0 also if they could not be dropped
+    (logged; ov_app_drop_user tells)
 */
 size_t ov_app_drop_sessions(ov_app *self, const char *user);
 
@@ -492,7 +504,8 @@ size_t ov_app_drop_sessions(ov_app *self, const char *user);
     checked right now (of any user) is answered with OV_ERROR_CODE_AUTH_BUSY: it
     may be the former one.
 
-    @returns false if some may be left
+    @returns false if some may be left, sessions or connections. The others are
+    dropped and closed nevertheless.
 */
 bool ov_app_drop_user(ov_app *self, const char *user);
 
@@ -543,6 +556,17 @@ ov_value *ov_app_get_socket_data(ov_app *self, int socket);
 /*----------------------------------------------------------------------------*/
 
 /**
+    Optional relying party of the WebAuthn MFA of the logins of the app:
+    "webauthn"/"rp_id" and "allowed_origins" of config (or of config
+    itself), see ov_webauthn_set_relying_party. Default: none, the domain
+    of the login is the RP ID. true for an app without logins or MFA.
+    To be called before the app takes logins.
+*/
+bool ov_app_set_webauthn_relying_party(ov_app *self, const ov_value *config);
+
+/*----------------------------------------------------------------------------*/
+
+/**
     Replace the stored data associated with socket.
 
     On success ownership of `*data` is transferred to the app and `*data`
@@ -581,5 +605,10 @@ bool ov_app_broadcast_loop(
     ov_app *self, 
     const ov_value *msg,
     const char *interest);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_app_h */

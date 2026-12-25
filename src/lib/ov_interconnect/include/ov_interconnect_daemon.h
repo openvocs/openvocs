@@ -39,6 +39,9 @@
         domains is "tls/domains" of the interconnect without.
 
         Files named there are the ones of the host of the interconnect.
+        "plaintext" is taken from the local config file only
+        ("control/service/plaintext"), never from the configuration of the
+        control.
 
         Once started the interconnect is kept if the connection to the control
         is lost. It is started again with its mixers if the control answers
@@ -56,6 +59,10 @@
 #include <ov_value/ov_value.h>
 
 #include <limits.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 /** Directory of the password files a control may name for the login of the
  * mixers (mixer_process/password/path). Any other file named by the control
@@ -97,6 +104,16 @@ typedef struct ov_interconnect_daemon_config {
 
     } mixer_process; /**< Local mixer process overrides. */
 
+    /** Local config "control/service/plaintext": passwords over TCP at hosts
+     * other than loopback addresses are allowed (see ov_interconnect_config.
+     * plaintext). "plaintext" of the configuration of the control is
+     * ignored: it must not make the interconnect send a password in the
+     * clear to a host of its choice. */
+    bool plaintext;
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
+
 } ov_interconnect_daemon_config;
 
 /*
@@ -129,10 +146,15 @@ ov_interconnect_daemon *ov_interconnect_daemon_cast(const void *data);
 
 /**
     Read the config from input ("control" or the top level), see
-    ov_core_client_config_from_value. loop, io and path are left to the
-    caller.
+    ov_core_client_config_from_value, with mixer_process/binary and
+    service/plaintext. loop, io and path are left to the caller.
 */
 ov_interconnect_daemon_config
 ov_interconnect_daemon_config_from_value(const ov_value *input);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_interconnect_daemon_h */

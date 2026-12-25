@@ -43,6 +43,10 @@ Copyright   2017        German Aerospace Center DLR e.V.,
 #include "ov_codec.h"
 #include <ov_base/ov_result.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /******************************************************************************
  *  BASIC typedefs
  ******************************************************************************/
@@ -172,6 +176,24 @@ ov_codec *ov_codec_factory_get_codec_from_value(ov_codec_factory *factory,
 #define OV_CODEC_CREATE_FUNCNAME "openvocs_plugin_codec_create"
 /** Symbol name of the codec ID accessor function exported by codec plugins. */
 #define OV_CODEC_ID_FUNCNAME "openvocs_plugin_codec_id"
+/** Symbol name of the (optional) function of the version of a codec plugin. */
+#define OV_CODEC_VERSION_FUNCNAME "openvocs_plugin_codec_version"
+
+/**
+ * Version of the interface of codec plugins of this header: what
+ * `uint32_t openvocs_plugin_codec_version(void)` of a plugin returns. It is
+ * increased if a plugin built with a former header could not be used any more.
+ * A plugin SHOULD export this function:
+ *
+ *     uint32_t openvocs_plugin_codec_version(void) {
+ *         return OV_CODEC_PLUGIN_VERSION;
+ *     }
+ *
+ * A plugin without it is one of openvocs up to 4.7.0, whose ov_codec had no
+ * `reserved`: it is loaded, and nothing behind `get_channels` of its codecs is
+ * ever looked at. One of another version is refused.
+ */
+#define OV_CODEC_PLUGIN_VERSION 1
 
 /**
  * Load and install a codec from a shared object file
@@ -180,10 +202,18 @@ ov_codec *ov_codec_factory_get_codec_from_value(ov_codec_factory *factory,
  * as well as
  * `char const *openvocs_plugin_codec_id()`
  * The codec will then be installed under the id `openvocs_plugin_codec_id()`
- * in the given factory, or - if factory is 0, in the default factory
+ * in the given factory, or - if factory is 0, in the default factory.
+ * It should provide `uint32_t openvocs_plugin_codec_version(void)` as well, see
+ * OV_CODEC_PLUGIN_VERSION.
  *
  * Only a regular file which is neither group- nor world-writable and is
- * owned by root or the effective user of the process is loaded.
+ * owned by root or the effective user of the process is loaded. On macOS an
+ * ACL which lets anybody else change it is refused as well.
+ *
+ * @param self      the factory, 0 for the default one
+ * @param so_path   path of the shared object
+ * @param res       (optional) with false the message tells why the plugin was
+ *                  refused, to be cleared by ov_result_clear
  *
  * The shared object stays open as long as the factory holds the codec
  * type (until the factory is freed or the type is installed again) or a
@@ -199,7 +229,8 @@ bool ov_codec_factory_install_codec_from_so(ov_codec_factory *self,
  * It iterates over all files below `path` (including sub directories),
  * loads every file whose name ends in `.so` (on macOS also `.dylib`) and
  * installs it like
- * `ov_codec_factory_install_codec_from_so` does.
+ * `ov_codec_factory_install_codec_from_so` does. Why one of them was not
+ * installed is logged as a warning.
  *
  * @return number of codecs installed or negative in case of error
  */
@@ -208,5 +239,10 @@ ssize_t ov_codec_factory_install_codec_from_so_dir(ov_codec_factory *self,
                                                    ov_result *res);
 
 /*----------------------------------------------------------------------------*/
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_codec_factory_h */

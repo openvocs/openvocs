@@ -35,7 +35,16 @@
 #include <ov_base/ov_node.h>
 #include <ov_net/ov_socket.h>
 
-/** TURN channel binding entry mapping a channel number to a remote peer address. */
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
+/**
+ * TURN channel binding entry mapping a channel number to a remote peer address.
+ *
+ * Allocated by the library only: members are appended in later versions,
+ * sizeof is no contract.
+ */
 typedef struct ov_turn_channel {
 
     ov_node node;          /**< Intrusive list node for linking bound channels. */
@@ -59,5 +68,10 @@ ov_turn_channel *ov_turn_channel_create(uint16_t number, ov_socket_data remote);
 
 /** Free an ov_turn_channel instance. */
 ov_turn_channel *ov_turn_channel_free(ov_turn_channel *self);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_turn_channel_h */

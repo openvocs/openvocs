@@ -2,6 +2,20 @@
 set -e
 
 if [ "$1" = "configure" ]; then
+    # the directories of the package are root:root 0755 (dpkg) if it is installed
+    # after openvocs-common: as there root:openvocs 0750
+    if [ -d /etc/openvocs ] && [ ! -L /etc/openvocs ]; then
+        (
+            cd -P -- /etc/openvocs
+            if [ -d ./ov_cc_interconnect ] && [ ! -L ./ov_cc_interconnect ] &&
+                [ "$(stat -c %u -- ./ov_cc_interconnect)" = 0 ] &&
+                [ "$(stat -c %u -- .)" = 0 ]; then
+                chown -h root:openvocs ./ov_cc_interconnect
+                chmod 0750 ./ov_cc_interconnect
+            fi
+        )
+    fi
+
     # up to 4.5.4 the units were in /etc/systemd/system: the links of an
     # enabled one point there (it does not fail)
     /usr/lib/openvocs/ov_relink_units.sh ov_cc_interconnect.service \

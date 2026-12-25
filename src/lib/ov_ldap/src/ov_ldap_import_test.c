@@ -30,6 +30,11 @@
 */
 #include "ov_ldap_import.c"
 #include <ov_test/testrun.h>
+#include <ov_base/ov_time.h>
+
+/* What only has to happen gets 10 s, counted by the clock: the turns of a loop
+ * are no time, there are many of them while a thread waits for a processor */
+#define WAIT_USEC (10ULL * 1000 * 1000)
 
 static ov_value *parse_json(const char *s) {
     return ov_value_json_parse(s, strlen(s), ov_value_config_default(), NULL);
@@ -121,6 +126,68 @@ static int test_bind_refuses_anonymous(void) {
     snprintf(cfg.user, sizeof(cfg.user), "cn=admin");
     testrun(NULL == ov_ldap_import_bind(&cfg));
 
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Names reserved for the merge: never added, one of LDAP there before
+ * dropped (whether LDAP lists it or not), a local one kept */
+static int test_merge_users_reserved(void) {
+
+    ov_value *domain = parse_json(
+        "{\"id\":\"d1\","
+        "\"users\":{\"boss\":{\"id\":\"boss\",\"ldap\":true},"
+        "\"ov_vocs\":{\"id\":\"ov_vocs\",\"password\":\"h\"},"
+        "\"bob\":{\"id\":\"bob\",\"ldap\":true}}}");
+    testrun(domain);
+
+    ov_value *reserved = parse_json("[\"Boss\",\"ov_vocs\",\"ov_services\"]");
+    testrun(reserved);
+
+    ov_value *ldap_users = parse_json(
+        "{\"boss\":{\"id\":\"boss\"},\"bob\":{\"id\":\"bob\"},"
+        "\"OV_SERVICES\":{\"id\":\"OV_SERVICES\"},"
+        "\"ov_vocs\":{\"id\":\"ov_vocs\"},\"carol\":{\"id\":\"carol\"}}");
+    testrun(ldap_users);
+
+    // invalid lists change nothing
+    ov_value *invalid = parse_json("[1]");
+    testrun(!ov_ldap_import_merge_users_reserved(domain, ldap_users, false,
+                                                 invalid));
+    invalid = ov_value_free(invalid);
+    invalid = parse_json("{}");
+    testrun(!ov_ldap_import_merge_users_reserved(domain, ldap_users, false,
+                                                 invalid));
+    invalid = ov_value_free(invalid);
+    testrun(ov_value_pointer_get(domain, "/users/boss"));
+    testrun(!ov_value_pointer_get(domain, "/users/carol"));
+
+    testrun(ov_ldap_import_merge_users_reserved(domain, ldap_users, false,
+                                                reserved));
+
+    // of LDAP before, listed by LDAP: dropped
+    testrun(!ov_value_pointer_get(domain, "/users/boss"));
+    // local: kept as it is
+    testrun(ov_value_pointer_get(domain, "/users/ov_vocs/password"));
+    testrun(!ov_value_pointer_get(domain, "/users/ov_vocs/ldap"));
+    // new with a reserved name in another case: not added
+    testrun(!ov_value_pointer_get(domain, "/users/OV_SERVICES"));
+    testrun(ov_value_pointer_get(domain, "/users/bob"));
+    testrun(ov_value_is_true(ov_value_pointer_get(domain, "/users/carol/ldap")));
+
+    // with drop_unflagged a reserved local one is kept as well
+    ov_value *empty = parse_json("{}");
+    testrun(ov_ldap_import_merge_users_reserved(domain, empty, true,
+                                                reserved));
+    testrun(ov_value_pointer_get(domain, "/users/ov_vocs"));
+    testrun(!ov_value_pointer_get(domain, "/users/bob"));
+    testrun(!ov_value_pointer_get(domain, "/users/carol"));
+
+    empty = ov_value_free(empty);
+    ldap_users = ov_value_free(ldap_users);
+    reserved = ov_value_free(reserved);
+    domain = ov_value_free(domain);
     return testrun_log_success();
 }
 
@@ -853,6 +920,57 @@ static int test_merge_details(void) {
 
     ldap_roles = ov_value_free(ldap_roles);
     domain = ov_value_free(domain);
+
+    /* A local role: the members LDAP gave it go when LDAP has them no
+     * more, its local members stay */
+
+    domain = parse_json("{\"roles\":{\"ops\":{\"id\":\"ops\","
+                        "\"users\":{\"carol\":true,\"alice\":null}}}}");
+    testrun(domain);
+
+    // sync 1: alice and bob (alice was a member before)
+    ldap_roles = parse_json("{\"ops\":{\"id\":\"ops\",\"users\":{"
+                            "\"alice\":null,\"bob\":null}}}");
+    testrun(ov_ldap_import_merge_roles(domain, ldap_roles, false));
+    testrun(3 == ov_value_object_count(
+                     ov_value_pointer_get(domain, "/roles/ops/users")));
+    testrun(ov_value_pointer_get(domain, "/roles/ops/ldap_users/bob"));
+    testrun(!ov_value_pointer_get(domain, "/roles/ops/ldap_users/alice"));
+    testrun(!ov_value_pointer_get(domain, "/roles/ops/ldap_users/carol"));
+    testrun(!ov_value_pointer_get(domain, "/roles/ops/ldap"));
+    ldap_roles = ov_value_free(ldap_roles);
+
+    // sync 2: alice only - bob is gone, carol and alice stay
+    ldap_roles =
+        parse_json("{\"ops\":{\"id\":\"ops\",\"users\":{\"alice\":null}}}");
+    testrun(ov_ldap_import_merge_roles(domain, ldap_roles, false));
+    testrun(!ov_value_pointer_get(domain, "/roles/ops/users/bob"));
+    testrun(ov_value_is_true(
+        ov_value_pointer_get(domain, "/roles/ops/users/carol")));
+    testrun(ov_value_pointer_get(domain, "/roles/ops/users/alice"));
+    testrun(!ov_value_pointer_get(domain, "/roles/ops/ldap_users"));
+    ldap_roles = ov_value_free(ldap_roles);
+
+    // sync 3: bob again, then the group is gone from LDAP: bob goes
+    ldap_roles =
+        parse_json("{\"ops\":{\"id\":\"ops\",\"users\":{\"bob\":null}}}");
+    testrun(ov_ldap_import_merge_roles(domain, ldap_roles, false));
+    testrun(ov_value_pointer_get(domain, "/roles/ops/users/bob"));
+    testrun(ov_value_pointer_get(domain, "/roles/ops/ldap_users/bob"));
+    // alice is not in LDAP's role but was local: stays
+    testrun(ov_value_pointer_get(domain, "/roles/ops/users/alice"));
+    ldap_roles = ov_value_free(ldap_roles);
+
+    testrun(ov_ldap_import_merge_roles(domain, empty, false));
+    testrun(ov_value_pointer_get(domain, "/roles/ops"));
+    testrun(!ov_value_pointer_get(domain, "/roles/ops/users/bob"));
+    testrun(!ov_value_pointer_get(domain, "/roles/ops/ldap_users"));
+    testrun(ov_value_pointer_get(domain, "/roles/ops/users/carol"));
+    testrun(ov_value_pointer_get(domain, "/roles/ops/users/alice"));
+    testrun(2 == ov_value_object_count(
+                     ov_value_pointer_get(domain, "/roles/ops/users")));
+
+    domain = ov_value_free(domain);
     empty = ov_value_free(empty);
 
     return testrun_log_success();
@@ -1226,7 +1344,9 @@ static bool fake_read(struct fake_ldap *server, int conn, uint8_t *buffer,
 
     size_t done = 0;
 
-    for (int i = 0; (done < length) && (i < 250); i++) {
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (done < length) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);) {
 
         if (fake_stopped(server))
             return false;
@@ -1456,7 +1576,8 @@ static int fake_count(struct fake_ldap *server, int *counter) {
  * not have read it yet */
 static bool fake_wait_unbinds(struct fake_ldap *server, int expected) {
 
-    for (int i = 0; i < 1000; i++) {
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);) {
 
         if (expected == fake_count(server, &server->unbinds))
             return true;
@@ -1698,6 +1819,34 @@ static int test_bind_with_server(void) {
 
 /*----------------------------------------------------------------------------*/
 
+struct search_collect {
+
+    int entries;
+    int fail_at;
+    char *first_cn;
+    bool first_has_mail;
+};
+
+static bool collect_entry_cb(LDAP *ld, LDAPMessage *entry, void *data) {
+
+    struct search_collect *c = data;
+    if (!entry)
+        return false;
+
+    c->entries++;
+
+    if (!c->first_cn) {
+        c->first_cn = entry_first_value(ld, entry, "cn");
+        char *mail = entry_first_value(ld, entry, "mail");
+        c->first_has_mail = (NULL != mail);
+        free(mail);
+    }
+
+    return (0 == c->fail_at) || (c->entries < c->fail_at);
+}
+
+/*----------------------------------------------------------------------------*/
+
 static int test_fetch_users_with_server(void) {
 
     struct fake_ldap server = {0};
@@ -1825,12 +1974,20 @@ static int test_fetch_users_with_server(void) {
     int searches = fake_count(&server, &server.searches);
     char *attrs[] = {"cn", NULL};
 
-    testrun(NULL == ldap_search_sync(NULL, "ou=people,dc=test", "(a=b)", attrs,
-                                     0));
-    testrun(NULL == ldap_search_sync(handle, NULL, "(a=b)", attrs, 0));
-    testrun(NULL == ldap_search_sync(handle, "", "(a=b)", attrs, 0));
-    testrun(NULL == ldap_search_sync(handle, "ou=people,dc=test", NULL, attrs,
-                                     0));
+    struct search_collect collect = {0};
+    int count = -1;
+
+    testrun(!ldap_search_each(NULL, "ou=people,dc=test", "(a=b)", attrs, 0,
+                              collect_entry_cb, &collect, &count));
+    testrun(0 == count);
+    testrun(!ldap_search_each(handle, NULL, "(a=b)", attrs, 0, collect_entry_cb,
+                              &collect, NULL));
+    testrun(!ldap_search_each(handle, "", "(a=b)", attrs, 0, collect_entry_cb,
+                              &collect, NULL));
+    testrun(!ldap_search_each(handle, "ou=people,dc=test", NULL, attrs, 0,
+                              collect_entry_cb, &collect, NULL));
+    testrun(!ldap_search_each(handle, "ou=people,dc=test", "(a=b)", attrs, 0,
+                              NULL, &collect, NULL));
 
     testrun(NULL == fetch_users_bound(NULL, "ou=people,dc=test", 0, NULL));
     testrun(NULL == fetch_users_bound(handle, NULL, 0, NULL));
@@ -1848,28 +2005,30 @@ static int test_fetch_users_with_server(void) {
     testrun(searches == fake_count(&server, &server.searches));
 
     // a filter the library refuses
-    testrun(NULL == ldap_search_sync(handle, "ou=people,dc=test", "(((", attrs,
-                                     0));
+    testrun(!ldap_search_each(handle, "ou=people,dc=test", "(((", attrs, 0,
+                              collect_entry_cb, &collect, NULL));
     testrun(searches == fake_count(&server, &server.searches));
 
-    // and the handle is still usable
-    LDAPMessage *res =
-        ldap_search_sync(handle, "ou=people,dc=test",
-                         "(objectClass=posixAccount)", attrs, 300 * 1000);
-    testrun(res);
-    testrun(8 == ldap_count_entries(handle, res));
+    // and the handle is still usable, the entries come one by one
+    testrun(ldap_search_each(handle, "ou=people,dc=test",
+                             "(objectClass=posixAccount)", attrs, 300 * 1000,
+                             collect_entry_cb, &collect, &count));
+    testrun(8 == count);
+    testrun(8 == collect.entries);
+    testrun(0 == strcmp(collect.first_cn, "Alice A."));
+    testrun(!collect.first_has_mail);
+    free(collect.first_cn);
+    collect.first_cn = NULL;
 
-    LDAPMessage *entry = ldap_first_entry(handle, res);
-    testrun(entry);
+    // a callback which fails abandons the search
+    collect = (struct search_collect){.fail_at = 3};
+    testrun(!ldap_search_each(handle, "ou=people,dc=test",
+                              "(objectClass=posixAccount)", attrs, 300 * 1000,
+                              collect_entry_cb, &collect, &count));
+    testrun(3 == count);
+    testrun(3 == collect.entries);
+    free(collect.first_cn);
 
-    char *value = entry_first_value(handle, entry, "cn");
-    testrun(value);
-    testrun(0 == strcmp(value, "Alice A."));
-    free(value);
-
-    testrun(NULL == entry_first_value(handle, entry, "mail"));
-
-    ldap_msgfree(res);
     ov_ldap_import_unbind(handle);
 
     fake_stop(&server);
@@ -2170,7 +2329,7 @@ static int test_fetch_with_server(void) {
     roles = ov_value_free(roles);
 
     /* (5) more entries than a search may return: refused, not cut off
-     * (the answer was read whole, however large). The server answers
+     * (counted while read, the search abandoned). The server answers
      * with 8 entries: limit - 1, limit. */
 
     fake_set(&server, 0, FAKE_SEARCH(fake_users), FAKE_SEARCH(fake_roles));
@@ -2371,7 +2530,8 @@ static void *terminal_writer_run(void *arg) {
 
     /* Typed once the echo is off (the input before is flushed) */
 
-    for (int i = 0; i < 2000; i++) {
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);) {
 
         struct termios state = {0};
 
@@ -2490,13 +2650,198 @@ static int test_map_members(void) {
 
 /*----------------------------------------------------------------------------*/
 
+static int test_valid_id(void) {
+
+    testrun(!ov_ldap_import_valid_id(NULL));
+    testrun(!ov_ldap_import_valid_id(""));
+    testrun(!ov_ldap_import_valid_id(".name"));
+    testrun(!ov_ldap_import_valid_id("Config.json"));
+    testrun(!ov_ldap_import_valid_id("host/a"));
+    testrun(!ov_ldap_import_valid_id("a\\b"));
+    testrun(!ov_ldap_import_valid_id("a\nb"));
+    testrun(!ov_ldap_import_valid_id("a\x7f"));
+    testrun(ov_ldap_import_valid_id("user@domain"));
+
+    char id[OV_LDAP_IMPORT_ID_MAX + 2] = {0};
+    memset(id, 'a', OV_LDAP_IMPORT_ID_MAX);
+    testrun(ov_ldap_import_valid_id(id));
+    id[OV_LDAP_IMPORT_ID_MAX] = 'a';
+    testrun(!ov_ldap_import_valid_id(id));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool file_put(const char *dir, const char *name, const char *content) {
+
+    char path[PATH_MAX] = {0};
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+
+    for (char *c = path + strlen(dir) + 1; *c; c++) {
+        if ('/' != *c)
+            continue;
+        *c = 0;
+        bool ok = (0 == mkdir(path, 0700)) || (EEXIST == errno);
+        *c = '/';
+        if (!ok)
+            return false;
+    }
+
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return false;
+    bool ok = (0 <= fputs(content, f));
+    return (0 == fclose(f)) && ok;
+}
+
+static ov_value *file_get(const char *path) {
+
+    return ov_value_json_read_file(path, ov_value_config_default(), NULL);
+}
+
+/* What ov_cc would not load is not written */
+static int test_ids_refused_by_the_db(void) {
+
+    char dir[] = "/tmp/ov_ldap_ids_XXXXXX";
+    char path[PATH_MAX] = {0};
+    testrun(mkdtemp(dir));
+
+    testrun(file_put(dir, "auth/d2/config.json",
+                     "{\"id\":\"d2\",\"users\":{\"other\":{\"id\":\"other\"},"
+                     "\"data\":{\"id\":\"data\"}},"
+                     "\"roles\":{\"r2\":{\"id\":\"r2\"},"
+                     "\"admin\":{\"id\":\"admin\"}}}"));
+    testrun(file_put(dir, "auth/d2/p2/config.json",
+                     "{\"id\":\"p2\",\"users\":{\"in_p2\":{\"id\":\"in_p2\"}}}"));
+    testrun(file_put(dir, "auth/d1/p1/config.json",
+                     "{\"id\":\"p1\",\"users\":{\"in_p1\":{\"id\":\"in_p1\"}}}"));
+    testrun(file_put(dir, "auth/.old/config.json", "no json"));
+    testrun(file_put(dir, "auth/file", "no json"));
+
+    snprintf(path, sizeof(path), "%s/auth/d1/config.json", dir);
+
+    ov_value *users = parse_json(
+        "{\"good\":{\"id\":\"good\"},\"host/a\":{\"id\":\"host/a\"},"
+        "\"other\":{\"id\":\"other\"},\"data\":{\"id\":\"data\"},"
+        "\"in_p1\":{\"id\":\"in_p1\"},\"in_p2\":{\"id\":\"in_p2\"}}");
+    ov_value *roles = parse_json(
+        "{\"r1\":{\"id\":\"r1\",\"users\":{\"good\":null,\"other\":null,"
+        "\"host/a\":null,\"later\":null}},"
+        "\"r/1\":{\"id\":\"r/1\"},\"r2\":{\"id\":\"r2\"}}");
+    testrun(users && roles);
+
+    testrun(ov_ldap_import_write_domain_file(path, "d1", users, roles));
+    // what the caller has is not changed
+    testrun(6 == ov_value_object_count(users));
+    testrun(4 == ov_value_object_count(
+                     ov_value_pointer_get(roles, "/r1/users")));
+
+    ov_value *written = file_get(path);
+    testrun(1 ==
+            ov_value_object_count(ov_value_object_get(written, "users")));
+    testrun(ov_value_pointer_get(written, "/users/good"));
+    testrun(1 ==
+            ov_value_object_count(ov_value_object_get(written, "roles")));
+    // one which is nowhere is no error, the DB drops it
+    testrun(2 == ov_value_object_count(
+                     ov_value_pointer_get(written, "/roles/r1/users")));
+    testrun(ov_value_pointer_get(written, "/roles/r1/users/good"));
+    testrun(ov_value_pointer_get(written, "/roles/r1/users/later"));
+    written = ov_value_free(written);
+
+    // what a former version wrote is repaired
+    testrun(file_put(dir, "auth/d1/config.json",
+                     "{\"id\":\"d1\",\"users\":{"
+                     "\"host/a\":{\"id\":\"host/a\",\"ldap\":true},"
+                     "\"other\":{\"id\":\"other\",\"ldap\":true}}}"));
+    testrun(ov_ldap_import_write_domain_file(path, "d1", users, NULL));
+    written = file_get(path);
+    testrun(1 ==
+            ov_value_object_count(ov_value_object_get(written, "users")));
+    testrun(ov_value_pointer_get(written, "/users/good"));
+    written = ov_value_free(written);
+
+    // a local user with the id: nothing is changed
+    testrun(file_put(dir, "auth/d1/config.json",
+                     "{\"id\":\"d1\",\"users\":{\"other\":{\"id\":\"other\","
+                     "\"password\":\"x\"}}}"));
+    testrun(!ov_ldap_import_write_domain_file(path, "d1", users, NULL));
+    written = file_get(path);
+    testrun(ov_value_pointer_get(written, "/users/other/password"));
+    testrun(!ov_value_pointer_get(written, "/users/good"));
+    written = ov_value_free(written);
+
+    // none left: not an import which removes all users
+    testrun(file_put(dir, "auth/d1/config.json",
+                     "{\"id\":\"d1\",\"users\":{\"good\":{\"id\":\"good\","
+                     "\"ldap\":true}}}"));
+    ov_value *none = parse_json("{\"host/a\":{\"id\":\"host/a\"}}");
+    testrun(!ov_ldap_import_write_domain_file(path, "d1", none, NULL));
+    none = ov_value_free(none);
+    none = ov_value_object();
+    testrun(!ov_ldap_import_write_domain_file(path, "d1", none, NULL));
+    testrun(!ov_ldap_import_write_domain_file(path, "d1", NULL, none));
+    none = ov_value_free(none);
+    written = file_get(path);
+    testrun(ov_value_pointer_get(written, "/users/good"));
+    written = ov_value_free(written);
+
+    // a DB of a later version is not changed, one of this format is
+    const struct {
+        const char *text;
+        bool known;
+    } formats[] = {{"{\"format\":2,\"written_by\":\"5.0.0\"}", false},
+                   {"{}", false},
+                   {"no json", false},
+                   {"{\"format\":1,\"minor\":4}", true}};
+
+    for (size_t i = 0; i < 4; i++) {
+        testrun(file_put(dir, "format", formats[i].text));
+        testrun(formats[i].known ==
+                ov_ldap_import_write_domain_file(path, "d1", users, NULL));
+    }
+
+    // the id of the domain
+    char other[PATH_MAX] = {0};
+    snprintf(other, sizeof(other), "%s/auth/d3/config.json", dir);
+    testrun(file_put(dir, "auth/d3/empty", ""));
+    testrun(!ov_ldap_import_write_domain_file(other, "d/3", users, NULL));
+    testrun(!ov_ldap_import_write_domain_file(other, "d2", users, NULL));
+    testrun(0 != access(other, F_OK));
+
+    // a DB which cannot be read as a whole does not load
+    testrun(file_put(dir, "auth/d2/config.json", "no json"));
+    testrun(!ov_ldap_import_write_domain_file(path, "d1", users, NULL));
+
+    // no DB: only the ids themselves are known
+    snprintf(other, sizeof(other), "%s/import.json", dir);
+    testrun(ov_ldap_import_write_domain_file(other, "d1", users, NULL));
+    written = file_get(other);
+    testrun(5 ==
+            ov_value_object_count(ov_value_object_get(written, "users")));
+    testrun(!ov_value_object_get(ov_value_object_get(written, "users"),
+                                 "host/a"));
+    written = ov_value_free(written);
+
+    users = ov_value_free(users);
+    roles = ov_value_free(roles);
+    testrun(ov_dir_tree_remove(dir));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 static int all_tests(void) {
 
     testrun_init();
     testrun_test(test_filter_escape_and_build);
     testrun_test(test_member_uid);
+    testrun_test(test_valid_id);
+    testrun_test(test_ids_refused_by_the_db);
     testrun_test(test_bind_refuses_anonymous);
     testrun_test(test_merge_users_and_roles);
+    testrun_test(test_merge_users_reserved);
     testrun_test(test_read_secret_and_domain_file);
     testrun_test(test_filter_limits);
     testrun_test(test_berval_and_member_uid);

@@ -572,6 +572,62 @@ static int test_ov_test_get_random_port(void) {
     testrun(0 < used);
     testrun(-1 == bound_port(SOCK_STREAM, used));
 
+    /* A port in use on the loopback only is in use as well: who binds the
+     * port handed out to INADDR_ANY did not get it */
+    const int types[] = {SOCK_STREAM, SOCK_DGRAM};
+    for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
+
+        int local_port = 0;
+        int local = ov_test_bind_random_port(types[t], &local_port);
+        testrun(0 <= local);
+        testrun(-1 == bound_port(types[t], local_port));
+        close(local);
+    }
+
+    /* A port in use on IPv6 only (IPV6_V6ONLY) is in use as well (only
+     * IPv4 was checked up to 4.6.7): who binds the port handed out to
+     * in6addr_any did not get it */
+    bool ipv6 = (-2 != bound_port6(SOCK_STREAM, 0));
+    testrun_log("IPv6: %s", ipv6 ? "yes" : "no");
+
+    int used6 = -1;
+    int listener6 = -1;
+
+    if (ipv6) {
+
+        for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); t++) {
+
+            int fd6 = socket(AF_INET6, types[t], 0);
+            testrun(0 <= fd6);
+            int on = 1;
+            testrun(0 == setsockopt(fd6, IPPROTO_IPV6, IPV6_V6ONLY, &on,
+                                    sizeof(on)));
+
+            struct sockaddr_in6 sa6 = {
+                .sin6_family = AF_INET6,
+                .sin6_addr = in6addr_any,
+            };
+            socklen_t len6 = sizeof(sa6);
+            testrun(0 == bind(fd6, (struct sockaddr *)&sa6, sizeof(sa6)));
+            testrun(0 == getsockname(fd6, (struct sockaddr *)&sa6, &len6));
+
+            int port6 = ntohs(sa6.sin6_port);
+            testrun(0 < port6);
+            testrun(-1 == bound_port6(types[t], port6));
+
+            // free on IPv4 (mostly), not free at all
+            testrun(!port_is_free(port6));
+
+            if (SOCK_STREAM == types[t]) {
+                testrun(0 == listen(fd6, 1));
+                listener6 = fd6;
+                used6 = port6;
+            } else {
+                close(fd6);
+            }
+        }
+    }
+
     // ... and the ports handed out can be bound, for TCP and for UDP
     for (size_t i = 0; i < 50; i++) {
 
@@ -579,15 +635,77 @@ static int test_ov_test_get_random_port(void) {
         testrun(1024 <= port);
         testrun(UINT16_MAX >= port);
         testrun(used != port);
+        testrun(used6 != port);
         testrun(port == bound_port(SOCK_STREAM, port));
         testrun(port == bound_port(SOCK_DGRAM, port));
+        if (ipv6) {
+            testrun(port == bound_port6(SOCK_STREAM, port));
+            testrun(port == bound_port6(SOCK_DGRAM, port));
+        }
+        testrun(port_is_free(port));
     }
+
+    if (0 <= listener6)
+        close(listener6);
+
+    testrun(!port_is_free(0));
+    testrun(!port_is_free(-1));
 
     close(listener);
 
     int port = unchecked_random_port();
     testrun(1024 <= port);
     testrun(UINT16_MAX > port);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int check_bind_random_port(void) {
+
+    int port = 0;
+
+    testrun(-1 == ov_test_bind_random_port(SOCK_RAW, &port));
+    testrun(-1 == port);
+
+    // a listening TCP socket: the port is taken, a client connects
+    int tcp = ov_test_bind_random_port(SOCK_STREAM, &port);
+    testrun(0 <= tcp);
+    testrun(0 < port);
+    testrun(UINT16_MAX >= port);
+    testrun(-1 == bound_port(SOCK_STREAM, port));
+    testrun(FD_CLOEXEC & fcntl(tcp, F_GETFD));
+
+    // bound to the loopback only
+    struct sockaddr_in local = {0};
+    socklen_t local_len = sizeof(local);
+    testrun(0 == getsockname(tcp, (struct sockaddr *)&local, &local_len));
+    testrun(htonl(INADDR_LOOPBACK) == local.sin_addr.s_addr);
+
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    testrun(0 <= client);
+    struct sockaddr_in sa = {
+        .sin_family = AF_INET,
+        .sin_port = htons((uint16_t)port),
+        .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+    };
+    testrun(0 == connect(client, (struct sockaddr *)&sa, sizeof(sa)));
+    int accepted = accept(tcp, 0, 0);
+    testrun(0 <= accepted);
+    close(accepted);
+    close(client);
+    close(tcp);
+
+    // UDP, port optional
+    int udp = ov_test_bind_random_port(SOCK_DGRAM, &port);
+    testrun(0 <= udp);
+    testrun(-1 == bound_port(SOCK_DGRAM, port));
+    close(udp);
+
+    udp = ov_test_bind_random_port(SOCK_DGRAM, 0);
+    testrun(0 <= udp);
+    close(udp);
 
     return testrun_log_success();
 }
@@ -601,4 +719,4 @@ OV_TEST_RUN("ov_test_tcp", test_loopback_server, test_received_after_close,
             test_server_pids,
             test_server_without_socket,
             test_ov_test_tcp_read_int, test_ov_test_tcp_send,
-            test_ov_test_get_random_port);
+            test_ov_test_get_random_port, check_bind_random_port);

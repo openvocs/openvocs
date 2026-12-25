@@ -36,6 +36,28 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <ov_base/ov_config_keys.h>
+#include <ov_base/ov_constants.h>
+#include <ov_log/ov_log.h>
+#include <ov_value/ov_value.h>
+
+/*----------------------------------------------------------------------------*/
+
+/* raw and pcm16_signed have no rate of their own: whoever gives one expects
+ * that it is resampled. It is not refused, as configurations with it are valid. */
+static inline void ov_codec_warn_sample_rate(const char *codec,
+                                             const ov_value *parameters) {
+
+    const ov_value *rate =
+        parameters ? ov_value_pointer_get(parameters, "/" OV_KEY_SAMPLE_RATE_HERTZ)
+                   : NULL;
+
+    if (rate && (OV_DEFAULT_SAMPLERATE != ov_value_get_number(rate)))
+        ov_log_warning("codec %s: %s is not looked at, the samples are taken "
+                       "for %i Hz",
+                       codec, OV_KEY_SAMPLE_RATE_HERTZ, OV_DEFAULT_SAMPLERATE);
+}
+
 /*----------------------------------------------------------------------------*/
 
 /* Whether the ranges [a, a + a_length) and [b, b + b_length) share a byte
@@ -114,6 +136,14 @@ static inline bool ov_codec_is_newer(bool seen, uint64_t last,
  * one. */
 
 struct ov_codec_struct;
+
+/* True if codec really is the built-in implementation (checked by the type
+ * magic, not by the id string - a plugin may be installed under a built-in
+ * id) */
+bool ov_codec_g711_is_builtin(struct ov_codec_struct const *codec);
+bool ov_codec_opus_is_builtin(struct ov_codec_struct const *codec);
+bool ov_codec_amr_wb_is_builtin(struct ov_codec_struct const *codec);
+bool ov_codec_mp3_is_builtin(struct ov_codec_struct const *codec);
 
 bool ov_codec_g711_encode_size_ok(struct ov_codec_struct const *codec,
                                   size_t length, size_t max_out_length);

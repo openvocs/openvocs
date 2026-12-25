@@ -56,4 +56,13 @@
 #include "ov_turn_attr_xor_peer_address.h"
 #include "ov_turn_attr_xor_relayed_address.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif /* ov_stun_attributes_rfc8656_h */

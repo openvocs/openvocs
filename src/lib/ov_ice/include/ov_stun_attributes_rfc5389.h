@@ -51,4 +51,13 @@
 
 #include "ov_stun_software.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif /* ov_stun_attributes_rfc5389_h */

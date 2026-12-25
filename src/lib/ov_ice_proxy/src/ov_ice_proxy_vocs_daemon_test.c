@@ -181,8 +181,23 @@ int test_ov_ice_proxy_vocs_daemon_config_from_value(void) {
                 (0 == i) ? val : ov_value_object_get(val, "control"));
         testrun(0 == strcmp("proxy1", config.control.name));
         testrun(10020 == config.control.connection.socket.port);
+        // the default password of the services, never in the clear
+        testrun(0 == strcmp(OV_ICE_PROXY_VOCS_DAEMON_PASSWORD_DIR
+                            OV_PEER_LOGIN_LOCAL_DEFAULT_FILE,
+                            config.login.path));
+        testrun(!config.plaintext);
     }
 
+    val = ov_value_free(val);
+
+    val = ov_value_json_decode(
+        "{\"control\":{\"service\":{\"plaintext\":true,\"login\":"
+        "{\"path\":\"/x/y\"}}}}");
+    testrun(val);
+    ov_ice_proxy_vocs_daemon_config config =
+        ov_ice_proxy_vocs_daemon_config_from_value(val);
+    testrun(0 == strcmp("/x/y", config.login.path));
+    testrun(config.plaintext);
     val = ov_value_free(val);
     return testrun_log_success();
 }
@@ -211,12 +226,15 @@ int test_configuration(void) {
                       control.app, (ov_io_socket_config){.socket = socket}));
 
     // registered, but no proxy without a config
+    ov_ice_proxy_vocs_daemon_config daemon_config = {
+        .loop = loop,
+        .io = io,
+        .control.connection.socket = socket,
+        .control.limits.retry_usec = 100000};
+    snprintf(daemon_config.login.path, sizeof(daemon_config.login.path), "%s",
+             PASSWORD_PATH);
     ov_ice_proxy_vocs_daemon *daemon =
-        ov_ice_proxy_vocs_daemon_create((ov_ice_proxy_vocs_daemon_config){
-            .loop = loop,
-            .io = io,
-            .control.connection.socket = socket,
-            .control.limits.retry_usec = 100000});
+        ov_ice_proxy_vocs_daemon_create(daemon_config);
     testrun(daemon);
     testrun(daemon == ov_ice_proxy_vocs_daemon_cast(daemon));
     WAIT(1 == control.daemons);
@@ -232,44 +250,27 @@ int test_configuration(void) {
     testrun(NULL == daemon->proxy);
     testrun(0 == control.proxies);
 
-    // nor without a login, or with a disallowed/symlinked password file
-    char link_pw[128] = {0};
-    snprintf(link_pw, sizeof(link_pw), "/tmp/ov_ice_proxy_daemon_pw_link_%i",
-             getpid());
-    unlink(link_pw);
-    testrun(0 == symlink(PASSWORD_PATH, link_pw));
-
-    const char *bad_paths[] = {NULL, "/etc/passwd", "/tmp/../etc/passwd",
-                               link_pw};
+    /* nor with a manager over TCP which is not at a loopback address: the
+     * control does not allow plaintext, whatever it says, and the file it
+     * names is not used */
+    const char *logins[] = {"", "\"login\":{\"path\":\"/etc/passwd\"},",
+                            "\"login\":{\"path\":\"" PASSWORD_PATH "\"},"};
     char refused[2048] = {0};
-    for (size_t i = 0; i < sizeof(bad_paths) / sizeof(bad_paths[0]); i++) {
-        if (bad_paths[i]) {
-            snprintf(
-                refused, sizeof(refused),
-                "{\"proxy\":{\"multiplexing\":false,"
-                "\"ssl\":{\"certificate\":\"%s\",\"key\":\"%s\"},"
-                "\"login\":{\"path\":\"%s\"},"
-                "\"manager\":{\"host\":\"127.0.0.1\",\"port\":%i,\"type\":\"TCP\"},"
-                "\"external\":{\"host\":\"127.0.0.1\",\"port\":0,\"type\":\"UDP\"},"
-                "\"internal\":{\"host\":\"127.0.0.1\",\"port\":0,\"type\":\"UDP\"}}}",
-                OV_TEST_CERT, OV_TEST_CERT_KEY, bad_paths[i], socket.port);
-        } else {
-            snprintf(
-                refused, sizeof(refused),
-                "{\"proxy\":{\"multiplexing\":false,"
-                "\"ssl\":{\"certificate\":\"%s\",\"key\":\"%s\"},"
-                "\"manager\":{\"host\":\"127.0.0.1\",\"port\":%i,\"type\":\"TCP\"},"
-                "\"external\":{\"host\":\"127.0.0.1\",\"port\":0,\"type\":\"UDP\"},"
-                "\"internal\":{\"host\":\"127.0.0.1\",\"port\":0,\"type\":\"UDP\"}}}",
-                OV_TEST_CERT, OV_TEST_CERT_KEY, socket.port);
-        }
+    for (size_t i = 0; i < sizeof(logins) / sizeof(logins[0]); i++) {
+        snprintf(
+            refused, sizeof(refused),
+            "{\"proxy\":{\"multiplexing\":false,\"plaintext\":true,"
+            "\"ssl\":{\"certificate\":\"%s\",\"key\":\"%s\"},%s"
+            "\"manager\":{\"host\":\"192.0.2.1\",\"port\":%i,\"type\":\"TCP\"},"
+            "\"external\":{\"host\":\"127.0.0.1\",\"port\":0,\"type\":\"UDP\"},"
+            "\"internal\":{\"host\":\"127.0.0.1\",\"port\":0,\"type\":\"UDP\"}}}",
+            OV_TEST_CERT, OV_TEST_CERT_KEY, logins[i], socket.port);
         control.config = refused;
         testrun(tell_changed(&control));
         run_msec(loop, 200);
         testrun(NULL == daemon->proxy);
         testrun(0 == control.proxies);
     }
-    unlink(link_pw);
 
     // started once it is assigned, and registers at the manager
     char dynamic[2048] = {0};
@@ -322,6 +323,12 @@ int test_configuration(void) {
  *
  *      ------------------------------------------------------------------------
  */
+
+static bool password_path_allowed(const char *path) {
+
+    return ov_peer_login_path_allowed(path,
+                                      OV_ICE_PROXY_VOCS_DAEMON_PASSWORD_DIR);
+}
 
 int test_password_path_allowed(void) {
 

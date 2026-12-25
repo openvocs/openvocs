@@ -29,7 +29,7 @@
 */
 #include "../include/ov_value_api.h"
 
-#include <math.h>
+#include <ov_base/ov_error_codes.h>
 #include <ov_base/ov_id.h>
 #include <ov_base/ov_time.h>
 
@@ -112,18 +112,55 @@ ov_value *ov_value_api_get_parameter(const ov_value *val) {
 
 /*----------------------------------------------------------------------------*/
 
-uint64_t ov_value_api_get_error_code(const ov_value *val) {
+/* What says that there is no error: nothing, null, false, "", {} and [] */
+static bool is_no_error(const ov_value *error) {
 
-    /* Only a number which fits is cast: a negative number, one too big or
-     * NaN is the code 0. */
+    if (!error || ov_value_is_null(error))
+        return true;
 
-    double code = ov_value_get_number(
-        ov_value_object_get(ov_value_api_get_error(val), OV_VALUE_API_KEY_CODE));
+    if (ov_value_is_object(error))
+        return 0 == ov_value_object_count(error);
 
-    if (!(code >= 0) || (code >= 18446744073709551616.0))
+    if (ov_value_is_array(error))
+        return 0 == ov_value_array_count(error);
+
+    if (ov_value_is_string(error)) {
+        const char *text = ov_value_get_string(error);
+        return !text || (0 == text[0]);
+    }
+
+    return ov_value_is_bool(error) && !ov_value_get_bool(error);
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The code of what is in "error" of a message. An error whose code is none (not
+ * there, no number, negative, too big, NaN) was the code 0 as without an error:
+ * a request which had failed was taken for one which had not. */
+static uint64_t code_of(const ov_value *error) {
+
+    if (is_no_error(error))
         return 0;
 
+    const ov_value *value = ov_value_object_get(error, OV_VALUE_API_KEY_CODE);
+
+    if (!ov_value_is_number(value))
+        return OV_ERROR_CODE_PROCESSING_ERROR;
+
+    const double code = ov_value_get_number(value);
+
+    // only a number which fits is cast
+    if (!(code >= 0) || (code >= 18446744073709551616.0))
+        return OV_ERROR_CODE_PROCESSING_ERROR;
+
     return (uint64_t)code;
+}
+
+/*----------------------------------------------------------------------------*/
+
+uint64_t ov_value_api_get_error_code(const ov_value *val) {
+
+    return code_of(ov_value_api_get_error(val));
 }
 
 /*----------------------------------------------------------------------------*/
@@ -151,12 +188,7 @@ bool ov_value_api_get_error_parameter(const ov_value *val, uint64_t *code,
 
     } else {
 
-        double num =
-            ov_value_get_number(ov_value_pointer_get(error, "/" OV_VALUE_API_KEY_CODE));
-        if (!isfinite(num) || (num < 0.0) || (num >= (double)UINT64_MAX))
-            *code = 0;
-        else
-            *code = (uint64_t)num;
+        *code = code_of(error);
         *desc = ov_value_get_string(
             ov_value_pointer_get(error, "/" OV_VALUE_API_KEY_DESCRIPTION));
     }

@@ -366,21 +366,16 @@ ov_io *ov_io_create(ov_io_config config) {
         self->ip_counts = ov_dict_create(ip_cfg);
     }
 
-    self->reconnects.list = ov_list_create(
-        (ov_list_config){.item.free = ov_data_pointer_free});
-
-    self->reconnects.cancelled =
-        ov_list_create((ov_list_config){.item.free = ov_data_pointer_free});
+    self->reconnects.list =
+        ov_list_create((ov_list_config){.item.free = reconnect_free});
 
     atomic_init(&self->reconnects.in_flight, 0);
 
-    if (!self->connections || !self->ip_counts || !self->reconnects.list ||
-        !self->reconnects.cancelled)
+    if (!self->connections || !self->ip_counts || !self->reconnects.list)
         goto error;
 
     self->timer.reconnects = ov_event_loop_timer_set(
-        self->config.loop, self->config.limits.reconnect_interval_usec, self,
-        run_reconnect);
+        self->config.loop, reconnect_interval(self), self, run_reconnect);
 
     self->timer.timeouts = ov_event_loop_timer_set(
         self->config.loop, self->config.limits.timeout_usec, self,
@@ -494,8 +489,8 @@ OV_IO_INTERNAL ov_io *ov_io_free_finish(ov_io *self) {
         ov_domain_array_free(self->domain.size, self->domain.array);
 
     self->reconnects.list = ov_list_free(self->reconnects.list);
-    self->reconnects.cancelled = ov_list_free(self->reconnects.cancelled);
     connecting_clear(self);
+    flights_purge(self, true);
 
     self->json_io_buffer = io_json_buffer_free(self->json_io_buffer);
 
@@ -607,15 +602,12 @@ int ov_io_open_listener(ov_io *self, ov_io_socket_config config) {
     conn->established = true;
     conn->config = config;
 
-    if (!open_listener_ctx(self, conn)){
-        ov_dict_del(self->connections, (void*) (intptr_t) socket);
+    if (!open_listener_ctx(self, conn) || !set_events(self, conn, false)) {
+
+        // never open: the close callback is not called (within this call)
+        conn->config.callbacks = (ov_io_callback){0};
+        ov_dict_del(self->connections, (void *)(intptr_t)socket);
         goto error;
-    }
-
-    if (!set_events(self, conn, false)){
-
-        ov_dict_del(self->connections, (void*) (intptr_t) socket);
-         goto error;
     }
 
     ov_log_debug("created listener %s:%i", config.socket.host,
@@ -694,17 +686,21 @@ static uint64_t value_get_limit(const ov_value *conf, const char *pointer) {
     const ov_value *v = ov_value_pointer_get(conf, pointer);
     if (ov_value_is_int(v)) {
         int64_t n = ov_value_get_int(v);
-        if ((n < 1) || ((uint64_t)n > 1000000000000000ULL))
+        if (0 == n)
             return 0;
-        return (uint64_t)n;
+        if ((n > 0) && ((uint64_t)n <= 1000000000000000ULL))
+            return (uint64_t)n;
+    } else if (ov_value_is_double(v)) {
+        double number = ov_value_get_double(v);
+        if (0.0 == number)
+            return 0;
+        if ((number >= 1.0) && (number <= 1e15))
+            return (uint64_t)number;
     }
 
-    if (ov_value_is_double(v)) {
-        double number = ov_value_get_double(v);
-        if (!(number >= 1.0) || (number > 1e15))
-            return 0;
-        return (uint64_t)number;
-    }
+    if (v && !ov_value_is_null(v))
+        ov_log_warning("config %s is no valid number - the default is used",
+                       pointer);
 
     return 0;
 }
@@ -762,6 +758,9 @@ static ov_socket_configuration socket_config_from_value(
 
     return config;
 error:
+    // none at all is no error, a broken one cannot be told from it otherwise
+    if (object && !ov_value_is_null(object))
+        ov_log_error("socket config broken (type, host or port) - ignored");
     return default_values;
 }
 
@@ -899,6 +898,7 @@ ov_io_config ov_io_config_from_value(const ov_value *input) {
 
 ov_io_https_config ov_io_https_config_from_value(const ov_value *input){
 
+    // browsers send Origin: one without is a client which says so
     ov_io_https_config config = {0};
 
     const ov_value *conf = ov_value_object_get(input, "webserver");
@@ -908,8 +908,8 @@ ov_io_https_config ov_io_https_config_from_value(const ov_value *input){
     config.socket = socket_config_from_value(
         ov_value_object_get(conf, "socket"), (ov_socket_configuration){0});
 
-    if (ov_value_is_true(ov_value_object_get(conf, "require_origin")))
-        config.require_origin = true;
+    if (ov_value_is_false(ov_value_object_get(conf, "require_origin")))
+        config.allow_missing_origin = true;
 
     return config;
 }
@@ -951,8 +951,13 @@ bool ov_io_close_permanent(ov_io *self, int socket) {
         return false;
 
     Connection *conn = ov_dict_get(self->connections, (void *)(intptr_t)socket);
-    if (conn)
-        conn->config.auto_reconnect = false;
+
+    /* Called by its close callback: it is gone already, and is queued for the
+     * reconnect once the callback returned */
+    if (!conn)
+        return closing_forget_reconnect(self, socket);
+
+    conn->config.auto_reconnect = false;
 
     return ov_dict_del(self->connections, (void *)(intptr_t)socket);
 }
@@ -962,23 +967,20 @@ bool ov_io_close_permanent(ov_io *self, int socket) {
 struct sockets_of_userdata {
 
     const void *userdata;
+    uint64_t mark;
     size_t count;
-    DropTarget *entries;
 };
 
 /*----------------------------------------------------------------------------*/
 
-static bool collect_sockets_of_userdata(const void *key, void *val,
-                                        void *data) {
+static bool mark_sockets_of_userdata(const void *key, void *val, void *data) {
 
-    if (!key)
-        return true;
-
+    UNUSED(key); // the fd, 0 is one
     Connection *conn = (Connection *)val;
     struct sockets_of_userdata *found = (struct sockets_of_userdata *)data;
 
     if (!conn || !found)
-        return false;
+        return true;
 
     bool match = (conn->config.callbacks.userdata == found->userdata) ||
                  (conn->https.callbacks.userdata == found->userdata);
@@ -998,58 +1000,72 @@ static bool collect_sockets_of_userdata(const void *key, void *val,
 
     // closed for good, no reconnect is queued by the close
     conn->config.auto_reconnect = false;
-
-    found->entries[found->count].socket = (int)(intptr_t)key;
-    found->entries[found->count].id = conn->id;
+    conn->close_mark = found->mark;
     found->count++;
     return true;
 }
 
 /*----------------------------------------------------------------------------*/
 
+/* (a dict may be changed while it is walked: what the close callbacks close is
+ * not visited any more, what they open has no mark) */
+static bool close_marked_socket(const void *key, void *val, void *data) {
+
+    Connection *conn = (Connection *)val;
+    struct sockets_of_userdata *found = (struct sockets_of_userdata *)data;
+
+    if (conn && (conn->close_mark == found->mark))
+        ov_dict_del(conn->io->connections, key);
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+struct callbacks_of_userdata {
+
+    ov_dict *dict;
+    const void *userdata;
+};
+
+/*----------------------------------------------------------------------------*/
+
+static bool remove_callback_of_userdata(const void *key, void *val,
+                                        void *data) {
+
+    struct callbacks_of_userdata *find = data;
+    const Callback *cb = val;
+
+    if (cb && (cb->userdata == find->userdata))
+        ov_dict_del(find->dict, key);
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Needs no memory: userdata is freed by the caller, whatever happens here */
 static void remove_userdata_callbacks_and_owner(ov_io *self,
                                                 const void *userdata) {
 
     // remove any WebSocket URI callbacks bound to this userdata (prevent UAF)
     for (size_t i = 0; i < self->domain.size; i++) {
 
-        ov_dict *uris = self->domain.array[i].event_handler.uri;
-        if (!uris)
-            continue;
+        struct callbacks_of_userdata find = {
+            .dict = self->domain.array[i].event_handler.uri,
+            .userdata = userdata};
 
-        ov_list *keys = ov_dict_get_keys(uris, NULL);
-        if (!keys)
-            continue;
-
-        void *iter = keys->iter(keys);
-        void *k = NULL;
-        while (iter) {
-            iter = keys->next(keys, iter, &k);
-            if (!k)
-                continue;
-            Callback *cb = ov_dict_get(uris, k);
-            if (cb && (cb->userdata == userdata))
-                ov_dict_del(uris, k);
-        }
-        keys = ov_list_free(keys);
+        if (find.dict)
+            ov_dict_for_each(find.dict, &find, remove_callback_of_userdata);
     }
 
     // no owner any more
-    if (self->owners) {
+    for (size_t i = ov_list_count(self->owners); i > 0; i--) {
 
-        size_t owners = ov_list_count(self->owners);
+        struct owner *owner = ov_list_get(self->owners, i);
 
-        for (size_t i = 0; i < owners; i++) {
-
-            struct owner *owner = ov_list_queue_pop(self->owners);
-
-            if (!owner)
-                break;
-
-            if ((owner->userdata == userdata) ||
-                !ov_list_queue_push(self->owners, owner))
-                owner = ov_data_pointer_free(owner);
-        }
+        if (owner && (owner->userdata == userdata))
+            ov_list_delete(self->owners, i);
     }
 }
 
@@ -1057,85 +1073,49 @@ static void remove_userdata_callbacks_and_owner(ov_io *self,
 
 ssize_t ov_io_close_userdata(ov_io *self, const void *userdata) {
 
-    ov_list *kept = NULL;
-
-    struct sockets_of_userdata found = {.userdata = userdata};
-
     if (!ov_io_cast(self) || !userdata)
         return -1;
 
+    /* The caller frees userdata afterwards, whatever this returns: nothing
+     * in here may fail, so nothing is allocated. */
+
+    struct sockets_of_userdata found = {.userdata = userdata,
+                                        .mark = ++self->close_marks};
+
     io_enter_scope(self);
 
-    size_t connections = (size_t)ov_dict_count(self->connections);
+    /* Those whose close callbacks run right now, e.g. the one which calls
+     * this: not in connections any more, but queued for a reconnect
+     * afterwards */
+    closing_forget_userdata(self, userdata);
 
-    if (0 != connections) {
+    ov_dict_for_each(self->connections, &found, mark_sockets_of_userdata);
 
-        found.entries = calloc(connections, sizeof(DropTarget));
-        if (!found.entries)
-            goto error;
+    // (also if one of the callbacks frees the io, which waits for this)
+    if (0 != found.count)
+        ov_dict_for_each(self->connections, &found, close_marked_socket);
 
-        if (!ov_dict_for_each(self->connections, &found,
-                              collect_sockets_of_userdata))
-            goto error;
+    /* Reconnects which are with a thread right now are cancelled, then the
+     * ones waiting for their turn: they connected with the userdata again.
+     *
+     * The lock is held for a moment by the threads only, it is waited for. */
 
-        for (size_t i = 0; i < found.count; i++) {
-            if (self->free_requested)
-                break;
-            if (connection_get(self, found.entries[i].socket,
-                               found.entries[i].id)) {
-                ov_dict_del(self->connections,
-                            (void *)(intptr_t)found.entries[i].socket);
-            }
-        }
+    flights_cancel(self, userdata);
+
+    if (!ov_thread_lock_lock(&self->reconnects.lock)) {
+
+        ov_log_error("%s lock of the reconnects failed", self->config.name);
+        remove_userdata_callbacks_and_owner(self, userdata);
+        io_leave_scope(self);
+        return -1;
     }
 
-    found.entries = ov_data_pointer_free(found.entries);
+    for (size_t i = ov_list_count(self->reconnects.list); i > 0; i--) {
 
-    /* Reconnects waiting for their turn: they connected with the userdata
-     * again. Those which are with a thread right now are cancelled, see
-     * reconnects.cancelled. */
+        Reconnect *item = ov_list_get(self->reconnects.list, i);
 
-    kept = ov_list_create((ov_list_config){.item.free = ov_data_pointer_free});
-    if (!kept)
-        goto error;
-
-    if (!ov_thread_lock_lock(&self->reconnects.lock))
-        goto error;
-
-    Reconnect *conf = ov_list_queue_pop(self->reconnects.list);
-
-    while (conf) {
-
-        if (conf->config.callbacks.userdata == userdata) {
-            conf = ov_data_pointer_free(conf);
-        } else if (!ov_list_queue_push(kept, conf)) {
-            conf = ov_data_pointer_free(conf);
-        }
-
-        conf = ov_list_queue_pop(self->reconnects.list);
-    }
-
-    ov_list_free(self->reconnects.list);
-    self->reconnects.list = kept;
-    kept = NULL;
-
-    if (0 != atomic_load(&self->reconnects.in_flight)) {
-
-        Cancelled *cancelled = calloc(1, sizeof(Cancelled));
-
-        if (cancelled) {
-
-            cancelled->userdata = userdata;
-            cancelled->serial = self->reconnects.serial;
-
-            if (!ov_list_queue_push(self->reconnects.cancelled, cancelled))
-                cancelled = ov_data_pointer_free(cancelled);
-        }
-
-        if (!cancelled) {
-            ov_thread_lock_unlock(&self->reconnects.lock);
-            goto error;
-        }
+        if (item && (item->config.callbacks.userdata == userdata))
+            ov_list_delete(self->reconnects.list, i);
     }
 
     ov_thread_lock_unlock(&self->reconnects.lock);
@@ -1143,15 +1123,6 @@ ssize_t ov_io_close_userdata(ov_io *self, const void *userdata) {
     remove_userdata_callbacks_and_owner(self, userdata);
     io_leave_scope(self);
     return (ssize_t)found.count;
-
-error:
-    /* Always detach owner/URI callbacks even on partial failure to prevent UAF
-     * when the caller proceeds to free userdata. */
-    remove_userdata_callbacks_and_owner(self, userdata);
-    ov_data_pointer_free(found.entries);
-    ov_list_free(kept);
-    io_leave_scope(self);
-    return -1;
 }
 
 /*----------------------------------------------------------------------------*/

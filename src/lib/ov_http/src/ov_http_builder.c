@@ -205,7 +205,7 @@ ov_http_message *ov_http_create_request(ov_http_message_config config,
     if (request.method.length > msg->config.header.max_bytes_method_name)
         goto error;
 
-    if (request.uri.length > PATH_MAX)
+    if (request.uri.length > OV_HTTP_MAX_URI_BYTES)
         goto error;
 
     if (http_has_crlf_mem(request.method.start, request.method.length) ||
@@ -264,7 +264,7 @@ ov_http_message *ov_http_create_request_string(ov_http_message_config config,
     if (method_len > msg->config.header.max_bytes_method_name)
         goto error;
 
-    if (uri_len > PATH_MAX)
+    if (uri_len > OV_HTTP_MAX_URI_BYTES)
         goto error;
 
     if (http_has_crlf_str(method) || http_has_crlf_str(uri))

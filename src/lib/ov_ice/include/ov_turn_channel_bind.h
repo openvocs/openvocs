@@ -30,6 +30,10 @@
 #ifndef ov_turn_channel_bind_h
 #define ov_turn_channel_bind_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define TURN_CHANNEL_BIND 0x009 /**< TURN ChannelBind method identifier (RFC 8656). */
 #include "ov_stun_frame.h"
 #include <stdbool.h>
@@ -52,5 +56,10 @@
         @param length          length of the attribute buffer (at least)
 */
 bool ov_turn_method_is_channel_bind(const uint8_t *frame, size_t length);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_turn_channel_bind_h */

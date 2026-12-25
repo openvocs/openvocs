@@ -196,6 +196,18 @@ int test_ov_linked_list_create(void) {
 
 /*---------------------------------------------------------------------------*/
 
+static bool (*push_of_list)(ov_list *, void *) = NULL;
+static int pushes_left = 0;
+
+static bool push_failing(ov_list *self, void *item) {
+
+    if (0 >= pushes_left) return false;
+    --pushes_left;
+    return push_of_list(self, item);
+}
+
+/*----------------------------------------------------------------------------*/
+
 int check_insert(void) {
 
     ov_list *list = ov_linked_list_create((ov_list_config){0});
@@ -534,6 +546,40 @@ int check_linked_foreign_list(void) {
     return testrun_log_success();
 }
 
+/* Without memory halfway, the list is as it was */
+int check_shrink_after_failure(void) {
+
+    ov_list *list = ov_linked_list_create((ov_list_config){0});
+    testrun(list);
+    int item = 1;
+    testrun(list->push(list, &item));
+
+    push_of_list = list->push;
+    list->push = push_failing;
+
+    for (int insert = 0; insert < 2; insert++) {
+        for (pushes_left = 0; pushes_left < 5;) {
+
+            const int left = pushes_left;
+            testrun(insert ? !list->insert(list, 7, &item)
+                           : !list->set(list, 7, &item, NULL));
+            testrun(1 == list->count(list));
+            testrun(&item == list->get(list, 1));
+            pushes_left = left + 1;
+        }
+    }
+
+    pushes_left = 100;
+    testrun(list->set(list, 7, &item, NULL));
+    testrun(7 == list->count(list));
+    testrun(&item == list->get(list, 7));
+
+    testrun(NULL == list->free(list));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int all_tests(void) {
 
     testrun_init();
@@ -544,6 +590,7 @@ int all_tests(void) {
     testrun_test(get_entity_at_position_test);
 
     testrun_test(check_insert);
+    testrun_test(check_shrink_after_failure);
     testrun_test(check_linked_foreign_list);
 
     OV_LIST_PERFORM_INTERFACE_TESTS(ov_linked_list_create);

@@ -34,6 +34,10 @@
 #ifndef ov_source_file_h
 #define ov_source_file_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 typedef struct ov_source_file_config ov_source_file_config;
 
 #include <stdio.h>
@@ -141,5 +145,10 @@ bool ov_source_file_create_project(ov_source_file_config *config);
 */
 char *ov_source_file_insert_at_each_line(const char *text, const char *intro,
                                          const char *outro);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_source_file_h */

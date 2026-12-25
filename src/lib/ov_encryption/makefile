@@ -47,7 +47,7 @@ OV_FLAGS       += `pkg-config --cflags libsrtp2`
 OV_LIBS        = -L$(OV_LIBDIR)
 
 OV_LIBS       += -l ov_log$(OV_EDITION)
-OV_TEST_LIBS  += -l ov_net$(OV_EDITION)
+OV_LIBS       += -l ov_net$(OV_EDITION)
 OV_LIBS       += -l ov_value$(OV_EDITION)
 OV_LIBS       += -l ov_base$(OV_EDITION)
 

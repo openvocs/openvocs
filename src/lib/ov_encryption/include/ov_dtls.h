@@ -38,6 +38,10 @@
 #include <ov_net/ov_socket.h>
 #include <pthread.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /**
  * Default DTLS-SRTP protection profile list.
  *
@@ -142,6 +146,8 @@ typedef struct {
 
     uint64_t reconnect_interval_usec; /**< Handshake retransmission/reconnect interval in microseconds. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 } ov_dtls_config;
 
 /*
@@ -220,6 +226,11 @@ const char *ov_dtls_type_to_string(ov_dtls_type type);
 
 /**
  * Return the underlying OpenSSL SSL_CTX of this DTLS instance, or NULL.
+ *
+ * To be called in the thread of the loop of the config, for each new
+ * handshake: if the timer which rotates the cookie keys could not be set
+ * again (nor its retry after 1 s), the keys are renewed and the timer is
+ * set here.
  */
 SSL_CTX *ov_dtls_get_ctx(ov_dtls *self);
 
@@ -341,6 +352,8 @@ typedef struct ov_dtls_bio_filter {
     const char *name;              /**< Human-readable OpenSSL BIO_METHOD name. */
     ov_dtls_bio_write_fn write_fn; /**< Underlying datagram write callback. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 } ov_dtls_bio_filter;
 
 /** Static initializer for an ov_dtls_bio_filter instance. */
@@ -373,10 +386,79 @@ void ov_dtls_bio_filter_deinit(ov_dtls_bio_filter *filter);
 BIO *ov_dtls_bio_filter_create_bio(ov_dtls_bio_filter *filter, void *user_data);
 
 /**
+ * Open a private key file to be read, the check of the keys of ov_dtls and
+ * ov_io: a regular file (a link to one is followed) which others may not
+ * access in any way and its group may not write to (`st_mode & 0027`:
+ * refused, logged, errno EPERM; root:openvocs 0640 is accepted), and which
+ * is of root or of the effective user of the process (else refused, logged,
+ * errno EPERM). So is one with an ACL by which others may read or change it:
+ * a user other than root, the owner and the effective one, or a group, but
+ * for a group of the process which may read, on Linux
+ * (ov_config_fd_acl_is_private). One which is executable by its group, or
+ * readable by the group of a file which is not of root, is warned of.
+ *
+ * @return the descriptor (blocking, close-on-exec), -1 on error (errno
+ *         EINVAL for no path or no regular file, EPERM for the mode, the
+ *         owner or the ACL, else that of open)
+ */
+int ov_dtls_private_key_open(const char *path);
+
+/**
+ * Use the PEM private key of @p path (checked by ov_dtls_private_key_open)
+ * in @p ctx. The key is read from the descriptor checked, not by its path
+ * again. The password callback of @p ctx, if any, is used.
+ *
+ * @return false on error (errno set; a key OpenSSL refused leaves its
+ *         errors queued)
+ */
+bool ov_dtls_ctx_use_private_key_file(SSL_CTX *ctx, const char *path);
+
+/**
  * Load PEM certificate chain and matching private key into an OpenSSL SSL_CTX.
+ * The key is checked and read as by ov_dtls_ctx_use_private_key_file: one
+ * others may access, or its group may write to, is refused.
  */
 bool ov_dtls_ctx_load_certificates(SSL_CTX *ctx, const char *cert,
                                    const char *key, const char *label);
+
+/** Days left of a certificate below which a warning is logged */
+#define OV_DTLS_CERTIFICATE_WARNING_DAYS 30
+
+/**
+ * The days a certificate of @p ctx is still valid: the first one of its chain
+ * (own certificate and intermediates) to expire counts.
+ *
+ * @param ctx the context, with its certificate loaded
+ * @param days set to the full days left, negative if expired
+ * @return false if there is no certificate, or its time cannot be read
+ */
+bool ov_dtls_ctx_certificate_days(SSL_CTX *ctx, int *days);
+
+/**
+ * Log how long the certificate of @p ctx is still valid: an error if it is
+ * expired, a warning below OV_DTLS_CERTIFICATE_WARNING_DAYS, else an info.
+ * An intermediate of its chain which is expired, or below these days, is a
+ * warning of its own: only peers which need it refuse the certificate.
+ * A certificate is read when a context is made: a renewed file is used once
+ * the service is restarted, and says so.
+ *
+ * @param ctx the context, with its certificate loaded
+ * @param name whose certificate it is, e.g. its path
+ * @return false if there is no certificate
+ */
+bool ov_dtls_ctx_log_expiry(SSL_CTX *ctx, const char *name);
+
+/**
+ * As ov_dtls_ctx_log_expiry, once a day only: to be called from time to time.
+ *
+ * @param ctx the context, with its certificate loaded
+ * @param name whose certificate it is, e.g. its path
+ * @param last_usec when it was logged last, 0 to log it now; kept by the
+ *                  caller
+ * @return true if it was logged now
+ */
+bool ov_dtls_ctx_log_expiry_daily(SSL_CTX *ctx, const char *name,
+                                  uint64_t *last_usec);
 
 /**
  * Export DTLS-SRTP keying material (RFC 5764 §4.2 / RFC 7714) from a completed
@@ -491,5 +573,10 @@ bool ov_dtls_client_hello_cookie(const uint8_t *buffer, size_t size,
  */
 bool ov_dtls_starts_other_handshake(const SSL *ssl, const uint8_t *buffer,
                                     size_t size);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_dtls_h */

@@ -114,6 +114,10 @@ bool ov_turn_create_permission(uint8_t *start, size_t length, uint8_t **next,
     if (length < required)
         goto error;
 
+    // the length of the header has 16 bit
+    if (required - 20 > UINT16_MAX)
+        goto error;
+
     // write header
 
     if (!memset(start, 0, required))

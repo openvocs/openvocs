@@ -47,11 +47,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         const ov_value *pa =
             ov_value_object_get(json, OV_AUTH_KEY_PARALLEL);
 
-        bool is_scrypt = (bs != NULL) || (pa != NULL);
-        if (is_scrypt) {
-            double n = wf ? ov_value_get_number(wf) : 0;
-            double r = bs ? ov_value_get_number(bs) : 0;
-            double p = pa ? ov_value_get_number(pa) : 0;
+        const double r = bs ? ov_value_get_number(bs) : 0;
+        const double p = pa ? ov_value_get_number(pa) : 0;
+
+        // as ov_password_is_valid(): 0 is as if it was missing
+        if ((0 != r) || (0 != p)) {
+            const double n = wf ? ov_value_get_number(wf) : 0;
             if ((n > 1024 && n <= 1048576) || (r > 8 && r <= 1024) ||
                 (p > 2 && p <= 65535))
                 skip_expensive = true;

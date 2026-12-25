@@ -31,6 +31,7 @@
 */
 #include "ov_vocs_db_persistance_internal.h"
 
+#include <ctype.h>
 #include <sys/file.h>
 #include <ov_arch/ov_arch_compile.h>
 #include <ov_arch/ov_arch_memory.h>
@@ -128,7 +129,8 @@ static bool write_json_fd(int fd, const ov_value *value, bool pretty) {
 
     len = strlen(buffer);
 
-    if (len >= IMPL_MAX_JSON_FILE_BYTES) {
+    // (with the newline: as the one which is read)
+    if (!ov_disk_json_fits(value, len + 1)) {
         ov_log_error("DB file of %zu bytes not saved: it could not be loaded",
                      len);
         goto done;
@@ -330,6 +332,81 @@ done:
 
 
 /*
+ *  The directory of an entity (domain or project) within parent, a new one
+ *  of the tree being written: path/<key> if the file system takes it.
+ *
+ *  Ids are compared exactly, the file system may not: on one which ignores
+ *  case or normalization (APFS, HFS+, NTFS, ...) "P" and "p" are the same
+ *  name, mkdir of the second failed with EEXIST and with it every save of
+ *  auth, of all domains, until one of them was deleted. A name the file
+ *  system refuses (EILSEQ of an id which is no UTF-8 there, ...) failed
+ *  each save the same way.
+ *
+ *  The id is the "id" of config.json, the name of the directory is not
+ *  read (auth_load_domain): such an entity is written to another name,
+ *  "~<n>-<the letters and digits of the id>", the first n free.
+ */
+#define IMPL_ENTITY_DIR_ALT_MAX 100000
+
+static bool make_entity_dir(char *path, size_t size, const char *parent,
+                            const char *key) {
+
+    if (!path_join(path, size, parent, key))
+        return false;
+
+    if (0 == IMPL_MKDIR(path, IMPL_DIR_MODE))
+        return true;
+
+    int err = errno;
+
+    if ((EEXIST != err) && (EILSEQ != err) && (EINVAL != err) &&
+        (ENAMETOOLONG != err)) {
+        ov_log_error("failed to create directory %s: %s", path,
+                     ov_arch_strerror(err, (char[128]){0}, 128));
+        return false;
+    }
+
+    char plain[65] = {0};
+    size_t len = 0;
+
+    for (const char *c = key; *c && (len + 1 < sizeof(plain)); ++c) {
+
+        if (isalnum((unsigned char)*c) || ('-' == *c) || ('_' == *c))
+            plain[len++] = *c;
+    }
+
+    for (unsigned n = 1; n <= IMPL_ENTITY_DIR_ALT_MAX; ++n) {
+
+        char name[96] = {0};
+        snprintf(name, sizeof(name), "~%u-%s", n, plain);
+
+        if (!path_join(path, size, parent, name))
+            return false;
+
+        if (0 == IMPL_MKDIR(path, IMPL_DIR_MODE)) {
+
+            // only EEXIST is about another entity
+            ov_log_warning("entity %s of %s saved as %s: the file system %s "
+                           "(%s)",
+                           ov_string_sanitize(key), parent, name,
+                           (EEXIST == err)
+                               ? "takes the id for another one"
+                               : "refuses the id as name of a directory",
+                           ov_arch_strerror(err, (char[128]){0}, 128));
+            return true;
+        }
+
+        if (EEXIST != errno)
+            break;
+    }
+
+    ov_log_error("failed to create a directory for %s in %s: %s",
+                 ov_string_sanitize(key), parent,
+                 ov_arch_strerror(errno, (char[128]){0}, 128));
+    return false;
+}
+
+/*
  *  Write some entity (domain or project) to path/<key>:
  *
  *      {
@@ -367,16 +444,11 @@ bool ov_vocs_db_persistance_i_save_config(const char *key, ov_value *item, void 
         goto error;
     }
 
-    if (!path_join(path, sizeof(path), container->path, (const char *)key) ||
+    if (!make_entity_dir(path, sizeof(path), container->path,
+                         (const char *)key) ||
         !path_join(file, sizeof(file), path,
                    OV_VOCS_DB_PERSISTANCE_CONFIG_FILE))
         goto error;
-
-    if (0 != IMPL_MKDIR(path, IMPL_DIR_MODE)) {
-        ov_log_error("failed to create directory %s: %s", path,
-                     ov_arch_strerror(errno, (char[128]){0}, 128));
-        goto error;
-    }
 
     if (!ov_value_copy((void **)&copy, entity))
         goto error;
@@ -668,7 +740,7 @@ static bool auth_write(ov_vocs_db_persistance *self, const ov_value *out,
 
     const char *root = self->config.path;
 
-    if (!root_dir_ensure(root))
+    if (!root_dir_ensure(root) || !ov_disk_format_check(root, "DB"))
         goto done;
 
     if (!path_join(auth, sizeof(auth), root, IMPL_AUTH_DIR) ||
@@ -698,6 +770,8 @@ static bool auth_write(ov_vocs_db_persistance *self, const ov_value *out,
 
     if (!cleanup_leftovers(root, auth_exists))
         goto done;
+
+    ov_disk_format_write(root);
 
     /* mkdtemp creates the directory with mode 0700 */
     if (!mkdtemp(tmp)) {
@@ -837,8 +911,8 @@ static bool auth_saved_once(ov_vocs_db_persistance *self) {
 /**
     Write state.json via a temporary file, after auth if there is none yet.
 
-    If the DB has no state (eject returns NULL) there is nothing to save,
-    which is success: an existing state.json is kept as it is.
+    If the DB has no state (eject returns NULL with errno 0) there is nothing
+    to save, which is success: an existing state.json is kept as it is.
 */
 static bool persist_state(ov_vocs_db_persistance *self, bool skip_unchanged) {
 
@@ -868,13 +942,22 @@ static bool persist_state(ov_vocs_db_persistance *self, bool skip_unchanged) {
         goto done;
 
     out = ov_vocs_db_eject(db, OV_VOCS_DB_TYPE_STATE);
+    const int err = out ? 0 : errno;
     db_release(self, db);
+
+    // there is a state, but no memory to take it out: it is not saved
+    if (0 != err) {
+        ov_log_error("DB failed to save state to %s: %s", self->config.path,
+                     ov_arch_strerror(err, (char[128]){0}, 128));
+        goto done;
+    }
+
     if (!out)
         return true;
 
     const char *root = self->config.path;
 
-    if (!root_dir_ensure(root))
+    if (!root_dir_ensure(root) || !ov_disk_format_check(root, "DB"))
         goto done;
 
     if (!auth_saved_once(self))
@@ -896,6 +979,8 @@ static bool persist_state(ov_vocs_db_persistance *self, bool skip_unchanged) {
         result = true;
         goto done;
     }
+
+    ov_disk_format_write(root);
 
     /* mkstemp creates the file with mode 0600 */
     int fd = mkstemp(tmp);
@@ -1005,7 +1090,7 @@ static ov_value *read_regular_json_file(const char *path) {
         return NULL;
     }
 
-    if ((st.st_size < 0) || ((uint64_t)st.st_size > IMPL_MAX_JSON_FILE_BYTES)) {
+    if ((st.st_size < 0) || ((uint64_t)st.st_size > OV_DISK_JSON_MAX_BYTES)) {
         ov_log_error("%s exceeds maximum allowed size", path);
         close(fd);
         return NULL;
@@ -1038,14 +1123,8 @@ static ov_value *read_regular_json_file(const char *path) {
 
     /* Written by this DB: with the limits for input of others it saved what
      * it did not load again (100000 nodes are a state of 100 users with 10
-     * roles and 35 loops each). There are less nodes than bytes. */
-    ov_value_config limits = ov_value_config_default();
-    limits.limits.max_depth = OV_VALUE_MAX_DEPTH_LIMIT;
-    limits.limits.max_nodes = IMPL_MAX_JSON_FILE_BYTES;
-    limits.limits.max_string_length = IMPL_MAX_JSON_FILE_BYTES;
-    limits.limits.max_input_size = IMPL_MAX_JSON_FILE_BYTES;
-
-    ov_value *val = ov_value_json_parse(buf, done, limits, NULL);
+     * roles and 35 loops each). */
+    ov_value *val = ov_value_json_parse(buf, done, ov_disk_json_limits(), NULL);
     ov_arch_explicit_bzero(buf, done);
     free(buf);
     return val;
@@ -1307,6 +1386,10 @@ ov_vocs_db_persistance_i_load_unlocked(ov_vocs_db_persistance *self) {
         !path_join(state, sizeof(state), root, IMPL_STATE_FILE))
         goto blocked;
 
+    // one of a later version may be anything, also one without auth
+    if (!ov_disk_format_check(root, "DB"))
+        goto blocked;
+
     if (0 != lstat(auth, &st)) {
 
         if (ENOENT != errno) {
@@ -1338,7 +1421,12 @@ ov_vocs_db_persistance_i_load_unlocked(ov_vocs_db_persistance *self) {
     bool injected = db && ov_vocs_db_inject(db, OV_VOCS_DB_TYPE_AUTH, val);
     db_release(self, db);
     if (!injected) {
-        ov_log_error("DB refused the data loaded from %s", auth);
+        ov_log_error("DB refused the data loaded from %s: the error above "
+                     "tells the id. Correct it in "
+                     "%s/<domain>/" OV_VOCS_DB_PERSISTANCE_CONFIG_FILE
+                     " (of a project: %s/<domain>/<project>/"
+                     OV_VOCS_DB_PERSISTANCE_CONFIG_FILE ")",
+                     auth, auth, auth);
         val = ov_value_free(val);
         goto blocked;
     }

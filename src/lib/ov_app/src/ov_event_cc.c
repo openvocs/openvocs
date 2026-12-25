@@ -28,6 +28,7 @@
         ------------------------------------------------------------------------
 */
 #include "../include/ov_event_cc.h"
+#include "../include/ov_app_protocol.h"
 #include <ov_arch/ov_arch_memory.h>
 #include <ov_base/ov_utils.h>
 
@@ -137,6 +138,9 @@ static void cb_io_connected(void *userdata, int connection){
         msg = ov_value_free(msg);
         return;
     }
+
+    // (an optional one)
+    (void)ov_app_protocol_set(par);
 
     char *str = ov_value_json_encode(msg);
 
@@ -433,6 +437,8 @@ static bool redact_object_item(const char *key, ov_value *val, void *data){
     struct container_redact *c = (struct container_redact*) data;
 
     if ((0 == strcasecmp(key, OV_EVENT_CC_KEY_PASSWORD)) ||
+        (0 == strcasecmp(key, "current_password")) ||
+        (0 == strcasecmp(key, "new_password")) ||
         (0 == strcasecmp(key, "pass")) ||
         (0 == strcasecmp(key, "session")) ||
         (0 == strcasecmp(key, "secret")) ||
@@ -486,18 +492,85 @@ static bool redact_array_item(size_t index, ov_value *item, void *data){
 
 /*----------------------------------------------------------------------------*/
 
-/* The password of ICE within an SDP ("a=ice-pwd:..."), in place */
+/* Sensitive SDP tokens redacted in place: ICE password ("ice-pwd:...") and
+ * RFC 4568 SDES-SRTP keying material ("inline:...", case-insensitive). */
+static void redact_sdp_token(char *str, size_t len, const char *token,
+                             size_t token_len, const char *delims) {
+
+    if (!str || (len < token_len) || (0 == token_len)) return;
+
+    for (size_t i = 0; i + token_len <= len; ) {
+        bool match = true;
+        for (size_t j = 0; j < token_len; j++) {
+            unsigned char a = (unsigned char)str[i + j];
+            unsigned char b = (unsigned char)token[j];
+            if ((a >= 'A') && (a <= 'Z')) a = (unsigned char)(a + ('a' - 'A'));
+            if ((b >= 'A') && (b <= 'Z')) b = (unsigned char)(b + ('a' - 'A'));
+            if (a != b) {
+                match = false;
+                break;
+            }
+        }
+        if (!match) {
+            i++;
+            continue;
+        }
+        i += token_len;
+        while ((i < len) && str[i] && !strchr(delims, str[i])) {
+            str[i] = '*';
+            i++;
+        }
+    }
+}
+
 static void redact_sdp(const ov_value *value){
 
-    static const char key[] = "ice-pwd:";
+    static const char ice_key[] = "ice-pwd:";
+    static const char sdes_key[] = "inline:";
 
     char *str = (char *)ov_value_get_string(value);
+    if (!str) return;
 
-    while (str && (NULL != (str = strstr(str, key)))){
+    size_t len = ov_value_get_string_len(value);
+    if (0 == len) return;
 
-        str += sizeof(key) - 1;
+    redact_sdp_token(str, len, ice_key, sizeof(ice_key) - 1, " \r\n");
+    redact_sdp_token(str, len, sdes_key, sizeof(sdes_key) - 1, "|; \r\n");
+}
 
-        for (; *str && !strchr(" \r\n", *str); str++) *str = '*';
+static void cleanse_value_strings(ov_value *value, size_t depth);
+
+static bool cleanse_obj_cb(const char *key, ov_value *val, void *data) {
+
+    UNUSED(key);
+    size_t *depth = data;
+    cleanse_value_strings(val, *depth + 1);
+    return true;
+}
+
+static bool cleanse_arr_cb(size_t index, ov_value *val, void *data) {
+
+    UNUSED(index);
+    size_t *depth = data;
+    cleanse_value_strings(val, *depth + 1);
+    return true;
+}
+
+static void cleanse_value_strings(ov_value *value, size_t depth) {
+
+    if (!value || (depth > OV_VALUE_MAX_DEPTH_LIMIT)) return;
+
+    const char *s = ov_value_get_string(value);
+    if (s) {
+        size_t len = ov_value_get_string_len(value);
+        if (len > 0) ov_arch_explicit_bzero((void *)s, len);
+        return;
+    }
+
+    if (ov_value_is_object(value)) {
+        ov_value_object_for_each(value, &depth, cleanse_obj_cb);
+    } else if (ov_value_is_array(value)) {
+        ov_value_array_for_each(value, &depth, cleanse_arr_cb);
     }
 }
 
@@ -529,10 +602,9 @@ static bool redact_value(ov_value *value, size_t depth){
             const char *key =
                 ov_value_get_string(ov_value_array_get(c.secrets, i));
 
-            const char *old_str =
-                ov_value_get_string(ov_value_object_get(value, key));
-            if (old_str)
-                ov_arch_explicit_bzero((void *)old_str, strlen(old_str));
+            ov_value *old_val = ov_value_object_get(value, key);
+            if (old_val)
+                cleanse_value_strings(old_val, depth + 1);
 
             ov_value *val = ov_value_string(OV_EVENT_CC_REDACTED);
 
@@ -572,6 +644,8 @@ ov_value *ov_event_cc_redact(const ov_value *msg){
 
     return copy;
 error:
+    if (copy)
+        cleanse_value_strings(copy, 0);
     ov_value_free(copy);
     return NULL;
 }

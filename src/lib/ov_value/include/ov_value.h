@@ -78,6 +78,10 @@
 
 #include <ov_base/ov_data_function.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -143,10 +147,15 @@ typedef struct ov_value_error {
     char message[256];        /**< Human-readable error message. */
 
 } ov_value_error;
+/* The layout is frozen: no member is added to it. */
 
 /*----------------------------------------------------------------------------*/
 
-/** Parser resource limits and decoding options. */
+/** Parser resource limits and decoding options.
+ *
+ *  A config of zeros is NOT the default: it has the default limits, but every
+ *  option is false, e.g. duplicate keys are accepted. Begin with
+ *  ov_value_config_default(). */
 typedef struct ov_value_config {
 
     /** Resource bounds (0 selects OV_VALUE_DEFAULT_*). */
@@ -168,6 +177,7 @@ typedef struct ov_value_config {
 
     } options; /**< Format-specific behavioral flags. */
 
+    uint64_t reserved[8]; /**< For later versions, MUST be 0. */
 } ov_value_config;
 
 /*----------------------------------------------------------------------------*/
@@ -198,7 +208,11 @@ ov_value *ov_value_true(void);
 ov_value *ov_value_false(void);
 /** Allocate a 64-bit signed integer value. */
 ov_value *ov_value_int(int64_t value);
-/** Allocate an IEEE-754 double value. */
+/** Allocate an IEEE-754 double value.
+ *
+ *  NOTE NaN and +/-infinity are kept, but ov_value_json_encode* and
+ *  ov_value_yaml_encode* write them as null (without an error): such a
+ *  value does not round-trip through JSON or YAML. */
 ov_value *ov_value_double(double value);
 /** Allocate a numeric value from a double. */
 ov_value *ov_value_number(double value);
@@ -222,6 +236,11 @@ ov_value *ov_value_object_with_capacity(size_t capacity);
  *  A value in an array or object is refused (its parent frees it): detach
  *  it first (ov_value_array_remove, ov_value_object_remove ...); DEBUG
  *  builds abort on it.
+ *
+ *  NOTE The strings, bytes and keys are NOT wiped: they stay in the memory
+ *  which is freed until it is used again, as with ov_value_clear. (The JSON
+ *  functions wipe the buffers of their own only.) Who holds a secret in a
+ *  value overwrites it before.
  *  @returns NULL, or self if self is in an array or object (not freed).
  */
 void *ov_value_free(void *self);
@@ -463,6 +482,9 @@ ov_value *ov_value_json_read_file(const char *path, ov_value_config config,
 /**
  *  Encode value to compact JSON (caller must free result).
  *
+ *  A double which is NaN or infinite has no JSON number: it is written as
+ *  null, silently (read back as null, not as a double).
+ *
  *  A string with a NUL byte (see ov_value_string_len) is written with the
  *  JSON escape of NUL, which ov_value_json_parse refuses on purpose (as
  *  YAML, TOML and CBOR do), as readers of ov_value_get_string would see
@@ -470,6 +492,8 @@ ov_value *ov_value_json_read_file(const char *path, ov_value_config config,
  *  Such a value does not round-trip: use bytes for binary content.
  */
 char *ov_value_json_encode(const ov_value *value);
+/* (A double without fraction, as 5.0 or 1e15, is read back as OV_VALUE_INT: JSON
+ * has one kind of number. ov_value_equals takes both for equal.) */
 /** Encode value to pretty-printed JSON with indent_spaces indentation. */
 char *ov_value_json_encode_pretty(const ov_value *value, size_t indent_spaces);
 /**
@@ -481,6 +505,11 @@ char *ov_value_json_encode_pretty(const ov_value *value, size_t indent_spaces);
  *  (directory not writable, more hard links, owner or mode not to be kept:
  *  see ov_file_write_atomic) it is written in place, not atomic: a reader
  *  or a crash may see the file empty or in part then.
+ *
+ *  NOTE The encoders and write functions of all formats write a value of any
+ *  size, and nested up to 256 levels. What is beyond the limits of a
+ *  ov_value_config (the default one: 128 levels, 100000 nodes) is refused
+ *  when it is read again: read it with the limits it needs.
  */
 bool ov_value_json_write_file(const char *path, const ov_value *value,
                               bool pretty);
@@ -503,6 +532,7 @@ ov_value *ov_value_yaml_parse_stream(const char *buffer, size_t size,
                                      ov_value_error *err);
 
 /** Decode a NUL-terminated YAML 1.2 string with default configuration. */
+/* (explicit keys, "? key", are no part of what is read: an error) */
 ov_value *ov_value_yaml_decode(const char *string);
 
 /** Read and parse a YAML 1.2 file using ov_file_read(). */
@@ -510,6 +540,10 @@ ov_value *ov_value_yaml_read_file(const char *path, ov_value_config config,
                                   ov_value_error *err);
 
 /** Encode value to block-style YAML 1.2 (caller must free result).
+ *
+ * NOTE A double which is NaN or infinite is written as null, silently (not
+ * as .nan / .inf), as with ov_value_json_encode; so are the other encoders
+ * of YAML.
  *
  * NOTE A key of more than 1024 characters is written as any other one. YAML
  * 1.2 does not allow that: ov_value_yaml_parse reads it, others may not. */
@@ -626,6 +660,11 @@ bool ov_value_toml_write_file(const char *path, const ov_value *value);
 
 #ifdef __cplusplus
 }
+#endif
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
 #endif
 
 #endif /* ov_value_h */

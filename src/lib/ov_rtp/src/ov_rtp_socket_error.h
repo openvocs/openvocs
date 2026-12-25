@@ -41,7 +41,13 @@
 
 /*----------------------------------------------------------------------------*/
 
-/* 0 is "no error": an error event whose error somebody else took already. */
+/* 0 is "no error": an error event whose error somebody else took already.
+ *
+ * What an ICMP message sets at a connected socket (of ov_rtp_buffering_io,
+ * whose user may have connected it) is an answer to one datagram, whatever
+ * its code, and anybody may send one: the socket was taken out of the loop
+ * for the codes 2 (protocol), 4 (too big), 7 (host unknown) and 8 (host
+ * isolated). A network which is down comes up again. */
 static inline bool ov_rtp_socket_error_is_transient(int err) {
 
     switch (err) {
@@ -56,6 +62,13 @@ static inline bool ov_rtp_socket_error_is_transient(int err) {
     case ENOBUFS:
     case EHOSTUNREACH:
     case ENETUNREACH:
+    case ENETDOWN:
+    case EHOSTDOWN:
+    case ENOPROTOOPT:
+    case EMSGSIZE:
+#ifdef ENONET
+    case ENONET:
+#endif
         return true;
 
     default:

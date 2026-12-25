@@ -14,6 +14,22 @@ how to build and run them (`scripts/ci.sh fuzz`).
 `ov_fault_alloc.c`: lets allocations fail, one after the other, used by
 `scripts/ci.sh fault`.
 
+## e2e
+
+Used by `scripts/ci.sh e2e` and `smoke`: `ov_e2e_media_client.c`, the audio of
+a client instead of a browser, and `ov_e2e_password_dir.c`, which gives the
+services another directory for their password files.
+
+## js
+
+`voice_client_test.mjs`: tests of the voice client (`scripts/ci.sh js`, needs
+node or jsc).
+
+## certificate
+
+`ov_test_certificate.c` is linked to each unit test: it copies the test
+certificates for the user who runs it.
+
 ## conformance
 
 The TOML and YAML parsers of ov_value against toml-test and

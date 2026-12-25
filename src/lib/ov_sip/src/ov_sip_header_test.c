@@ -938,6 +938,64 @@ static bool valid(const char *string, uint16_t expect) {
 
 /*----------------------------------------------------------------------------*/
 
+/* A malformed line ends the values, it is not skipped */
+int test_ov_sip_message_value_next_malformed(void) {
+
+    ov_sip_message *msg = parse(
+        "OPTIONS sip:b@b SIP/2.0\r\n"
+        "Via: SIP/2.0/UDP victim>;branch=z9hG4bKa\r\n"
+        "Via: SIP/2.0/UDP 10.0.0.1;branch=z9hG4bKb\r\n"
+        "Route: <sip:a;lr>, <sip:b;lr\r\n"
+        "Route: <sip:c;lr>\r\n"
+        "Require: foo\r\n"
+        "To: <sip:b@b>\r\nFrom: <sip:a@a>;tag=1\r\nCall-ID: 1@a\r\n"
+        "CSeq: 1 OPTIONS\r\n\r\n");
+    testrun(msg);
+
+    ov_sip_value_iterator iter = {0};
+    ov_memory_pointer item = {0};
+
+    // the malformed top Via: no Via, not the one behind it
+    testrun(!ov_sip_message_value_next(msg, "Via", &iter, &item));
+    testrun(ov_sip_value_iterator_malformed(&iter));
+    testrun(!ov_sip_message_value_next(msg, "Via", &iter, &item));
+    testrun(ov_sip_value_iterator_malformed(&iter));
+    testrun(!ov_sip_message_values_valid(msg, "Via"));
+
+    ov_sip_via via = {0};
+    testrun(!ov_sip_message_get_via(msg, &via));
+
+    // items before the malformed one are there, nothing behind it
+    iter = (ov_sip_value_iterator){0};
+    testrun(ov_sip_message_value_next(msg, "Route", &iter, &item));
+    testrun(ov_sip_pointer_equals(item, "<sip:a;lr>"));
+    testrun(!ov_sip_value_iterator_malformed(&iter));
+    testrun(!ov_sip_message_value_next(msg, "Route", &iter, &item));
+    testrun(ov_sip_value_iterator_malformed(&iter));
+    testrun(!ov_sip_message_values_valid(msg, "Route"));
+
+    // the end is no malformed
+    iter = (ov_sip_value_iterator){0};
+    testrun(ov_sip_message_value_next(msg, "Require", &iter, &item));
+    testrun(!ov_sip_message_value_next(msg, "Require", &iter, &item));
+    testrun(!ov_sip_value_iterator_malformed(&iter));
+    testrun(ov_sip_message_values_valid(msg, "Require"));
+    testrun(ov_sip_message_values_valid(msg, "Record-Route"));
+
+    testrun(!ov_sip_value_iterator_malformed(NULL));
+    testrun(!ov_sip_message_values_valid(NULL, "Via"));
+    testrun(!ov_sip_message_values_valid(msg, NULL));
+
+    uint16_t code = 0;
+    testrun(!ov_sip_message_validate(msg, &code));
+    testrun(400 == code);
+
+    msg = ov_sip_message_free(msg);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_ov_sip_message_validate(void) {
 
     uint16_t code = 0;
@@ -973,6 +1031,31 @@ int test_ov_sip_message_validate(void) {
     testrun(valid(REQ VIA VIA TO FROM CALL CSEQ END, 0));
     testrun(valid(REQ VIA "Via: SIP/2.0/UDP\r\n" TO FROM CALL CSEQ END, 400));
     testrun(valid(REQ "Via: SIP/3.0/UDP host\r\n" TO FROM CALL CSEQ END, 400));
+
+    /* a list line which is malformed (brackets, quotes which do not end)
+     * was skipped: the Via behind a malformed top one was taken */
+
+    testrun(valid(REQ "Via: SIP/2.0/UDP victim>;branch=z9hG4bKa\r\n" VIA TO
+                      FROM CALL CSEQ END,
+                  400));
+    testrun(valid(REQ VIA "Via: SIP/2.0/UDP x;branch=\"z9hG4bKa\r\n" TO FROM
+                      CALL CSEQ END,
+                  400));
+    testrun(valid(REQ VIA TO FROM CALL CSEQ
+                  "Record-Route: <sip:p1;lr>>\r\n"
+                  "Record-Route: <sip:p2;lr>\r\n" END,
+                  400));
+    testrun(valid(REQ VIA TO FROM CALL CSEQ "Route: <sip:p1;lr\r\n" END, 400));
+    testrun(valid(REQ VIA TO FROM CALL CSEQ "Require: foo>bar\r\n" END, 400));
+    testrun(valid(REQ VIA TO FROM CALL CSEQ "Proxy-Require: <x\r\n" END,
+                  400));
+    testrun(valid(REQ VIA TO FROM CALL CSEQ "Contact: \"a <sip:a@a>\r\n" END,
+                  400));
+    testrun(valid(REQ VIA TO FROM CALL CSEQ "Supported: a>\r\n" END, 400));
+    testrun(valid(REQ VIA TO FROM CALL CSEQ
+                  "Record-Route: <sip:p1;lr>, <sip:p2;lr>\r\n"
+                  "Require: foo, bar\r\nContact: \"a, b\" <sip:a@a>\r\n" END,
+                  0));
 
     /* the method of CSeq is the one of the request, with its case */
 
@@ -1012,8 +1095,27 @@ int test_ov_sip_message_validate(void) {
 
     testrun(valid("SIP/2.0 200 OK\r\n" VIA TO FROM CALL CSEQ END, 0));
     testrun(valid("SIP/2.0 699 \r\n" VIA TO FROM CALL CSEQ END, 0));
+    /* codes below 100 are not even parsed (000 would be taken for a
+     * request), 7xx .. 9xx are parsed and refused */
     testrun(valid("SIP/2.0 700 x\r\n" VIA TO FROM CALL CSEQ END, 400));
-    testrun(valid("SIP/2.0 099 x\r\n" VIA TO FROM CALL CSEQ END, 400));
+    testrun(valid("SIP/2.0 999 x\r\n" VIA TO FROM CALL CSEQ END, 400));
+    testrun(!parse("SIP/2.0 099 x\r\n" VIA TO FROM CALL CSEQ END));
+    testrun(!parse("SIP/2.0 000 x\r\n" VIA TO FROM CALL CSEQ END));
+
+    /* the validation refuses them still, e.g. in a message changed after
+     * parsing */
+    ov_sip_message *changed =
+        parse("SIP/2.0 200 OK\r\n" VIA TO FROM CALL CSEQ END);
+    testrun(changed);
+    changed->status.code = 700;
+    code = 0;
+    testrun(!ov_sip_message_validate(changed, &code));
+    testrun(400 == code);
+    changed->status.code = 99;
+    code = 0;
+    testrun(!ov_sip_message_validate(changed, &code));
+    testrun(400 == code);
+    changed = ov_sip_message_free(changed);
     testrun(valid("SIP/2.0 200 OK\r\n" TO FROM CALL CSEQ END, 400));
 
 #undef VIA
@@ -1716,6 +1818,7 @@ int all_tests(void) {
     testrun_test(test_ov_sip_uri_parse);
     testrun_test(test_ov_sip_uri_equal);
     testrun_test(test_ov_sip_value_next);
+    testrun_test(test_ov_sip_message_value_next_malformed);
     testrun_test(test_ov_sip_address_parse);
     testrun_test(test_ov_sip_via_parse);
     testrun_test(test_ov_sip_cseq_parse);

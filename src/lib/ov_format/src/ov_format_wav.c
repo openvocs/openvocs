@@ -71,6 +71,14 @@
         * The sizes in the headers are updated after each chunk written, a
           file is a valid WAV file at any time, whether it was closed or not.
         * More audio than a 32 bit size can state (about 4 GiB) is refused.
+        * ov_format_open reads files of OV_FORMAT_FILE_READ_MAX_OCTETS
+          (512 MiB) at most: a warning is logged once when the file written
+          grows beyond that, it cannot be read again by ov_format_open.
+        * If the sizes cannot be updated for audio which was written, the
+          write returns -1 and the format has failed for good: each further
+          write is refused (written again, the same audio was there twice),
+          and to ready (close) it fails. This sets the sizes once more
+          nevertheless, the audio written may be readable then.
         * A data chunk of odd size gets its pad octet when the format is
           readied (closed), the RIFF size counts it.
 
@@ -78,6 +86,7 @@
 */
 
 #include "../include/ov_format_wav.h"
+#include "ov_format_internal.h"
 #include <ov_arch/ov_byteorder.h>
 #include <ov_base/ov_constants.h>
 #include <ov_base/ov_file.h>
@@ -121,6 +130,18 @@ typedef struct {
 
         // Writing: the pad octet behind a data chunk of odd size is written
         bool pad_written;
+
+        // Writing: beyond what ov_format_open reads, warned about once
+        bool reader_limit_warned;
+
+        /* Writing: the lower layer is a file, its octets are the ones of
+         * the WAV layer (other layers, e.g. crypt, are not read by
+         * ov_format_open as is) */
+        bool on_file;
+
+        /* Writing: audio was written, but the sizes could not be updated.
+         * No write is accepted any more, see sizes_failed() */
+        bool failed;
 
     } payload;
 
@@ -827,6 +848,8 @@ static bool write_wav_headers(ov_format *f, ov_format_wav_options *opts,
 
 /*----------------------------------------------------------------------------*/
 
+static bool overwrite_size(ov_format *f, size_t offset, uint32_t size);
+
 static void *create_data_writing(ov_format *f, ov_format_wav_options *opts) {
 
     wave_data *wdata = calloc(1, sizeof(wave_data));
@@ -872,10 +895,37 @@ static void *create_data_writing(ov_format *f, ov_format_wav_options *opts) {
         goto error;
     }
 
+    /* The sizes in the headers are overwritten with each chunk written: a
+     * lower layer which cannot overwrite (crypt e.g.) made a WAV of size 0
+     * with each write reported as failed although written. A lower layer
+     * without overwrite is refused before anything is written to it (the
+     * headers written before were left in it). */
+    internal const *lower = ov_format_i_internal(f);
+
+    if ((0 == lower) || (0 == lower->overwrite)) {
+
+        ov_log_error("Cannot write WAV on a lower layer which cannot "
+                     "overwrite (%s)",
+                     f->type ? f->type : "?");
+        goto error;
+    }
+
     if (!write_wav_headers(f, &wdata->parameters, &wdata->payload.offset)) {
 
         goto error;
     }
+
+    /* One which has overwrite, but fails it: probed with the size written
+     * just now (0), refused. */
+    if (!overwrite_size(f, PAYLOAD_SIZE_OFFSET, 0)) {
+
+        ov_log_error("Cannot write WAV on a lower layer which cannot "
+                     "overwrite (%s)",
+                     f->type ? f->type : "?");
+        goto error;
+    }
+
+    wdata->payload.on_file = (FILE_TYPE == f->type);
 
     return wdata;
 
@@ -988,6 +1038,36 @@ static bool ready_data_write_nocheck(ov_format *f, wave_data *wdata) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The audio is written, its sizes are not. Whoever got an error writes the
+ * same audio again, it would be there twice: the failure is for good. */
+static ssize_t sizes_failed(wave_data *wdata) {
+
+    wdata->payload.failed = true;
+    return -1;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A file larger than ov_format_open reads: told once - if the WAV is
+ * written to a file directly, whose size are the octets of the WAV layer */
+static void warn_reader_limit(wave_data *wdata) {
+
+    const uint64_t file_octets = (uint64_t)wdata->payload.offset +
+                                 (uint64_t)wdata->payload.bytes_written;
+
+    if (!wdata->payload.on_file || wdata->payload.reader_limit_warned ||
+        (OV_FORMAT_FILE_READ_MAX_OCTETS >= file_octets))
+        return;
+
+    wdata->payload.reader_limit_warned = true;
+
+    ov_log_warning("WAV file written beyond %llu octets: ov_format_open "
+                   "does not read it again",
+                   (unsigned long long)OV_FORMAT_FILE_READ_MAX_OCTETS);
+}
+
+/*----------------------------------------------------------------------------*/
+
 static ssize_t impl_write_chunk(ov_format *f, ov_buffer const *chunk,
                                 void *data) {
 
@@ -1018,6 +1098,13 @@ static ssize_t impl_write_chunk(ov_format *f, ov_buffer const *chunk,
         ov_log_error("WAV file full: %zu octets of audio, %zu more would "
                      "exceed the 32 bit sizes of WAV",
                      wdata->payload.bytes_written, chunk->length);
+        goto error;
+    }
+
+    if (wdata->payload.failed) {
+
+        ov_log_error("WAV not written: the sizes in its headers could not be "
+                     "updated before");
         goto error;
     }
 
@@ -1057,7 +1144,13 @@ static ssize_t impl_write_chunk(ov_format *f, ov_buffer const *chunk,
 
         if (0 > written) {
 
-            update_sizes(f, wdata);
+            const bool updated = update_sizes(f, wdata);
+
+            /* The pad octet was written with audio and is counted in the
+             * sizes: told as written, as a short write */
+            if (0 < bytes_written)
+                return updated ? bytes_written : sizes_failed(wdata);
+
             goto error;
         }
 
@@ -1066,8 +1159,10 @@ static ssize_t impl_write_chunk(ov_format *f, ov_buffer const *chunk,
     }
 
     if (!update_sizes(f, wdata)) {
-        goto error;
+        return sizes_failed(wdata);
     }
+
+    warn_reader_limit(wdata);
 
     return bytes_written;
 
@@ -1128,7 +1223,7 @@ static bool impl_ready_format(ov_format *f, void *data) {
 
     if (OV_WRITE == mode) {
 
-        return ready_data_write_nocheck(f, wdata);
+        return ready_data_write_nocheck(f, wdata) && !wdata->payload.failed;
     }
 
 error:

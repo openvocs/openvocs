@@ -28,7 +28,9 @@
     ---------------------------------------------------------------------------
 */
 
-import ov_Role from "/lib/ov_object_model/ov_role_model.js";
+import ov_Role from "../ov_object_model/ov_role_model.js";
+
+const ADMIN_ROLE = "admin"; // of each domain and project
 
 export default class ov_Role_List {
     #roles;
@@ -50,10 +52,14 @@ export default class ov_Role_List {
     }
 
     sort() {
-        this.#roles = new Map([...this.#roles].sort(
-            (a, b) => (a[1].project > b[1].project) ? 1 : (
-                (b[1].project > a[1].project) ? -1 : (
-                    (a[1].name > b[1].name) ? 1 : (b[1].name > a[1].name) ? -1 : 0))));
+        this.#roles = new Map([...this.#roles].sort((a, b) => {
+            const pa = String(a[1].project ?? "");
+            const pb = String(b[1].project ?? "");
+            if (pa !== pb) return pa > pb ? 1 : -1;
+            const na = String(a[1].name ?? "");
+            const nb = String(b[1].name ?? "");
+            return na > nb ? 1 : (nb > na ? -1 : 0);
+        }));
     }
 
     reset() {
@@ -70,10 +76,14 @@ export default class ov_Role_List {
 
     static parse(json) {
         let roles = new this();
+        if (!json || typeof json !== "object")
+            return roles;
         for (let id of Object.keys(json)) {
             let role = ov_Role.parse(id, json[id]);
-            if (role.has_layout)
-                roles.add(ov_Role.parse(id, json[id]));
+            // Without a layout the loops are placed one after the other. The
+            // role of the admins grants no loop.
+            if (role.has_layout || id !== ADMIN_ROLE)
+                roles.add(role);
         }
         return roles;
     }

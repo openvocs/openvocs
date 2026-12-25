@@ -67,11 +67,11 @@ function socket_fields(path, label, host, port, type = "TCP") {
  * The files of a host, the defaults of all services:
  *
  *      /etc/openvocs/services/password_media       the workers (ICE proxies,
- *                                                  mixers, VAD) log in with it
+ *                                                  mixers, VAD, merge) log in with it
  *      /etc/openvocs/services/password             the gateways and other
  *                                                  services at their plugins
  *      /etc/openvocs/certificate/<host>.crt, .key  <host>: see host_name
- *      /etc/openvocs/certificate/openvocs.local.crt    CA of them
+ *                                                  (signed by itself: its CA as well)
  *      /var/lib/openvocs/ov_cc_vocs                DB of the vocs
  *      /etc/openvocs/ov_cc_vocs/domains            domains of its web server
  *      /var/lib/openvocs/sessions                  sessions of its clients
@@ -157,10 +157,20 @@ const services = {
                 ]
             },
             {
+                title: "Loop merge",
+                help: "Users may merge two loops they may talk in: what is said in one of them is heard in the other one, too. The merge service (ov_cc_merge) connects to this address.",
+                optional: "merge",
+                on: true,
+                fields: [
+                    ...socket_fields("merge/socket", "Merge service", "127.0.0.1", 11614),
+                    { path: "merge/password/path", label: "Password file", value: PASSWORD_FILE, required: true, help: "The merge service signs in with the password in this file." }
+                ]
+            },
+            {
                 title: "Sign-in",
                 fields: [
                     { path: "session/path", label: "Folder of the sessions", value: STATE_DIR + "/sessions", help: "Keeps users signed in when the service restarts." },
-                    { path: "mfa", label: "Require a second factor", kind: "switch", value: false, help: "The openvocs web client does not support this yet: its users could not sign in." }
+                    { path: "mfa", label: "Require a second factor", kind: "switch", value: false, help: "Users of the web client need an authenticator (passkey, security key). They set up the first one with a sign-in only if an admin allowed it. The page has to be opened by its host name, not by an IP address." }
                 ]
             },
             {
@@ -212,7 +222,7 @@ const services = {
                 fields: [
                     { path: "proxy/ssl/certificate", label: "Certificate file", value: certificate(".crt"), required: true },
                     { path: "proxy/ssl/key", label: "Key file", value: certificate(".key"), required: true },
-                    { path: "proxy/ssl/CA file", label: "CA file", value: DIR + "/certificate/" + LOCAL_DOMAIN + ".crt" }
+                    { path: "proxy/ssl/CA file", label: "CA file", value: certificate(".crt") }
                 ]
             },
             {
@@ -264,9 +274,9 @@ const services = {
                     { path: "mixer/agc/target_level_dbfs", label: "Level of each speaker (dBFS)", kind: "number", min: -60, max: -1, value: -18 },
                     { path: "mixer/agc/min_gain_db", label: "Lower loud speakers by at most (dB)", kind: "number", min: -60, max: 0, value: -12 },
                     { path: "mixer/agc/max_gain_db", label: "Raise quiet speakers by at most (dB)", kind: "number", min: 0, max: 60, value: 24 },
-                    { path: "mixer/agc/noise_gate_dbfs", label: "Ignore anything quieter than (dBFS)", kind: "number", min: -100, max: 0, value: -55 },
-                    { path: "mixer/agc/attack_ms", label: "Time to lower (ms)", kind: "number", min: 1, value: 10 },
-                    { path: "mixer/agc/release_ms", label: "Time to raise (ms)", kind: "number", min: 1, value: 250 }
+                    { path: "mixer/agc/noise_gate_dbfs", label: "Ignore anything quieter than (dBFS)", kind: "number", min: -120, max: -1, value: -55 },
+                    { path: "mixer/agc/attack_ms", label: "Time to lower (ms)", kind: "number", min: 1, max: 60000, value: 10 },
+                    { path: "mixer/agc/release_ms", label: "Time to raise (ms)", kind: "number", min: 1, max: 60000, value: 250 }
                 ]
             },
             {
@@ -329,6 +339,24 @@ const services = {
         ]
     },
 
+    merge: {
+
+        label: "Loop merge",
+        restart: "Saving restarts the service: no audio is exchanged between merged loops for a moment.",
+        groups: [
+            {
+                title: "Connection to the vocs server",
+                help: "The service asks there which loops are merged, and forwards the audio between them.",
+                fields: [
+                    ...socket_fields("merge/socket", "vocs server",
+                        from_service("vocs", "merge/socket/host", "127.0.0.1"),
+                        from_service("vocs", "merge/socket/port", 11614)),
+                    { path: "merge/login/path", label: "Password file", value: from_service("vocs", "merge/password/path", PASSWORD_FILE), required: true }
+                ]
+            }
+        ]
+    },
+
     interconnect: {
 
         label: "Interconnect",
@@ -347,7 +375,7 @@ const services = {
                     { path: "interconnect/socket/signaling/type", hidden: true, value: "TLS" },
                     { path: "interconnect/tls/domains", label: "Folder with the domains", value: DOMAINS_DIR, required: true, when: ["interconnect/socket/client", false], help: "One JSON file per domain, with its certificate." },
                     { path: "interconnect/tls/client/domain", label: "Name within the certificate of the other instance", required: true, when: ["interconnect/socket/client", true] },
-                    { path: "interconnect/tls/client/CA file", label: "CA file of the other instance", value: DIR + "/certificate/" + LOCAL_DOMAIN + ".crt", required: true, when: ["interconnect/socket/client", true] }
+                    { path: "interconnect/tls/client/CA file", label: "CA file of the other instance", required: true, when: ["interconnect/socket/client", true], help: "The CA of its certificate, or a copy of the certificate itself (.crt) if it signed it." }
                 ]
             },
             {
@@ -356,19 +384,19 @@ const services = {
                     { path: "interconnect/socket/media/host", label: "Address for the other instance", value: THIS_HOST, required: true },
                     { path: "interconnect/socket/media/port", label: "Port for the other instance", kind: "number", min: 1, max: 65535, value: 11607, required: true },
                     { path: "interconnect/socket/media/type", hidden: true, value: "UDP" },
-                    { path: "interconnect/socket/internal/host", label: "Address for loops and mixers", value: THIS_HOST, required: true, help: "Address of this host in the network of the loops." },
+                    { path: "interconnect/socket/internal/host", label: "Address for loops and mixers", value: "127.0.0.1", required: true, help: "127.0.0.1, as its mixers run on this host. The network of the loops is multicast/interface of the config file of the host." },
                     { path: "interconnect/socket/internal/port", label: "Port for loops and mixers", kind: "number", min: 1, max: 65535, value: 11608, required: true },
                     { path: "interconnect/socket/internal/type", hidden: true, value: "UDP" },
                     { path: "interconnect/tls/dtls/certificate", label: "Certificate file", value: certificate(".crt"), required: true, help: "Encrypts the audio between both instances." },
                     { path: "interconnect/tls/dtls/key", label: "Key file", value: certificate(".key"), required: true },
-                    { path: "interconnect/tls/dtls/CA file", label: "CA file", value: DIR + "/certificate/" + LOCAL_DOMAIN + ".crt" },
+                    { path: "interconnect/tls/dtls/CA file", label: "CA file of the other instance", help: "Needed by the instance which connects: without it there is no audio." },
                     { path: "interconnect/volume", label: "Volume sent (percent)", kind: "number", min: 0, max: 100, value: 100 }
                 ]
             },
             {
                 title: "Loops",
                 fields: [
-                    { path: "interconnect/loops", label: "Loops to connect", kind: "lines", to_text: value => ov_config.loops_to_text(value), from_text: text => ov_config.loops_from_text(text), help: "One loop in each line: its name, which is the same at both instances, and its multicast address and port here. For example: loop1 224.0.0.1:12345" }
+                    { path: "interconnect/loops", label: "Loops to connect", kind: "lines", to_text: value => ov_config.loops_to_text(value), from_text: text => ov_config.loops_from_text(text), help: "One loop in each line: its name, which is the same at both instances, and its multicast address and port here. For example: loop1 239.255.0.1:12345" }
                 ]
             },
             {
@@ -668,15 +696,30 @@ const ov_config = {
                 return "The first port is higher than the last port.";
         }
 
+        // (JSON may have what the form does not take: the mixer does not start with it)
+        if ("mixer" === type) {
+            const noise = ov_config.get(config, "mixer/noise");
+            if ("number" === typeof noise && noise > 0)
+                return "The comfort noise (mixer/noise) is a level in dB, 0 at most.";
+            const agc = services.mixer.groups.find(group => "mixer/agc/enabled" === group.toggle);
+            const wrong = ov_config.group_is_on(agc, config) && agc.fields.find(field => {
+                const value = ov_config.get(config, field.path);
+                return "number" === typeof value && 0 !== value && // (0 is the default)
+                    (value < field.min || value > field.max);
+            });
+            if (wrong)
+                return wrong.label + " (" + wrong.path + "): from " + wrong.min + " to " + wrong.max + ".";
+        }
+
         if ("vocs" === type) {
             const plugins = Object.values(ov_config.get(config, "plugins/load") || {});
-            const sockets = ["webserver", "frontend", "backend", "vad"]
+            const sockets = ["webserver", "frontend", "backend", "vad", "merge"]
                 .map(key => ov_config.get(config, key + "/socket"))
                 .concat(plugins.map(plugin => ov_config.get(plugin, "socket/manager")))
                 .filter(socket => is_object(socket) && 0 !== socket.port)
                 .map(socket => socket.host + ":" + socket.port);
             if (new Set(sockets).size !== sockets.length)
-                return "Web server, ICE proxies, mixers, voice detection and plugins need a different port each.";
+                return "Web server, ICE proxies, mixers, voice detection, loop merge and plugins need a different port each.";
         }
 
         if ("interconnect" === type &&

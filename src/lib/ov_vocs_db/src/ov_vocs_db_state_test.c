@@ -107,6 +107,49 @@ int check_sip_permissions(void) {
     return testrun_log_success();
 }
 
+/* Permissions which ended are removed with the next one, some days later */
+int check_ended_permissions(void) {
+
+    ov_vocs_db *db = ov_vocs_db_create((ov_vocs_db_config){0});
+    testrun(db);
+    testrun(create_test_db(db));
+
+    ov_value *loop = ov_dict_get(db->index.loops, "loop11");
+    testrun(loop);
+
+    const uint64_t now = (uint64_t)time(NULL);
+    ov_sip_permission p = {.callee = "b", .loop = "loop11", .from_epoch = 1};
+
+    // (one is added even if it ended: the next one removes it)
+    p.caller = "old";
+    p.until_epoch = now - PERMISSION_KEPT_SEC - 100;
+    testrun(ov_vocs_db_add_permission(db, p));
+    p.caller = "lately";
+    p.until_epoch = now - 100;
+    testrun(ov_vocs_db_add_permission(db, p));
+    p.caller = "valid";
+    p.until_epoch = now + 1000;
+    testrun(ov_vocs_db_add_permission(db, p));
+    p.caller = "always";
+    p.until_epoch = 0;
+    testrun(ov_vocs_db_add_permission(db, p));
+
+    const ov_value *whitelist =
+        ov_value_pointer_get(loop, "/" OV_KEY_SIP "/" OV_KEY_WHITELIST);
+    testrun(3 == ov_value_array_count(whitelist));
+
+    for (size_t i = 0; i < 3; i++)
+        testrun(0 != ov_string_compare(
+                         "old", ov_value_get_string(ov_value_object_get(
+                                    ov_value_array_get(whitelist, i),
+                                    OV_KEY_CALLER))));
+
+    testrun(NULL == ov_vocs_db_free(db));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int test_ov_vocs_db_get_user_roles(void) {
 
     ov_vocs_db *db = ov_vocs_db_create((ov_vocs_db_config){0});
@@ -848,6 +891,185 @@ static int check_all_loops(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* What ov_vocs_db_get_all_loops_incl_domain did up to 4.6.10: whole copies, the
+ * members of which are deleted. The answer has to stay the same, byte by byte. */
+struct former_loops {
+
+    ov_value *out;
+    ov_value *domains;
+    const db_index *index;
+};
+
+static bool former_loop(const void *key, void *val,
+                                          void *data) {
+
+    if (!key)
+        return true;
+
+    ov_value *copy = NULL;
+    const ov_value *project = NULL;
+    const ov_value *domain = NULL;
+
+    if (!ov_value_copy((void **)&copy, val))
+        goto error;
+
+    ov_value_object_del(copy, OV_KEY_ROLES);
+    ov_value_object_del(copy, OV_KEY_USERS);
+    ov_value_object_del(copy, OV_KEY_SIP);
+
+    struct former_loops *c = data;
+
+    if (!ov_value_object_set(c->out, key, copy)) {
+        copy = ov_value_free(copy);
+        goto error;
+    }
+
+    ov_value *loop = ov_value_cast(val);
+
+    ov_value *loops = ov_vocs_db_index_get_parent(c->index, loop);
+    if (!loops)
+        goto done;
+
+    ov_value *project_or_domain = ov_vocs_db_index_get_parent(c->index, loops);
+    if (!project_or_domain)
+        goto done;
+
+    /* A domain has a parent too, the domains: every loop was taken for
+     * one of a project, its domain for the project */
+
+    if (ov_vocs_db_index_get_parent(c->index, project_or_domain) != c->domains) {
+
+        project = project_or_domain;
+
+        ov_value *domain_projects = ov_vocs_db_index_get_parent(c->index, project);
+        if (!domain_projects)
+            goto error;
+
+        domain = ov_vocs_db_index_get_parent(c->index, domain_projects);
+
+    } else {
+
+        project = NULL;
+        domain = project_or_domain;
+    }
+
+    if (domain) {
+
+        ov_value *dom = NULL;
+        if (!ov_value_copy((void **)&dom, domain) || !dom)
+            goto error;
+
+        ov_value_object_del(dom, OV_KEY_PROJECTS);
+        ov_value_object_del(dom, OV_KEY_LOOPS);
+        ov_value_object_del(dom, OV_KEY_ROLES);
+        ov_value_object_del(dom, OV_KEY_USERS);
+
+        if (!ov_value_object_set(copy, OV_KEY_DOMAIN, dom)) {
+            ov_value_free(dom);
+            goto error;
+        }
+    }
+
+    if (project) {
+
+        ov_value *pro = NULL;
+        if (!ov_value_copy((void **)&pro, project) || !pro)
+            goto error;
+
+        ov_value_object_del(pro, OV_KEY_PROJECTS);
+        ov_value_object_del(pro, OV_KEY_LOOPS);
+        ov_value_object_del(pro, OV_KEY_ROLES);
+        ov_value_object_del(pro, OV_KEY_USERS);
+
+        if (!ov_value_object_set(copy, OV_KEY_PROJECT, pro)) {
+            ov_value_free(pro);
+            goto error;
+        }
+    }
+
+done:
+    return true;
+error:
+    return false;
+}
+
+static ov_value *former_all_loops(ov_vocs_db *db) {
+
+    struct former_loops c = {.out = ov_value_object(),
+                             .domains = db->data.domains,
+                             .index = &db->index};
+    ov_dict_for_each(db->index.loops, &c, former_loop);
+    return c.out;
+}
+
+static bool same_bytes(ov_value *a, ov_value *b) {
+
+    char *x = ov_value_json_encode(a);
+    char *y = ov_value_json_encode(b);
+    bool same = x && y && (0 == strcmp(x, y));
+    free(x);
+    free(y);
+    ov_value_free(a);
+    ov_value_free(b);
+    return same;
+}
+
+struct wanted {
+
+    const char *domain;
+    size_t calls;
+};
+
+static bool want_domain(const char *domain, void *data) {
+
+    struct wanted *wanted = data;
+    wanted->calls++;
+    return 0 == strcmp(domain, wanted->domain);
+}
+
+static int check_all_loops_as_before(void) {
+
+    ov_vocs_db *db = ov_vocs_db_create((ov_vocs_db_config){0});
+    testrun(db);
+    testrun(create_test_db(db));
+
+    testrun(same_bytes(former_all_loops(db),
+                       ov_vocs_db_get_all_loops_incl_domain(db)));
+    testrun(NULL == ov_vocs_db_free(db));
+
+    db = ov_vocs_db_create((ov_vocs_db_config){0});
+    testrun(ov_vocs_db_inject(
+        db, OV_VOCS_DB_TYPE_AUTH,
+        json("{\"D\":{\"name\":\"D\",\"users\":{\"u\":{\"id\":\"u\"}},"
+             "\"keyset_layout\":{\"b\":{\"x\":[1,2]},\"a\":null},"
+             "\"roles\":{\"r\":{\"id\":\"r\",\"users\":{\"u\":null}}},"
+             "\"loops\":{"
+             "\"l1\":{\"name\":\"one\",\"roles\":{\"r\":true},\"zz\":1,"
+             "\"domain\":\"own\",\"users\":{},\"sip\":{\"a\":1},\"aa\":2},"
+             "\"l2\":{\"project\":7}},"
+             "\"other\":true,"
+             "\"projects\":{\"P\":{\"x\":1,\"projects\":2,\"loops\":{"
+             "\"l3\":{\"name\":\"three\"},\"l4\":{}},\"y\":[]}}},"
+             "\"E\":{\"id\":\"E\",\"loops\":{\"l5\":{},\"l6\":{}}}}")));
+
+    testrun(same_bytes(former_all_loops(db),
+                       ov_vocs_db_get_all_loops_incl_domain(db)));
+
+    // the domains wanted only, each asked for once
+    struct wanted wanted = {.domain = "D"};
+    ov_value *out = ov_vocs_db_i_get_loops_of_domains(db, want_domain, &wanted);
+    testrun(2 == wanted.calls);
+    testrun(4 == ov_value_object_count(out));
+    testrun(ov_value_pointer_get(out, "/l3/project/x"));
+    testrun(!ov_value_pointer_get(out, "/l5"));
+    out = ov_value_free(out);
+
+    testrun(NULL == ov_vocs_db_free(db));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 static int check_keyset_layout(void) {
 
     ov_vocs_db *db = ov_vocs_db_create((ov_vocs_db_config){0});
@@ -1562,7 +1784,7 @@ static int check_parse_whitelist_entry(void) {
         loop, OV_KEY_SIP,
         json("{\"whitelist\":[7,{\"caller\":\"a\"},{\"callee\":\"b\"},"
              "{\"caller\":\"a\",\"loop\":\"loop12\"},"
-             "{\"caller\":\"a\",\"valid_until\":20}]}")));
+             "{\"caller\":\"a\",\"valid_until\":4102444800}]}")));
 
     ov_value *whitelist = (ov_value *)ov_value_pointer_get(
         loop, "/" OV_KEY_SIP "/" OV_KEY_WHITELIST);
@@ -1627,6 +1849,7 @@ int all_tests(void) {
     testrun_init();
 
     testrun_test(check_sip_permissions);
+    testrun_test(check_ended_permissions);
     testrun_test(test_ov_vocs_db_get_user_roles);
     testrun_test(test_ov_vocs_db_get_role_loops);
     testrun_test(test_ov_vocs_db_get_user_role_loops);
@@ -1642,6 +1865,7 @@ int all_tests(void) {
     testrun_test(check_multicast_group);
     testrun_test(check_get_sip);
     testrun_test(check_all_loops);
+    testrun_test(check_all_loops_as_before);
     testrun_test(check_keyset_layout);
     testrun_test(check_user_role_loops_state);
     testrun_test(check_permission_errors);

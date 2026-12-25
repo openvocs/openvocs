@@ -88,6 +88,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         (void)ov_mixer_msg_volume_get_name(json);
         (void)ov_mixer_msg_volume_get_volume(json);
 
+        uint32_t ssrcs[OV_MIXER_MSG_IGNORE_MAX];
+        size_t ssrcs_count = 0;
+        (void)ov_mixer_msg_ignore_get_ssrcs(json, ssrcs, &ssrcs_count);
+
         json = ov_value_free(json);
     }
 

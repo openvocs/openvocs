@@ -95,6 +95,10 @@
 #ifndef ov_core_admin_h
 #define ov_core_admin_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Version of these events. Another one which is not compatible gets
  * another number: the control sends them to daemons of this one only. */
 #define OV_CORE_ADMIN_VERSION 1
@@ -150,5 +154,10 @@
 #define OV_CORE_ADMIN_TOO_LARGE "too_large"
 /** Not asked: more daemons than the control asks at once. */
 #define OV_CORE_ADMIN_NOT_ASKED "not_asked"
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_core_admin_h */

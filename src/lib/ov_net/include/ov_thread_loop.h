@@ -37,6 +37,10 @@
 #include "ov_event_loop.h"
 #include "ov_thread_message.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /******************************************************************************
  *                                  TYPEDEFS
  ******************************************************************************/
@@ -83,9 +87,11 @@ typedef struct {
     uint64_t lock_timeout_usecs; /**< Timeout in microseconds for acquiring queue locks. */
 
     size_t num_threads; /**< Number of worker threads in the thread pool
-                             (0: the default, at most 10, see
-                             ov_thread_pool_config). */
+                             (0: the default, at most OV_THREAD_POOL_MAX_THREADS,
+                             see ov_thread_pool_config). */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 } ov_thread_loop_config;
 
 /*----------------------------------------------------------------------------*/
@@ -110,6 +116,8 @@ typedef struct {
      */
     bool (*handle_message_in_loop)(ov_thread_loop *, ov_thread_message *);
 
+    /** For later versions, MUST be NULL. */
+    void (*reserved[4])(void);
 } ov_thread_loop_callbacks;
 
 /******************************************************************************
@@ -159,6 +167,13 @@ void *ov_thread_loop_get_data(ov_thread_loop *self);
  * pool: it stops and replaces the pool, frees the queues the handler of
  * messages to the loop works on, and unsets and sets that handler with the
  * event loop.
+ *
+ * No other thread may send messages to the thread loop
+ * (ov_thread_loop_send_message, to the loop or to the pool) while it is
+ * reconfigured: the queues they would be put into are freed and replaced.
+ * Stop the senders first (e.g. the threads of the pool are stopped by the
+ * reconfigure itself; other threads of the application must be held off by
+ * the caller).
  *
  * @return false if it failed. If it failed after the old pool was stopped,
  * the thread loop is left without a pool (or with the new one, if that
@@ -219,4 +234,9 @@ ov_thread_loop_config
 ov_thread_loop_config_from_value(const ov_value *restrict json);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif /* ov_thread_loop_h */

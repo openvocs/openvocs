@@ -130,6 +130,11 @@ static ov_buffer *scratch_get(Parser *p) {
 /* Hard upper bounds on caller-supplied depth and numeric character reference
  * digit length (including leading zeros). */
 #define OV_XML_MAX_DEPTH_LIMIT 100000u
+#define OV_XML_MAX_NODES_LIMIT (16u * 1024u * 1024u)
+#define OV_XML_MAX_ATTRIBUTES_LIMIT (16u * 1024u)
+#define OV_XML_MAX_NAME_LIMIT (64u * 1024u)
+#define OV_XML_MAX_TEXT_LIMIT (64u * 1024u * 1024u)
+#define OV_XML_MAX_INPUT_LIMIT (128u * 1024u * 1024u)
 #define OV_XML_MAX_CHARREF_DIGITS 128u
 
 ov_xml_config ov_xml_i_normalize_config(ov_xml_config cfg) {
@@ -140,14 +145,24 @@ ov_xml_config ov_xml_i_normalize_config(ov_xml_config cfg) {
         cfg.limits.max_depth = OV_XML_MAX_DEPTH_LIMIT;
     if (0 == cfg.limits.max_nodes)
         cfg.limits.max_nodes = OV_XML_DEFAULT_MAX_NODES;
+    else if (cfg.limits.max_nodes > OV_XML_MAX_NODES_LIMIT)
+        cfg.limits.max_nodes = OV_XML_MAX_NODES_LIMIT;
     if (0 == cfg.limits.max_attributes)
         cfg.limits.max_attributes = OV_XML_DEFAULT_MAX_ATTRIBUTES;
+    else if (cfg.limits.max_attributes > OV_XML_MAX_ATTRIBUTES_LIMIT)
+        cfg.limits.max_attributes = OV_XML_MAX_ATTRIBUTES_LIMIT;
     if (0 == cfg.limits.max_name_length)
         cfg.limits.max_name_length = OV_XML_DEFAULT_MAX_NAME_LENGTH;
+    else if (cfg.limits.max_name_length > OV_XML_MAX_NAME_LIMIT)
+        cfg.limits.max_name_length = OV_XML_MAX_NAME_LIMIT;
     if (0 == cfg.limits.max_text_length)
         cfg.limits.max_text_length = OV_XML_DEFAULT_MAX_TEXT_LENGTH;
+    else if (cfg.limits.max_text_length > OV_XML_MAX_TEXT_LIMIT)
+        cfg.limits.max_text_length = OV_XML_MAX_TEXT_LIMIT;
     if (0 == cfg.limits.max_input_size)
         cfg.limits.max_input_size = OV_XML_DEFAULT_MAX_INPUT_SIZE;
+    else if (cfg.limits.max_input_size > OV_XML_MAX_INPUT_LIMIT)
+        cfg.limits.max_input_size = OV_XML_MAX_INPUT_LIMIT;
 
     return cfg;
 }

@@ -1,0 +1,5 @@
+o1
+1{"event":"register","uuid":"$","response":{}}
+1{"event":"merges","uuid":"$","response":{"merges":{"a":{"loops":[{"id":"1","multicast":{"host":"224.0.0.1","port":12345}},{"id":"2","multicast":{"host":"224.0.0.2","port":12345,"type":"UDP"}}]}}}}
+1{"event":"merges","parameter":{"merges":{"a":{"loops":[{"id":"1","multicast":{"host":"224.0.0.1","port":12345}},{"id":"2","multicast":{"host":"224.0.0.3","port":12345}}]},"b":{"loops":[]},"c":1}}}
+c1

@@ -736,6 +736,40 @@ static int test_keys(void) {
     testrun(out == user_key("Az09_@[`{", out));
     testrun(0 == strcmp(out, "az09_@[`{"));
 
+    // inner runs of blanks are one space
+    testrun(out == user_key("Alice \t  Smith", out));
+    testrun(0 == strcmp(out, "alice smith"));
+    testrun(out == user_key("\xc2\xa0" "Alice\xc2\xa0\xc2\xa0Smith ", out));
+    testrun(0 == strcmp(out, "alice smith"));
+
+    // case and accents of Latin-1, Latin Extended-A, Greek and Cyrillic
+    testrun(out == user_key("J\xc3\x96RG", out)); // JÖRG
+    testrun(0 == strcmp(out, "jorg"));
+    testrun(out == user_key("\xc3\x97\xc3\x9f\xc3\x9e", out)); // ×ßÞ
+    testrun(0 == strcmp(out, "\xc3\x97ss\xc3\xbe"));
+    testrun(out == user_key("\xc5\x81\xc3\xb3" "d\xc5\xba", out)); // Łódź
+    testrun(0 == strcmp(out, "\xc5\x82odz"));
+    testrun(out == user_key("\xc5\xbb\xc4\x8c\xc5\x81\xc5\xb8", out));
+    testrun(0 == strcmp(out, "zc\xc5\x82y"));
+    testrun(out == user_key("\xce\xa3\xd0\x96\xd0\x81", out)); // ΣЖЁ
+    testrun(0 == strcmp(out, "\xcf\x83\xd0\xb6\xd0\xb5"));
+
+    // bytes which are no UTF-8 are kept
+    testrun(out == user_key("A\xff\xc3" "B", out));
+    testrun(0 == strcmp(out, "a\xff\xc3" "b"));
+
+    // the same as the folded variants: one bucket
+    char other[USER_KEY_MAX] = {0};
+    testrun(other == user_key("j\xc3\xb6rg", other));
+    testrun(out == user_key("  J\xc3\x96RG ", out));
+    testrun(0 == strcmp(out, other));
+
+    // the slots of a table
+    testrun(PARTITION_SLOTS_MIN == partition_slots(0));
+    testrun(PARTITION_SLOTS_MIN == partition_slots(4 * PARTITION_SLOTS_MIN - 1));
+    testrun(1024 == partition_slots(OV_AUTH_THROTTLE_DEFAULT_MAX_ENTRIES));
+    testrun(PARTITION_SLOTS_MAX == partition_slots(SIZE_MAX));
+
     // a name longer than the key is cut
     char long_name[USER_KEY_MAX + 50] = {0};
     memset(long_name, 'A', sizeof(long_name) - 1);
@@ -753,6 +787,164 @@ static int test_keys(void) {
     cfg.free_failures = UINT32_MAX / 2;
     net = net_config(&cfg);
     testrun(UINT32_MAX == net.free_failures);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static int test_user_key_unicode(void) {
+
+    char ref[USER_KEY_MAX] = {0};
+    char out[USER_KEY_MAX] = {0};
+
+    struct {
+        const char *ref;
+        const char *variants[12];
+    } groups[] = {
+
+        {"alice",
+         {"ALICE", "\xef\xbd\x81lice",       // fullwidth a
+          "\xef\xbc\xa1\xef\xbc\xac" "ice", // fullwidth A L
+          "alice\xe2\x80\x8b",               // + ZWSP
+          "al\xc2\xad" "ice",                 // soft hyphen
+          "\xef\xbb\xbf" "a\xe2\x80\x8d" "lice\xe2\x81\xa0", // BOM ZWJ WJ
+          "\xe2\x80\xae" "alice\xe2\x80\xac", // bidi override
+          "a\xef\xb8\x8flice",               // variation selector
+          "\xc3\xa1l\xc3\xaf" "ce",          // áliïce
+          "a\xcc\x81lice",                    // a + U+0301
+          "\xe3\x80\x80" "alice\x01",         // ideographic space, control
+          NULL}},
+
+        {"emile",
+         {"\xc3\xa9mile",             // precomposed é
+          "e\xcc\x81mile",            // e + U+0301
+          "\xc3\x89MILE",             // É
+          "E\xcc\x81MILE", "\xe1\xba\xb9mile", // ẹ
+          NULL}},
+
+        {"\xce\x86lpha",              // Ά
+         {"\xce\xac" "LPHA",          // ά
+          "\xce\x91lpha",             // Α
+          "\xce\xb1\xcc\x81lpha",     // α + U+0301
+          "\xe1\xbe\xbb" "lpha",         // Ά of Greek Extended
+          NULL}},
+
+        {"\xce\xbf\xce\xb4\xcf\x85\xcf\x83\xcf\x83\xce\xb5\xcf\x8d\xcf\x82", // οδυσσεύς
+         {"\xce\x9f\xce\x94\xce\xa5\xce\xa3\xce\xa3\xce\x95\xce\xa5\xce\xa3", // ΟΔΥΣΣΕΥΣ
+          "\xce\xbf\xce\xb4\xcf\x85\xcf\x83\xcf\x83\xce\xb5\xcf\x85\xcf\x83", // final σ
+          NULL}},
+
+        {"stra\xc3\x9f" "e", {"STRASSE", "Strasse", NULL}},
+
+        {"\xd0\x81\xd0\xb6", // Ёж
+         {"\xd0\xb5\xd0\xb6", "\xd0\x95\xcc\x88\xd0\x96", NULL}},
+
+        {"anna smith",
+         {"anna\xe2\x80\x83\xe2\x80\x89smith", // em space, thin space
+          "  ANNA \n SMITH \xe2\x80\xa8", NULL}},
+    };
+
+    for (size_t g = 0; g < sizeof(groups) / sizeof(groups[0]); ++g) {
+
+        testrun(ref == user_key(groups[g].ref, ref));
+
+        for (size_t v = 0; groups[g].variants[v]; ++v) {
+            testrun(out == user_key(groups[g].variants[v], out));
+            if (0 != strcmp(ref, out)) {
+                testrun_log_error("group %zu variant %zu: %s != %s", g, v,
+                                  out, ref);
+                testrun(false);
+            }
+        }
+    }
+
+    // only ignorables and spaces: no name
+    testrun(NULL == user_key("\xe2\x80\x8b\xc2\xad \xcc\x81", out));
+
+    // a different name stays different
+    testrun(out == user_key("bob", out));
+    testrun(0 == strcmp(out, "bob"));
+    testrun(out == user_key("\xd0\x91\xd0\xbe\xd0\xb1", out)); // Боб
+    testrun(0 != strcmp(out, "bob"));
+
+    // the tables are sorted (binary search), apart from each other
+    for (size_t i = 1; i < sizeof(FOLD_TABLE) / sizeof(FOLD_TABLE[0]); ++i)
+        testrun(FOLD_TABLE[i - 1].cp < FOLD_TABLE[i].cp);
+    for (size_t i = 1;
+         i < sizeof(FOLD_COMPAT_TABLE) / sizeof(FOLD_COMPAT_TABLE[0]); ++i)
+        testrun(FOLD_COMPAT_TABLE[i - 1].cp < FOLD_COMPAT_TABLE[i].cp);
+    for (size_t i = 0;
+         i < sizeof(FOLD_COMPAT_TABLE) / sizeof(FOLD_COMPAT_TABLE[0]); ++i) {
+        if ((FOLD_COMPAT_TABLE[i].cp >= 0xC0) &&
+            (FOLD_COMPAT_TABLE[i].cp <= 0xFFFF)) {
+            for (size_t j = 0; j < sizeof(FOLD_TABLE) / sizeof(FOLD_TABLE[0]);
+                 ++j)
+                testrun(FOLD_TABLE[j].cp != FOLD_COMPAT_TABLE[i].cp);
+        }
+    }
+
+    /* Look-alikes of other blocks (the PoC of the review of 4.6.8): KELVIN
+     * SIGN, mathematical bold, circled, ordinal indicators, superscript */
+    const struct {
+        const char *in;
+        const char *key;
+    } compat[] = {
+        {"\xe2\x84\xaa" "arl", "karl"},     // U+212A
+        {"\xf0\x9d\x90\xa4" "arl", "karl"}, // U+1D424
+        {"\xe2\x93\x9a" "arl", "karl"},     // U+24DA
+        {"\xf0\x9d\x90\x8a" "ARL", "karl"}, // U+1D40A bold K
+        {"\xc2\xaa" "lice", "alice"},        // U+00AA
+        {"b\xc2\xba" "b", "bob"},            // U+00BA
+        {"user\xc2\xb9", "user1"},           // U+00B9
+        {"\xe2\x85\xa0" "x", "ix"},         // U+2160 ROMAN NUMERAL ONE
+        {"\xc2\xb5", "\xce\xbc"},           // micro sign: mu
+        {"\xe2\x85\xa7", "viii"},          // U+2167 ROMAN NUMERAL EIGHT
+        {"\xe2\x85\xb7", "viii"},          // U+2177, the small one
+        {"a \xe2\x91\xbd", "a (10)"},      // U+247D, 4 after a space
+    };
+    for (size_t i = 0; i < sizeof(compat) / sizeof(compat[0]); ++i) {
+        testrun(out == user_key(compat[i].in, out));
+        testrun(0 == strcmp(out, compat[i].key));
+    }
+
+    // other scripts are kept
+    testrun(out == user_key("\xe4\xb8\xad", out)); // U+4E2D
+    testrun(0 == strcmp(out, "\xe4\xb8\xad"));
+
+    // the PoC of the review: all variants share one bucket
+    ov_auth_throttle *t =
+        ov_auth_throttle_create(ov_auth_throttle_config_default());
+    testrun(t);
+
+    uint64_t now = 1000000000ULL;
+    char ip[32];
+    for (int i = 0; i < 8; i++) {
+        snprintf(ip, sizeof(ip), "203.0.%d.%d", i, i + 1);
+        ov_auth_throttle_record_failure_at(t, -1, ip, "alice", now);
+        snprintf(ip, sizeof(ip), "203.0.%d.%d", 10 + i, i + 1);
+        ov_auth_throttle_record_failure_at(t, -1, ip, "\xc3\xa9mile", now);
+        snprintf(ip, sizeof(ip), "203.0.%d.%d", 20 + i, i + 1);
+        ov_auth_throttle_record_failure_at(t, -1, ip, "\xce\x86lpha", now);
+    }
+    now += 10;
+
+    const char *blocked[] = {
+        "alice",           "ALICE",         "\xef\xbd\x81lice",
+        "alice\xe2\x80\x8b", "al\xc2\xad" "ice", "\xc3\xa9mile",
+        "e\xcc\x81mile",   "\xce\x86lpha", "\xce\xac" "LPHA",
+        "\xc2\xaa" "lice",
+        "\xf0\x9d\x90\x9a" "lice", "\xe2\x93\x90" "lice",
+    };
+    for (size_t i = 0; i < sizeof(blocked) / sizeof(blocked[0]); ++i) {
+        testrun(ov_auth_throttle_has_user(t, blocked[i]));
+        testrun(ov_auth_throttle_is_blocked_at(t, -1, "198.51.100.77",
+                                               blocked[i], now));
+    }
+    testrun(!ov_auth_throttle_has_user(t, "bob"));
+
+    t = ov_auth_throttle_free(t);
+    testrun(!t);
 
     return testrun_log_success();
 }
@@ -1030,6 +1222,33 @@ static int test_partition(void) {
     d->pending = 0;
     testrun(d == partition_evictable(&p, free_failures));
     testrun(!partition_saturated(&p, 11, forget, free_failures));
+
+    /* The fewest failures go first, the oldest of them: c and d both one
+     * failure - the older one; the newer one none - the newer one */
+    c->pending = 0;
+    testrun(1 == c->failures);
+    ThrottleEntry *older = NULL;
+    for (ThrottleEntry *x = p.head; x && !older; x = x->next)
+        if ((x == c) || (x == d))
+            older = x;
+    ThrottleEntry *newer = (older == c) ? d : c;
+    testrun(older);
+    older->failures = 1;
+    newer->failures = 1;
+    testrun(older == partition_evictable(&p, free_failures));
+    newer->failures = 0;
+    testrun(newer == partition_evictable(&p, free_failures));
+    c->failures = 1;
+    d->failures = 0;
+    c->pending = 1;
+    c->pending_since_usec = 10;
+    testrun(d == partition_evictable(&p, free_failures));
+    d->failures = 1;
+    testrun(partition_evictable(&p, free_failures)->failures == 1);
+    c->pending = 1;
+    c->pending_since_usec = 10;
+    c->failures = 1;
+    d->failures = 0;
 
     /* entry_pending / entry_is_forgotten */
 
@@ -1882,6 +2101,7 @@ static int all_tests(void) {
     testrun_test(test_pending_network_backoff);
     testrun_test(test_sanitize_request);
     testrun_test(test_keys);
+    testrun_test(test_user_key_unicode);
     testrun_test(test_config_defaults);
     testrun_test(test_partition);
     testrun_test(test_partition_cleanup_full);

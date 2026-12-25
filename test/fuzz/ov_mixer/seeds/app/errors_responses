@@ -1,0 +1,10 @@
+1{"event":"register","uuid":"1","error":{"code":1,"description":"x"}}
+1{"event":"acquire","uuid":"1","response":{}}
+1{"event":"join","uuid":"1","parameter":null}
+1{"event":"volume"}
+1not json
+x
+c
+c
+o
+o

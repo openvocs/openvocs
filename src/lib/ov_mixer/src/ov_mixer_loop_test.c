@@ -337,6 +337,60 @@ int test_io_multicast_sender(void) {
     testrun(local_sender.port == userdata.remote.port);
     testrun(0 == strcmp("127.0.0.1", userdata.remote.host));
 
+    /* A datagram larger than the buffer is dropped, not passed on cut */
+    userdata_clear(&userdata);
+    uint8_t big[OV_UDP_PAYLOAD_OCTETS + 100];
+    memset(big, 0x80, sizeof(big));
+    int sndbuf = 65536;
+    setsockopt(sender, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+    testrun((ssize_t)sizeof(big) ==
+            sendto(sender, big, sizeof(big), 0,
+                   (struct sockaddr *)&local_receiver.sa,
+                   sizeof(struct sockaddr_in)));
+
+    usleep(10000);
+
+    testrun(io_multicast(receiver, OV_EVENT_IO_IN, l));
+    testrun(0 == userdata.bytes);
+
+    // the next one is read
+    testrun(4 == sendto(sender, "next", 4, 0,
+                        (struct sockaddr *)&local_receiver.sa,
+                        sizeof(struct sockaddr_in)));
+    usleep(10000);
+    testrun(io_multicast(receiver, OV_EVENT_IO_IN, l));
+    testrun(4 == userdata.bytes);
+    testrun(0 == memcmp(userdata.buffer, "next", 4));
+
+    // nothing there: no error (non blocking)
+    userdata_clear(&userdata);
+    testrun(ov_socket_ensure_nonblocking(receiver));
+    testrun(io_multicast(receiver, OV_EVENT_IO_IN, l));
+    testrun(0 == userdata.bytes);
+    testrun(0 == l->recv_error.count);
+
+    /* Any other error is counted and logged, at most one per interval */
+    int closed = dup(receiver);
+    testrun(-1 != closed);
+    close(closed);
+    testrun(io_multicast(closed, OV_EVENT_IO_IN, l));
+    testrun(1 == l->recv_error.count);
+    testrun(1 == l->recv_error.logged);
+    testrun(0 != l->recv_error.last_usec);
+    testrun(io_multicast(closed, OV_EVENT_IO_IN, l));
+    testrun(io_multicast(closed, OV_EVENT_IO_IN, l));
+    testrun(3 == l->recv_error.count);
+    testrun(1 == l->recv_error.logged);
+    testrun(2 == l->recv_error.since);
+
+    // the interval is over: logged again
+    l->recv_error.last_usec -= RECV_ERROR_LOG_INTERVAL_USECS;
+    testrun(io_multicast(closed, OV_EVENT_IO_IN, l));
+    testrun(4 == l->recv_error.count);
+    testrun(2 == l->recv_error.logged);
+    testrun(0 == l->recv_error.since);
+    testrun(0 == userdata.bytes);
+
     close(receiver);
     close(sender);
 
@@ -534,6 +588,79 @@ int check_loop_refuses_socket(void) {
 
 /*----------------------------------------------------------------------------*/
 
+static uint32_t refuse_timer(ov_event_loop *loop, uint64_t usec, void *data,
+                             bool (*callback)(uint32_t, void *)) {
+
+    UNUSED(loop);
+    UNUSED(usec);
+    UNUSED(data);
+    UNUSED(callback);
+    return OV_TIMER_INVALID;
+}
+
+static int test_ov_mixer_loop_check(void) {
+
+    struct userdata userdata = {0};
+
+    ov_event_loop *loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 100, .max.timers = 100});
+    testrun(loop);
+
+    ov_mixer_loop_config config = (ov_mixer_loop_config){
+        .loop = loop,
+        .data = (ov_mc_loop_data){.socket.host = "229.0.0.1",
+                                  .socket.port = 12345,
+                                  .socket.type = UDP,
+                                  .name = "loop1",
+                                  .volume = 50},
+        .callback.userdata = &userdata,
+        .callback.io = cb_io};
+
+    testrun(!ov_mixer_loop_check(NULL));
+
+    ov_mixer_loop *l = ov_mixer_loop_create(config);
+    testrun(l);
+    int fd = l->rtp_fhd;
+    testrun(ov_mixer_loop_check(l));
+    testrun(fd == l->rtp_fhd);
+    testrun(0 == l->reopen.last_usec);
+
+    // the membership is gone, as with an interface which is created again
+    testrun(ov_mc_socket_drop_membership(l->rtp_fhd));
+    testrun(ov_mixer_loop_check(l));
+    testrun(0 != l->reopen.last_usec);
+    testrun(!ov_mc_socket_membership_lost(l->rtp_fhd));
+
+    // the socket fails, and there is no timer to open it later
+    uint32_t (*timer_set)(ov_event_loop *, uint64_t, void *,
+                          bool (*)(uint32_t, void *)) = loop->timer.set;
+    loop->timer.set = refuse_timer;
+    testrun(io_multicast(l->rtp_fhd, OV_EVENT_IO_ERR, l));
+    testrun(-1 == l->rtp_fhd);
+    testrun(OV_TIMER_INVALID == l->reopen.timer);
+
+    bool (*set)(ov_event_loop *, int, uint8_t, void *,
+                bool (*)(int, uint8_t, void *)) = loop->callback.set;
+    loop->callback.set = refuse_set;
+    testrun(!ov_mixer_loop_check(l));
+    testrun(-1 == l->rtp_fhd);
+    loop->callback.set = set;
+    testrun(ov_mixer_loop_check(l));
+    testrun(-1 != l->rtp_fhd);
+    loop->timer.set = timer_set;
+
+    // with a timer it is left to it
+    testrun(io_multicast(l->rtp_fhd, OV_EVENT_IO_ERR, l));
+    testrun(OV_TIMER_INVALID != l->reopen.timer);
+    testrun(!ov_mixer_loop_check(l));
+
+    testrun(NULL == ov_mixer_loop_free(l));
+    testrun(NULL == ov_event_loop_free(loop));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int all_tests(void) {
 
     testrun_init();
@@ -550,6 +677,7 @@ int all_tests(void) {
     testrun_test(check_volume_and_errors);
     testrun_test(check_loop_refuses_socket);
     testrun_test(check_joined_again);
+    testrun_test(test_ov_mixer_loop_check);
 
     return testrun_counter;
 }

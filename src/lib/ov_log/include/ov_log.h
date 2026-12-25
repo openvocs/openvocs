@@ -33,9 +33,14 @@
 #ifndef ov_log_ng_h
 #define ov_log_ng_h
 
+#include <inttypes.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 /*----------------------------------------------------------------------------*/
 
@@ -82,6 +87,8 @@ char const *ov_log_level_to_string(ov_log_level level);
  * and lazy table initialization. All functions of ov_log are thread-safe and
  * fork-safe. None of them is async-signal-safe: they take a mutex, and
  * set_output and rotation allocate memory. Do not log from a signal handler.
+ * A thread is not cancelled (pthread_cancel) within them, but at its next
+ * cancellation point behind.
  *
  * @return true on success, false on allocation failure
  */
@@ -133,7 +140,9 @@ typedef struct {
      * File rotation settings.
      *
      * The log file is rotated after messages_per_file messages when path is
-     * non-empty and messages_per_file is non-zero. max_num_files is clamped
+     * non-empty and messages_per_file is non-zero. The messages which are in
+     * the file already when the output is set count as well (lines of a file
+     * larger than 64 MiB are estimated by its first ones). max_num_files is clamped
      * to [1, OV_LOG_ROTATE_MAX_FILES] (including the active log file).
      * path is duplicated internally.
      */
@@ -146,6 +155,7 @@ typedef struct {
 
     } log_rotation; /**< Log file rotation configuration */
 
+    uint64_t reserved[8]; /**< For later versions, MUST be 0. */
 } ov_log_output;
 
 /*----------------------------------------------------------------------------*/
@@ -185,7 +195,12 @@ typedef struct {
  *
  * Messages are written outside the lock of the log, to a copy of the
  * descriptor (stdin, stdout and stderr: the descriptor itself): an output
- * which blocks stops only the threads logging to it. A message which is
+ * which blocks stops only the threads logging to it, whichever these are (the
+ * one of an event loop as well). The journal, and a socket (stdout of a service
+ * of systemd), are waited for 100 ms at most for a message, then not for 10 s:
+ * what they do not take is dropped. The number of messages the journal did not
+ * take is logged once it does again, the one of a socket is not. If the journal is on as well, plain text is not written
+ * to a stdout or stderr which is the journal. A message which is
  * being written when this call (or a rotation, or ov_log_close) replaces
  * the descriptor still ends in the file of the previous one, also after the
  * caller closed the descriptor handed back.
@@ -336,5 +351,10 @@ bool ov_log_is_muted(void);
 /** Log an emergency message (OV_LOG_EMERG). */
 #define ov_log_emergency(M, ...)                                               \
     ov_log_ng(OV_LOG_EMERG, __FILE__, __FUNCTION__, __LINE__, M, ##__VA_ARGS__)
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_log_ng_h */

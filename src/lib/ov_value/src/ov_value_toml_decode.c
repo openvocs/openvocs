@@ -40,7 +40,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define TOML_ENCODE_MAX_DEPTH 128
+#define TOML_ENCODE_MAX_DEPTH 256
 
 /*
  *      ------------------------------------------------------------------------

@@ -40,6 +40,10 @@
 #include <stdbool.h>
 #include <unistd.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Sentinel representing an empty/invalid ov_id. */
@@ -96,4 +100,9 @@ ssize_t ov_id_array_next(ov_id const *uuids, size_t capacity,
                          ssize_t last_index);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif

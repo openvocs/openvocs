@@ -30,6 +30,10 @@
 #ifndef ov_ice_session_h
 #define ov_ice_session_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Forward declaration of an ICE session. */
 typedef struct ov_ice_session ov_ice_session;
 
@@ -43,7 +47,14 @@ typedef struct ov_ice_session ov_ice_session;
 
 #include <srtp2/srtp.h>
 
-/** ICE session managing streams, role, timers, and SRTP session state. */
+/**
+ * ICE session managing streams, role, timers, and SRTP session state.
+ *
+ * Allocated by the library only: members are appended in later versions,
+ * sizeof is no contract. Internal fields reference distribution libsrtp2
+ * handles; external modules MUST use the opaque ov_ice API rather than
+ * accessing struct members directly.
+ */
 struct ov_ice_session {
 
     ov_node node; /**< Intrusive list node for linking sessions in ov_ice. */
@@ -147,5 +158,10 @@ void ov_ice_session_dump_pairs(ov_ice_session *session);
 
 /** Evaluate and emit a session state change if the aggregate stream state changed. */
 void ov_ice_session_state_change(ov_ice_session *session);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_ice_session_h */

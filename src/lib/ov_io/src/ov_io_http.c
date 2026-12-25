@@ -392,8 +392,9 @@ static bool add_security_headers(ov_http_message *response,
                                  const ov_http_message *msg) {
 
     char ws_origin[PATH_MAX + 32] = {0};
-    char others[OV_DOMAIN_CSP_ORIGINS_MAX * (OV_DOMAIN_CSP_ORIGIN_MAX + 1) + 1] =
-        {0};
+    /* (each https:// one with its wss:// one as well) */
+    char others[2 * OV_DOMAIN_CSP_ORIGINS_MAX * (OV_DOMAIN_CSP_ORIGIN_MAX + 1) +
+                1] = {0};
     char csp[PATH_MAX + 2 * sizeof(others) + 320] = {0};
 
     /* the other servers the pages use (validated as config was read) */
@@ -410,6 +411,16 @@ static bool add_security_headers(ov_http_message *response,
         int n = snprintf(others + used, sizeof(others) - used, " %s", listed);
         if ((n < 0) || ((size_t)n >= sizeof(others) - used)) break;
         used += (size_t)n;
+
+        /* connect-src https://x does not allow wss://x (CSP3 scheme
+         * matching): the pages of a backup server, listed as https:// as the
+         * Origin check wants it, connect to its WebSocket */
+        if (0 == strncasecmp(listed, "https://", 8)) {
+            n = snprintf(others + used, sizeof(others) - used, " wss://%s",
+                         listed + 8);
+            if ((n < 0) || ((size_t)n >= sizeof(others) - used)) break;
+            used += (size_t)n;
+        }
     }
 
     /* A request which was not parsed (e.g. too large) is none but for its
@@ -453,7 +464,7 @@ static bool add_security_headers(ov_http_message *response,
 
     int n = snprintf(
         csp, sizeof(csp),
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "default-src 'self'; script-src 'self'; style-src 'self'; "
         "connect-src 'self'%s%s; media-src 'self'%s; img-src 'self' data:; "
         "object-src 'none'; base-uri 'self'; form-action 'self'; "
         "frame-ancestors 'none'",
@@ -462,9 +473,12 @@ static bool add_security_headers(ov_http_message *response,
     if ((n < 0) || ((size_t)n >= sizeof(csp)))
         return false;
 
+    const char *hsts = (domain && domain->config.hsts.no_subdomains)
+                           ? "max-age=63072000"
+                           : "max-age=63072000; includeSubDomains";
+
     return ov_http_message_add_header_string(
-               response, "Strict-Transport-Security",
-               "max-age=63072000; includeSubDomains") &&
+               response, "Strict-Transport-Security", hsts) &&
            ov_http_message_add_header_string(
                response, "X-Content-Type-Options", "nosniff") &&
            ov_http_message_add_header_string(
@@ -773,7 +787,7 @@ static bool websocket_origin_allowed(const Connection *conn,
         msg->header, msg->config.header.capacity, &idx, "Origin");
 
     if (!origin)
-        return !conn->https.require_origin;
+        return conn->https.allow_missing_origin;
 
     /* Reject duplicate Origin headers */
     if (ov_http_header_get_next(msg->header, msg->config.header.capacity, &idx,
@@ -1040,16 +1054,10 @@ OV_IO_INTERNAL bool process_get(Connection *conn,
     if (!ov_http_message_set_content_length(response, size))
         goto error;
 
-    if (mimetype) {
-
-        if (!ov_http_message_add_content_type(response, mimetype, NULL))
-            goto error;
-
-    } else {
-
-        if (!ov_http_message_add_content_type(response, "text/plain", NULL))
-            goto error;
-    }
+    /* unknown: as a part of it (see the range), nothing the browser runs */
+    if (!ov_http_message_add_content_type(
+            response, mimetype ? mimetype : "application/octet-stream", NULL))
+        goto error;
 
     if (!ov_http_message_add_header_string(response, "Accept-Ranges", "bytes"))
         goto error;
@@ -1145,16 +1153,10 @@ OV_IO_INTERNAL bool process_head(Connection *conn,
     if (!ov_http_message_set_content_length(response, size))
         goto error;
 
-    if (mimetype) {
-
-        if (!ov_http_message_add_content_type(response, mimetype, NULL))
-            goto error;
-
-    } else {
-
-        if (!ov_http_message_add_content_type(response, "text/plain", NULL))
-            goto error;
-    }
+    /* unknown: as a part of it (see the range), nothing the browser runs */
+    if (!ov_http_message_add_content_type(
+            response, mimetype ? mimetype : "application/octet-stream", NULL))
+        goto error;
 
     if (!ov_http_message_add_header_string(response, "Accept-Ranges", "bytes"))
         goto error;
@@ -1589,6 +1591,8 @@ static bool process_https(ov_io *self, Connection *conn, ov_http_message *msg) {
                 ov_log_warning("Refused WS upgrade: unregistered URI %s at socket %i",
                                uri_buf, conn->socket);
                 result = answer_status_empty(conn, msg, 404, "Not Found");
+                if (result && should_close)
+                    close_after_flush(self, conn);
 
             } else {
 

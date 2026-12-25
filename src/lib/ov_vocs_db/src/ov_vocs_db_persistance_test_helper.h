@@ -107,24 +107,13 @@ static inline size_t count_entries_with_prefix(const char *dir_path,
 /*----------------------------------------------------------------------------*/
 
 /**
-    Load the DB of the resources. Test programs run in parallel, and a DB is
-    used by one process only: wait until no other one has it.
+    Load the DB of the resources, without its lock: a DB is used by one process
+    only, but the resources are read by several test programs at once, and are
+    never written. One which hung with the lock let the others fail.
 */
 static inline bool load_resources(ov_vocs_db_persistance *self) {
 
-    for (size_t i = 0; i < 500; i++) {
-
-        if (ov_vocs_db_persistance_load(self))
-            return true;
-
-        // (something else is wrong)
-        if (-1 < self->lock_fd)
-            return false;
-
-        usleep(20 * 1000);
-    }
-
-    return false;
+    return ov_vocs_db_persistance_i_load_unlocked(self);
 }
 
 /*----------------------------------------------------------------------------*/

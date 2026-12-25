@@ -1,10 +1,10 @@
-# Fuzzers for parsers of ov_base, ov_sdp, ov_rtp and ov_xml
+# Fuzzers for parsers of ov_base, ov_sdp and ov_rtp
 
 The directory is named after ov_base, where all of these parsers once were:
 URI, base64, UTF-8, the STUN grammar and the conversions still are, SDP
 (`fuzz_sdp`) is within ov_sdp now, RTP and RTCP (`fuzz_rtp`, `fuzz_rtcp`)
-within ov_rtp and XML (`fuzz_xml`) within ov_xml. The other libraries have
-fuzzers of their own in the directories next to this one.
+within ov_rtp. The other libraries (XML: `../ov_xml`) have fuzzers of their
+own in the directories next to this one.
 
 One fuzz target per parser. Each feeds its input to the parser and checks,
 beyond "it does not crash", what must hold for whatever was accepted:
@@ -12,10 +12,10 @@ beyond "it does not crash", what must hold for whatever was accepted:
 | Target | Entry points | Checked |
 |---|---|---|
 | `fuzz_sdp` | `ov_sdp_validate`, `ov_sdp_parse` | version 0 which is parsed is valid; parsed → written → parsed again gives the same text; JSON form is read again |
+| `fuzz_value` (of ov_sdp) | `ov_sdp_from_value`, `ov_sdp_session_from_value` | whatever JSON is accepted is written as valid SDP; its JSON form is accepted again and stays the same |
 | `fuzz_uri` | `ov_uri_string_is_valid`, `ov_uri_from_string`, `ov_uri_path_remove_dot_segments` | both agree on what an URI is; parsed → written → parsed again |
 | `fuzz_rtp` | `ov_rtp_frame_decode` | all a frame points to is readable after the input is freed; copy; encode → decode |
 | `fuzz_rtcp` | `ov_rtcp_message_decode` | each message of a compound packet makes progress within the buffer; encode |
-| `fuzz_xml` | `ov_xml_parse`, `ov_xml_serialize` | XML 1.0 DOM/SAX parsing and round-trip serialization |
 | `fuzz_base64` | `ov_base64_decode`, `ov_base64_url_decode` | decoded → encoded → decoded gives the same bytes |
 | `fuzz_utf8` | `ov_utf8_validate_sequence`, `ov_utf8_last_valid`, `ov_utf8_decode_code_point` | the three agree on what is valid |
 | `fuzz_stun_grammar` | `ov_stun_grammar_*` | exact-buffer bounds safety and cross-validator invariants |

@@ -27,7 +27,37 @@
 
         ------------------------------------------------------------------------
 */
+#include <openssl/evp.h>
+#include <openssl/kdf.h>
+
+/* What is derived: iterations of PBKDF2 and N of scrypt, summed up */
+static uint64_t derived_pbkdf2 = 0;
+static uint64_t derived_scrypt = 0;
+static size_t derivations = 0;
+
+static int counted_pbkdf2(const char *pass, int pass_len,
+                          const unsigned char *salt, int salt_len, int iter,
+                          const EVP_MD *digest, int len, unsigned char *out) {
+
+    derived_pbkdf2 += (uint64_t)iter;
+    derivations++;
+    return PKCS5_PBKDF2_HMAC(pass, pass_len, salt, salt_len, iter, digest, len,
+                             out);
+}
+
+static int counted_scrypt_n(EVP_PKEY_CTX *ctx, uint64_t n) {
+
+    derived_scrypt += n;
+    derivations++;
+    return EVP_PKEY_CTX_set_scrypt_N(ctx, n);
+}
+
+#define PKCS5_PBKDF2_HMAC counted_pbkdf2
+#define EVP_PKEY_CTX_set_scrypt_N counted_scrypt_n
 #include "ov_password.c"
+#undef PKCS5_PBKDF2_HMAC
+#undef EVP_PKEY_CTX_set_scrypt_N
+
 #include <ov_test/testrun.h>
 
 #include <ov_base/ov_dump.h>
@@ -934,6 +964,9 @@ int check_scrypt_params(void) {
     testrun(scrypt_params_valid(IMPL_SCRYPT_WORKFACTOR_MAX, 1, 1));
     testrun(!scrypt_params_valid(IMPL_SCRYPT_WORKFACTOR_MAX, 8, 1)); // > 256 MiB
     testrun(!scrypt_params_valid(IMPL_SCRYPT_WORKFACTOR_MAX + 1, 1, 1));
+    // the memory OpenSSL needs: 128 * r * (N + p + 2)
+    testrun(scrypt_params_valid(4096, 511, 6));
+    testrun(!scrypt_params_valid(4096, 511, 8));
     testrun(!scrypt_params_valid(2 * (uint64_t)IMPL_SCRYPT_WORKFACTOR_MAX, 1,
                                  1));
 
@@ -1475,6 +1508,193 @@ int check_records(void) {
     return testrun_log_success();
 }
 
+static void derived_reset(void) {
+
+    derived_pbkdf2 = 0;
+    derived_scrypt = 0;
+    derivations = 0;
+}
+
+/* A wrong password takes the derivations of a record of today, whatever the
+ * record is: counted, not timed */
+static int check_padded(void) {
+
+    ov_password_hash_parameter today = {.workfactor = 20000};
+    ov_password_hash_parameter weak = {.workfactor = 1024};
+
+    ov_value *strong = ov_password_hash("secret", today, 32);
+    ov_value *legacy = ov_password_hash("secret", weak, 0);
+    testrun(strong);
+    testrun(legacy);
+    testrun(ov_value_object_del(legacy, OV_AUTH_KEY_WORKFACTOR));
+
+    // the one of today: as it is
+    derived_reset();
+    testrun(!ov_password_is_valid_padded("wrong", strong, today, 32));
+    testrun(20000 == derived_pbkdf2);
+    testrun(1 == derivations);
+
+    // longer or shorter, but the same blocks: nothing more
+    derived_reset();
+    testrun(!ov_password_is_valid_padded("wrong", strong, today, 64));
+    testrun(20000 == derived_pbkdf2);
+
+    // 1024 iterations and the ones missing
+    derived_reset();
+    testrun(!ov_password_is_valid_padded("wrong", legacy, today, 32));
+    testrun(20000 == derived_pbkdf2);
+    testrun(2 == derivations);
+
+    // ov_password_is_valid does what the record tells
+    derived_reset();
+    testrun(!ov_password_is_valid("wrong", legacy));
+    testrun(1024 == derived_pbkdf2);
+
+    // valid: nothing to hide
+    derived_reset();
+    testrun(ov_password_is_valid_padded("secret", legacy, today, 32));
+    testrun(1024 == derived_pbkdf2);
+    testrun(ov_password_is_valid_padded("secret", strong, today, 32));
+
+    // default parameters
+    derived_reset();
+    testrun(!ov_password_is_valid_padded(
+        "wrong", legacy, (ov_password_hash_parameter){0}, 0));
+    testrun(IMPL_PBKDF2_ITERATIONS_DEFAULT == derived_pbkdf2);
+
+    // a stronger one is not made shorter
+    derived_reset();
+    testrun(!ov_password_is_valid_padded("wrong", strong, weak, 32));
+    testrun(20000 == derived_pbkdf2);
+    testrun(1 == derivations);
+
+    // no user, and records nothing is derived for
+    const char *none[] = {
+        "{}",
+        "\"secret\"",
+        "{\"hash\":\"\",\"salt\":\"\"}",
+        "{\"hash\":\"!!!\",\"salt\":\"YWJj\"}",
+        "{\"hash\":\"YWJj\",\"salt\":\"!!!\"}",
+        "{\"hash\":\"YWJj\",\"salt\":\"YWJj\",\"workfactor\":-1}",
+        "{\"hash\":\"YWJj\",\"salt\":\"YWJj\",\"workfactor\":3,\"blocksize\":8}",
+    };
+
+    derived_reset();
+    testrun(!ov_password_is_valid_padded("wrong", NULL, today, 32));
+    testrun(20000 == derived_pbkdf2);
+
+    for (size_t i = 0; i < sizeof(none) / sizeof(none[0]); i++) {
+
+        ov_value *record = ov_value_json_decode(none[i]);
+        testrun(record);
+        derived_reset();
+        testrun(!ov_password_is_valid_padded("wrong", record, today, 32));
+        testrun(20000 == derived_pbkdf2);
+        testrun(0 == derived_scrypt);
+        record = ov_value_free(record);
+    }
+
+    // a salt with a zero byte is tried twice, which counts
+    ov_value *zero = ov_value_json_decode(
+        "{\"hash\":\"YWJj\",\"salt\":\"YQBi\",\"workfactor\":4000}");
+    derived_reset();
+    testrun(!ov_password_is_valid_padded("wrong", zero, today, 32));
+    testrun(20000 == derived_pbkdf2);
+    testrun(3 == derivations);
+    zero = ov_value_free(zero);
+
+    // more blocks today: the same work, not the same iterations
+    derived_reset();
+    testrun(!ov_password_is_valid_padded("wrong", strong, today, 128));
+    testrun(30000 == derived_pbkdf2);
+
+    // scrypt: weaker, of today, and of the other function
+    ov_password_hash_parameter scrypt = {
+        .workfactor = 4096, .blocksize = 8, .parallel = 1};
+    ov_password_hash_parameter small = {
+        .workfactor = 1024, .blocksize = 8, .parallel = 1};
+
+    ov_value *s_strong = ov_password_hash("secret", scrypt, 32);
+    ov_value *s_weak = ov_password_hash("secret", small, 32);
+    testrun(s_strong);
+    testrun(s_weak);
+
+    derived_reset();
+    testrun(!ov_password_is_valid_padded("wrong", s_strong, scrypt, 32));
+    testrun(4096 == derived_scrypt);
+
+    derived_reset();
+    testrun(!ov_password_is_valid_padded("wrong", s_weak, scrypt, 32));
+    testrun(4096 == derived_scrypt); // 1024, 2048, 1024
+    testrun(3 == derivations);
+
+    derived_reset();
+    testrun(!ov_password_is_valid_padded("wrong", NULL, scrypt, 32));
+    testrun(4096 == derived_scrypt);
+
+    derived_reset();
+    testrun(!ov_password_is_valid_padded("wrong", legacy, scrypt, 32));
+    testrun(4096 == derived_scrypt);
+    testrun(1024 == derived_pbkdf2);
+
+    derived_reset();
+    testrun(!ov_password_is_valid_padded("wrong", s_strong, today, 32));
+    testrun(4096 == derived_scrypt);
+    testrun(20000 == derived_pbkdf2);
+
+    // no password: nothing to derive
+    testrun(!ov_password_is_valid_padded(NULL, strong, today, 32));
+    derived_reset();
+
+    // parameters which cannot be used: the default ones
+    testrun(!ov_password_is_valid_padded("wrong", NULL, today, 2000));
+    testrun(IMPL_PBKDF2_ITERATIONS_DEFAULT == derived_pbkdf2);
+
+    ov_password_hash_parameter unusable[] = {
+        {.workfactor = 3, .blocksize = 8, .parallel = 1},
+        {.blocksize = 2000},
+        {.workfactor = 1 << 20, .blocksize = 1024},
+        {.workfactor = IMPL_PBKDF2_ITERATIONS_MAX + 1},
+    };
+
+    for (size_t i = 0; i < sizeof(unusable) / sizeof(unusable[0]); i++) {
+
+        testrun(!ov_password_params_usable(unusable[i], 32));
+        derived_reset();
+        testrun(!ov_password_is_valid_padded("wrong", NULL, unusable[i], 32));
+        testrun(IMPL_PBKDF2_ITERATIONS_DEFAULT == derived_pbkdf2);
+        testrun(0 == derived_scrypt);
+        derived_reset();
+        testrun(!ov_password_is_valid_padded("wrong", legacy, unusable[i], 32));
+        testrun(IMPL_PBKDF2_ITERATIONS_DEFAULT == derived_pbkdf2);
+    }
+
+    testrun(ov_password_params_usable(today, 0));
+    testrun(ov_password_params_usable(today, 1024));
+    testrun(!ov_password_params_usable(today, 1025));
+    testrun(ov_password_params_usable(scrypt, 32));
+    testrun(ov_password_params_usable((ov_password_hash_parameter){0}, 0));
+    testrun(ov_password_params_usable(
+        (ov_password_hash_parameter){.blocksize = 8}, 0));
+
+    // a salt with a zero byte is replaced, as strong as the record is
+    ov_value *twice = NULL;
+    testrun(ov_value_copy((void **)&twice, strong));
+    testrun(!ov_password_needs_rehash(twice, today, 32));
+    testrun(ov_value_object_set(twice, OV_AUTH_KEY_SALT,
+                                ov_value_string("YQBi")));
+    testrun(ov_password_needs_rehash(twice, today, 32));
+    twice = ov_value_free(twice);
+
+    ov_value_free(strong);
+    ov_value_free(legacy);
+    ov_value_free(s_strong);
+    ov_value_free(s_weak);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -1482,6 +1702,49 @@ int check_records(void) {
  *
  *      ------------------------------------------------------------------------
  */
+
+/* A record of a later version: no password is valid for it, and a refused one
+ * takes the time of any other */
+static int check_algorithm(void) {
+
+    const ov_password_hash_parameter today = {
+        .workfactor = 1024, .blocksize = 8, .parallel = 1};
+    const ov_password_hash_parameter more = {
+        .workfactor = 4096, .blocksize = 8, .parallel = 1};
+    ov_value *record = ov_password_hash("secret", today, 32);
+    testrun(record);
+    testrun(!ov_value_object_get(record, OV_AUTH_KEY_ALGORITHM));
+    testrun(ov_password_algorithm_known(record));
+    testrun(ov_password_algorithm_known(NULL));
+    testrun(ov_password_is_valid("secret", record));
+    testrun(ov_password_needs_rehash(record, more, 32));
+
+    ov_value *values[] = {ov_value_string("argon2id"), ov_value_string("scrypt"),
+                          ov_value_null(), ov_value_number(1)};
+
+    derived_reset();
+    testrun(!ov_password_is_valid_padded("other", record, today, 32));
+    const uint64_t wrong = derived_scrypt;
+    testrun(0 < wrong);
+
+    for (size_t i = 0; i < 4; i++) {
+
+        testrun(ov_value_object_set(record, OV_AUTH_KEY_ALGORITHM, values[i]));
+        testrun(!ov_password_algorithm_known(record));
+        testrun(!ov_password_is_valid("secret", record));
+        testrun(!ov_password_needs_rehash(record, more, 32));
+
+        derived_reset();
+        testrun(!ov_password_is_valid_padded("secret", record, today, 32));
+        testrun(wrong == derived_scrypt);
+        testrun(0 == derived_pbkdf2);
+    }
+
+    ov_value_free(record);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
 
 int all_tests(void) {
 
@@ -1503,6 +1766,8 @@ int all_tests(void) {
     testrun_test(check_hash_functions);
     testrun_test(check_record_parameter);
     testrun_test(check_records);
+    testrun_test(check_padded);
+    testrun_test(check_algorithm);
 
     return testrun_counter;
 }

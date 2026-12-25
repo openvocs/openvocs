@@ -24,8 +24,8 @@ control:
     days: 10
     max_mb: 10240
 
-  # Admins of ov_cc itself, see all configurations. Without: each domain admin
-  # (only for an installation of one tenant)
+  # Admins of ov_cc itself, see and change all configurations. Without:
+  # nobody, an admin of a domain is none of the control
   admins: [admin]
 
   # Users which may connect a service, in addition to the admins

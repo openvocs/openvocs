@@ -32,6 +32,11 @@
 #include <ov_test/testrun.h>
 #include "ov_app_core.c"
 #include "ov_app_test_helper.h"
+#include <ov_base/ov_time.h>
+
+/* What only has to happen gets 10 s, counted by the clock: the turns of a loop
+ * are no time, there are many of them while a thread waits for a processor */
+#define WAIT_USEC (10ULL * 1000 * 1000)
 
 /*
  *      ------------------------------------------------------------------------
@@ -232,7 +237,7 @@ int test_ov_app_free(void) {
     app->events.lock_init = true;
     testrun(NULL == ov_app_free(app));
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
     fixture_teardown(&f);
 
@@ -262,7 +267,7 @@ int test_ov_app_cast(void) {
 
 int test_socket_data(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     testrun(NULL == ov_app_get_socket_data(NULL, 1));
@@ -312,7 +317,7 @@ int test_socket_data(void) {
 
 int test_ov_app_broadcast(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
     f.app->config.mfa = true;
 
@@ -351,7 +356,7 @@ int test_ov_app_broadcast(void) {
 
 int test_ov_app_broadcast_loop(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
     f.app->config.mfa = true;
 
@@ -485,7 +490,7 @@ static void cb_flood(void *userdata, const char *event, int socket,
  * messages any more, free waited for the worker forever */
 int test_free_while_sending(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     pthread_mutex_lock(&flood_mu);
@@ -520,7 +525,7 @@ int test_free_while_sending(void) {
 
 int test_free_app_before_io(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     f.app = ov_app_free(f.app);
@@ -528,7 +533,9 @@ int test_free_app_before_io(void) {
     // the sockets are closed, nothing calls back
     char buf[10];
     ssize_t r = -1;
-    for (size_t i = 0; (i < 100) && (r < 0); ++i) {
+    for (uint64_t start_ = ov_time_get_current_time_usecs();
+         (r < 0) &&
+         (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);) {
         ov_event_loop_run(f.loop, 10000);
         r = recv(f.client, buf, sizeof(buf), 0);
     }
@@ -549,7 +556,7 @@ int test_free_app_before_io(void) {
 
 int test_broadcast_of_closed_connection(void) {
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     Receiver r = {.socket = f.conn, .connection = ov_app_i_connection_id(f.app, f.conn)};
@@ -622,7 +629,7 @@ int test_ov_app_get_domain(void) {
 
     testrun(NULL == ov_app_get_domain(NULL, 1));
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     testrun(NULL == ov_app_get_domain(f.app, -1));
@@ -829,21 +836,29 @@ int test_async_store(void) {
     testrun(1 == ov_list_count(sweep.keys));
     sweep.keys = ov_list_free(sweep.keys);
 
-    struct async_remove_ctx remove = {
-        .dict = store->dict,
-        .expired = ov_linked_list_create((ov_list_config){0})};
-    testrun(remove.expired);
+    struct async_remove_ctx remove = {.dict = store->dict};
+    remove.last = &remove.expired;
 
     testrun(!async_remove_expired(NULL, &remove));
     testrun(!async_remove_expired("young", NULL));
 
     /* gone meanwhile (answered): nothing to expire */
     testrun(async_remove_expired("unknown", &remove));
-    testrun(0 == ov_list_count(remove.expired));
+    testrun(!remove.expired);
     testrun(2 == ov_dict_count(store->dict));
-    remove.expired = ov_list_free(remove.expired);
 
-    testrun(async_notify_expired(NULL, NULL));
+    /* taken out of the store without any memory: in any case told */
+    testrun(async_remove_expired("young", &remove));
+    testrun(async_remove_expired("early", &remove));
+    testrun(0 == ov_dict_count(store->dict));
+    testrun(remove.expired && remove.expired->next &&
+            !remove.expired->next->next);
+    while (remove.expired) {
+        AppAsyncEntry *next = remove.expired->next;
+        remove.expired->data.timedout.callback = NULL;
+        async_notify_expired(remove.expired);
+        remove.expired = next;
+    }
     testrun(1 == timed_out.calls);
 
     /* --- freed with what is still pending -------------------------------- */
@@ -886,7 +901,7 @@ int test_store_of_closed_connection(void) {
 
     testrun(!ov_app_i_drop_from_unlocked(NULL, 1));
 
-    fixture f;
+    FIXTURE(f);
     testrun(fixture_setup(&f, NULL, 500000));
 
     uint64_t id = ov_app_i_connection_id(f.app, f.conn);

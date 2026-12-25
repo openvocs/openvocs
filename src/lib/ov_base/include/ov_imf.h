@@ -43,6 +43,10 @@
 
 #include <time.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /**
         Write an IMF timestamp to an buffer.
 
@@ -117,5 +121,10 @@ struct tm ov_imf_timestamp_to_tm(const char *start, size_t size, char **next);
 */
 bool ov_imf_tm_to_timestamp(const struct tm *source, char *buffer, size_t size,
                             char **next, const char *zone);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_imf_h */

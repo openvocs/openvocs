@@ -74,7 +74,13 @@ error:
  */
 
 size_t ov_turn_attr_address_error_code_encoding_length(size_t phrase) {
-    return 8 + phrase;
+
+    // with the padding, as of the other attributes
+    size_t pad = phrase % 4;
+    if (0 != pad)
+        pad = 4 - pad;
+
+    return 8 + phrase + pad;
 }
 
 /*----------------------------------------------------------------------------*/

@@ -49,6 +49,7 @@ OV_LIBS       += -l ov_net$(OV_EDITION)
 OV_LIBS       += -l ov_value$(OV_EDITION)
 OV_LIBS       += -l ov_base$(OV_EDITION)
 OV_LIBS       += -l ov_loop$(OV_EDITION)
+OV_LIBS       += -l ov_pcm16s$(OV_EDITION)
 OV_LIBS       += -l ov_auth$(OV_EDITION)
 OV_LIBS       += -l ov_io$(OV_EDITION)
 OV_LIBS       += -l ov_media$(OV_EDITION)
@@ -66,3 +67,16 @@ OV_LIBS       += -pthread
 #-----------------------------------------------------------------------------
 
 include $(OPENVOCS_ROOT)/makefiles/makefile_targets.mk
+
+#-----------------------------------------------------------------------------
+# ov_vocs_api_plugin_test loads the test plugin of ov_app: built here as
+# well, the tests of ov_vocs do not depend on those of ov_app being built
+
+OV_APP_TEST_PLUGIN = $(OV_TESTDIR)/ov_app/plugins/ov_app_test_plugin.so
+OV_APP_DIR         = $(OPENVOCS_ROOT)/src/lib/ov_app
+
+target_test         : $(OV_APP_TEST_PLUGIN)
+
+$(OV_APP_TEST_PLUGIN): $(OV_APP_DIR)/test_plugin/ov_app_test_plugin.c \
+                       $(OV_APP_DIR)/include/ov_app_plugin.h
+	$(MAKE) -C $(OV_APP_DIR) $(OV_APP_TEST_PLUGIN)

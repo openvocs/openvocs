@@ -41,6 +41,10 @@
 #include <stdbool.h>
 #include <stdlib.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 typedef struct ov_ringbuffer_struct ov_ringbuffer;
 typedef struct ov_ringbuffer_statistics_struct ov_ringbuffer_statistics;
 
@@ -74,6 +78,8 @@ struct ov_ringbuffer_struct {
     ov_ringbuffer *(*free)(ov_ringbuffer *self);
     /** Return insertion and drop statistics for the ring buffer. */
     ov_ringbuffer_statistics (*get_statistics)(const ov_ringbuffer *self);
+
+    void (*reserved[4])(void); /**< For later versions, MUST be 0. */
 };
 
 /*---------------------------------------------------------------------------*/
@@ -84,6 +90,7 @@ struct ov_ringbuffer_statistics_struct {
     uint64_t elements_inserted; /**< Total number of elements inserted. */
     uint64_t elements_dropped;  /**< Total number of elements dropped due to overflow. */
 };
+/* The layout is frozen: no member is added to it. */
 
 /*---------------------------------------------------------------------------*/
 
@@ -135,5 +142,10 @@ bool ov_ringbuffer_is_full(const ov_ringbuffer *self);
 void ov_ringbuffer_enable_caching(size_t capacity);
 
 /*----------------------------------------------------------------------------*/
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_ringbuffer_h */

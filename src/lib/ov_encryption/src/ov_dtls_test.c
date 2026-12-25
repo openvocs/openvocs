@@ -30,6 +30,83 @@
 #include "ov_dtls.c"
 #include <ov_test/testrun.h>
 
+#if defined(__APPLE__)
+#include <pwd.h>
+#elif defined(__linux__)
+#include <sys/xattr.h>
+#endif
+
+/* The certificates and keys of the checkout, copied to a directory of the
+ * user who runs the test, which is the working directory of it: root (sudo
+ * make) uses no key of the user the checkout belongs to */
+static const char *const checkout_files[] = {
+    OV_TEST_CERT,
+    OV_TEST_CERT_KEY,
+};
+
+#undef OV_TEST_CERT
+#define OV_TEST_CERT "openvocs.test.crt"
+#undef OV_TEST_CERT_KEY
+#define OV_TEST_CERT_KEY "openvocs.test.key"
+
+static const char *const copied_files[] = {
+    OV_TEST_CERT,
+    OV_TEST_CERT_KEY,
+};
+
+#define COPIED_FILES (sizeof(copied_files) / sizeof(copied_files[0]))
+
+static char copied_dir[] = "/tmp/ov_dtls_test_cert_XXXXXX";
+
+/*----------------------------------------------------------------------------*/
+
+static bool copy_file(const char *from, const char *to) {
+
+    char data[4096] = {0};
+    bool ok = false;
+
+    int in = open(from, O_RDONLY | O_CLOEXEC);
+    int out = open(to, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+
+    while ((0 <= in) && (0 <= out)) {
+
+        ssize_t got = read(in, data, sizeof(data));
+        ok = (0 == got);
+        if ((0 >= got) || (got != write(out, data, (size_t)got)))
+            break;
+    }
+
+    if (0 <= in)
+        close(in);
+    if (0 <= out)
+        close(out);
+    return ok;
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_copy_certificates(void) {
+
+    testrun(NULL != mkdtemp(copied_dir));
+    testrun(0 == chdir(copied_dir));
+    for (size_t i = 0; i < COPIED_FILES; i++)
+        testrun(copy_file(checkout_files[i], copied_files[i]));
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int test_remove_certificates(void) {
+
+    for (size_t i = 0; i < COPIED_FILES; i++)
+        testrun(0 == unlink(copied_files[i]));
+    testrun(0 == chdir("/"));
+    testrun(0 == rmdir(copied_dir));
+
+    return testrun_log_success();
+}
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -2708,6 +2785,15 @@ static uint32_t timer_spy_set(ov_event_loop *loop, uint64_t usecs, void *data,
     return timer_spy.next;
 }
 
+/* Sets the timer of a retry only, not the one of the lifetime */
+static uint32_t timer_spy_set_retry_only(ov_event_loop *loop, uint64_t usecs,
+                                         void *data,
+                                         bool (*callback)(uint32_t, void *)) {
+
+    uint32_t id = timer_spy_set(loop, usecs, data, callback);
+    return (renew_dtls_keys == callback) ? OV_TIMER_INVALID : id;
+}
+
 /*----------------------------------------------------------------------------*/
 
 int check_loop_without_timers(void) {
@@ -2812,7 +2898,10 @@ int check_loop_without_timers(void) {
 
     timer_spy.next = OV_TIMER_INVALID;
     testrun(!renew_dtls_keys(10, dtls));
-    testrun(5 == timer_spy.calls);
+    // the timer of the lifetime, then the one of the retry
+    testrun(6 == timer_spy.calls);
+    testrun(rearm_renew_timer == timer_spy.callback);
+    testrun(OV_DTLS_KEYS_RENEW_RETRY_USEC == timer_spy.usecs);
     testrun(OV_TIMER_INVALID == dtls->dtls.timer.key_renew);
 
     // (renewed twice: the cookie is none any more)
@@ -2821,13 +2910,71 @@ int check_loop_without_timers(void) {
 
     timer_spy.next = 11;
     testrun(renew_dtls_keys(10, dtls));
+    testrun(7 == timer_spy.calls);
     testrun(11 == dtls->dtls.timer.key_renew);
+
+    /* The timer of the lifetime fails, its retry is set: it sets the timer
+     * of the lifetime later, without renewing the keys again */
+
+    testrun(ov_dtls_cookie_store_generate_for_peer(
+        dtls->dtls.cookies, "192.0.2.1", 4000, cookie, &cookie_len));
+
+    timer_spy.next = OV_TIMER_INVALID;
+    testrun(!arm_renew_timer(dtls));
+    testrun(9 == timer_spy.calls);
+    timer_spy.next = 12;
+    fake->timer.set = timer_spy_set_retry_only;
+    testrun(!arm_renew_timer(dtls));
+    fake->timer.set = timer_spy_set;
+    testrun(11 == timer_spy.calls);
+    testrun(12 == dtls->dtls.timer.key_renew);
+    testrun(rearm_renew_timer == timer_spy.callback);
+    testrun(dtls == timer_spy.data);
+
+    testrun(!rearm_renew_timer(0, dtls));
+    testrun(!rearm_renew_timer(12, NULL));
+    timer_spy.next = 13;
+    testrun(rearm_renew_timer(12, dtls));
+    testrun(12 == timer_spy.calls);
+    testrun(13 == dtls->dtls.timer.key_renew);
+    testrun(renew_dtls_keys == timer_spy.callback);
+    testrun(dtls->config.dtls.keys.lifetime_usec == timer_spy.usecs);
+    // the keys are the same
+    testrun(ov_dtls_cookie_store_verify_for_peer(
+        dtls->dtls.cookies, "192.0.2.1", 4000, cookie, cookie_len));
+
+    /* Neither is set: the next handshake (ov_dtls_get_ctx) renews the keys
+     * and sets the timer */
+
+    timer_spy.next = OV_TIMER_INVALID;
+    testrun(!renew_dtls_keys(13, dtls));
+    testrun(14 == timer_spy.calls);
+    testrun(OV_TIMER_INVALID == dtls->dtls.timer.key_renew);
+
+    testrun(ov_dtls_cookie_store_generate_for_peer(
+        dtls->dtls.cookies, "192.0.2.1", 4000, cookie, &cookie_len));
+
+    timer_spy.next = 14;
+    testrun(dtls->dtls.ctx == ov_dtls_get_ctx(dtls));
+    testrun(15 == timer_spy.calls);
+    testrun(14 == dtls->dtls.timer.key_renew);
+    testrun(renew_dtls_keys == timer_spy.callback);
+
+    // with a timer, nothing more
+    testrun(dtls->dtls.ctx == ov_dtls_get_ctx(dtls));
+    testrun(15 == timer_spy.calls);
+
+    // renewed once
+    testrun(ov_dtls_cookie_store_verify_for_peer(
+        dtls->dtls.cookies, "192.0.2.1", 4000, cookie, cookie_len));
 
     // without loop there is no timer to set
     dtls->config.loop = NULL;
-    testrun(!renew_dtls_keys(11, dtls));
-    testrun(6 == timer_spy.calls);
+    testrun(!renew_dtls_keys(14, dtls));
+    testrun(15 == timer_spy.calls);
     testrun(OV_TIMER_INVALID == dtls->dtls.timer.key_renew);
+    testrun(dtls->dtls.ctx == ov_dtls_get_ctx(dtls));
+    testrun(15 == timer_spy.calls);
     dtls->config.loop = fake;
 
     /* freed with a timer set, which the loop cannot unset */
@@ -2835,7 +2982,7 @@ int check_loop_without_timers(void) {
     dtls->dtls.timer.key_renew = 11;
     testrun(NULL == fake->timer.unset);
     testrun(NULL == ov_dtls_free(dtls));
-    testrun(6 == timer_spy.calls);
+    testrun(15 == timer_spy.calls);
 
     free(fake);
 
@@ -2968,6 +3115,278 @@ int check_small_things(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* Why a key is refused is told by errno: of any it was said that it is no
+ * regular file, or others may access it (also of one of another owner) */
+int check_config_key_reason(void) {
+
+    char path[] = "/tmp/ov_dtls_key_reason_XXXXXX";
+    int fd = mkstemp(path);
+    testrun(0 <= fd);
+
+    ov_value *conf = ov_value_object();
+    testrun(ov_value_object_set(conf, OV_KEY_CERTIFICATE,
+                                ov_value_string(OV_TEST_CERT)));
+    testrun(ov_value_object_set(conf, OV_KEY_KEY, ov_value_string(path)));
+
+    FILE *file = tmpfile();
+    testrun(file);
+    ov_log_output output = {.filehandle = fileno(file)};
+    ov_log_set_output("ov_dtls.c", "ov_dtls_config_parse_object", OV_LOG_ERR,
+                      output);
+
+    // refused by its owner (as root only), else by its mode
+    if (0 == geteuid()) {
+        testrun(0 == fchown(fd, 1, (gid_t)-1));
+    } else {
+        testrun(0 == fchmod(fd, 0644));
+    }
+
+    ov_dtls_config out = {0};
+    testrun(!ov_dtls_config_parse_object(conf, "keys", NULL, true, &out));
+
+    output.filehandle = STDERR_FILENO;
+    ov_log_set_output("ov_dtls.c", "ov_dtls_config_parse_object", OV_LOG_ERR,
+                      output);
+
+    char log[4096] = {0};
+    char expect[128] = {0};
+    rewind(file);
+    testrun(0 < fread(log, 1, sizeof(log) - 1, file));
+    testrun(strstr(log, "SSL config cannot read key"));
+    testrun(strstr(log, ov_arch_strerror(EPERM, expect, sizeof(expect))));
+    testrun(!strstr(log, "regular file"));
+    fclose(file);
+
+    conf = ov_value_free(conf);
+    close(fd);
+    unlink(path);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A key others may access, or its group may write to, is refused (it was
+ * loaded silently up to 4.6.7, unlike the ones of ov_io); the key used is
+ * read from the descriptor checked */
+int check_private_key_mode(void) {
+
+    char path[] = "/tmp/ov_dtls_key_mode_XXXXXX";
+    int fd = mkstemp(path);
+    testrun(0 <= fd);
+
+    uint8_t *key = NULL;
+    size_t size = 0;
+    testrun(OV_FILE_SUCCESS == ov_file_read(OV_TEST_CERT_KEY, &key, &size));
+    testrun(size == (size_t)write(fd, key, size));
+    close(fd);
+    free(key);
+    key = NULL;
+
+    testrun(-1 == ov_dtls_private_key_open(NULL));
+    testrun(EINVAL == errno);
+    testrun(-1 == ov_dtls_private_key_open(""));
+    testrun(!ov_dtls_ctx_use_private_key_file(NULL, path));
+
+    static const struct {
+        mode_t mode;
+        bool accepted;
+    } modes[] = {
+        {0600, true},  {0400, true},  {0640, true},  {0644, false},
+        {0604, false}, {0602, false}, {0601, false}, {0620, false},
+        {0660, false}, {0666, false},
+    };
+
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+
+        testrun(0 == chmod(path, modes[i].mode));
+
+        errno = 0;
+        fd = ov_dtls_private_key_open(path);
+        testrun(modes[i].accepted == (0 <= fd));
+        if (0 <= fd) {
+            // blocking, close-on-exec
+            testrun(0 == (fcntl(fd, F_GETFL) & O_NONBLOCK));
+            testrun(0 != (fcntl(fd, F_GETFD) & FD_CLOEXEC));
+            close(fd);
+        } else {
+            testrun(EPERM == errno);
+        }
+
+        SSL_CTX *ctx = SSL_CTX_new(DTLS_server_method());
+        testrun(ctx);
+        testrun(modes[i].accepted == ov_dtls_ctx_use_private_key_file(ctx, path));
+        testrun(modes[i].accepted ==
+                ov_dtls_ctx_load_certificates(ctx, OV_TEST_CERT, path, "test"));
+        if (modes[i].accepted)
+            testrun(1 == SSL_CTX_check_private_key(ctx));
+        testrun(0 == ERR_peek_error());
+        SSL_CTX_free(ctx);
+
+        // the config check refuses it too
+        ov_value *conf = ov_value_object();
+        testrun(ov_value_object_set(conf, OV_KEY_CERTIFICATE,
+                                    ov_value_string(OV_TEST_CERT)));
+        testrun(ov_value_object_set(conf, OV_KEY_KEY, ov_value_string(path)));
+        ov_dtls_config out = {0};
+        testrun(modes[i].accepted ==
+                ov_dtls_config_parse_object(conf, "keys", NULL, true, &out));
+        conf = ov_value_free(conf);
+    }
+
+    // of another user than root and the effective one: refused
+    testrun(0 == chmod(path, 0600));
+    if (0 == geteuid()) {
+        testrun(0 == chown(path, 1, (gid_t)-1));
+        errno = 0;
+        testrun(-1 == ov_dtls_private_key_open(path));
+        testrun(EPERM == errno);
+        testrun(0 == chown(path, 0, (gid_t)-1));
+        fd = ov_dtls_private_key_open(path);
+        testrun(0 <= fd);
+        close(fd);
+    } else {
+        // of the user running the test
+        fd = ov_dtls_private_key_open(path);
+        testrun(0 <= fd);
+        close(fd);
+        testrun_log("not root: key of another user not tested");
+    }
+
+    // no key in it: refused by OpenSSL, its errors are queued
+    testrun(0 == chmod(path, 0600));
+    testrun(0 == truncate(path, 0));
+    SSL_CTX *ctx = SSL_CTX_new(DTLS_server_method());
+    testrun(ctx);
+    testrun(!ov_dtls_ctx_use_private_key_file(ctx, path));
+    ERR_clear_error();
+    testrun(!ov_dtls_ctx_load_certificates(ctx, OV_TEST_CERT, path, "test"));
+    testrun(0 == ERR_peek_error());
+    SSL_CTX_free(ctx);
+
+    testrun(0 == unlink(path));
+
+    // gone
+    testrun(-1 == ov_dtls_private_key_open(path));
+    testrun(ENOENT == errno);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* An ACL with one named entry (the only one, none for no ACL).
+ *
+ * @returns false if there are none in /tmp */
+static bool set_key_acl(const char *path, const char *who, uint32_t id,
+                        uint8_t perm) {
+
+#if defined(__APPLE__)
+
+    char command[256] = {0};
+    snprintf(command, sizeof(command), "/bin/chmod -N %s", path);
+    if (0 != system(command))
+        return false;
+
+    (void)id;
+    snprintf(command, sizeof(command), "/bin/chmod +a '%s allow %s' %s", who,
+             (4 == perm) ? "read" : "write", path);
+    return 0 == system(command);
+
+#elif defined(__linux__)
+
+    /* linux/posix_acl_xattr.h: version, then tag, permissions and id of each
+     * entry, sorted by the tag, little endian */
+    const bool group = ('g' == who[0]);
+    const uint8_t i[4] = {(uint8_t)id, (uint8_t)(id >> 8),
+                          (uint8_t)(id >> 16), (uint8_t)(id >> 24)};
+    const uint8_t acl[] = {
+        2,    0, 0, 0, // version
+        0x01, 0, 6, 0, 0xff, 0xff, 0xff, 0xff, // owner
+        group ? 0x04 : 0x02, 0, group ? 0 : perm, 0,
+        group ? 0xff : i[0], group ? 0xff : i[1], group ? 0xff : i[2],
+        group ? 0xff : i[3], // the group of the file, or the user
+        group ? 0x08 : 0x04, 0, group ? perm : 0, 0,
+        group ? i[0] : 0xff, group ? i[1] : 0xff, group ? i[2] : 0xff,
+        group ? i[3] : 0xff, // the named group, or the one of the file
+        0x10, 0, 4, 0, 0xff, 0xff, 0xff, 0xff,  // mask, the mode is 0640
+        0x20, 0, 0, 0, 0xff, 0xff, 0xff, 0xff}; // others
+
+    return 0 == setxattr(path, "system.posix_acl_access", acl, sizeof(acl), 0);
+
+#else
+
+    (void)path;
+    (void)who;
+    (void)id;
+    (void)perm;
+    return false;
+
+#endif
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A key named users or groups may read or write by an ACL */
+int check_private_key_acl(void) {
+
+    char path[] = "/tmp/ov_dtls_key_acl_XXXXXX";
+    int fd = mkstemp(path);
+    testrun(0 <= fd);
+    close(fd);
+
+    const struct {
+        const char *who;
+        uint32_t id;
+        uint8_t perm;
+        bool accepted;
+    } cases[] = {
+        {"user:nobody", 65534, 4, 65534 == geteuid()},
+        {"user:root", 0, 4, true},
+        {"user:self", (uint32_t)geteuid(), 4, true},
+#if defined(__APPLE__)
+        {"user:nobody", 65534, 2, false},
+        {"group:everyone", 12, 4, false},
+        {"group:staff", 20, 4, false},
+#else
+        {"group:none", 4294967290u, 4, false},
+        {"group:self", (uint32_t)getegid(), 4, true},
+#endif
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+
+        const char *who = cases[i].who;
+
+#if defined(__APPLE__)
+        char self[128] = {0};
+        if (0 == strcmp(who, "user:self")) {
+            const struct passwd *user = getpwuid(geteuid());
+            testrun(user);
+            snprintf(self, sizeof(self), "user:%s", user->pw_name);
+            who = self;
+        }
+#endif
+
+        if (!set_key_acl(path, who, cases[i].id, cases[i].perm)) {
+            testrun(0 == i);
+            testrun(0 == unlink(path));
+            return testrun_log_skipped("no ACLs in /tmp");
+        }
+
+        errno = 0;
+        fd = ov_dtls_private_key_open(path);
+        testrun(cases[i].accepted == (0 <= fd));
+        testrun(cases[i].accepted || (EPERM == errno));
+        if (0 <= fd)
+            close(fd);
+    }
+
+    testrun(0 == unlink(path));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int check_reject_fifo_cert_and_key(void) {
 
     char fifo[128] = {0};
@@ -2984,6 +3403,9 @@ int check_reject_fifo_cert_and_key(void) {
     testrun(!ov_dtls_ctx_load_certificates(ctx, fifo, OV_TEST_CERT_KEY,
                                            "TEST"));
     testrun(!ov_dtls_ctx_load_certificates(ctx, OV_TEST_CERT, fifo, "TEST"));
+    errno = 0;
+    testrun(-1 == ov_dtls_private_key_open(fifo));
+    testrun(EINVAL == errno);
     SSL_CTX_free(ctx);
 
     ov_dtls_config out = {0};
@@ -3013,6 +3435,151 @@ int check_reject_fifo_cert_and_key(void) {
 
 /*----------------------------------------------------------------------------*/
 
+/* A context with a certificate (and one of a chain) which expire in these
+ * seconds; chain 0: none */
+static SSL_CTX *context_expires(long seconds, long chain) {
+
+    SSL_CTX *ctx = SSL_CTX_new(DTLS_server_method());
+    EVP_PKEY *key = EVP_EC_gen("P-256");
+
+    for (int i = 0; ctx && key && (i < 2); i++) {
+
+        if ((1 == i) && (0 == chain))
+            break;
+
+        X509 *cert = X509_new();
+        ASN1_INTEGER_set(X509_get_serialNumber(cert), i + 1);
+        X509_gmtime_adj(X509_getm_notBefore(cert), -100 * 24 * 3600);
+        X509_gmtime_adj(X509_getm_notAfter(cert), (0 == i) ? seconds : chain);
+        X509_set_pubkey(cert, key);
+
+        X509_NAME *name = X509_NAME_new();
+        X509_NAME_add_entry_by_txt(
+            name, "CN", MBSTRING_ASC,
+            (const unsigned char *)((0 == i) ? "own" : "between"), -1, -1, 0);
+        X509_set_subject_name(cert, name);
+        X509_NAME_free(name);
+
+        X509_sign(cert, key, EVP_sha256());
+
+        if (0 == i)
+            SSL_CTX_use_certificate(ctx, cert);
+        else
+            SSL_CTX_add1_chain_cert(ctx, cert);
+
+        X509_free(cert);
+    }
+
+    EVP_PKEY_free(key);
+    return ctx;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* What is logged for it, with none (if any) not in it */
+static bool expiry_logs(SSL_CTX *ctx, const char *text, const char *none) {
+
+    char out[1000] = {0};
+
+    FILE *file = tmpfile();
+    if (!file)
+        return false;
+
+    ov_log_output log = {.filehandle = fileno(file)};
+    ov_log_set_output("ov_dtls.c", 0, OV_LOG_INFO, log);
+
+    const bool logged = ov_dtls_ctx_log_expiry(ctx, "some.crt");
+
+    log.filehandle = STDERR_FILENO;
+    ov_log_set_output("ov_dtls.c", 0, OV_LOG_INFO, log);
+
+    rewind(file);
+    const size_t got = fread(out, 1, sizeof(out) - 1, file);
+    fclose(file);
+
+    return logged && (0 < got) && strstr(out, "some.crt") &&
+           (NULL != strstr(out, text)) && (!none || !strstr(out, none));
+}
+
+/*----------------------------------------------------------------------------*/
+
+int check_certificate_expiry(void) {
+
+    const long day = 24 * 3600;
+
+    struct {
+        long seconds;
+        long chain;
+        int days;
+        const char *text;
+        const char *none;
+    } cases[] = {
+        {100 * day + 3600, 0, 100, "expires in 100 days", NULL},
+        {30 * day + 3600, 0, 30, "expires in 30 days", NULL},
+        {29 * day + 3600, 0, 29, "expires in 29 day(s)", NULL},
+        {3600, 0, 0, "expires in 0 day(s)", NULL},
+        {-3600, 0, -1, "is EXPIRED since 0 day(s)", NULL},
+        {-3 * day - 3600, 0, -4, "is EXPIRED since 3 day(s)", NULL},
+        {-3 * day, 0, -4, "is EXPIRED since 3 day(s)", NULL},
+        // one of the chain is told on its own: a warning, never an error
+        {100 * day + 3600, 5 * day + 3600, 5, "some.crt expires in 100 days", NULL},
+        {100 * day + 3600, 5 * day + 3600, 5,
+         "/CN=between of its chain expires in 5 day(s)", "EXPIRED"},
+        {100 * day + 3600, -3 * day - 3600, -4, "some.crt expires in 100 days",
+         "is used once"},
+        {100 * day + 3600, -3 * day - 3600, -4,
+         "/CN=between of its chain is EXPIRED since 3 day(s)", "is used once"},
+        {-3600, -3 * day - 3600, -4, "some.crt is EXPIRED since 0 day(s)", NULL},
+        {-3600, -3 * day - 3600, -4,
+         "/CN=between of its chain is EXPIRED since 3 day(s)", NULL},
+        {5 * day + 3600, 100 * day, 5, "some.crt expires in 5 day(s)",
+         "chain"},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+
+        SSL_CTX *ctx = context_expires(cases[i].seconds, cases[i].chain);
+        testrun(ctx);
+
+        int days = 0;
+        testrun(ov_dtls_ctx_certificate_days(ctx, &days));
+        testrun(cases[i].days == days);
+        testrun(expiry_logs(ctx, cases[i].text, cases[i].none));
+        testrun(0 == ERR_peek_error());
+        SSL_CTX_free(ctx);
+    }
+
+    // none
+    int days = 0;
+    uint64_t last = 0;
+    SSL_CTX *ctx = SSL_CTX_new(DTLS_server_method());
+    testrun(!ov_dtls_ctx_certificate_days(NULL, &days));
+    testrun(!ov_dtls_ctx_certificate_days(ctx, NULL));
+    testrun(!ov_dtls_ctx_certificate_days(ctx, &days));
+    testrun(!ov_dtls_ctx_log_expiry(ctx, "none"));
+    testrun(!ov_dtls_ctx_log_expiry_daily(ctx, "none", &last));
+    testrun(0 == last);
+    testrun(0 == ERR_peek_error());
+    SSL_CTX_free(ctx);
+
+    // once a day, also if the clock was set back
+    ctx = context_expires(day, 0);
+    testrun(!ov_dtls_ctx_log_expiry_daily(NULL, "a", &last));
+    testrun(!ov_dtls_ctx_log_expiry_daily(ctx, "a", NULL));
+    testrun(ov_dtls_ctx_log_expiry_daily(ctx, "a", &last));
+    testrun(0 != last);
+    testrun(!ov_dtls_ctx_log_expiry_daily(ctx, "a", &last));
+    last -= 24ULL * 3600 * 1000 * 1000;
+    testrun(ov_dtls_ctx_log_expiry_daily(ctx, "a", &last));
+    last += 3600ULL * 1000 * 1000;
+    testrun(ov_dtls_ctx_log_expiry_daily(ctx, NULL, &last));
+    SSL_CTX_free(ctx);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -3024,6 +3591,7 @@ int check_reject_fifo_cert_and_key(void) {
 int all_tests(void) {
 
     testrun_init();
+    testrun_test(test_copy_certificates);
     testrun_test(test_init);
     testrun_test(test_ov_dtls_create);
     testrun_test(test_ov_dtls_get_fingerprint);
@@ -3041,11 +3609,17 @@ int all_tests(void) {
     testrun_test(check_srtp_keys);
     testrun_test(check_fingerprints);
     testrun_test(check_certificates);
+    testrun_test(check_certificate_expiry);
     testrun_test(check_config_parse_object);
     testrun_test(check_loop_without_timers);
     testrun_test(check_small_things);
     testrun_test(check_reject_fifo_cert_and_key);
+    testrun_test(check_private_key_mode);
+    testrun_test(check_private_key_acl);
+    testrun_test(check_config_key_reason);
     testrun_test(test_cleanup);
+
+    testrun_test(test_remove_certificates);
 
     return testrun_counter;
 }

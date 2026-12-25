@@ -34,11 +34,13 @@
 #include <ctype.h>
 #include <math.h>
 #include <pthread.h>
+#include <strings.h>
 #include <time.h>
 
 #include <ov_base/ov_base64.h>
 #include <ov_base/ov_string.h>
 #include <ov_base/ov_time.h>
+#include <ov_net/ov_timer_keep.h>
 
 #include <openssl/core_names.h>
 #include <openssl/err.h>
@@ -109,6 +111,15 @@ struct ov_webauthn {
     /* challenge -> {user, domain, purpose, created_usecs[, user_id]}
      * A challenge is removed when used, whatever the result */
     ov_value *challenges;
+
+    /* user -> {challenge -> created_usecs}: the challenges of each user,
+     * kept with self->challenges (challenge_store, challenge_forget) */
+    ov_value *user_challenges;
+
+    /* Optional (ov_webauthn_set_relying_party): arrays of strings, NULL for
+     * no restriction */
+    ov_value *rp_ids;
+    ov_value *allowed_origins;
 
     struct {
 
@@ -358,13 +369,74 @@ static bool catch_outdated(const char *key, ov_value *val, void *data) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The index of the challenges of a user (self->user_challenges).
+ * Caller must hold self->lock. */
+
+static void index_forget(ov_webauthn *self, const ov_value *entry,
+                         const char *challenge) {
+
+    const char *user = ov_value_get_string(ov_value_object_get(entry, "user"));
+    if (!user || !challenge) return;
+
+    ov_value *of_user = ov_value_object_get(self->user_challenges, user);
+    if (!of_user) return;
+
+    ov_value_object_del(of_user, challenge);
+    if (0 == ov_value_object_count(of_user))
+        ov_value_object_del(self->user_challenges, user);
+}
+
+static bool index_add(ov_webauthn *self, const char *user,
+                      const char *challenge, uint64_t created_usecs) {
+
+    ov_value *of_user = ov_value_object_get(self->user_challenges, user);
+
+    if (!of_user) {
+        of_user = ov_value_object();
+        if (!of_user || !ov_value_object_set(self->user_challenges, user,
+                                             of_user)) {
+            ov_value_free(of_user);
+            return false;
+        }
+    }
+
+    ov_value *created = ov_value_number((double)created_usecs);
+    if (!created || !ov_value_object_set(of_user, challenge, created)) {
+        ov_value_free(created);
+        if (0 == ov_value_object_count(of_user))
+            ov_value_object_del(self->user_challenges, user);
+        return false;
+    }
+
+    return true;
+}
+
+/* Takes a challenge out of the store and the index, NULL if unknown.
+ * Caller must hold self->lock. */
+static ov_value *challenge_remove(ov_webauthn *self, const char *challenge) {
+
+    if (!challenge) return NULL;
+
+    ov_value *entry = ov_value_object_remove(self->challenges, challenge);
+    if (entry) index_forget(self, entry, challenge);
+    return entry;
+}
+
+/* Caller must hold self->lock. */
+static void challenge_delete(ov_webauthn *self, const char *challenge) {
+
+    ov_value_free(challenge_remove(self, challenge));
+}
+
+/*----------------------------------------------------------------------------*/
+
 static bool drop_outdated(void *item, void *data) {
 
     char *key = (char *)item;
     // (not the challenge itself: it is valid until it is deleted here)
     ov_log_debug("Delete outdated challenge");
-    ov_value *challenges = ov_value_cast(data);
-    return ov_value_object_del(challenges, key);
+    challenge_delete((ov_webauthn *)data, key);
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -381,7 +453,7 @@ static void drop_outdated_challenges_now(ov_webauthn *self) {
     if (!outdated.keys) return;
 
     ov_value_object_for_each(self->challenges, &outdated, catch_outdated);
-    ov_list_for_each(outdated.keys, self->challenges, drop_outdated);
+    ov_list_for_each(outdated.keys, self, drop_outdated);
     outdated.keys = ov_list_free(outdated.keys);
 }
 
@@ -447,17 +519,20 @@ static bool drop_outdated_challenges(uint32_t timer, void *userdata) {
 
     uint32_t new_timer = OV_TIMER_INVALID;
     if (!freeing) {
-        new_timer = ov_event_loop_timer_set(loop, TIMER_INTERVAL_USECS, self,
-                                            drop_outdated_challenges);
-        if (OV_TIMER_INVALID == new_timer) {
+        if (!ov_timer_keep_set(loop, TIMER_INTERVAL_USECS, self,
+                               drop_outdated_challenges, &new_timer))
             ov_log_error("Could not rearm timer: challenges expire on use only");
-        }
     }
 
     pthread_mutex_lock(&g_webauthn_lifecycle_lock);
     if (!self->freeing) {
         self->timer.challenge_drop = new_timer;
-        new_timer = OV_TIMER_INVALID;
+    } else if (!freeing) {
+        /* Freed meanwhile: before the count tells that this is done, self
+         * and maybe the loop are gone then */
+        pthread_mutex_unlock(&g_webauthn_lifecycle_lock);
+        ov_timer_keep_unset(loop, new_timer, self, drop_outdated_challenges);
+        pthread_mutex_lock(&g_webauthn_lifecycle_lock);
     }
     if (self->active_callbacks > 0)
         self->active_callbacks--;
@@ -465,33 +540,43 @@ static bool drop_outdated_challenges(uint32_t timer, void *userdata) {
         pthread_cond_broadcast(&g_webauthn_lifecycle_cond);
     pthread_mutex_unlock(&g_webauthn_lifecycle_lock);
 
-    if (OV_TIMER_INVALID != new_timer) {
-        ov_event_loop_timer_unset(loop, new_timer, NULL);
-    }
-
     return true;
 }
 
 /*----------------------------------------------------------------------------*/
 
 struct user_challenge_scan {
+
+    ov_webauthn *self;
     const char *user;
     size_t count;
     const char *oldest_key;
     uint64_t oldest_usecs;
+    ov_value *stale; // keys of the index without challenge of the user
 };
 
+/* Over the index of the challenges of a user: the time of creation is the
+ * one of the challenge in the store, a key of the index whose challenge
+ * is gone (or of another user) is stale */
 static bool scan_user_challenges(const char *key, ov_value *val, void *data) {
 
-    if (!key || !val || !data) return true;
+    UNUSED(val);
+    if (!key || !data) return true;
 
     struct user_challenge_scan *scan = data;
-    const char *u = ov_value_get_string(ov_value_pointer_get(val, "/user"));
-    if (!u || !ov_string_equal(u, scan->user)) return true;
+    const ov_value *entry = ov_value_object_get(scan->self->challenges, key);
+    const char *u = ov_value_get_string(ov_value_object_get(entry, "user"));
+
+    if (!u || !ov_string_equal(u, scan->user)) {
+        ov_value *k = ov_value_string(key);
+        if (k && !ov_value_array_push(scan->stale, k)) ov_value_free(k);
+        return true;
+    }
 
     scan->count++;
 
-    double created = ov_value_get_number(ov_value_pointer_get(val, "/created_usecs"));
+    double created =
+        ov_value_get_number(ov_value_object_get(entry, "created_usecs"));
     uint64_t ts = (isfinite(created) && (created > 0.0) &&
                    (created < 18446744073709551616.0))
                       ? (uint64_t)created
@@ -500,6 +585,80 @@ static bool scan_user_challenges(const char *key, ov_value *val, void *data) {
     if (!scan->oldest_key || (ts < scan->oldest_usecs)) {
         scan->oldest_key = (const char *)key;
         scan->oldest_usecs = ts;
+    }
+
+    return true;
+}
+
+static bool drop_stale_cb(size_t index, ov_value *val, void *data) {
+
+    UNUSED(index);
+    ov_value_object_del((ov_value *)data, ov_value_get_string(val));
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+static bool string_in(const ov_value *array, const char *str) {
+
+    size_t count = ov_value_array_count(array);
+    for (size_t i = 0; i < count; ++i) {
+        const char *item = ov_value_get_string(ov_value_array_get(array, i));
+        if (item && str && (0 == strcasecmp(item, str))) return true;
+    }
+    return false;
+}
+
+/* The host of an origin https://<host>[:port] is domain */
+static bool origin_of_domain(const char *origin, const char *domain) {
+
+    const char *prefix = "https://";
+    size_t prefix_len = strlen(prefix);
+
+    if (!origin || !domain || (0 != strncmp(origin, prefix, prefix_len)))
+        return false;
+
+    const char *host = origin + prefix_len;
+    size_t len = strlen(domain);
+    if ((0 == len) || (0 != strncmp(host, domain, len))) return false;
+
+    return (0 == host[len]) || (':' == host[len]);
+}
+
+struct origin_of_domain_scan {
+
+    const char *domain;
+    bool found;
+};
+
+static bool any_origin_of_domain(size_t index, ov_value *val, void *data) {
+
+    UNUSED(index);
+    struct origin_of_domain_scan *scan = data;
+    if (origin_of_domain(ov_value_get_string(val), scan->domain))
+        scan->found = true;
+    return true;
+}
+
+/* A challenge for domain is allowed by the configured relying party.
+ * Caller must hold self->lock. */
+static bool relying_party_allowed(ov_webauthn *self, const char *domain) {
+
+    if (self->rp_ids && !string_in(self->rp_ids, domain)) {
+        ov_log_error("WebAuthn: domain %s is not a configured rp_id",
+                     ov_string_sanitize(domain));
+        return false;
+    }
+
+    if (self->allowed_origins) {
+        struct origin_of_domain_scan scan = {.domain = domain};
+        ov_value_array_for_each(self->allowed_origins, &scan,
+                                any_origin_of_domain);
+        if (!scan.found) {
+            ov_log_error("WebAuthn: no allowed origin of domain %s",
+                         ov_string_sanitize(domain));
+            return false;
+        }
     }
 
     return true;
@@ -527,28 +686,49 @@ static const char *create_challenge(ov_webauthn *self, const char *purpose,
         goto error;
     }
 
+    if (!relying_party_allowed(self, domain)) goto error;
+
     /* Enforce per-user pending challenge cap by evicting the user's oldest
-     * pending challenge when above MAX_CHALLENGES_PER_USER. */
-    struct user_challenge_scan scan = {.user = user};
-    ov_value_object_for_each(self->challenges, &scan, scan_user_challenges);
-    if ((scan.count >= MAX_CHALLENGES_PER_USER) && scan.oldest_key) {
-        char *evict = strdup(scan.oldest_key);
-        if (evict) {
-            ov_value_object_del(self->challenges, evict);
-            free(evict);
+     * pending challenge when above MAX_CHALLENGES_PER_USER: of the index of
+     * the user's challenges, not of all of them */
+    ov_value *of_user = ov_value_object_get(self->user_challenges, user);
+    if (ov_value_object_count(of_user) >= MAX_CHALLENGES_PER_USER) {
+
+        struct user_challenge_scan scan = {
+            .self = self, .user = user, .stale = ov_value_array()};
+
+        if (!scan.stale) goto error;
+        ov_value_object_for_each(of_user, &scan, scan_user_challenges);
+
+        if ((scan.count >= MAX_CHALLENGES_PER_USER) && scan.oldest_key) {
+            char *evict = strdup(scan.oldest_key);
+            if (evict) {
+                challenge_delete(self, evict);
+                free(evict);
+            }
         }
+
+        // (of_user is gone if the evicted one was its last key)
+        of_user = ov_value_object_get(self->user_challenges, user);
+        if (of_user) {
+            ov_value_array_for_each(scan.stale, of_user, drop_stale_cb);
+            if (0 == ov_value_object_count(of_user))
+                ov_value_object_del(self->user_challenges, user);
+        }
+        ov_value_free(scan.stale);
     }
 
     if (!random_b64url(CHALLENGE_OCTETS, &challenge)) goto error;
 
     store = ov_value_object();
+    uint64_t created_usecs = monotonic_usecs();
 
     if (!store || !set_new(store, "challenge", ov_value_string(challenge)) ||
         !set_new(store, "user", ov_value_string(user)) ||
         !set_new(store, "domain", ov_value_string(domain)) ||
         !set_new(store, "purpose", ov_value_string(purpose)) ||
         !set_new(store, "created_usecs",
-                 ov_value_number((double)monotonic_usecs())))
+                 ov_value_number((double)created_usecs)))
         goto error;
 
     if (user_id && !set_new(store, "user_id", ov_value_string(user_id)))
@@ -556,7 +736,15 @@ static const char *create_challenge(ov_webauthn *self, const char *purpose,
 
     ov_value *entry = store;
 
-    if (!ov_value_object_set(self->challenges, challenge, store)) goto error;
+    if (!index_add(self, user, challenge, created_usecs)) goto error;
+
+    if (!ov_value_object_set(self->challenges, challenge, store)) {
+        ov_value *of_new = ov_value_object_get(self->user_challenges, user);
+        ov_value_object_del(of_new, challenge);
+        if (0 == ov_value_object_count(of_new))
+            ov_value_object_del(self->user_challenges, user);
+        goto error;
+    }
 
     store = NULL;
     challenge = ov_data_pointer_free(challenge);
@@ -570,6 +758,29 @@ error:
 }
 
 /*----------------------------------------------------------------------------*/
+
+/* An origin as it is compared: lowercase (scheme and host are without case)
+ * and without the default port of https (":443"), as a browser serializes it.
+ * false if it does not fit into out. */
+static bool normalize_origin(const char *origin, char *out, size_t size) {
+
+    if (!origin || !out || (0 == size) || (strlen(origin) >= size))
+        return false;
+
+    size_t len = strlen(origin);
+    for (size_t i = 0; i < len; ++i)
+        out[i] = (char)tolower((unsigned char)origin[i]);
+    out[len] = 0;
+
+    const char *port = ":443";
+    size_t port_len = strlen(port);
+    if ((len > 8 + port_len) && (0 == strncmp(out, "https://", 8)) &&
+        (0 == strcmp(out + len - port_len, port)) &&
+        (strchr(out + 8, ':') == out + len - port_len))
+        out[len - port_len] = 0;
+
+    return true;
+}
 
 static bool check_origin(const char *origin, const char *domain) {
 
@@ -625,7 +836,7 @@ static ov_value *take_challenge(ov_webauthn *self,
     str = ov_value_get_string(ov_value_pointer_get(client_data, "/challenge"));
     if (!str) goto error;
 
-    entry = ov_value_object_remove(self->challenges, str);
+    entry = challenge_remove(self, str);
 
     if (!entry) {
         ov_log_error("WebAuthn: unknown challenge");
@@ -655,8 +866,23 @@ static ov_value *take_challenge(ov_webauthn *self,
 
     str = ov_value_get_string(ov_value_pointer_get(client_data, "/origin"));
     const char *domain = ov_value_get_string(ov_value_pointer_get(entry, "/domain"));
-    if (!check_origin(str, domain)) {
+
+    if (self->rp_ids && !string_in(self->rp_ids, domain)) {
+        ov_log_error("WebAuthn: challenge domain %s is no longer an allowed rp_id",
+                     ov_string_sanitize(domain));
+        goto error;
+    }
+
+    // the same origin, however its case and the default port are spelled
+    char origin[1024] = {0};
+    if (!normalize_origin(str, origin, sizeof(origin)) ||
+        !check_origin(origin, domain)) {
         ov_log_error("WebAuthn: wrong origin");
+        goto error;
+    }
+
+    if (self->allowed_origins && !string_in(self->allowed_origins, origin)) {
+        ov_log_error("WebAuthn: origin not allowed");
         goto error;
     }
 
@@ -900,8 +1126,10 @@ ov_webauthn *ov_webauthn_create(ov_webauthn_config config) {
     self->config.rp_name = self->rp_name;
 
     self->challenges = ov_value_object();
+    self->user_challenges = ov_value_object();
 
-    if (!self->rp_name || !self->challenges) goto error;
+    if (!self->rp_name || !self->challenges || !self->user_challenges)
+        goto error;
 
     pthread_mutex_lock(&g_webauthn_lifecycle_lock);
     webauthn_register_live_locked(self);
@@ -936,9 +1164,8 @@ ov_webauthn *ov_webauthn_free(ov_webauthn *self) {
 
     /* Unset timer outside locks so any in-flight callback can finish cleanly
      * without deadlocking. */
-    if (OV_TIMER_INVALID != timer_id) {
-        ov_event_loop_timer_unset(self->config.loop, timer_id, NULL);
-    }
+    ov_timer_keep_unset(self->config.loop, timer_id, self,
+                        drop_outdated_challenges);
 
     /* Wait for any already-entered timer callback to finish, and clear magic
      * under g_webauthn_lifecycle_lock before destroying self->lock. */
@@ -956,6 +1183,9 @@ ov_webauthn *ov_webauthn_free(ov_webauthn *self) {
     }
 
     self->challenges = ov_value_free(self->challenges);
+    self->user_challenges = ov_value_free(self->user_challenges);
+    self->rp_ids = ov_value_free(self->rp_ids);
+    self->allowed_origins = ov_value_free(self->allowed_origins);
     self->rp_name = ov_data_pointer_free(self->rp_name);
 
     self = ov_data_pointer_free(self);
@@ -972,6 +1202,134 @@ ov_webauthn *ov_webauthn_cast(const void *data) {
         return (ov_webauthn *)data;
 error:
     return NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A copy of the strings of val (a string or an array of strings) as an
+ * array, each lowercase if lower, NULL in *out for none. false for a value
+ * which is neither, an empty string or one longer than max. */
+static bool string_list_of(const ov_value *val, bool lower, size_t max,
+                           ov_value **out) {
+
+    *out = NULL;
+    if (!val) return true;
+
+    ov_value *list = ov_value_array();
+    if (!list) return false;
+
+    size_t count = ov_value_is_array(val) ? ov_value_array_count(val) : 1;
+    if (!ov_value_is_array(val) && !ov_value_get_string(val)) goto error;
+
+    for (size_t i = 0; i < count; ++i) {
+
+        const ov_value *item =
+            ov_value_is_array(val) ? ov_value_array_get(val, i) : val;
+        const char *str = ov_value_get_string(item);
+        if (!str || !str[0] || (strlen(str) > max)) goto error;
+
+        ov_value *copy = ov_value_string(str);
+        if (!copy) goto error;
+
+        if (lower) {
+            char *c = (char *)ov_value_get_string(copy); // our own copy
+            for (; c && *c; ++c)
+                *c = (char)tolower((unsigned char)*c);
+        }
+
+        if (!ov_value_array_push(list, copy)) {
+            ov_value_free(copy);
+            goto error;
+        }
+    }
+
+    if (0 == ov_value_array_count(list)) goto error;
+
+    *out = list;
+    return true;
+error:
+    ov_value_free(list);
+    return false;
+}
+
+static bool valid_rp_id(size_t index, ov_value *val, void *data) {
+
+    UNUSED(index);
+    UNUSED(data);
+    char norm[MAX_DOMAIN_CHARS + 1] = {0};
+    return normalize_domain(ov_value_get_string(val), norm, sizeof(norm));
+}
+
+static bool valid_origin(size_t index, ov_value *val, void *data) {
+
+    ov_value *origins = data;
+
+    /* https://<host>[:port], nothing else: the origin of a browser */
+    const char *origin = ov_value_get_string(val);
+    if (!origin || (0 != strncmp(origin, "https://", 8))) return false;
+
+    char host[MAX_DOMAIN_CHARS + 1] = {0};
+    const char *colon = strchr(origin + 8, ':');
+    size_t len = colon ? (size_t)(colon - origin - 8) : strlen(origin + 8);
+    if ((0 == len) || (len > MAX_DOMAIN_CHARS)) return false;
+    memcpy(host, origin + 8, len);
+
+    char norm[MAX_DOMAIN_CHARS + 1] = {0};
+    if (!normalize_domain(host, norm, sizeof(norm))) return false;
+    if (!colon) return true;
+
+    if (!check_origin(origin, norm)) return false;
+
+    /* The default port is no part of the origin a browser tells: an entry
+     * with ":443" never matched. Replace the element cleanly so ov_value.size
+     * matches strlen(). */
+    if (0 == strcmp(colon, ":443")) {
+        char stripped[MAX_DOMAIN_CHARS + 16] = {0};
+        size_t slen = (size_t)(colon - origin);
+        if (slen >= sizeof(stripped)) return false;
+        memcpy(stripped, origin, slen);
+        stripped[slen] = '\0';
+        ov_value *rep = ov_value_string(stripped);
+        if (!rep) return false;
+        if (!ov_value_array_set(origins, index, rep)) {
+            ov_value_free(rep);
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool ov_webauthn_set_relying_party(ov_webauthn *self, const ov_value *input) {
+
+    if (!ov_webauthn_cast(self)) return false;
+
+    const ov_value *conf = ov_value_object_get(input, "webauthn");
+    if (!conf) conf = input;
+
+    ov_value *rp_ids = NULL;
+    ov_value *origins = NULL;
+
+    if (!string_list_of(ov_value_object_get(conf, "rp_id"), true,
+                        MAX_DOMAIN_CHARS, &rp_ids) ||
+        !string_list_of(ov_value_object_get(conf, "allowed_origins"), true,
+                        MAX_DOMAIN_CHARS + 14, &origins) ||
+        (rp_ids && !ov_value_array_for_each(rp_ids, NULL, valid_rp_id)) ||
+        (origins && !ov_value_array_for_each(origins, origins, valid_origin))) {
+        ov_log_error("WebAuthn: invalid rp_id or allowed_origins");
+        ov_value_free(rp_ids);
+        ov_value_free(origins);
+        return false;
+    }
+
+    pthread_mutex_lock(&self->lock);
+    ov_value_free(self->rp_ids);
+    ov_value_free(self->allowed_origins);
+    self->rp_ids = rp_ids;
+    self->allowed_origins = origins;
+    pthread_mutex_unlock(&self->lock);
+
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -1088,7 +1446,7 @@ ov_value *ov_webauthn_create_registration_challenge(ov_webauthn *self,
     if (!challenge) goto error;
     stored_challenge = strdup(challenge);
     if (!stored_challenge) {
-        ov_value_object_del(self->challenges, challenge);
+        challenge_delete(self, challenge);
         goto error;
     }
     pthread_mutex_unlock(&self->lock);
@@ -1145,7 +1503,7 @@ error:
     }
     if (stored_challenge) {
         pthread_mutex_lock(&self->lock);
-        ov_value_object_del(self->challenges, stored_challenge);
+        challenge_delete(self, stored_challenge);
         pthread_mutex_unlock(&self->lock);
     }
     stored_challenge = ov_data_pointer_free(stored_challenge);
@@ -1491,11 +1849,6 @@ bool ov_webauthn_process_registration_challenge_ex(
         goto done;
     }
 
-    // allowed once: the next one is registered with the first one only
-    if (require_first_enrolment)
-        ov_vocs_db_delete_entity_key(self->config.db, OV_VOCS_DB_USER, user,
-                                     OV_WEBAUTHN_KEY_ENROL);
-
     result = true;
 done:
     if (db_locked) ov_vocs_db_unlock(self->config.db);
@@ -1516,6 +1869,17 @@ done:
         }
         result = false;
     }
+
+    /* Allowed once: the next one is registered with the first one only.
+     * Deleted once the credential is saved - a first one which is not keeps
+     * the allowance - and with the DB unlocked: the deletion saves auth,
+     * which waits for the persistance, whose snapshot waits for the DB.
+     * Another first enrolment meanwhile finds the credential and fails. */
+    if (result && require_first_enrolment &&
+        !ov_vocs_db_delete_entity_key(self->config.db, OV_VOCS_DB_USER, user,
+                                      OV_WEBAUTHN_KEY_ENROL))
+        ov_log_error("WebAuthn: allowance of the first registration of a "
+                     "user not deleted (" OV_WEBAUTHN_KEY_ENROL ")");
 
     client_data_clear(&cd);
     challenge = ov_value_free(challenge);
@@ -1657,7 +2021,7 @@ ov_value *ov_webauthn_create_login_challenge(ov_webauthn *self,
     if (!challenge) goto error;
     stored_challenge = strdup(challenge);
     if (!stored_challenge) {
-        ov_value_object_del(self->challenges, challenge);
+        challenge_delete(self, challenge);
         goto error;
     }
     pthread_mutex_unlock(&self->lock);
@@ -1685,7 +2049,7 @@ error:
     }
     if (stored_challenge) {
         pthread_mutex_lock(&self->lock);
-        ov_value_object_del(self->challenges, stored_challenge);
+        challenge_delete(self, stored_challenge);
         pthread_mutex_unlock(&self->lock);
     }
     stored_challenge = ov_data_pointer_free(stored_challenge);

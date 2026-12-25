@@ -38,6 +38,10 @@
 
 #include "ov_sip_header.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** State of a SIP dialog (RFC 3261 section 12). */
@@ -70,6 +74,9 @@ typedef struct {
 
     /** Whether the dialog-creating request used a sips URI. */
     bool secure;
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_sip_dialog;
 
@@ -108,11 +115,48 @@ bool ov_sip_dialog_matches(const ov_sip_dialog *self,
                            const ov_sip_message *msg);
 
 /**
-        Check a request received within the dialog (12.2.2).
+        Check a request received within the dialog (12.2.2) without
+        changing the dialog: whether its CSeq is in order.
 
-        A CSeq lower than the one of the last request is an error (500).
-        The remote sequence number is updated, as is the remote target
-        with the Contact of an INVITE (target refresh).
+        A CSeq lower than (or, but for ACK and CANCEL, equal to) the one
+        of the last request accepted is an error (500).
+
+        Nothing is taken from the request: once it is accepted (it was
+        answered, or authenticated, or is otherwise known to come from the
+        other side) its CSeq is taken with ov_sip_dialog_accept_request,
+        the remote target of a re-INVITE with ov_sip_dialog_update_target
+        once it is answered with 2xx. A request of anybody else (who knows
+        the Call-ID and the tags) cannot move the CSeq to its end (2^31-1:
+        each request of the other side gets 500 from then on), and a
+        re-INVITE which is rejected does not move the remote target.
+
+        @param self     dialog to check against
+        @param request  in-dialog request received
+        @param code     (optional) the status to answer with, 0 if the
+                        request is fine
+*/
+bool ov_sip_dialog_verify_request(const ov_sip_dialog *self,
+                                  const ov_sip_message *request,
+                                  uint16_t *code);
+
+/**
+        Take the CSeq of a request which was accepted as the remote
+        sequence number, if it is higher than the one there (12.2.2).
+        See ov_sip_dialog_verify_request.
+
+        @return false on invalid input
+*/
+bool ov_sip_dialog_accept_request(ov_sip_dialog *self,
+                                  const ov_sip_message *request);
+
+/**
+        Check a request received within the dialog (12.2.2) and take it
+        at once: ov_sip_dialog_verify_request, and if the request is fine
+        ov_sip_dialog_accept_request and, for an INVITE,
+        ov_sip_dialog_update_target.
+
+        Prefer ov_sip_dialog_verify_request: this one takes the CSeq and
+        the target of a request before it is known whether it is accepted.
 
         ACK and CANCEL are not to be checked here: they have the CSeq of
         their INVITE.
@@ -166,5 +210,10 @@ char *ov_sip_dialog_next_hop(const ov_sip_dialog *self);
 */
 bool ov_sip_dialog_add_header(ov_sip_dialog *self, ov_sip_message *msg,
                               const char *method, uint32_t *cseq);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_sip_dialog_h */

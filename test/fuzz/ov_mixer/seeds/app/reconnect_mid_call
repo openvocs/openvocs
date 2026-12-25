@@ -1,0 +1,8 @@
+1{"event":"register","uuid":"1","response":{}}
+1{"event":"acquire","uuid":"2","parameter":{"socket":{"host":"127.0.0.1","port":12345,"type":"UDP"},"ssrc":4294967295,"payload_type":127,"name":"user1"}}
+1{"event":"join","uuid":"3","parameter":{"name":"loop1","volume":50,"host":"224.0.0.1","port":5000,"type":"UDP"}}
+c
+1{"event":"state","uuid":"7"}
+o
+1{"event":"register","uuid":"1","response":{}}
+1{"event":"leave","uuid":"8","parameter":{"loop":"loop1"}}

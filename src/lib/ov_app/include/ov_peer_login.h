@@ -40,8 +40,14 @@
 #include <ov_net/ov_socket.h>
 #include <ov_value/ov_value.h>
 
+#include <limits.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 /** Event of the login, sent by whoever opened the connection. */
 #define OV_PEER_LOGIN_EVENT "broker_login"
@@ -101,5 +107,62 @@ bool ov_peer_login_socket_allowed(const ov_socket_configuration *socket,
  *              "/etc/openvocs/services/")
  * @returns true if allowed */
 bool ov_peer_login_path_allowed(const char *path, const char *dir);
+
+/*----------------------------------------------------------------------------*/
+
+/** File of the password of the services within the directory of the
+ * passwords, which ov_config.sh creates. */
+#define OV_PEER_LOGIN_LOCAL_DEFAULT_FILE "password_media"
+
+/** Settings of the login of a daemon of ov_cc at the manager ov_cc assigns,
+ * taken from the local config file only, never from a configuration assigned
+ * by the control: whoever controls ov_cc must not be able to send the
+ * password to a host of its choice, or in the clear. */
+typedef struct ov_peer_login_local {
+
+    /** "plaintext": a login over TCP at a host other than a loopback address
+     * is accepted (see ov_peer_login_socket_allowed). */
+    bool plaintext;
+
+    /** File with the password sent to the manager. */
+    char path[PATH_MAX];
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
+
+} ov_peer_login_local;
+
+/** Read the local settings of the login at the manager from config (the
+ * "control" object of the local config file):
+ *
+ *      "service" : {
+ *          "login"     : { "path" : "<file of the password>" },
+ *          "plaintext" : false
+ *      }
+ *
+ * @param config    "control" of the config file (may be NULL)
+ * @param dir       directory of the passwords: without "login/path" the file
+ *                  is dir + OV_PEER_LOGIN_LOCAL_DEFAULT_FILE
+ * @returns the settings, path empty if it is too long */
+ov_peer_login_local ov_peer_login_local_from_value(const ov_value *config,
+                                                   const char *dir);
+
+/** Replace the login of a configuration assigned by the control with the
+ * local one: path and plaintext of the control are ignored (a warning is
+ * logged if they are other ones).
+ *
+ * @param local     settings of the local config file
+ * @param path      login/path of the config assigned, replaced by the local
+ * @param size      of path
+ * @param plaintext "plaintext" of the config assigned, replaced by the local
+ * @param name      of the service, for the log
+ * @returns false if the local path does not fit into path */
+bool ov_peer_login_local_apply(const ov_peer_login_local *local, char *path,
+                               size_t size, bool *plaintext, const char *name);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_peer_login_h */

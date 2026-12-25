@@ -27,7 +27,7 @@
         @ingroup        ov_socket
 
         @brief          Non-blocking asynchronous DNS resolution and socket
-                        connect helper backed by ov_thread_loop.
+                        connect helper with worker threads of its own.
 
         ------------------------------------------------------------------------
 */
@@ -40,6 +40,10 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 /** Opaque handle for asynchronous DNS resolution and connect operations. */
 typedef struct ov_socket_async ov_socket_async;
@@ -77,7 +81,8 @@ typedef void (*ov_socket_async_connect_cb)(void *userdata, int socket,
 /**
  * Optional cleanup callback invoked if an in-flight request is discarded
  * without firing its completion callback (e.g. during ov_socket_async_free()).
- * MAY be called in a worker thread, see ov_socket_async_free().
+ * It is called on the thread which calls ov_socket_async_free(), within that
+ * call (never on a worker thread), see ov_socket_async_free().
  *
  * @param userdata  caller-provided context pointer
  */
@@ -97,28 +102,30 @@ ov_socket_async *ov_socket_async_create(ov_event_loop *loop, size_t max_pending,
 
 /**
  * Stop worker threads, discard pending requests (invoking on_cancel and closing
- * any undelivered sockets), and free the handle.
+ * any undelivered sockets), unregister from the event loop immediately, and
+ * release the handle without blocking the event loop on hung DNS lookups.
  *
  * MAY be called within a completion callback of the handle (the request of
  * the callback is done and not counted as pending any more when its callback
  * is called). MUST be called in the thread of the event loop, and MUST NOT be
  * called within an on_cancel callback.
  *
- * BLOCKS until the worker threads ended: a worker which is resolving a name
- * cannot be interrupted, so this call (and the event loop it is called in)
- * waits for as long as the resolver of the system takes to answer or to give
- * up (seconds, with an unreachable DNS server its whole timeout). A connect
- * is given up within 200 ms.
+ * Waits briefly (up to 50 ms) for idle or finishing worker threads to join
+ * cleanly. If any worker is still blocked inside an uninterruptible system
+ * resolver call (getaddrinfo), that worker is detached so the event loop is
+ * never stalled; the detached worker discards its result (closing any
+ * socket) and frees the remaining internal state once the resolver call
+ * returns. The event loop is never touched again after this function
+ * returns.
  *
- * on_cancel of a discarded request MAY be called in a worker thread. This
- * includes a request which was finished by its worker, but could not be
- * handed over to the event loop (handle being freed, queue to the loop
- * full): its completion callback is NOT called, on_cancel is, in the worker
- * thread, and a connected socket is closed. on_cancel MUST be safe to be
- * called in another thread than the one of the event loop.
+ * on_cancel of each discarded request (queued, in flight, or done but not
+ * delivered yet, also one of a detached worker) is called on the caller's
+ * thread before this function returns, never afterwards and never on a
+ * worker thread: it may free the userdata of the request, but must not take
+ * a lock the caller holds around this call.
  *
  * @param self  handle to free (NULL safe)
- * @returns     NULL on success, or self on failure
+ * @returns     NULL on success
  */
 ov_socket_async *ov_socket_async_free(ov_socket_async *self);
 
@@ -168,5 +175,10 @@ bool ov_socket_async_connect(ov_socket_async *self,
                              uint32_t timeout_msec, void *userdata,
                              ov_socket_async_connect_cb callback,
                              ov_socket_async_cancel_cb on_cancel);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_socket_async_h */

@@ -24,7 +24,7 @@
 
         ------------------------------------------------------------------------
 */
-#include "../include/ov_interconnect_dtls_filter.h"
+#include "ov_interconnect_dtls_filter.h"
 
 #include <errno.h>
 #include <ov_encryption/ov_dtls.h>

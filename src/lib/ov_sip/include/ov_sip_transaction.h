@@ -61,6 +61,10 @@
 #include "ov_sip_header.h"
 #include "ov_sip_transport.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 #define OV_SIP_TIMER_T1_USEC (500 * 1000)      /**< RFC 3261 Timer T1 (500 ms) */
@@ -161,6 +165,9 @@ typedef struct {
         bool (*send)(void *userdata, const ov_sip_message *msg,
                      ov_sip_peer *peer);
 
+        /** For later versions, MUST be 0. */
+        void (*reserved[4])(void);
+
     } transport; /**< Lower-layer transport send callback */
 
     /** Upper-layer transaction user (TU) callbacks. */
@@ -185,7 +192,13 @@ typedef struct {
         void (*error)(void *userdata, uint64_t transaction, void *context,
                       bool client, ov_sip_transaction_error error);
 
+        /** For later versions, MUST be 0. */
+        void (*reserved[4])(void);
+
     } tu; /**< Upper-layer transaction user callbacks */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_sip_transactions_config;
 
@@ -363,5 +376,10 @@ bool ov_sip_transactions_drop(ov_sip_transactions *self, uint64_t transaction);
 */
 void ov_sip_transactions_peer_closed(ov_sip_transactions *self,
                                      const ov_sip_peer *peer);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_sip_transaction_h */

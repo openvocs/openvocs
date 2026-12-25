@@ -33,6 +33,10 @@
 #include "ov_ice_dtls_config.h"
 #include "ov_ice_string.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define OV_ICE_MAGIC_BYTES 0x1ce0           /**< Magic bytes for ov_ice. */
 #define OV_ICE_SESSION_MAGIC_BYTES 0x1ce1   /**< Magic bytes for ov_ice_session. */
 #define OV_ICE_STREAM_MAGIC_BYTES 0x1ce2    /**< Magic bytes for ov_ice_stream. */
@@ -43,6 +47,7 @@
 
 #define OV_ICE_DEFAULT_TRANSACTION_LIFETIME_USECS 30000000 /**< Default transaction lifetime (30 s). */
 #define OV_ICE_DEFAULT_CONNECTIVITY_PACE_USECS 50000       /**< Default connectivity check pacing interval (50 ms, RFC default). */
+#define OV_ICE_CONNECTIVITY_PACE_MIN_USECS 5000           /**< Least connectivity check pacing interval (5 ms, RFC 8445 14.2), a lower one is raised. */
 #define OV_ICE_DEFAULT_SESSION_TIMEOUT_USECS 60000000      /**< Default ICE session timeout (60 s). */
 #define OV_ICE_DEFAULT_KEEPALIVE_USECS 15000000            /**< Default STUN keepalive interval (15 s, RFC default). */
 
@@ -82,5 +87,10 @@
  *
  *      ------------------------------------------------------------------------
  */
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_ice_definitions_h */

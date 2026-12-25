@@ -205,7 +205,9 @@ static bool cb_io_udp_media(int fd, uint8_t events, void *userdata) {
         return true;
     }
 
-    uint8_t buffer[OV_UDP_PAYLOAD_OCTETS];
+    /* One octet more than a datagram may have: a larger one is truncated
+     * by read, and its rest is no frame of its own */
+    uint8_t buffer[OV_UDP_PAYLOAD_OCTETS + 1];
 
     ssize_t in = read(fd, buffer, sizeof(buffer));
 
@@ -218,6 +220,11 @@ static bool cb_io_udp_media(int fd, uint8_t events, void *userdata) {
         }
         drop_socket(io, fd, error);
         return false;
+    }
+
+    // truncated: dropped, the socket stays in use
+    if (in > OV_UDP_PAYLOAD_OCTETS) {
+        return true;
     }
 
     /* RFC 5761: drop multiplexed RTCP packets (second byte 192..223) */

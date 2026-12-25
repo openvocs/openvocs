@@ -90,6 +90,10 @@ static bool set_routes(ov_sip_dialog *self, const ov_sip_message *msg,
     while (ov_sip_message_value_next(msg, OV_SIP_RECORD_ROUTE, &iter, &item))
         count++;
 
+    // a malformed Record-Route is no route set without it
+    if (ov_sip_value_iterator_malformed(&iter))
+        return false;
+
     if (0 == count)
         return true;
 
@@ -330,9 +334,9 @@ bool ov_sip_dialog_update_target(ov_sip_dialog *self,
 
 /*----------------------------------------------------------------------------*/
 
-bool ov_sip_dialog_check_request(ov_sip_dialog *self,
-                                 const ov_sip_message *request,
-                                 uint16_t *code) {
+bool ov_sip_dialog_verify_request(const ov_sip_dialog *self,
+                                  const ov_sip_message *request,
+                                  uint16_t *code) {
 
     ov_sip_cseq cseq = {0};
     uint16_t status = 0;
@@ -348,20 +352,50 @@ bool ov_sip_dialog_check_request(ov_sip_dialog *self,
                     : (cseq.number <= self->remote_cseq))) {
 
         status = 500;
-
-    } else {
-
-        self->remote_cseq = cseq.number;
-        self->remote_cseq_set = true;
-
-        if (ov_sip_message_method_is(request, OV_SIP_METHOD_INVITE))
-            ov_sip_dialog_update_target(self, request);
     }
 
     if (code)
         *code = status;
 
     return (0 == status);
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_sip_dialog_accept_request(ov_sip_dialog *self,
+                                  const ov_sip_message *request) {
+
+    ov_sip_cseq cseq = {0};
+
+    if (!self || !request || !ov_sip_message_get_cseq(request, &cseq))
+        return false;
+
+    /* Only ever higher: requests may be accepted in another order than
+     * they were received (a re-INVITE is accepted with its 2xx) */
+
+    if (!self->remote_cseq_set || (cseq.number > self->remote_cseq)) {
+        self->remote_cseq = cseq.number;
+        self->remote_cseq_set = true;
+    }
+
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_sip_dialog_check_request(ov_sip_dialog *self,
+                                 const ov_sip_message *request,
+                                 uint16_t *code) {
+
+    if (!ov_sip_dialog_verify_request(self, request, code))
+        return false;
+
+    ov_sip_dialog_accept_request(self, request);
+
+    if (ov_sip_message_method_is(request, OV_SIP_METHOD_INVITE))
+        ov_sip_dialog_update_target(self, request);
+
+    return true;
 }
 
 /*----------------------------------------------------------------------------*/

@@ -40,13 +40,20 @@
 
 #include <ov_net/ov_event_loop.h>
 
+#include <stdint.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define OV_CALLBACK_TIMEOUT_DEFAULT_USEC 1000000 /**< Default callback check interval in microseconds. */
 #define OV_CALLBACK_TIMEOUT_UNLIMITED UINT64_MAX /**< Sentinel timeout indicating a callback never expires. */
 #define OV_CALLBACK_DEFAULT_CACHE_SIZE 25 /**< Default callback registry cache size. */
 
 /*----------------------------------------------------------------------------*/
 
-/** Descriptor for a registered callback entry. */
+/** Descriptor for a registered callback entry.
+ * The layout is frozen: no member is added. */
 typedef struct ov_callback {
 
     void *userdata; /**< Opaque user pointer passed to the callback. */
@@ -68,6 +75,9 @@ typedef struct ov_callback_registry_config {
     ov_event_loop *loop;   /**< Event loop used for periodic timeout checks. */
     uint64_t timeout_usec; /**< Interval in microseconds between timeout checks. */
     size_t cache_size;     /**< Initial cache size for stored callback entries. */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_callback_registry_config;
 
@@ -150,5 +160,10 @@ ov_callback ov_callback_registry_unregister(ov_callback_registry *self,
 /** Look up and return the callback stored under key without removing it. */
 ov_callback ov_callback_registry_get(ov_callback_registry *self,
                                      const char *key);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_callback_h */

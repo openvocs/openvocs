@@ -56,7 +56,6 @@
 /*----------------------------------------------------------------------------*/
 
 static const uint16_t IMPL_KQUEUE_LOOP_TYPE = 0xf002;
-static const uint64_t IMPL_TIMER_INVALID_REL = UINT64_MAX;
 
 #define KQUEUE_WAKEUP_IDENT ((uintptr_t)0x57414b45u)
 #define KQUEUE_MAX_EVENTS 64
@@ -1392,7 +1391,7 @@ impl_kqueue_event_loop_timer_set(ov_event_loop *self, uint64_t relative_usec,
                                  bool (*callback)(uint32_t id, void *data)) {
 
     KqueueLoop *loop = AS_KQUEUE_LOOP(self);
-    if (!loop || !callback || (relative_usec == IMPL_TIMER_INVALID_REL))
+    if (!loop || !callback)
         return OV_TIMER_INVALID;
 
     if (0 == relative_usec)

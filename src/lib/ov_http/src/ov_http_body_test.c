@@ -2754,9 +2754,9 @@ int check_parse_with_transfer_and_body(void) {
 
     msg = ov_http_message_free(msg);
 
-    /* start line incomplete: in progress up to the max of a line */
+    /* status line incomplete: in progress up to the max of a line */
 
-    msg = message_with("GET /abcdefghijklmnopqrstuvwxyz HT",
+    msg = message_with("HTTP/1.1 200 abcdefghijklmnopqrstuvwxyz",
                        (ov_http_message_config){.header.max_bytes_line = 40});
     testrun(msg);
     testrun(OV_HTTP_PARSER_PROGRESS == ov_http_pointer_parse_message(msg, &next));
@@ -2767,6 +2767,21 @@ int check_parse_with_transfer_and_body(void) {
     // no max for a line
     msg->config.header.max_bytes_line = 0;
     testrun(OV_HTTP_PARSER_PROGRESS == ov_http_pointer_parse_message(msg, &next));
+    msg = ov_http_message_free(msg);
+
+    /* request line incomplete: bounded by the method and URI limits, not by
+     * the max of a line, as a complete one is not either */
+
+    msg = message_with("GET /abcdefghijklmnopqrstuvwxyz HT",
+                       (ov_http_message_config){.header.max_bytes_line = 33});
+    testrun(msg);
+    testrun(OV_HTTP_PARSER_PROGRESS == ov_http_pointer_parse_message(msg, &next));
+    msg = ov_http_message_free(msg);
+
+    msg = message_with("GET /abcdefghijklmnopqrstuvwxyz HTTP/1.1\r\n\r\n",
+                       (ov_http_message_config){.header.max_bytes_line = 33});
+    testrun(msg);
+    testrun(OV_HTTP_PARSER_SUCCESS == ov_http_pointer_parse_message(msg, &next));
     msg = ov_http_message_free(msg);
 
     return testrun_log_success();
@@ -3247,8 +3262,8 @@ static int check_head_parsed_once(void) {
     testrun(parsed < 3);
 
     // which limit a refused message is beyond, also behind another one
-    char uri[PATH_MAX + 100] = "GET /";
-    memset(uri + 5, 'a', PATH_MAX);
+    static char uri[OV_HTTP_MAX_URI_BYTES + 100] = "GET /";
+    memset(uri + 5, 'a', OV_HTTP_MAX_URI_BYTES);
 
     const struct {
         const char *text;
@@ -3336,6 +3351,64 @@ static int check_head_parsed_once(void) {
         testrun(((i == strlen(options)) ? OV_HTTP_PARSER_SUCCESS
                                         : OV_HTTP_PARSER_PROGRESS) == state);
         msg = ov_http_message_free(msg);
+    }
+
+    /* A URI near OV_HTTP_MAX_URI_BYTES is judged the same, however the
+     * request line is split: accepted up to the limit, beyond it refused
+     * as a URI too long (414), not as a line too long (431). */
+    static char long_req[OV_HTTP_MAX_URI_BYTES + 100];
+    const size_t uri_lengths[] = {
+        OV_HTTP_MAX_URI_BYTES - 15, OV_HTTP_MAX_URI_BYTES - 14,
+        OV_HTTP_MAX_URI_BYTES - 7,  OV_HTTP_MAX_URI_BYTES - 1,
+        OV_HTTP_MAX_URI_BYTES,      OV_HTTP_MAX_URI_BYTES + 1,
+        OV_HTTP_MAX_URI_BYTES + 50};
+    const size_t steps[] = {0, 1000, 4096, OV_HTTP_MAX_URI_BYTES,
+                            OV_HTTP_MAX_URI_BYTES + 1};
+
+    for (size_t u = 0; u < sizeof(uri_lengths) / sizeof(uri_lengths[0]);
+         u++) {
+
+        size_t len = 0;
+        memcpy(long_req, "GET /", 5);
+        len = 5;
+        memset(long_req + len, 'a', uri_lengths[u] - 1);
+        len += uri_lengths[u] - 1;
+        const char *tail = " HTTP/1.1\r\nHost: x\r\n\r\n";
+        memcpy(long_req + len, tail, strlen(tail));
+        len += strlen(tail);
+
+        const bool ok = uri_lengths[u] <= OV_HTTP_MAX_URI_BYTES;
+
+        for (size_t s = 0; s < sizeof(steps) / sizeof(steps[0]); s++) {
+
+            const size_t step = (0 == steps[s]) ? len : steps[s];
+
+            testrun(ov_buffer_clear(in));
+            progress = (ov_http_parser_progress){0};
+            state = OV_HTTP_PARSER_PROGRESS;
+
+            size_t fed = 0;
+            while ((fed < len) && (OV_HTTP_PARSER_PROGRESS == state)) {
+                size_t k = (len - fed < step) ? len - fed : step;
+                testrun(ov_buffer_push(in, long_req + fed, k));
+                fed += k;
+                size_t offset = 0;
+                msg = ov_http_message_pop_at(in, &offset, &def, &progress,
+                                             &state);
+                if (OV_HTTP_PARSER_SUCCESS != state)
+                    msg = ov_http_message_free(msg);
+            }
+
+            if (ok) {
+                testrun(OV_HTTP_PARSER_SUCCESS == state);
+                testrun(msg);
+                testrun(uri_lengths[u] == msg->request.uri.length);
+            } else {
+                testrun(OV_HTTP_PARSER_ERROR == state);
+                testrun(OV_HTTP_LIMIT_URI == progress.limit);
+            }
+            msg = ov_http_message_free(msg);
+        }
     }
 
     in = ov_buffer_free(in);
@@ -3468,6 +3541,83 @@ int test_regression_chunked_trailer_limit(void) {
 
 /*----------------------------------------------------------------------------*/
 
+static ov_http_parser_state status_pop(const char *text, size_t length,
+                                       size_t step) {
+
+    ov_http_message_config cfg = {.header.capacity = 32,
+                                  .header.max_bytes_method_name = 32,
+                                  .header.max_bytes_line = 2048,
+                                  .buffer.default_size = 512,
+                                  .buffer.max_bytes_recache = 4096};
+
+    ov_http_parser_state state = OV_HTTP_PARSER_PROGRESS;
+
+    if (0 == step) {
+
+        ov_buffer *buffer = ov_buffer_create(length);
+        if (!buffer) return OV_HTTP_PARSER_ABSENT;
+        memcpy(buffer->start, text, length);
+        buffer->length = length;
+        state = OV_HTTP_PARSER_ERROR;
+        ov_http_message *msg = ov_http_message_pop(&buffer, &cfg, &state);
+        ov_http_message_free(msg);
+        ov_buffer_free(buffer);
+        return state;
+    }
+
+    ov_buffer *stream = ov_buffer_create(64);
+    ov_http_parser_progress progress = {0};
+
+    for (size_t off = 0;
+         stream && (off < length) && (OV_HTTP_PARSER_PROGRESS == state);
+         off += step) {
+
+        size_t chunk = (length - off < step) ? (length - off) : step;
+        if (!ov_buffer_push(stream, (uint8_t *)text + off, chunk)) {
+            state = OV_HTTP_PARSER_ABSENT;
+            break;
+        }
+        ov_http_message *msg =
+            ov_http_message_pop_resume(&stream, &cfg, &progress, &state);
+        ov_http_message_free(msg);
+        if (!stream) stream = ov_buffer_create(64);
+    }
+
+    ov_buffer_free(stream);
+    return state;
+}
+
+/* A status line beyond max_bytes_line is refused whether it arrives at once
+ * or in parts (up to 4.6.6 only an incomplete one was checked) */
+int test_regression_status_line_limit(void) {
+
+    const size_t steps[] = {0, 1, 7, 100, 2047, 2048, 2049, 3000};
+    char *text = calloc(1, 4096);
+    testrun(text);
+
+    for (size_t line = 2040; line <= 2056; line++) {
+
+        int n = snprintf(text, 4096, "HTTP/1.1 200 ");
+        testrun(0 < n);
+        memset(text + n, 'A', line - (size_t)n);
+        size_t len = line;
+        len += (size_t)snprintf(text + len, 4096 - len,
+                                "\r\nContent-Length: 0\r\n\r\n");
+
+        ov_http_parser_state expect =
+            (line <= 2048) ? OV_HTTP_PARSER_SUCCESS : OV_HTTP_PARSER_ERROR;
+
+        for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+            testrun(expect == status_pop(text, len, steps[i]));
+        }
+    }
+
+    free(text);
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int all_tests(void) {
 
     testrun_init();
@@ -3500,6 +3650,7 @@ int all_tests(void) {
     testrun_test(check_pop_version_and_code);
     testrun_test(test_regression_http10_transfer_encoding);
     testrun_test(test_regression_chunked_trailer_limit);
+    testrun_test(test_regression_status_line_limit);
 
     return testrun_counter;
 }

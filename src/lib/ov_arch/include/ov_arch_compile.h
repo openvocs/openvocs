@@ -33,6 +33,26 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
+/*----------------------------------------------------------------------------*/
+
+/** Mark a symbol as part of the exported shared-library ABI (default
+ * visibility when compiled with -fvisibility=hidden). */
+#if defined(__GNUC__) || defined(__clang__)
+/** Symbol visible outside of its library (-fvisibility=hidden) */
+#define OV_EXPORT __attribute__((visibility("default")))
+/** Symbol only visible inside of its library */
+#define OV_HIDDEN __attribute__((visibility("hidden")))
+#else
+/** Symbol visible outside of its library (no visibility attribute) */
+#define OV_EXPORT
+/** Symbol only visible inside of its library (no visibility attribute) */
+#define OV_HIDDEN
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /**
@@ -192,4 +212,9 @@ static inline const char *ov_arch_strerror(int errnum, char *buf, size_t size) {
 }
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif

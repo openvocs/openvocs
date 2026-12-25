@@ -58,6 +58,10 @@
 #include <stdbool.h>
 #include <stdlib.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 typedef struct ov_node ov_node;
 
 /** Intrusive doubly-linked list node header. */
@@ -68,6 +72,7 @@ struct ov_node {
     ov_node *next; /**< Pointer to the next node in the list, or NULL. */
     ov_node *prev; /**< Pointer to the previous node in the list, or NULL. */
 };
+/* The layout is frozen: no member is added to it. */
 
 /*
  *      ------------------------------------------------------------------------
@@ -314,5 +319,10 @@ bool ov_node_insert_before(void **head, void *node, void *next);
                         list at head before doing any changes.
 */
 bool ov_node_insert_after(void **head, void *node, void *prev);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_node_h */

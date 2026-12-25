@@ -350,10 +350,12 @@ static bool serialize_node(const ov_xml_node *root, ov_buffer *out,
             if (!append_char(out, '>'))
                 goto cleanup;
 
-            /* Only indent children if element has no mixed text/CDATA content
-             * (prevents altering significant character data in mixed elements) */
-            bool child_pretty =
-                pretty && has_element_child(n) && !has_text_or_cdata_child(n);
+            /* Children are indented unless there is text or CDATA next to
+             * them, or next to an element above: whatever is written in there
+             * is part of that text ("text<b><i/></b>"). f.pretty_self is the
+             * state of the parent. */
+            bool child_pretty = f.pretty_self && has_element_child(n) &&
+                                !has_text_or_cdata_child(n);
 
             if (child_pretty && !append_char(out, '\n'))
                 goto cleanup;

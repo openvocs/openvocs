@@ -28,6 +28,7 @@
         ------------------------------------------------------------------------
 */
 #include "../include/ov_auth.h"
+#include "ov_auth_internal.h"
 #include <ov_arch/ov_arch_memory.h>
 #include <ov_base/ov_utils.h>
 
@@ -203,26 +204,39 @@ bool ov_auth_uses_ldap(const ov_auth *self, const char *user) {
     if (!ov_auth_cast(self) || !user || !self->config.ldap.enabled)
         return false;
 
-    return !self->config.db || ov_vocs_db_user_is_ldap(self->config.db, user);
+    if (!self->config.db)
+        return true;
+
+    /* A user of the config of the service (reserved, any ASCII case) is
+     * never one of the directory, even if the DB has one of LDAP of the
+     * name: its owner logged in with the rights of the user of the config */
+    if (ov_vocs_db_user_is_ldap_reserved(self->config.db, user))
+        return false;
+
+    return ov_vocs_db_user_is_ldap(self->config.db, user);
 }
 
 /*----------------------------------------------------------------------------*/
 
-bool ov_auth_authenticate_password(ov_auth *self, 
+bool ov_auth_i_authenticate_password(ov_auth *self,
     const char *uuid,
     const char *user,
     const char *password,
+    bool use_ldap,
     ov_ldap_auth_callback callback){
 
     if (!ov_auth_cast(self) || !uuid || !user || !password) goto error;
 
-    /* LDAP vouches for the users it was imported with only ("ldap" : true):
-     * a local user of the domain of the LDAP (e.g. admin) is no uid of the
-     * directory, whose owner would log in as that one, and keeps the
-     * password of the DB. Without a DB all logins are the ones of LDAP. */
-    if (ov_auth_uses_ldap(self, user))
+    const bool now_ldap = ov_auth_uses_ldap(self, user);
+
+    /* Ensure the caller's routed backend matches the current user state so
+     * an LDAP import toggling a user's backend mid-flight neither stalls the
+     * event loop with slow PBKDF2/scrypt nor invokes LDAP from a worker. */
+    if (use_ldap != now_ldap) goto error;
+
+    if (use_ldap)
         return ov_ldap_authenticate_password(
-            self->ldap, 
+            self->ldap,
             user,
             password,
             uuid,
@@ -255,6 +269,38 @@ error:
     return false;
 }
 
+/*----------------------------------------------------------------------------*/
+
+ov_ldap *ov_auth_i_swap_ldap(ov_auth *self, ov_ldap *ldap) {
+
+    if (!ov_auth_cast(self)) return NULL;
+
+    ov_ldap *former = self->ldap;
+    self->ldap = ldap;
+    self->config.ldap.enabled = (NULL != ldap);
+    return former;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_auth_authenticate_password(ov_auth *self, 
+    const char *uuid,
+    const char *user,
+    const char *password,
+    ov_ldap_auth_callback callback){
+
+    if (!ov_auth_cast(self) || !uuid || !user || !password) goto error;
+
+    /* LDAP vouches for the users it was imported with only ("ldap" : true):
+     * a local user of the domain of the LDAP (e.g. admin) is no uid of the
+     * directory, whose owner would log in as that one, and keeps the
+     * password of the DB. Without a DB all logins are the ones of LDAP. */
+    return ov_auth_i_authenticate_password(
+        self, uuid, user, password, ov_auth_uses_ldap(self, user), callback);
+error:
+    return false;
+}
+
 /*---------------------------------------------------------------------------*/
 
 bool ov_auth_user_has_mfa(ov_auth *self, const char *user) {
@@ -262,6 +308,19 @@ bool ov_auth_user_has_mfa(ov_auth *self, const char *user) {
     if (!ov_auth_cast(self) || !self->webauthn || !user) return false;
 
     return ov_webauthn_user_has_credentials(self->webauthn, user);
+}
+
+/*---------------------------------------------------------------------------*/
+
+bool ov_auth_set_webauthn_relying_party(ov_auth *self,
+                                        const ov_value *config) {
+
+    if (!ov_auth_cast(self)) return false;
+
+    // without db no MFA: nothing to restrict
+    if (!self->webauthn) return true;
+
+    return ov_webauthn_set_relying_party(self->webauthn, config);
 }
 
 /*---------------------------------------------------------------------------*/

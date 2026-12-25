@@ -267,8 +267,10 @@ ov_registered_cache_extend(char const *cache_name,
         goto error;
     }
 
-    cache->item_free = cfg.item_free;
-    cache->timeout_usec = cfg.timeout_usec;
+    // (the same for one which is there already, whose threads read it)
+    if (0 == existing)
+        cache->item_free = cfg.item_free;
+    cache->timeout_usec = cfg.timeout_usec; // read under the lock held
 
     ov_hashtable_set(g_registry, cache_name, cache);
     if (ov_hashtable_get(g_registry, cache_name) != cache) {
@@ -714,7 +716,7 @@ bool ov_registered_cache_for_each(ov_registered_cache_visitor visitor,
 #define MAX_CACHE_CONFIGURERS 32
 
 struct cache_configurer_entry {
-    char const *name;
+    char *name; // a copy, kept until the process ends
     void (*enable)(size_t);
 };
 
@@ -743,7 +745,14 @@ bool ov_registered_cache_register_configurer(char const *cache_name,
         return false;
     }
 
-    g_configurers[g_num_configurers].name = cache_name;
+    char *name = strdup(cache_name);
+
+    if (0 == name) {
+        pthread_mutex_unlock(&g_configurers_lock);
+        return false;
+    }
+
+    g_configurers[g_num_configurers].name = name;
     g_configurers[g_num_configurers].enable = enable_caching;
     g_num_configurers++;
     pthread_mutex_unlock(&g_configurers_lock);

@@ -39,6 +39,10 @@
 #include <ov_value/ov_value_api.h>
 #include "ov_mc_loop_data.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #ifndef OV_KEY_SOFT_LIMITER
 /** Key of the soft limiter of the AGC in a mixer configuration. */
 #define OV_KEY_SOFT_LIMITER "soft_limiter"
@@ -56,6 +60,9 @@ typedef struct ov_mixer_forward {
     uint32_t ssrc;                  /**< RTP Synchronization Source identifier. */
     uint32_t payload_type;          /**< RTP payload type number. */
 
+    /** For later versions, MUST be 0. Not part of the messages. */
+    uint64_t reserved[8];
+
 } ov_mixer_forward;
 
 /*----------------------------------------------------------------------------*/
@@ -69,8 +76,9 @@ typedef struct ov_mixer_config {
 
     /** Automatic gain control of each incoming stream, before the volume of its
      * loop is applied. target_level_dbfs is the level it is brought to. Items
-     * which are 0 have the default of ov_pcm_agc.h, soft_limiter is not part
-     * of the messages. */
+     * which are 0 have the default of ov_pcm_agc.h. soft_limiter is part of
+     * the configure message (false if it is missing), but ov_mixer_core always
+     * limits the streams softly, whatever it is. */
     ov_pcm_agc_config agc;
 
     uint64_t samplerate_hz; /**< Audio sample rate in Hertz. */
@@ -99,6 +107,9 @@ typedef struct ov_mixer_config {
 
     } limit; /**< Mixer buffer limits. */
 
+    /** For later versions, MUST be 0. Not part of the messages. */
+    uint64_t reserved[8];
+
 } ov_mixer_config;
 
 /*
@@ -108,6 +119,12 @@ typedef struct ov_mixer_config {
  *
  *      ------------------------------------------------------------------------
  */
+
+/** Optional parameter of the registration: PID of the process of the mixer, a
+ * number. ov_mixer_app sends it (former versions did not). A manager which
+ * started the mixer
+ * itself finds the process of it, any other one ignores it. */
+#define OV_MIXER_MSG_KEY_PID "pid"
 
 /** Create a mixer registration event message with uuid and type. */
 ov_value *ov_mixer_msg_register(const char *uuid, const char *type);
@@ -124,8 +141,8 @@ ov_mixer_config ov_mixer_msg_configure_from_value(const ov_value *json);
         "vad" : {
             "enabled" : true,
             "drop" : false,
-            "zero_crossings_rate_hertz" : 50000,
-            "powerlevel_density_dbfs" : -500
+            "zero_crossings_rate_hertz" : 10000,
+            "powerlevel_density_dbfs" : -50
         },
         "agc" : {
             "enabled" : true,
@@ -190,6 +207,12 @@ ov_value *ov_mixer_msg_forward(const char *username,
 
 /*----------------------------------------------------------------------------*/
 
+/*
+ *  The getters below take a message or its parameter object (a value
+ *  without "event"). A message without "parameter" is refused (NULL, 0 or
+ *  an empty struct): the keys of its top level were read as parameters.
+ */
+
 /** Extract the username string from a mixer acquire or forward message. */
 const char *ov_mixer_msg_acquire_get_username(const ov_value *m);
 /** Extract the forwarding parameters from a mixer acquire or forward message. */
@@ -218,7 +241,7 @@ ov_value *ov_mixer_msg_release(const char *name);
         "name":"loop1",
         "socket":
         {
-            "host":"224.0.0.1",
+            "host":"239.255.0.1",
             "port":12345,
             "type":"UDP"
         },
@@ -268,6 +291,43 @@ uint8_t ov_mixer_msg_volume_get_volume(const ov_value *msg);
 
 /*----------------------------------------------------------------------------*/
 
+/** Event of ov_mixer_msg_ignore. There is no response to it. A mixer of a
+ * version before 4.8.0 does not know it, and goes on without. */
+#define OV_MIXER_MSG_IGNORE "ignore"
+
+/** Parameter of the event: array of SSRCs. */
+#define OV_MIXER_MSG_KEY_SSRCS "ssrcs"
+
+/** SSRCs of one message at most. */
+#define OV_MIXER_MSG_IGNORE_MAX 1024
+
+/**
+ * The SSRCs the mixer does not mix, in addition to the one of its forward.
+ * They replace the ones of a former message, none are an empty array. An
+ * acquire or a release drops them: the message follows the acquire.
+ *
+ * {
+    "event":"ignore",
+    "parameter":
+    {
+        "ssrcs":[4711, 4712]
+    },
+    "uuid":"e74aecdc-22c5-4083-b387-2e039baa4321"
+    }
+ *
+ * @returns NULL with more than OV_MIXER_MSG_IGNORE_MAX, or one which is 0
+ */
+ov_value *ov_mixer_msg_ignore(const uint32_t *ssrcs, size_t count);
+
+/** Read the SSRCs of an ignore message to ssrcs, which has room for
+ * OV_MIXER_MSG_IGNORE_MAX.
+ *
+ * @returns false if the message is not valid as a whole */
+bool ov_mixer_msg_ignore_get_ssrcs(const ov_value *msg, uint32_t *ssrcs,
+                                   size_t *count);
+
+/*----------------------------------------------------------------------------*/
+
 /**
  * {
     "event":"shutdown",
@@ -287,5 +347,10 @@ ov_value *ov_mixer_msg_shutdown(void);
 ov_value *ov_mixer_msg_state(void);
 
 /*----------------------------------------------------------------------------*/
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_mixer_msg_h */

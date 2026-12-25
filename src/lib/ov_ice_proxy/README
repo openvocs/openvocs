@@ -34,3 +34,14 @@ stream (an a=ssrc with it is ignored with a warning), as in ov_ice. Unlike
 ov_ice, an SSRC learned from the media is kept in local.policy as well,
 which is the entry within libsrtp (see "SSRC of the peer" in
 ov_ice/README).
+
+Limits of the multiplexing proxy: at most
+OV_ICE_PROXY_MULTIPLEXING_SESSIONS_MAX (4096) sessions at once, further
+offers are refused. limits/deny_private_candidates is false by default (LAN
+deployments have private addresses only), which logs a warning at start: a
+proxy facing the internet sets it true.
+
+Outbound sequence: the RTP of the mixers is sent with sequence numbers and
+timestamps rewritten (ov_ice_rtp_sender of ov_ice, as in ov_ice): libsrtp
+refuses packets behind its window, a restart of a mixer or a second sender
+had silenced the stream. The sequence sent stays continuous over jumps.

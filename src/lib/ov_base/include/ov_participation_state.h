@@ -27,6 +27,10 @@
 */
 #ifndef OV_PARTICIPATION_STATE_H
 #define OV_PARTICIPATION_STATE_H
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 /*----------------------------------------------------------------------------*/
 
 /** Audio loop participation state of a client or endpoint. */
@@ -48,4 +52,9 @@ char const *ov_participation_state_to_string(ov_participation_state state);
 ov_participation_state ov_participation_state_from_string(char const *state);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif

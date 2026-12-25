@@ -91,6 +91,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -102,6 +103,10 @@
 
 #include "ov_vocs_json.h"
 #include "ov_vocs_permission.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 /** Event key for LDAP update notifications. */
 #define OV_VOCS_DB_KEY_LDAP_UPDATE "db_ldap_update"
@@ -190,7 +195,8 @@ typedef enum ov_vocs_db_scope {
 
 /*----------------------------------------------------------------------------*/
 
-/** Parent container reference for a VOCS DB entity. */
+/** Parent container reference for a VOCS DB entity.
+ * The layout is frozen: no member is added. */
 typedef struct ov_vocs_db_parent {
 
     ov_vocs_db_scope scope; /**< Scope of the parent (domain or project) */
@@ -258,6 +264,9 @@ typedef struct ov_vocs_db_config {
         bool no_upgrade;
 
     } password; /**< Password hashing parameters and rules for new passwords */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_vocs_db_config;
 
@@ -376,6 +385,13 @@ bool ov_vocs_db_save_state(ov_vocs_db *self);
  *        ov_vocs_db_persistance_config) the caller has to save, nothing is
  *        saved when the persistance is freed.
  *
+ *      Ids of domains, and of the projects of one domain, are names of
+ *      directories of the persistance: a change which adds one that differs
+ *      from another one only in ASCII case is refused (ones loaded are kept,
+ *      logged). One the file system takes for another (case, normalization
+ *      of Unicode, APFS e.g.) is saved to a directory "~<n>-..." of its
+ *      own, it is loaded by the "id" of its config.json.
+ *
  *      ------------------------------------------------------------------------
  */
 
@@ -443,6 +459,37 @@ bool ov_vocs_db_user_is_of_domain(ov_vocs_db *self, const char *user,
  *      @returns true if there is such a user and it is marked
  */
 bool ov_vocs_db_user_is_ldap(ov_vocs_db *self, const char *user);
+
+/**
+ *      Set the names an LDAP import never takes: users a service gives
+ *      rights of their own by name (e.g. control/admins, daemon_users and
+ *      vocs_users of ov_cc). A user of the directory with one of them
+ *      (without regard to ASCII case) is ignored by each import, with an
+ *      error logged, whether there is such a user in the DB or not: a uid of
+ *      the directory is never one of them. One imported before ("ldap" :
+ *      true) is dropped at once (with an error logged and saved like
+ *      ov_vocs_db_delete_entity), not by the next import only: its owner in
+ *      the directory logged in until then with the rights of the user of
+ *      the config. Dropped, not made a local user, which kept what the
+ *      import gave it. A local one is kept. Auth data injected later
+ *      (ov_vocs_db_inject, a load of the persistance) is filtered the same
+ *      way: its users of LDAP with one of the names are dropped (logged).
+ *
+ *      @param self     DB
+ *      @param names    array of strings (copied), NULL or empty: none
+ *      @returns false for an invalid self or names (nothing changed)
+ */
+bool ov_vocs_db_set_ldap_reserved_users(ov_vocs_db *self,
+                                        const ov_value *names);
+
+/**
+ *      Whether user is one of the names of ov_vocs_db_set_ldap_reserved_users
+ *      (in any ASCII case): a login of it is never one of LDAP.
+ *
+ *      @param self     DB
+ *      @param user     user id
+ */
+bool ov_vocs_db_user_is_ldap_reserved(ov_vocs_db *self, const char *user);
 
 /*----------------------------------------------------------------------------*/
 
@@ -528,7 +575,8 @@ bool ov_vocs_db_delete_entity_key(ov_vocs_db *self, ov_vocs_db_entity entity,
  *      Verify an entity item to be set.
  *
  *      This function may be used to verify some import before trying to import
- *      the data.
+ *      the data. Projects of a domain whose ids differ only in ASCII case are
+ *      refused, as by the update (but ones the DB has already).
  *
  *      @param self     instance pointer
  *      @param entity   entity type
@@ -595,6 +643,8 @@ bool ov_vocs_db_inject(ov_vocs_db *self, ov_vocs_db_type type,
  *
  *      @param self     instance pointer
  *      @param type     type of data
+ *      @returns NULL with errno 0 if there is nothing within, and with ENOMEM if
+ *               there is no memory for the copy
  */
 ov_value *ov_vocs_db_eject(ov_vocs_db *self, ov_vocs_db_type type);
 
@@ -621,7 +671,13 @@ bool ov_vocs_db_set_password(ov_vocs_db *self, const char *user,
 /**
  *      Authenticate some user with password.
  *
- *      Unknown users, and users without password, take as long as others.
+ *      A refusal takes the time of a hash created today (config.password),
+ *      also for unknown users, users without password (the ones of LDAP too)
+ *      and hashes which are weaker or cannot be used, see
+ *      ov_password_is_valid_padded: only a hash stronger than the ones of
+ *      today, or one of the other function (PBKDF2, scrypt), takes longer.
+ *      A valid password takes the time of its hash, plus the one of a new
+ *      hash if it is replaced (below).
  *
  *      A hash of the user which is weaker than the ones created today is
  *      replaced by a new one of this password, and saved, unless
@@ -668,7 +724,9 @@ ov_vocs_db_password_check ov_vocs_db_check_password(ov_vocs_db *self,
 
 /**
  *      Get a copy of the password hash of some user, to be checked with
- *      ov_password_is_valid. This takes long, and does not need the db.
+ *      ov_password_is_valid_padded (with config.password, else a hash weaker
+ *      than the ones of today is refused sooner than others). This takes
+ *      long, and does not need the db.
  *
  *      @param self    instance pointer
  *      @param user    user id
@@ -783,6 +841,9 @@ ov_value *ov_vocs_db_get_admin_projects(ov_vocs_db *self,
 
 /**
     Check if some id exists within all indexed items.
+
+    An id which differs from the one of a domain or project only in ASCII case
+    exists too, as with ov_vocs_db_check_entity_id_exists.
 */
 bool ov_vocs_db_check_id_exists(ov_vocs_db *self, const char *id);
 
@@ -791,10 +852,32 @@ bool ov_vocs_db_check_id_exists(ov_vocs_db *self, const char *id);
 /**
     Check if some id exists within specific indexed items e.g. user.
     Defaults to true on error (safe for create-collision checks).
+
+    For a domain, or a project, an id which differs from another one only in
+    ASCII case exists too: ov_vocs_db_create_entity refuses such a domain, and
+    such a project within the same domain. (Of a project of another domain it
+    is told as well, though it might be created.) Use ov_vocs_db_entity_exists
+    to look for exactly this id.
 */
 bool ov_vocs_db_check_entity_id_exists(ov_vocs_db *self,
                                        ov_vocs_db_entity entity,
                                        const char *id);
+
+/*----------------------------------------------------------------------------*/
+
+/**
+    Why the last change of domains, projects, users, roles or loops was
+    refused, e.g. an id which differs from another one only in case, a
+    multicast group in use, or a value nested too deep.
+
+    To be called with the DB locked since before the change (ov_vocs_db_lock),
+    else it may be the reason of the change of another thread.
+
+    @param self     instance
+    @returns        text (static), NULL if the last change was done, or was
+                    refused for another reason
+*/
+const char *ov_vocs_db_refused(ov_vocs_db *self);
 
 /*----------------------------------------------------------------------------*/
 
@@ -998,7 +1081,8 @@ bool ov_vocs_db_remove_permission(ov_vocs_db *self,
 
 /*----------------------------------------------------------------------------*/
 
-/** Add a SIP permission entry to the database. */
+/** Add a SIP permission entry to the database. The ones of the loop which ended
+ * more than 7 days ago are removed. */
 bool ov_vocs_db_add_permission(ov_vocs_db *self, ov_sip_permission permission);
 
 /*----------------------------------------------------------------------------*/
@@ -1036,5 +1120,10 @@ uint32_t ov_vocs_db_get_highest_port(ov_vocs_db *self);
  *      @returns true if imported - nothing is changed otherwise
  */
 bool ov_vocs_db_ldap_import(ov_vocs_db *self, ov_ldap_config config);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_vocs_db_h */

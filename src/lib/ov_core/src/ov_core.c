@@ -37,11 +37,13 @@
 #include <ov_base/ov_error_codes.h>
 #include <ov_base/ov_file.h>
 #include <ov_base/ov_id.h>
+#include <ov_base/ov_string.h>
 #include <ov_base/ov_time.h>
 
 #include "../include/ov_socket_json.h"
 
 #include <ov_app/ov_app.h>
+#include <ov_app/ov_app_protocol.h>
 #include <ov_app/ov_core_admin.h>
 #include <ov_app/ov_core_client.h>
 #include <ov_app/ov_peer_login.h>
@@ -50,6 +52,8 @@
 #include <ov_vocs_db/ov_vocs_db_api.h>
 #include <ov_vocs_db/ov_vocs_db_changes.h>
 #include <ov_vocs_db/ov_vocs_json.h>
+#include <ov_vocs_db/ov_disk_format.h>
+#include <ov_net/ov_timer_keep.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -203,7 +207,11 @@ struct ov_core {
          * another connection */
         pthread_mutex_t apply;
 
-        time_t next_import; // from LDAP, 0: never
+        time_t next_import;  // from LDAP, 0: never
+        time_t retry_import; // of one which failed, 0: none
+
+        // one failed, set by cb_imported
+        atomic_bool import_failed;
 
         /* ov_vocs_db_rehashed when last seen by cb_check: a hash replaced at
          * a login is a change of the DB as well */
@@ -295,18 +303,19 @@ static bool is_listed(const char *user,
 }
 
 /* Admin of the control itself: the configurations of all daemons (passwords
- * within), and the DB with the password hashes of all domains. The admin of a
- * project is none. */
+ * within), and the DB with the password hashes of all domains. One of the
+ * config "admins" only: without it there is none (the admin of a domain is
+ * none, it was up to 4.6.3). The admin of a project is none. */
 static bool is_control_admin(ov_core *self, const char *user){
 
     if (!user || !self->config.db) return false;
 
-    if (!self->config.admins_set && (0 == self->config.admins[0][0]))
-        return ov_vocs_db_api_is_domain_admin(self->config.db, user);
-
-    // one which was deleted may still be logged in
+    /* One which was deleted may still be logged in. One of LDAP is none,
+     * whatever its name: its owner in the directory logged in with LDAP
+     * (an import before the name was reserved, see reserve_config_users) */
     return is_listed(user, self->config.admins) &&
-           ov_vocs_db_entity_exists(self->config.db, OV_VOCS_DB_USER, user);
+           ov_vocs_db_entity_exists(self->config.db, OV_VOCS_DB_USER, user) &&
+           !ov_vocs_db_user_is_ldap(self->config.db, user);
 }
 
 /* Users of the config, who log in at the control with rights of its own:
@@ -358,6 +367,11 @@ static bool is_daemon_user(ov_core *self, int socket, bool vocs){
         !ov_vocs_db_entity_exists(self->config.db, OV_VOCS_DB_USER, user))
         user = ov_data_pointer_free(user);
 
+    /* A user of LDAP is no user of the config (see is_control_admin) */
+    if (user && self->config.db &&
+        ov_vocs_db_user_is_ldap(self->config.db, user))
+        user = ov_data_pointer_free(user);
+
     if (!user) return false;
 
     ok = is_listed(user, self->config.vocs_users) ||
@@ -367,11 +381,6 @@ static bool is_daemon_user(ov_core *self, int socket, bool vocs){
 
     ov_data_pointer_free(user);
     return ok;
-}
-
-static bool may_register(ov_core *self, int socket){
-
-    return is_daemon_user(self, socket, false);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -431,12 +440,18 @@ static bool has_identities(const ov_core_config *config){
 
 /*----------------------------------------------------------------------------*/
 
-/* A daemon registered may stay as long as it could register again. Its user may
- * have been deleted, or have lost the right, since: it got configurations, with
+/* A daemon registered may stay as long as it could register again, as what it
+ * registered as: a vocs as one of vocs_users (or an admin). Its user may have
+ * been deleted, or have lost the right, since: it got configurations, with
  * the passwords within, for as long as its connection was open. */
 static bool may_stay(ov_core *self, int socket){
 
-    if (may_register(self, socket)) return true;
+    ov_value *daemon = get_daemon(self, socket);
+    const char *type = ov_value_get_string(ov_value_object_get(daemon, "type"));
+    const bool vocs = type && (0 == strcmp(type, "vocs"));
+    daemon = ov_value_free(daemon);
+
+    if (is_daemon_user(self, socket, vocs)) return true;
 
     ov_log_error("daemon at socket %i is closed: its user was deleted or may "
                  "not register any more", socket);
@@ -445,6 +460,9 @@ static bool may_stay(ov_core *self, int socket){
 }
 
 /*----------------------------------------------------------------------------*/
+
+/* Longest message with them, changed by the tests only */
+static size_t update_max = OV_CORE_CLIENT_MESSAGE_MAX;
 
 /* Send users, roles and loops to each vocs of sockets. The password hashes of
  * all users are within: for whoever may register only, which was checked once
@@ -485,6 +503,23 @@ static bool send_auth(ov_core *self, const int *sockets, size_t count){
                 ok = false;
                 break;
             }
+
+            /* The vocs closes the connection with a longer one, registers
+             * again, and would get it again, for ever */
+            char *json = ov_value_json_encode(msg);
+            const size_t size = json ? strlen(json) : 0;
+            if (json) ov_arch_explicit_bzero(json, size);
+            free(json);
+
+            if (update_max < size) {
+                ov_log_error("users, roles and loops (%zu bytes) are more than "
+                             "a vocs takes (%zu): not sent, each vocs goes on "
+                             "with the ones it has, so whoever was deleted or "
+                             "changed since can log in there as before. Make "
+                             "the DB smaller, e.g. the layouts of the roles",
+                             size, update_max);
+                break;
+            }
         }
 
         if (ov_app_send(self->daemon.app, socket, msg))
@@ -523,7 +558,7 @@ static void send_auth_later(ov_core *self, int socket){
 
 static bool add_vocs(const void *key, void *val, void *data){
 
-    if (!key) return true;
+    // (the key is the socket: NULL is socket 0)
 
     const char *type = ov_value_get_string(ov_value_object_get(val, "type"));
     if (!type || (0 != strcmp(type, "vocs"))) return true;
@@ -606,7 +641,7 @@ static bool add_socket(const void *key, void *val, void *data){
 
     UNUSED(val);
 
-    if (!key) return true;
+    // (the key is the socket: NULL is socket 0)
 
     ov_value *socket = ov_value_number((double)(intptr_t)key);
     if (ov_value_array_push(data, socket)) return true;
@@ -720,6 +755,15 @@ static void drop_unlicensed_daemons(ov_core *self) {
  */
 
 /* Next time of day after now. @returns 0 if time is not "HH:MM:SS" */
+// see import_if_due
+#define IMPORT_RETRY_SECS (24 * 60 * 60)
+
+/* The next time of day is not further away than that (a day of 25 hours) */
+#define IMPORT_NEXT_MAX_SECS (25 * 60 * 60)
+
+/* An import which failed is tried again after that */
+#define IMPORT_FAILED_SECS (60 * 60)
+
 static time_t next_time(const char *time, time_t now){
 
     // hour, minute and second, each with one or two digits
@@ -764,10 +808,15 @@ static void cb_imported(void *userdata, const char *uuid, ov_result result){
     if (!self) return;
 
     if (OV_ERROR_NOERROR != result.error_code)
-        ov_log_error("daily import from LDAP failed: %s",
+        ov_log_error("daily import from LDAP failed, tried again in %i "
+                     "minutes: %s",
+                     IMPORT_FAILED_SECS / 60,
                      result.message ? result.message : "no reason given");
     else
         ov_log_info("daily import from LDAP done");
+
+    if (OV_ERROR_NOERROR != result.error_code)
+        atomic_store(&self->db.import_failed, true);
 
     // (the import may be applied even if it timed out)
     atomic_store(&self->db.changed, true);
@@ -775,17 +824,88 @@ static void cb_imported(void *userdata, const char *uuid, ov_result result){
 
 static void import_if_due(ov_core *self, time_t now){
 
-    if ((0 == self->db.next_import) || (now < self->db.next_import)) return;
+    if (0 == self->db.next_import) return;
 
-    self->db.next_import = next_time(self->config.ldap.config.time, now);
+    if (atomic_exchange(&self->db.import_failed, false))
+        self->db.retry_import = now + IMPORT_FAILED_SECS;
+
+    /* (the clock may be set back meanwhile, both are times of a clock which
+     * was ahead then: there was no import until that time) */
+    if ((0 != self->db.retry_import) &&
+        (self->db.retry_import - now > IMPORT_FAILED_SECS))
+        self->db.retry_import = now + IMPORT_FAILED_SECS;
+
+    const bool ahead = (self->db.next_import - now > IMPORT_NEXT_MAX_SECS);
+    const bool due = (now >= self->db.next_import);
+    const bool retry =
+        (0 != self->db.retry_import) && (now >= self->db.retry_import);
+
+    if (!ahead && !due && !retry) return;
+
+    if (ahead || due)
+        self->db.next_import = next_time(self->config.ldap.config.time, now);
+
+    /* The time was checked at the start (init_import): 0 is a time which
+     * cannot be found (localtime or mktime failed). Tried again in a day,
+     * not disabled for good. */
+    if (0 == self->db.next_import) {
+        ov_log_error("no time of the next daily import from LDAP found - "
+                     "tried again in 24 hours");
+        self->db.next_import = now + IMPORT_RETRY_SECS;
+    }
+
+    if (!due && !retry) return;
+
+    self->db.retry_import = 0;
 
     if (!ov_vocs_db_persistance_ldap_import(self->config.persistance,
                                             self->config.ldap.config, "daily",
-                                            self, cb_imported))
-        ov_log_error("daily import from LDAP not started");
+                                            self, cb_imported)) {
+        ov_log_error("daily import from LDAP not started, tried again in %i "
+                     "minutes", IMPORT_FAILED_SECS / 60);
+        self->db.retry_import = now + IMPORT_FAILED_SECS;
+    }
 }
 
 /*----------------------------------------------------------------------------*/
+
+static bool reserve_list(ov_value *names,
+                         char const list[OV_CORE_MAX_DAEMON_USERS][256]){
+
+    for (size_t i = 0; i < OV_CORE_MAX_DAEMON_USERS; i++) {
+
+        if (0 == list[i][0]) continue;
+
+        ov_value *name = ov_value_string(list[i]);
+        if (!name || !ov_value_array_push(names, name)) {
+            ov_value_free(name);
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/* The users of the config (admins, daemon_users, vocs_users) have rights by
+ * their name: an LDAP import never takes one of them, else the owner of a
+ * uid of the directory with such a name, which was no user of the DB yet,
+ * logged in with LDAP and got the rights */
+static bool reserve_config_users(ov_core *self){
+
+    if (!self->config.db) return true;
+
+    ov_value *names = ov_value_array();
+
+    bool ok = names && reserve_list(names, self->config.admins) &&
+              reserve_list(names, self->config.daemon_users) &&
+              reserve_list(names, self->config.vocs_users) &&
+              ov_vocs_db_set_ldap_reserved_users(self->config.db, names);
+
+    ov_value_free(names);
+
+    if (!ok) ov_log_error("users of the config not reserved for LDAP");
+    return ok;
+}
 
 static bool init_import(ov_core *self){
 
@@ -808,6 +928,19 @@ static bool init_import(ov_core *self){
 
 /*----------------------------------------------------------------------------*/
 
+/* Log somebody out everywhere. What fails is not tried again: told, as the
+ * user is one who is gone or has another password. */
+static void drop_user(ov_core *self, const char *user){
+
+    // (both of them, whatever the first one returns)
+    const bool web = ov_app_drop_user(self->web.app, user);
+    const bool daemon = ov_app_drop_user(self->daemon.app, user);
+
+    if (user && (!web || !daemon))
+        ov_log_error("user %s may be logged in still: not all sessions and "
+                     "connections could be closed", ov_string_sanitize(user));
+}
+
 static void drop_users(ov_core *self){
 
     ov_value *users = NULL;
@@ -820,8 +953,7 @@ static void drop_users(ov_core *self){
 
     for (size_t i = 0; i < ov_value_array_count(users); i++) {
         const char *user = ov_value_get_string(ov_value_array_get(users, i));
-        ov_app_drop_user(self->web.app, user);
-        ov_app_drop_user(self->daemon.app, user);
+        drop_user(self, user);
     }
 
     ov_value_free(users);
@@ -830,6 +962,12 @@ static void drop_users(ov_core *self){
 /*----------------------------------------------------------------------------*/
 
 static void admin_finish(ov_core *self, uint64_t now);
+
+/* (an interval of the configuration may be as long as there are numbers) */
+static uint64_t next_reload(uint64_t now, uint64_t interval){
+
+    return (UINT64_MAX - now < interval) ? UINT64_MAX : now + interval;
+}
 
 static bool cb_check(uint32_t id, void *userdata){
 
@@ -855,10 +993,13 @@ static bool cb_check(uint32_t id, void *userdata){
     if (self->license.store) {
         if (self->config.license.reload_usec > 0) {
             uint64_t now = ov_time_get_current_time_usecs();
-            if (now >= self->license.next_reload_usec) {
+            // (the clock may be set back meanwhile)
+            if ((now >= self->license.next_reload_usec) ||
+                (self->license.next_reload_usec - now >
+                 self->config.license.reload_usec)) {
                 ov_license_store_reload(self->license.store);
                 self->license.next_reload_usec =
-                    now + self->config.license.reload_usec;
+                    next_reload(now, self->config.license.reload_usec);
                 atomic_store(&self->license.check_daemons, true);
             }
         }
@@ -870,10 +1011,8 @@ static bool cb_check(uint32_t id, void *userdata){
 
     admin_finish(self, ov_time_get_current_time_usecs());
 
-    self->db.timer = self->config.loop->timer.set(self->config.loop, CHECK_USEC,
-                                                  self, cb_check);
-
-    if (OV_TIMER_INVALID == self->db.timer)
+    if (!ov_timer_keep_set(self->config.loop, CHECK_USEC, self, cb_check,
+                           &self->db.timer))
         ov_log_error("changes of the DB are not distributed any more");
 
     return true;
@@ -1042,6 +1181,7 @@ static void daemon_register(void *userdata, const char *name, int socket,
 
     } else {
 
+        ov_app_protocol_check(input, type, socket);
         atomic_store(&self->daemon.registered, true);
         ov_log_info("Daemon type %s name %s registered", type, host);
 
@@ -1192,6 +1332,7 @@ static void daemon_log(void *userdata, const char *name, int socket,
 
     uint64_t code = 0;
     const char *desc = NULL;
+    bool again = false;
 
     const ov_value *messages =
         ov_value_object_get(ov_value_api_get_parameter(input), "messages");
@@ -1209,14 +1350,16 @@ static void daemon_log(void *userdata, const char *name, int socket,
         code = OV_ERROR_CODE_PARAMETER_ERROR;
         desc = OV_ERROR_DESC_PARAMETER_ERROR;
 
-    } else if (!ov_core_log_write(self->log, daemon, messages)) {
+    } else if (!ov_core_log_write_package(self->log, daemon,
+                                          ov_value_api_get_uuid(input),
+                                          messages, &again)) {
 
         code = OV_ERROR_CODE_PROCESSING_ERROR;
         desc = OV_ERROR_DESC_PROCESSING_ERROR;
 
-    } else {
+    } else if (!again) {
 
-        // (written: the daemon does not send them again)
+        // (written: the daemon sends them again only without the answer)
         ov_app_plugins_tell_log(self->web.plugins, daemon, messages);
     }
 
@@ -1276,10 +1419,15 @@ static int check_accepted(ov_core *self, const char *uuid, const char *user,
 
 /*----------------------------------------------------------------------------*/
 
+/* @returns false with errno set: ENOENT only if there is no such file. (It was
+ * the one of some call before else, a file refused as missing.) */
 static bool read_regular_file_limited(const char *path, size_t max_bytes,
                                       uint8_t **out_buf, size_t *out_len) {
 
-    if (!path || !path[0] || !out_buf || !out_len) return false;
+    if (!path || !path[0] || !out_buf || !out_len) {
+        errno = EINVAL;
+        return false;
+    }
     *out_buf = NULL;
     *out_len = 0;
 
@@ -1290,6 +1438,7 @@ static bool read_regular_file_limited(const char *path, size_t max_bytes,
     if ((0 != fstat(fd, &st)) || !S_ISREG(st.st_mode) ||
         (st.st_size < 0) || ((uint64_t)st.st_size > max_bytes)) {
         close(fd);
+        errno = EINVAL;
         return false;
     }
 
@@ -1297,6 +1446,7 @@ static bool read_regular_file_limited(const char *path, size_t max_bytes,
     uint8_t *buf = calloc(1, size + 1);
     if (!buf) {
         close(fd);
+        errno = ENOMEM;
         return false;
     }
 
@@ -1307,6 +1457,7 @@ static bool read_regular_file_limited(const char *path, size_t max_bytes,
             if (EINTR == errno) continue;
             free(buf);
             close(fd);
+            errno = EIO;
             return false;
         }
         if (0 == n) break;
@@ -1377,6 +1528,23 @@ static bool accepted_path(const ov_core *self, char out[PATH_MAX]) {
     return self->config.path[0] && (0 < length) && (PATH_MAX > length);
 }
 
+// Is there a file which is removed once it was read?
+static bool has_files_read_once(const ov_core *self) {
+
+    char path[PATH_MAX] = {0};
+    struct stat st = {0};
+
+    if (accepted_path(self, path) && (0 == lstat(path, &st))) return true;
+
+    const int length =
+        snprintf(path, sizeof(path), "%s/%s", self->config.path, RESET_MFA_FILE);
+
+    return self->config.path[0] && (0 < length) && (PATH_MAX > length) &&
+           (0 == lstat(path, &st));
+}
+
+/*----------------------------------------------------------------------------*/
+
 static void save_accepted(ov_core *self) {
 
     char path[PATH_MAX] = {0};
@@ -1398,7 +1566,10 @@ static void save_accepted(ov_core *self) {
 
     if ((0 < ov_value_array_count(list)) && accepted_path(self, path)) {
         char *json = ok ? ov_value_json_encode(list) : NULL;
-        if (!json || !write_private_atomic(self->config.path, path, json))
+        // (used by a later version meanwhile: not touched)
+        if (!json ||
+            !ov_disk_format_check(self->config.path, "Accepted changes") ||
+            !write_private_atomic(self->config.path, path, json))
             ov_log_error("changes of the DB accepted before are not stored at %s",
                          path);
         free(json);
@@ -1539,6 +1710,22 @@ static bool scope_kept(const char *key, ov_value *val, void *data){
            ov_value_object_for_each(projects, &within, scope_kept);
 }
 
+struct new_domain {
+    const ov_value *old;
+    bool found;
+};
+
+static bool domain_is_new(const char *key, ov_value *val, void *data){
+
+    UNUSED(val);
+    struct new_domain *check = data;
+
+    if (key && !ov_value_object_get(check->old, key))
+        check->found = true;
+
+    return true;
+}
+
 /* Whether the changes of a vocs leave alone what is changed at the control
  * only: the users of the config (admins, daemon_users, vocs_users), who is the
  * admin of a domain or project, and the users who are. A vocs which was taken
@@ -1547,8 +1734,15 @@ static bool scope_kept(const char *key, ov_value *val, void *data){
  * found as well: each state is compared with the other one. With the DB
  * locked.
  *
+ * A new domain is a tenant of its own, created by an admin of the control
+ * only (as at the web, see web_may_create_domain): not by user, the one of
+ * the vocs, as the admin of some domain. Unless trusted (user is not used
+ * then, see apply_vocs_changes).
+ *
  * @returns 0 or an error code */
-static uint64_t check_vocs_changes(ov_core *self, const ov_value *changes){
+static uint64_t check_vocs_changes(ov_core *self, bool trusted,
+                                   const char *user,
+                                   const ov_value *changes){
 
     uint64_t code = OV_ERROR_CODE_PROCESSING_ERROR;
 
@@ -1575,6 +1769,19 @@ static uint64_t check_vocs_changes(ov_core *self, const ov_value *changes){
     else
         code = 0;
 
+    if (!code && !trusted && !is_control_admin(self, user)) {
+
+        struct new_domain check = {.old = old};
+        ov_value_object_for_each(now, &check, domain_is_new);
+
+        if (check.found) {
+            ov_log_error("changes of the DB by a vocs create a domain: up to "
+                         "an admin of the control (control/admins), not %s",
+                         user ? user : "(none)");
+            code = OV_ERROR_CODE_AUTH;
+        }
+    }
+
 done:
     ov_value_free(old);
     ov_value_free(now);
@@ -1587,10 +1794,11 @@ done:
  *
  * @param trusted   without the rights of user, see daemon_db_changed
  * @param users     set to the ids of the users to be logged out
+ * @param reason    set to the reason of the DB, if it tells one
  * @returns 0 or an error code */
 static uint64_t apply_vocs_changes(ov_core *self, bool trusted,
                                    const char *user, const ov_value *changes,
-                                   ov_value **users){
+                                   ov_value **users, const char **reason){
 
     if (!self->config.db) return OV_ERROR_CODE_AUTH;
     if (!ov_value_is_array(changes)) return OV_ERROR_CODE_PARAMETER_ERROR;
@@ -1599,16 +1807,18 @@ static uint64_t apply_vocs_changes(ov_core *self, bool trusted,
     if (!ov_vocs_db_lock(self->config.db))
         return OV_ERROR_CODE_PROCESSING_ERROR;
 
-    uint64_t code = check_vocs_changes(self, changes);
+    uint64_t code = check_vocs_changes(self, trusted, user, changes);
 
     if (OV_ERROR_CODE_AUTH == code)
         ov_log_error("changes of the DB by a vocs change an admin, or a user "
                      "of control/admins, daemon_users or vocs_users: to be "
                      "changed at the control only");
 
-    if (!code)
+    if (!code) {
         code = ov_vocs_db_api_apply_changes(self->config.db, trusted, user,
                                             changes, users);
+        if (code) *reason = ov_vocs_db_refused(self->config.db);
+    }
 
     ov_vocs_db_unlock(self->config.db);
     return code;
@@ -1633,6 +1843,7 @@ static void daemon_db_changed(void *userdata, const char *name, int socket,
     if (!self || !name || !input) return;
 
     uint64_t code = OV_ERROR_CODE_AUTH;
+    const char *reason = NULL;
     ov_value *users = NULL;
     ov_value *daemon = get_daemon(self, socket);
     char *user = ov_app_get_user(self->daemon.app, socket);
@@ -1666,8 +1877,10 @@ static void daemon_db_changed(void *userdata, const char *name, int socket,
         code = apply_vocs_changes(
             self, trusted, user,
             ov_value_object_get(ov_value_api_get_parameter(input), "changes"),
-            &users);
+            &users, &reason);
     }
+
+    if (code && !reason) reason = ov_vocs_db_api_error_desc(code);
 
     if (allowed && (0 == acc) && !code)
         (void)check_accepted(self, uuid, user, host, true);
@@ -1716,7 +1929,7 @@ static void daemon_db_changed(void *userdata, const char *name, int socket,
 
         ov_log_error("changes of the DB by %s %s, user %s, refused: %s",
                      type ? type : "a daemon", host ? host : "without name",
-                     user ? user : "unknown", ov_vocs_db_api_error_desc(code));
+                     user ? user : "unknown", reason);
     }
 
     // a response contains its request: no password hashes
@@ -1724,8 +1937,7 @@ static void daemon_db_changed(void *userdata, const char *name, int socket,
         ov_value_api_message_create(name, ov_value_api_get_uuid(input), 0);
 
     ov_value *out = code
-        ? ov_value_api_create_error_response(request, code,
-                                             ov_vocs_db_api_error_desc(code))
+        ? ov_value_api_create_error_response(request, code, reason)
         : ov_value_api_create_success_response(request);
 
     ov_app_send(self->daemon.app, socket, out);
@@ -1768,7 +1980,7 @@ static bool admin_may(ov_core *self, const char *user, bool *all){
     *all = false;
     if (!user || !self->config.db) return false;
 
-    *all = self->config.admins_set && is_control_admin(self, user);
+    *all = is_control_admin(self, user);
     return *all || ov_vocs_db_api_is_domain_admin(self->config.db, user);
 }
 
@@ -1859,7 +2071,7 @@ static ov_value *admin_told(const char *name, const char *status){
 
 static bool add_admin_vocs(const void *key, void *val, void *data){
 
-    if (!key) return true;
+    // (the key is the socket: NULL is socket 0)
 
     const char *type = ov_value_get_string(ov_value_object_get(val, OV_KEY_TYPE));
     if (!type || (0 != strcmp(type, "vocs"))) return true;
@@ -2035,8 +2247,11 @@ static uint64_t admin_start(ov_core *self, int socket, const ov_value *input,
 
         // closed meanwhile, the socket may be another one's (see get_daemon)
         if ((int64_t)ov_app_get_connection_id(self->daemon.app, vocs_socket) !=
-            connection)
+            connection) {
+            ov_value *told = admin_told(name, OV_CORE_ADMIN_ERROR);
+            if (!ov_value_array_push(request->told, told)) ov_value_free(told);
             continue;
+        }
 
         AdminVocs *vocs = &request->vocs[request->count++];
         vocs->socket = vocs_socket;
@@ -2450,7 +2665,7 @@ static bool register_daemon_events(ov_core *self){
 
     if (!self || !self->daemon.app) goto error;
 
-    // "register" is for daemons logged in only, see may_register
+    // "register" is for daemons logged in only, see is_daemon_user
     if (!ov_app_enable_login(self->daemon.app)) goto error;
 
     if (!ov_app_register(self->daemon.app,
@@ -2517,7 +2732,7 @@ static bool is_authorized_admin(ov_core *self, int socket) {
 
 static bool add_daemon(const void *key, void *val, void *data){
 
-    if (!key) return true;
+    UNUSED(key); // the socket, NULL is socket 0
 
     ov_value *copy = NULL;
     ov_value *orig = ov_value_cast(val);
@@ -2623,7 +2838,7 @@ struct changed {
  * might overtake an older one, which is the answer to the daemon right now. */
 static bool tell_changed(const void *key, void *val, void *data){
 
-    if (!key) return true;
+    // (the key is the socket: NULL is socket 0)
 
     struct changed *changed = data;
     int socket = (int)(intptr_t)key;
@@ -2666,7 +2881,8 @@ static void web_set_configuration(void *userdata, const char *event, int socket,
         code = OV_ERROR_CODE_AUTH;
         desc = OV_ERROR_DESC_AUTH;
 
-    } else if (!type || !name || (0 == type[0]) || (0 == name[0]) ||
+    } else if (!is_daemon_id(type, OV_CORE_DAEMON_TYPE_SIZE) ||
+               !is_daemon_id(name, OV_CORE_DAEMON_NAME_SIZE) ||
                !ov_value_is_object(config)) {
 
         code = OV_ERROR_CODE_INPUT_ERROR;
@@ -2773,7 +2989,7 @@ static void web_reset_mfa(void *userdata, const char *event, int socket,
 
     const bool allowed =
         admin && user && (own || web_may_change_user(&call, user)) &&
-        ((self->config.admins_set && is_control_admin(self, admin)) ||
+        (is_control_admin(self, admin) ||
          ov_vocs_db_api_may_change_login(self->config.db, admin, user));
 
     const uint64_t code =
@@ -2879,7 +3095,10 @@ static void reset_mfa_by_file(ov_core *self) {
                              user);
         }
 
-        line = next + 1;
+        if (next < end)
+            line = next + 1;
+        else
+            break;
     }
 
 done:
@@ -2925,10 +3144,9 @@ static void web_db_event(void *userdata, const char *name, int socket,
             ov_value_get_string(ov_value_array_get(call.users, i));
         if (!dropped_user) continue;
 
-        ov_app_drop_user(self->web.app, dropped_user);
-        ov_app_drop_user(self->daemon.app, dropped_user);
+        drop_user(self, dropped_user);
 
-        if (!self_deleted && (0 == strcmp(dropped_user, user)) &&
+        if (!self_deleted && user && (0 == strcmp(dropped_user, user)) &&
             !ov_vocs_db_entity_exists(call.db, OV_VOCS_DB_USER, user)) {
             ov_app_logout(self->web.app, socket);
             self_deleted = true;
@@ -2938,6 +3156,14 @@ static void web_db_event(void *userdata, const char *name, int socket,
     if (!code && change) {
 
         ov_log_info("%s by user %s", name, user);
+        atomic_store(&self->db.changed, true);
+
+    } else if ((OV_ERROR_CODE_PROCESSING_ERROR == code) &&
+               (0 == strcmp(event->name, OV_VOCS_DB_LDAP_IMPORT))) {
+
+        /* It may be done but not saved, as the daily one (cb_imported): who was
+         * removed kept the rights at each vocs until some other change */
+        ov_log_error("%s by user %s failed, or is not saved", name, user);
         atomic_store(&self->db.changed, true);
     }
 
@@ -2966,22 +3192,33 @@ static void web_db_event(void *userdata, const char *name, int socket,
 /* Admin WebSocket API for central licensing                                  */
 /*----------------------------------------------------------------------------*/
 
+/* @returns false if there is no memory: value is freed then */
+static bool license_set(ov_value *object, const char *key, ov_value *value) {
+
+    if (value && ov_value_object_set(object, key, value)) return true;
+    ov_value_free(value);
+    return false;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static void web_license_send_status(ov_core *self, int socket,
                                     const ov_value *input) {
 
     ov_value *payload = NULL;
     if (self->license.store) {
         payload = ov_license_store_status_to_value(self->license.store, 0);
-        if (payload) ov_value_object_set(payload, "enabled", ov_value_bool(true));
+        if (payload && !license_set(payload, "enabled", ov_value_bool(true)))
+            payload = ov_value_free(payload);
     } else {
         payload = ov_value_object();
-        if (payload) {
-            ov_value_object_set(payload, "enabled", ov_value_bool(false));
-            ov_value_object_set(payload, "valid", ov_value_bool(true));
-            ov_value_object_set(payload, "status", ov_value_string("disabled"));
-            ov_value_object_set(payload, "public_key_embedded",
-                                ov_value_bool(ov_license_is_key_embedded()));
-        }
+        if (payload &&
+            (!license_set(payload, "enabled", ov_value_bool(false)) ||
+             !license_set(payload, "valid", ov_value_bool(true)) ||
+             !license_set(payload, "status", ov_value_string("disabled")) ||
+             !license_set(payload, "public_key_embedded",
+                          ov_value_bool(ov_license_is_key_embedded()))))
+            payload = ov_value_free(payload);
     }
 
     ov_value *out = ov_value_api_create_success_response(input);
@@ -3052,21 +3289,18 @@ static void web_license_verify(void *userdata, const char *name, int socket,
         0, &decoded);
 
     ov_value *res = ov_value_object();
-    if (res) {
-        ov_value_object_set(res, "status",
-                            ov_value_string(ov_license_status_to_string(st)));
-        ov_value_object_set(res, "valid", ov_value_bool(OV_LICENSE_OK == st));
-        if (feature && feature[0])
-            ov_value_object_set(res, "feature", ov_value_string(feature));
-        if (decoded) {
-            ov_value *lv = ov_license_to_value(decoded);
-            if (lv) ov_value_object_set(res, "license", lv);
-        }
-    }
+    const bool complete =
+        res &&
+        license_set(res, "status",
+                    ov_value_string(ov_license_status_to_string(st))) &&
+        license_set(res, "valid", ov_value_bool(OV_LICENSE_OK == st)) &&
+        (!feature || !feature[0] ||
+         license_set(res, "feature", ov_value_string(feature))) &&
+        (!decoded || license_set(res, "license", ov_license_to_value(decoded)));
     ov_license_free(decoded);
 
     out = ov_value_api_create_success_response(input);
-    if (!out || !res || !ov_value_object_set(out, "response", res)) {
+    if (!out || !complete || !ov_value_object_set(out, "response", res)) {
         ov_value_free(res);
         ov_value_free(out);
         out = ov_value_api_create_error_response(
@@ -3500,6 +3734,17 @@ static bool plugin_is_service_admin(void *userdata, const char *user){
 
 /*----------------------------------------------------------------------------*/
 
+ov_io_config ov_core_io_config(ov_io_config config) {
+
+    if (0 == config.limits.max_send_queue_bytes)
+        config.limits.max_send_queue_bytes =
+            OV_CORE_CLIENT_MESSAGE_MAX + OV_IO_DEFAULT_MAX_SEND_QUEUE_BYTES;
+
+    return config;
+}
+
+/*----------------------------------------------------------------------------*/
+
 ov_core *ov_core_create(ov_core_config config){
 
     ov_core *self = NULL;
@@ -3547,18 +3792,26 @@ ov_core *ov_core_create(ov_core_config config){
         goto error;
     }
 
-    if (!init_import(self)) goto error;
+    if (!reserve_config_users(self) || !init_import(self)) goto error;
 
-    if (!self->config.admins_set)
-        ov_log_warning("control without admins: each admin of a domain is one "
-                       "of the control, sees the configurations of all daemons "
-                       "and creates domains. Set control/admins with several "
-                       "tenants.");
+    if (0 == self->config.admins[0][0])
+        ov_log_error("control without admins: nobody is an admin of the "
+                     "control, nobody sees or sets the configurations of the "
+                     "daemons or creates domains (an admin of a domain was "
+                     "one up to 4.6.3). Set control/admins, e.g. "
+                     "\"admins\" : [ \"admin\" ].");
 
     if (!has_identities(&self->config))
         ov_log_warning("control without daemon_identities: each user of a "
                        "daemon registers with any type and name, and gets the "
                        "configuration stored for them");
+
+    /* These are removed when they are read. With files of a later version there
+     * the start failed only behind it, and they were gone for the later version
+     * as well. (Without them a path is refused by who uses it, as before.) */
+    if (has_files_read_once(self) &&
+        !ov_disk_format_check(self->config.path, "Control"))
+        goto error;
 
     load_accepted(self);
 
@@ -3646,7 +3899,8 @@ ov_core *ov_core_create(ov_core_config config){
 
         if (config.license.reload_usec > 0) {
             self->license.next_reload_usec =
-                ov_time_get_current_time_usecs() + config.license.reload_usec;
+                next_reload(ov_time_get_current_time_usecs(),
+                            config.license.reload_usec);
         }
         atomic_init(&self->license.check_daemons, false);
         config.plugins.license = self->license.store;
@@ -3698,8 +3952,7 @@ ov_core *ov_core_free(ov_core *self){
 
     if (!ov_core_cast(self)) return self;
 
-    if (OV_TIMER_INVALID != self->db.timer)
-        self->config.loop->timer.unset(self->config.loop, self->db.timer, NULL);
+    ov_timer_keep_unset(self->config.loop, self->db.timer, self, cb_check);
 
     self->db.timer = OV_TIMER_INVALID;
 
@@ -3758,6 +4011,22 @@ ov_core *ov_core_free(ov_core *self){
     self->magic_bytes = 0;
     self = OV_CORE_FREE(self);
     return NULL;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_core_set_webauthn_relying_party(ov_core *self, const ov_value *input){
+
+    if (!ov_core_cast(self))
+        return false;
+
+    /* Of the control, or at the top level, like
+     * webauthn/require_user_verification */
+    const ov_value *config = ov_value_object_get(input, "control");
+    if (!config) config = ov_value_object_get(input, "central");
+    if (!ov_value_object_get(config, "webauthn")) config = input;
+
+    return ov_app_set_webauthn_relying_party(self->web.app, config);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -3917,6 +4186,31 @@ static void daemon_identities_from_value(ov_core_config *out,
                      "usable", i);
         out->daemon_identities_invalid = true;
     }
+}
+
+/*----------------------------------------------------------------------------*/
+
+static size_t wipe_ldap_password(ov_value *config){
+
+    ov_value *ldap = ov_value_object_get(config, OV_KEY_LDAP);
+    const ov_value *pass = ov_value_object_get(ldap, OV_KEY_PASSWORD);
+    if (!pass) return 0;
+
+    // (our own string within the value: wiped before it is freed)
+    const char *str = ov_value_get_string(pass);
+    if (str) ov_arch_explicit_bzero((void *)str, strlen(str));
+
+    ov_value_object_del(ldap, OV_KEY_PASSWORD);
+    return 1;
+}
+
+size_t ov_core_config_wipe_secrets(ov_value *input){
+
+    if (!input) return 0;
+
+    return wipe_ldap_password(ov_value_object_get(input, "control")) +
+           wipe_ldap_password(ov_value_object_get(input, "central")) +
+           wipe_ldap_password(input);
 }
 
 /*----------------------------------------------------------------------------*/

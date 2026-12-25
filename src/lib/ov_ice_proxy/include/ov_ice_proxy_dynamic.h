@@ -34,6 +34,10 @@
 
 #include "ov_ice_proxy_generic.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*
  *      ------------------------------------------------------------------------
  *
@@ -45,5 +49,10 @@
 /** Create a dynamic-port ICE proxy implementing the ov_ice_proxy_generic interface. */
 ov_ice_proxy_generic *
 ov_ice_proxy_dynamic_create(ov_ice_proxy_generic_config config);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_ice_proxy_dynamic_h */

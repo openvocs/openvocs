@@ -41,8 +41,10 @@
 #include <ov_app/ov_core_client.h>
 #include <ov_vocs_db/ov_vocs_db.h>
 #include <ov_vocs_db/ov_vocs_db_changes.h>
+#include <ov_net/ov_timer_keep.h>
 #include <ov_vocs_db/ov_vocs_db_persistance.h>
 
+#include <errno.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,6 +68,16 @@
 #define TELL_USEC (3ULL * 1000 * 1000)
 #endif
 
+/* An update of the control which could not be used is tried again after this
+ * time, twice of it, and so on (replaced by tests) */
+#ifndef APPLY_USEC
+#define APPLY_USEC (1000ULL * 1000)
+#endif
+
+/* The number of times. Without memory for a copy it goes on with the longest
+ * time, about 8 minutes: it is no fault of the update. */
+#define RETRIES 10
+
 /*----------------------------------------------------------------------------*/
 
 struct ov_vocs {
@@ -87,6 +99,8 @@ struct ov_vocs {
         atomic_bool told; // by a plugin, not taken yet
         bool waiting;     // auth is to be applied by some cb_check
         uint64_t waiting_usec; // since then
+        unsigned tries;        // of auth, which failed one after the other
+        bool failed;           // to take what a plugin changed, logged once
 
         // users, roles and loops of the DB, when the last changes were taken
         ov_value *base;
@@ -117,28 +131,31 @@ struct ov_vocs {
 
 /*----------------------------------------------------------------------------*/
 
+/* Users, roles and loops of the DB, an empty object if there is nothing within
+ * yet.
+ * @returns NULL without memory. Not an empty one: all domains seemed to be
+ *          deleted, and the control was told so. */
 static ov_value *eject(ov_vocs *self) {
 
+    errno = 0;
     ov_value *out = ov_vocs_db_eject(self->db, OV_VOCS_DB_TYPE_AUTH);
-    return out ? out : ov_value_object(); // nothing within yet
+
+    return (out || (0 != errno)) ? out : ov_value_object();
 }
 
 /*----------------------------------------------------------------------------*/
 
 /* Take what plugins changed, to be sent to the control
- * @param now  users, roles and loops of the DB */
-static void take_changes(ov_vocs *self, const ov_value *now) {
+ * @param now  users, roles and loops of the DB
+ * @returns false without memory: to be done once more, with the same base */
+static bool take_changes(ov_vocs *self, const ov_value *now) {
 
     ov_value *added = ov_vocs_db_changes_create(self->changes.base, now);
-
-    if (!added) {
-        ov_log_error("failed to get what was changed within the DB");
-        return;
-    }
+    if (!added) return false;
 
     if (0 == ov_value_array_count(added)) {
         ov_value_free(added);
-        return;
+        return true;
     }
 
     // what was sent stays as it is until it is answered
@@ -147,8 +164,8 @@ static void take_changes(ov_vocs *self, const ov_value *now) {
 
     if (!*list) *list = ov_value_array();
 
-    if (!ov_vocs_db_changes_add(*list, added))
-        ov_log_error("changes of the DB are not sent to the control");
+    // (with the same ones once more they replace each other)
+    return ov_vocs_db_changes_add(*list, added);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -191,6 +208,10 @@ static void cleanse_value_secrets(ov_value *val, bool wipe_all) {
 
     if (ov_value_is_string(val)) {
         if (wipe_all) {
+            /* The const is cast away on purpose: each string node of
+             * ov_value owns its buffer (inline or a heap copy of its own,
+             * ov_value_copy copies it, nothing is interned or counted), and
+             * the trees cleansed here are ours, freed right after. */
             const char *s = ov_value_get_string(val);
             if (s) ov_arch_explicit_bzero((void *)s, strlen(s));
         }
@@ -248,8 +269,10 @@ static bool stop(ov_vocs *self) {
     // told by a plugin at last: the DB is another one afterwards
     if (self->db && atomic_exchange(&self->changes.told, false)) {
         ov_value *now = eject(self);
-        take_changes(self, now);
-        ov_value_free(now);
+        if (!now || !take_changes(self, now))
+            ov_log_error("no memory for the last changes of the DB: they are "
+                         "not sent to the control");
+        cleanse_and_free(now);
     }
 
     self->io = ov_io_free(self->io);
@@ -358,28 +381,71 @@ static void cb_db_changed(void *userdata) {
 
 /*----------------------------------------------------------------------------*/
 
-/* Replace users, roles and loops of the DB, value is taken */
-static bool inject(ov_vocs *self, ov_value *value) {
-
-    if (value && ov_vocs_db_inject(self->db, OV_VOCS_DB_TYPE_AUTH, value))
-        return true;
-
-    ov_value_free(value);
-    return false;
-}
-
-/* The ones of the control, with what was changed here */
-static ov_value *merge(ov_vocs *self) {
+/* The ones of the control
+ * @param changes  with what was changed here
+ * @param memory   set if there is no memory to copy them */
+static ov_value *merge(const ov_vocs *self, bool changes, bool *memory) {
 
     ov_value *out = ov_value_clone(self->auth);
 
-    if (self->changes.list && !ov_vocs_db_changes_apply(out, self->changes.list))
-        return ov_value_free(out);
+    if (!out) {
+        *memory = true;
+        return NULL;
+    }
 
-    if (self->changes.next && !ov_vocs_db_changes_apply(out, self->changes.next))
-        return ov_value_free(out);
+    const ov_value *lists[] = {self->changes.list, self->changes.next};
+
+    for (size_t i = 0; changes && (i < 2); i++)
+        if (lists[i] && !ov_vocs_db_changes_apply(out, lists[i]))
+            return cleanse_and_free(out);
 
     return out;
+}
+
+/* Replace the ones of the DB by merge
+ * @param old  within the DB
+ * @param now  NULL, or within the DB instead of old. Set to a copy of what is
+ *             within afterwards, if this is another one: made before, as there
+ *             has to be one (see changes.base)
+ * @returns false if they are not usable, nothing is changed then */
+static bool replace(ov_vocs *self, bool changes, const ov_value *old,
+                    ov_value **now, bool *memory) {
+
+    ov_value *new = merge(self, changes, memory);
+    if (!new) return false;
+
+    if (ov_value_equals(*now ? *now : old, new)) {
+        cleanse_and_free(new);
+        return true;
+    }
+
+    ov_value *copy = ov_value_clone(new);
+    if (!copy) *memory = true;
+
+    if (!copy || !ov_vocs_db_inject(self->db, OV_VOCS_DB_TYPE_AUTH, new)) {
+        cleanse_and_free(copy);
+        cleanse_and_free(new);
+        return false;
+    }
+
+    cleanse_and_free(*now);
+    *now = copy;
+    return true;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The ones of the control are not in use: with some next cb_check, later each
+ * time. Whoever was removed there could log in here until its next change. */
+static void try_again(ov_vocs *self) {
+
+    if (0 == self->changes.tries)
+        ov_log_error("users, roles and loops of the control cannot be used (no "
+                     "memory?), the former ones are in use: trying again");
+
+    if (RETRIES > self->changes.tries) self->changes.tries++;
+    self->changes.waiting = true;
+    self->changes.waiting_usec = ov_time_get_current_time_usecs();
 }
 
 /*----------------------------------------------------------------------------*/
@@ -405,12 +471,18 @@ static void apply_auth(ov_vocs *self, bool now) {
 
     ov_value *old = eject(self);
 
+    if (!old) {
+        ov_vocs_db_unlock(self->db);
+        try_again(self);
+        return;
+    }
+
     if (!atomic_load(&self->changes.told) &&
         !ov_value_equals(old, self->changes.base)) {
 
         if (!now) {
             ov_vocs_db_unlock(self->db);
-            ov_value_free(old);
+            cleanse_and_free(old);
             self->changes.waiting = true;
             return;
         }
@@ -420,53 +492,70 @@ static void apply_auth(ov_vocs *self, bool now) {
     }
 
     // (whoever changes the DB has to wait, so nothing told is missing in old)
-    ov_value *base = NULL;
-    if (atomic_exchange(&self->changes.told, false)) {
-        take_changes(self, old);
-        base = self->changes.base;
-        self->changes.base = NULL;
+    const bool told = atomic_exchange(&self->changes.told, false);
+
+    if (told && !take_changes(self, old)) {
+        // replaced now, they were lost
+        atomic_store(&self->changes.told, true);
+        ov_vocs_db_unlock(self->db);
+        cleanse_and_free(old);
+        try_again(self);
+        return;
     }
 
-    ov_value *new = merge(self);
-    bool changed = !old || !ov_value_equals(old, new);
+    ov_value *new = NULL;
+    bool memory = false;
+    bool ok = replace(self, true, old, &new, &memory);
 
-    if (!changed) {
+    if (!ok && self->changes.list &&
+        replace(self, false, old, &new, &memory)) {
 
-        ov_value_free(new);
+        /* Used without the changes: these do not fit, e.g. an id which was
+         * created at the control as well, or there was no memory for a moment.
+         * So once more with them, before they are dropped. */
+        memory = false;
+        ok = replace(self, true, old, &new, &memory);
 
-    } else if (!inject(self, new)) {
-
-        changed = false;
-
-        if (self->changes.list) {
-
-            // e.g. an id which was created at the control as well
+        if (!ok && !memory) {
+            ok = true;
             ov_log_error("changes of the DB do not fit to the ones of the "
                          "control, undone");
             next_changes(self);
             next_changes(self);
-            changed = inject(self, ov_value_clone(self->auth));
         }
-
-        if (!changed)
-            ov_log_error("users, roles and loops of the control not usable, "
-                         "the former ones are kept");
     }
 
-    cleanse_and_free(self->changes.base);
-    self->changes.base = eject(self);
+    // (as the DB has it, which may drop what refers to nothing)
+    if (new) {
+        ov_value *within = eject(self);
+        if (within) {
+            cleanse_and_free(new);
+            new = within;
+        }
+    }
 
     ov_vocs_db_unlock(self->db);
 
-    if (base) use_changes(self, base, old);
-    ov_value_free(base);
+    if (told) use_changes(self, self->changes.base, old);
+    cleanse_and_free(self->changes.base);
 
-    if (changed) {
-        use_changes(self, old, self->changes.base);
+    if (new) {
+        use_changes(self, old, new);
         ov_log_info("users, roles and loops of the control in use");
+        self->changes.base = new;
+        cleanse_and_free(old);
+    } else {
+        self->changes.base = old;
     }
 
-    ov_value_free(old);
+    if (ok) {
+        self->changes.tries = 0;
+    } else if (memory || (RETRIES > self->changes.tries)) {
+        try_again(self);
+    } else {
+        ov_log_error("users, roles and loops of the control not usable, the "
+                     "former ones are kept");
+    }
 }
 
 /*----------------------------------------------------------------------------*/
@@ -563,26 +652,45 @@ static bool cb_check(uint32_t id, void *userdata) {
         const uint64_t usec = ov_time_get_current_time_usecs();
 
         // (the clock may be set back meanwhile)
-        apply_auth(self, (usec < self->changes.waiting_usec) ||
-                             (usec - self->changes.waiting_usec >= TELL_USEC));
+        const uint64_t waited = (usec < self->changes.waiting_usec)
+                                    ? UINT64_MAX
+                                    : usec - self->changes.waiting_usec;
+
+        const unsigned tries = self->changes.tries;
+
+        if ((0 == tries) || (waited >= (APPLY_USEC << (tries - 1))))
+            apply_auth(self, waited >= TELL_USEC);
     }
 
     // (told first: a change while the copy is made is told once more)
     if (self->api && atomic_exchange(&self->changes.told, false)) {
 
         ov_value *now = eject(self);
-        take_changes(self, now);
-        use_changes(self, self->changes.base, now);
-        cleanse_and_free(self->changes.base);
-        self->changes.base = now;
+
+        if (now && take_changes(self, now)) {
+
+            use_changes(self, self->changes.base, now);
+            cleanse_and_free(self->changes.base);
+            self->changes.base = now;
+            self->changes.failed = false;
+
+        } else {
+
+            // with the next cb_check
+            cleanse_and_free(now);
+            atomic_store(&self->changes.told, true);
+
+            if (!self->changes.failed)
+                ov_log_error("no memory for the changes of the DB: trying "
+                             "again");
+            self->changes.failed = true;
+        }
     }
 
     send_changes(self);
 
-    self->timer = self->config.loop->timer.set(self->config.loop, CHECK_USEC,
-                                               self, cb_check);
-
-    if (OV_TIMER_INVALID == self->timer)
+    if (!ov_timer_keep_set(self->config.loop, CHECK_USEC, self, cb_check,
+                           &self->timer))
         ov_log_error("changes of the DB are not sent any more");
 
     return true;
@@ -613,6 +721,13 @@ static bool start_api(ov_vocs *self, const ov_value *input) {
     // the copy of the bind password is ours to wipe
     ov_arch_explicit_bzero(config.ldap.config.pass,
                            sizeof(config.ldap.config.pass));
+
+    // optional: "webauthn" : { "rp_id", "allowed_origins" } of the vocs
+    if (self->api &&
+        !ov_vocs_api_set_webauthn_relying_party(self->api, input)) {
+        ov_log_error("vocs: webauthn rp_id / allowed_origins invalid");
+        self->api = ov_vocs_api_free(self->api);
+    }
 
     return NULL != self->api;
 }
@@ -646,6 +761,12 @@ static bool start(ov_vocs *self, const ov_value *input) {
     atomic_store(&self->changes.told, false);
     cleanse_and_free(self->changes.base);
     self->changes.base = eject(self);
+    self->changes.tries = 0;
+
+    if (!self->changes.base) {
+        ov_log_error("no memory for users, roles and loops of the DB");
+        return false;
+    }
 
     if (!start_api(self, input)) {
         ov_log_error("failed to start the API");
@@ -754,14 +875,15 @@ static void cb_update(void *userdata, const ov_value *parameter) {
         return;
     }
 
-    ov_value *copy = NULL;
-    if (!ov_value_copy((void **)&copy, auth)) {
-        ov_log_error("failed to take the users of the control");
-        return;
-    }
+    /* Taken, not copied: a copy fails without memory, and the update is sent
+     * once only, so users who were removed could log in until the next one.
+     * (parameter is a copy for this call, see ov_core_client.h) */
+    ov_value *taken =
+        ov_value_object_remove((ov_value *)(intptr_t)parameter, "auth");
 
     cleanse_and_free(self->auth);
-    self->auth = copy;
+    self->auth = taken;
+    self->changes.tries = 0;
 
     apply_auth(self, false);
 }
@@ -846,8 +968,7 @@ ov_vocs *ov_vocs_free(ov_vocs *self) {
     self->control = ov_core_client_free(self->control);
     if (self->control) return self;
 
-    if (OV_TIMER_INVALID != self->timer)
-        self->config.loop->timer.unset(self->config.loop, self->timer, NULL);
+    ov_timer_keep_unset(self->config.loop, self->timer, self, cb_check);
     self->timer = OV_TIMER_INVALID;
 
     if (!stop(self)) return self;

@@ -30,10 +30,12 @@
 import * as Loop_View from "./loop_view.js";
 import * as Menu_Slider from "./menu_slider.js";
 import * as Settings_Slider from "./settings_slider.js";
+import * as Audio_Settings from "./audio_settings.js";
+import * as Loop_Merges from "./loop_merges.js";
 import * as PTT_Bar from "./ptt_bar.js";
+import { config } from "/lib/ov_config.js";
 
 import ov_Loading from "/components/loading/loading_screen.js";
-import ov_Login_Form from "/components/authentication_form/login_form.js";
 import ov_Nav from "/components/nav/nav.js";
 
 var DOM = {
@@ -42,11 +44,13 @@ var DOM = {
 
 export async function init() {
     Loop_View.init();
+    Loop_Merges.init();
     Menu_Slider.init();
     PTT_Bar.init();
     Settings_Slider.init();
+    Audio_Settings.init();
 
-    document.documentElement.className = COLOR_MODE;
+    document.documentElement.className = config.COLOR_MODE;
 
     draw_user();
 
@@ -57,10 +61,14 @@ export async function init() {
     });
 
     if (!document.adoptedStyleSheets.includes(await ov_Nav.style_sheet))
-        document.adoptedStyleSheets = [...document.adoptedStyleSheets, await ov_Nav.style_sheet, await ov_Login_Form.style_sheet];
+        document.adoptedStyleSheets = [...document.adoptedStyleSheets, await ov_Nav.style_sheet];
 
-    if(HIDE_PTT_MENU)
+    if(config.HIDE_PTT_MENU)
         document.getElementById("push_to_talk_menu").style.visibility = "hidden";
+}
+
+export function remove() {
+    PTT_Bar.remove();
 }
 
 function draw_user() {
@@ -68,20 +76,30 @@ function draw_user() {
     Menu_Slider.redraw_roles();
 }
 
-export { talk, sync_loops } from "./loop_view.js";
+export { talk } from "./loop_view.js";
 
 export async function draw_loops() {
     await Loop_View.draw();
+    Loop_Merges.draw(); // (not waited for: the loops can be used without)
     PTT_Bar.setup_pages();
 }
 
-export function indicate_loading(value, message) {
+// The media connection does not answer, or does again
+export function indicate_interruption(value) {
+    if (!PTT_Bar.set_interrupted(value))
+        return; // (the notice of the lost connection stays)
     if (value)
-        DOM.loading_screen.show(message);
+        DOM.loading_screen.show_notice("Audio connection interrupted, nobody hears you! Waiting for it...");
     else
-        DOM.loading_screen.hide();
-};
+        DOM.loading_screen.hide_notice();
+}
 
-export { ask_for_relogin } from "./ptt_bar.js";
-
-export { switch_server } from "./menu_slider.js";
+// No connection to the server: shown until there is one again, whatever else
+// the loading screen shows and hides meanwhile
+export function indicate_loading(value, message) {
+    PTT_Bar.set_connected(!value);
+    if (value)
+        DOM.loading_screen.show_notice(message);
+    else
+        DOM.loading_screen.hide_notice();
+}

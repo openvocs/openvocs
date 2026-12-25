@@ -441,6 +441,38 @@ static bool comment_key_valid(char const *key) {
 
 /*----------------------------------------------------------------------------*/
 
+/* The most a reader takes, behind the ID of the comment header */
+#define MAX_COMMENT_PACKET_OCTETS (1024U * 1024U)
+
+/* Whether a reader (comment_header_from_packet) accepts the comment header
+ * with one more comment. It was written, and the file could not be opened. */
+static bool comment_fits(const CommentHeader header, char const *key,
+                         char const *value) {
+
+    // the reader counts what is behind the ID of the header
+    const size_t used =
+        comment_header_calc_required_octets(header) - COMMENT_HEADER_ID_LEN;
+
+    if (used > MAX_COMMENT_PACKET_OCTETS) {
+        return false;
+    }
+
+    // length, key, '=', value. No sum of them, which may wrap around.
+    size_t left = MAX_COMMENT_PACKET_OCTETS - used;
+    const size_t key_octets = strlen(key);
+    const size_t value_octets = strlen(value);
+
+    if ((4 + 1 > left) || (key_octets > left - 4 - 1)) {
+        return false;
+    }
+
+    left -= 4 + 1 + key_octets;
+
+    return value_octets <= left;
+}
+
+/*----------------------------------------------------------------------------*/
+
 static char *make_comment_string(char const *key, char const *value) {
 
     /* A '=' in the key was written, and the comment was another key and
@@ -486,7 +518,6 @@ static char *make_comment_string(char const *key, char const *value) {
 /*----------------------------------------------------------------------------*/
 
 #define MAX_VORBIS_COMMENTS 4096
-#define MAX_COMMENT_PACKET_OCTETS (1024U * 1024U)
 
 static bool expand_comment_array_if_required(CommentHeader *header) {
 
@@ -1288,7 +1319,12 @@ bool ov_format_ogg_opus_comment_set(ov_format *self, char const *key,
                       "Cannot add comment: format is not written") &&
         ov_cond_valid(!opus->comments_serialized,
                       "Cannot add comment: Writing audio payload already "
-                      "started")) {
+                      "started") &&
+        ov_ptr_valid(key, "Cannot add comment - no key") &&
+        ov_ptr_valid(value, "Cannot add comment - no value") &&
+        ov_cond_valid(comment_fits(opus->comments, key, value),
+                      "Cannot add comment: the comment header would be larger "
+                      "than what is read again")) {
 
         return comment_add(&opus->comments, key, value);
 

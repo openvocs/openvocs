@@ -263,6 +263,15 @@ static int test_ov_frame_data_list_push_data(void) {
     data->ssid = 15;
     testrun(0 == ov_frame_data_list_push_data(list, data));
 
+    // Pushing the very frame again changes nothing and hands back nothing:
+    // the list still owns it
+    testrun(0 == ov_frame_data_list_push_data(list, data));
+    size_t found = 0;
+    for (size_t i = 0; i < list->capacity; ++i) {
+        if (data == list->frames[i]) ++found;
+    }
+    testrun(1 == found);
+
     // List exhausted
     data = ov_frame_data_create();
     data->ssid = 16;

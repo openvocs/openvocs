@@ -30,6 +30,10 @@
 
 #include "ov_value.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -55,6 +59,7 @@ typedef struct {
      */
     double powerlevel_density_threshold_db;
 
+    uint64_t reserved[8]; /**< For later versions, MUST be 0. */
 } ov_vad_config;
 
 /*----------------------------------------------------------------------------*/
@@ -71,6 +76,7 @@ typedef struct {
     double powerlevel_density_per_sample;
 
 } ov_vad_parameters;
+/* The layout is frozen: no member is added to it. */
 
 /*----------------------------------------------------------------------------*/
 
@@ -97,6 +103,11 @@ ov_value *ov_vad_config_to_value(ov_vad_config vad_cfg, ov_value *target);
 /*----------------------------------------------------------------------------*/
 #ifdef __cplusplus
 }
+#endif
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
 #endif
 
 #endif

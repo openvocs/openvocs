@@ -36,6 +36,10 @@
 #include "ov_socket.h"
 #include <ov_base/ov_version.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** Sentinel returned by ov_config_path_from_command_line when -v was passed. */
 extern const char *VERSION_REQUEST_ONLY;
 
@@ -72,6 +76,17 @@ char const *ov_config_default_config_file_for(char const *app_name);
                 .json           JSON
                 .toml           TOML
                 any other       YAML, as well as a name without ending
+
+        A config which is no regular file, which anybody may write to, or
+        which is of another user than root and the effective one of the
+        process is refused (logged). One its group may write to is refused
+        too, unless it is of the effective user and group of the process
+        and that group has no other user (no member listed but the user,
+        no other user of getpwent with it as primary group: a user private
+        group), warned of then. One with an ACL by which others may write
+        is refused as well (see ov_config_fd_trusted), one by which the
+        effective user of the process may is fine. Readable by anybody is
+        warned of.
 
         @param path     (mandatory) path to the config file
 
@@ -148,5 +163,61 @@ ov_socket_configuration ov_config_socket_configuration_or_default(
     ov_socket_configuration default_socket);
 
 /*----------------------------------------------------------------------------*/
+
+/**
+        Whether fd, an open file or directory of config(s), may be trusted
+        as ov_config_load does a config (checked by fstat of fd, logged):
+
+        - a regular file (directory false) or a directory (directory true)
+        - not writable by anybody (others)
+        - of root or of the effective user of the process
+        - writable by its group only if it is of the effective user and
+          group of the process and that group has no other user: no member
+          listed but the user, no other user (as far as getpwent lists
+          them, e.g. not of LDAP without enumeration) with it as primary
+          group. Unknown groups are refused, and any if the users could
+          not be listed. Warned of when used.
+        - no ACL which grants write to a user other than root, the owner
+          and the effective user of the process, or to a group: the POSIX
+          access ACL of Linux, the ACL of macOS (one for reading, or which
+          denies, is fine; one which cannot be read is refused). A config
+          of root with "user:openvocs:rw" is used by a service which runs
+          as openvocs, as one owned by it is. ACLs kept elsewhere (NFSv4,
+          of other systems) are not seen.
+
+        Read from the very fd checked, not by path again. getpwent is
+        walked once per call for a group-writable fd (one walk at a time
+        within this library; other code using getpwent at the same time
+        disturbs it).
+
+        @param fd           open file or directory
+        @param path         its name, for the log only (may be NULL)
+        @param directory    true for a directory, false for a regular file
+*/
+bool ov_config_fd_trusted(int fd, const char *path, bool directory);
+
+/*----------------------------------------------------------------------------*/
+
+/**
+        Whether the ACL of fd, an open file with a secret (a private key),
+        grants nothing to others: no right to read or to change it for a
+        user other than root, the owner and the effective user of the
+        process, or for a group. On Linux a group the process is in may
+        read (as the group of a file of mode 0640 may), not so on macOS,
+        where each user is in "staff" and "everyone".
+
+        The mode and the owner are to be checked by the caller. The ACLs
+        seen are the ones of ov_config_fd_trusted.
+
+        @returns true without an ACL, false for one which cannot be read
+*/
+bool ov_config_fd_acl_is_private(int fd);
+
+/*----------------------------------------------------------------------------*/
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_config_h */

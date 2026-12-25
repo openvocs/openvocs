@@ -38,8 +38,19 @@
 
 #include <inttypes.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /**
         Simple hash function for c strings (null-terminated!).
+
+        NOTE Not for keys of untrusted input, nor for tables of more than
+        256 buckets: the hash is an unseeded 8 bit sum, anybody can make
+        keys which all have the same one (all in one bucket, each lookup a
+        list walk). Use ov_hash_c_string_64 (SipHash-2-4 with a random key
+        per process) instead.
+
         @param c_string zero-terminated array of bytes
         @return values in the range of 0 ... 255
  */
@@ -52,6 +63,9 @@ uint64_t ov_hash_simple_c_string(const void *c_string);
         See Pearson, Peter K. (June 1990),
                "Fast Hashing of Variable-Length Text Strings",
                Communications of the ACM, 33 (6)
+
+        NOTE Unseeded and 8 bit, as ov_hash_simple_c_string: not for keys of
+        untrusted input.
 
         @param c_string zero-terminated array of bytes
         @return values in the range of 0 ... 255
@@ -89,5 +103,10 @@ uint64_t ov_hash_int64(const void *int64);
         @return 64-bit hash value (0 for NULL)
  */
 uint64_t ov_hash_c_string_64(const void *c_string);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_hash_functions_h */

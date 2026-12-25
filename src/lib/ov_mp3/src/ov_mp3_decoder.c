@@ -59,6 +59,13 @@ static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 static int16_t g_nodes[MAX_NODES][2];
 static int16_t g_trees[NUM_TREES];
 
+/* All trees fit MAX_NODES and their codes are prefix free: else no decoder
+ * is created */
+static bool g_trees_ok = false;
+
+/* Nodes taken by the trees */
+static int16_t g_nodes_used = 0;
+
 /*----------------------------------------------------------------------------*/
 
 typedef struct {
@@ -166,11 +173,17 @@ static uint32_t read_bits(bit_reader *reader, size_t num) {
 
 /*----------------------------------------------------------------------------*/
 
+/* @return the root of the tree, -1 if it does not fit MAX_NODES (nodes
+ * of it may be set then) or a code is the prefix of another one */
 static int16_t add_tree(ov_mp3_code const *codes, size_t num, int16_t *used) {
+
+    if ((*used < 0) || (*used >= MAX_NODES) || (num > INT16_MAX)) return -1;
 
     const int16_t root = (*used)++;
 
     for (size_t i = 0; i < num; ++i) {
+
+        if (0 == codes[i].bits) return -1;
 
         int16_t node = root;
 
@@ -179,13 +192,23 @@ static int16_t add_tree(ov_mp3_code const *codes, size_t num, int16_t *used) {
             int16_t *next = &g_nodes[node][(codes[i].code >> bit) & 1];
 
             if (0 == *next) {
+
+                if (*used >= MAX_NODES) return -1;
                 *next = (*used)++;
             }
+
+            // a code is a prefix of this one
+            if (0 > *next) return -1;
 
             node = *next;
         }
 
-        g_nodes[node][codes[i].code & 1] = (int16_t)(-1 - (int16_t)i);
+        int16_t *leaf = &g_nodes[node][codes[i].code & 1];
+
+        // the same code twice, or this one a prefix of another one
+        if (0 != *leaf) return -1;
+
+        *leaf = (int16_t)(-1 - (int16_t)i);
     }
 
     return root;
@@ -196,6 +219,7 @@ static int16_t add_tree(ov_mp3_code const *codes, size_t num, int16_t *used) {
 static void init_trees(void) {
 
     int16_t used = 0;
+    bool ok = true;
 
     for (size_t i = 0; i < OV_MP3_NUM_BOOKS; ++i) {
 
@@ -210,18 +234,29 @@ static void init_trees(void) {
             (book->codes == book[-1].codes)
                 ? g_trees[i - 1]
                 : add_tree(book->codes, (size_t)book->size * book->size, &used);
+
+        if (0 > g_trees[i]) ok = false;
     }
 
     for (size_t i = 0; i < 2; ++i) {
+
         g_trees[OV_MP3_NUM_BOOKS + i] =
             add_tree(OV_MP3_QUAD_BOOKS[i], OV_MP3_QUADS, &used);
+
+        if (0 > g_trees[OV_MP3_NUM_BOOKS + i]) ok = false;
     }
+
+    g_nodes_used = used;
+    g_trees_ok = ok;
 }
 
 /*----------------------------------------------------------------------------*/
 
-/* @return index of the code. All trees are complete: there is always one. */
-static size_t read_code(bit_reader *reader, size_t tree) {
+/* *code: index of the code read.
+ * @return false if the bits are no code of the tree (a tree which is not
+ * complete): the data are damaged. The books of MP3 are complete, the check
+ * keeps a tree which is not from being read as code 0. */
+static bool read_code(bit_reader *reader, size_t tree, size_t *code) {
 
     int16_t node = g_trees[tree];
 
@@ -229,7 +264,12 @@ static size_t read_code(bit_reader *reader, size_t tree) {
         node = g_nodes[node][read_bits(reader, 1)];
     } while (0 < node);
 
-    return (size_t)(-1 - node);
+    if (0 == node) {
+        return false;
+    }
+
+    *code = (size_t)(-1 - node);
+    return true;
 }
 
 /******************************************************************************
@@ -529,7 +569,10 @@ static bool read_values(bit_reader *reader, granule_info const *info,
 
         for (; line < limit; line += 2) {
 
-            const size_t code = read_code(reader, select);
+            size_t code = 0;
+            if (!read_code(reader, select, &code)) {
+                return false;
+            }
 
             values[line] = read_value(reader, code / book->size, book->linbits);
             values[line + 1] =
@@ -543,8 +586,11 @@ static bool read_values(bit_reader *reader, granule_info const *info,
 
     while ((reader->position < end) && (line + 4 <= OV_MP3_GRANULE)) {
 
-        const size_t code =
-            read_code(reader, OV_MP3_NUM_BOOKS + info->count1_table);
+        size_t code = 0;
+        if (!read_code(reader, OV_MP3_NUM_BOOKS + info->count1_table,
+                       &code)) {
+            return false;
+        }
 
         for (size_t i = 0; i < 4; ++i) {
             values[line + i] = read_sign(reader, (code >> (3 - i)) & 1);
@@ -892,8 +938,8 @@ ov_mp3_decoder *ov_mp3_decoder_create(void) {
     ov_mp3_transform_init();
     pthread_once(&g_once, init_trees);
 
-    /* read_values counts on it */
-    if (!ov_mp3_bands_even()) {
+    /* read_values counts on them */
+    if (!g_trees_ok || !ov_mp3_bands_even()) {
         return 0;
     }
 

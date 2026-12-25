@@ -28,7 +28,7 @@
     ---------------------------------------------------------------------------
 */
 
-import ov_Project from "/lib/ov_object_model/ov_project_model.js";
+import ov_Project from "../ov_object_model/ov_project_model.js";
 
 export default class ov_Project_Map extends Map {
     constructor() {
@@ -40,10 +40,14 @@ export default class ov_Project_Map extends Map {
     }
 
     sort() {
-        let sorted_list = [...this].sort(
-            (a, b) => (a[1].domain > b[1].domain) ? 1 : (
-                (b[1].domain > a[1].domain) ? -1 : (
-                    (a[1].name > b[1].name) ? 1 : (b[1].name > a[1].name) ? -1 : 0)));
+        let sorted_list = [...this].sort((a, b) => {
+            const da = String(a[1].domain ?? "");
+            const db = String(b[1].domain ?? "");
+            if (da !== db) return da > db ? 1 : -1;
+            const na = String(a[1].name ?? "");
+            const nb = String(b[1].name ?? "");
+            return na > nb ? 1 : (nb > na ? -1 : 0);
+        });
         this.clear();
         for (let entry of sorted_list)
             super.set(entry[0], entry[1]);
@@ -55,6 +59,8 @@ export default class ov_Project_Map extends Map {
 
     static parse(json) {
         let projects = new this();
+        if (!json || typeof json !== "object")
+            return projects;
         for (let id of Object.keys(json)) {
             projects.set(ov_Project.parse(id, json[id]));
         }

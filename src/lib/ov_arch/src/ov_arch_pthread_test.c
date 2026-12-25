@@ -735,6 +735,50 @@ int test_ov_arch_pthread_cond_wait_usec(void) {
     testrun(0 == pthread_join(thread, NULL));
 
     testrun(0 == pthread_cond_destroy(&cond));
+
+    /* a cond of CLOCK_REALTIME (not of ov_arch_pthread_cond_init): on
+     * macOS it waits for the time, on Linux it times out at once (and does
+     * not wait again internally, which could lose a signal) */
+    testrun(0 == pthread_cond_init(&cond, NULL));
+    testrun(0 == pthread_mutex_lock(&mutex));
+    clock_gettime(CLOCK_MONOTONIC, &start);
+
+    result = 0;
+    while (0 == result)
+        result = ov_arch_pthread_cond_wait_usec(&cond, &mutex, 2000000);
+
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    testrun(0 == pthread_mutex_unlock(&mutex));
+    testrun(ETIMEDOUT == result);
+    int64_t waited_ms = (end.tv_sec - start.tv_sec) * 1000 +
+                        (end.tv_nsec - start.tv_nsec) / 1000000;
+#if defined(__APPLE__)
+    testrun(1995 <= waited_ms);
+#else
+    testrun(1000 > waited_ms);
+    // and it was said
+    testrun(atomic_flag_test_and_set(&g_cond_clock_warned));
+#endif
+
+    /* a signal of a waiting thread is never lost: the waiter returns at
+     * once on Linux (ETIMEDOUT), or on the signal; it never sleeps all of
+     * the 2 s after the signal came */
+    for (size_t i = 0; i < 20; ++i) {
+
+        testrun(0 == pthread_mutex_lock(&mutex));
+        testrun(0 == pthread_create(&thread, NULL, signal_soon, args));
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        result = ov_arch_pthread_cond_wait_usec(&cond, &mutex, 2000000);
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        testrun(0 == pthread_mutex_unlock(&mutex));
+        testrun(0 == pthread_join(thread, NULL));
+        testrun((0 == result) || (ETIMEDOUT == result));
+        waited_ms = (end.tv_sec - start.tv_sec) * 1000 +
+                    (end.tv_nsec - start.tv_nsec) / 1000000;
+        testrun(1000 > waited_ms);
+    }
+
+    testrun(0 == pthread_cond_destroy(&cond));
     return testrun_log_success();
 }
 
@@ -785,7 +829,39 @@ int test_add_usec_clamped(void) {
 
 /*----------------------------------------------------------------------------*/
 
-RUN_TESTS("ov_arch_pthread", test_deadline_passed, check_monotonic_deadline,
+static int test_poll_slice(void) {
+
+    struct timespec req = {.tv_sec = 0, .tv_nsec = 1000000L};
+    long slice = POLL_SLICE_MIN_NSEC;
+
+    slice = poll_slice(&req, slice);
+    testrun(ts_is(&req, 0, 50000L));
+    testrun(100000L == slice);
+
+    req = (struct timespec){.tv_sec = 0, .tv_nsec = 1000000L};
+    slice = poll_slice(&req, slice);
+    testrun(ts_is(&req, 0, 100000L));
+    testrun(200000L == slice);
+
+    /* shorter remaining time is kept */
+    req = (struct timespec){.tv_sec = 0, .tv_nsec = 1000L};
+    slice = poll_slice(&req, slice);
+    testrun(ts_is(&req, 0, 1000L));
+    testrun(400000L == slice);
+
+    slice = poll_slice(&req, slice);
+    testrun(800000L == slice);
+    slice = poll_slice(&req, slice);
+    testrun(POLL_SLICE_MAX_NSEC == slice);
+    slice = poll_slice(&req, slice);
+    testrun(POLL_SLICE_MAX_NSEC == slice);
+
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+RUN_TESTS("ov_arch_pthread", test_deadline_passed, test_poll_slice, check_monotonic_deadline,
           check_monotonic_deadline_after_2_31, test_add_usec_clamped,
           test_ov_arch_pthread_mutex_timedlock_invalid,
           test_ov_arch_pthread_mutex_timedlock_free_mutex,

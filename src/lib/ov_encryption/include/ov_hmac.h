@@ -40,6 +40,10 @@
 
 #include "ov_hash.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /**
@@ -59,5 +63,10 @@
 bool ov_hmac(ov_hash_function type, const uint8_t *buffer, size_t size,
              const void *key, size_t key_len, uint8_t *result,
              size_t *result_len);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_hmac_h */

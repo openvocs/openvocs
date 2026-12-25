@@ -57,6 +57,10 @@
 #include <ov_base/ov_list.h>
 #include <ov_base/ov_time.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 #define STUN_FRAME_ATTRIBUTE_ARRAY_SIZE 100 /**< Default capacity for sliced STUN attribute pointer arrays. */
 
 /*
@@ -244,5 +248,10 @@ bool ov_stun_frame_set_error_response(uint8_t *head, size_t length);
 bool ov_stun_frame_set_request(uint8_t *head, size_t length);
 /** Set the STUN message class in head to indication. */
 bool ov_stun_frame_set_indication(uint8_t *head, size_t length);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_stun_frame_h */

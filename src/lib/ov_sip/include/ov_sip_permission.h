@@ -31,6 +31,10 @@
 
 #include <ov_value/ov_value.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /** SIP call permission rule mapping caller/callee to a loop and time window. */
 typedef struct {
 
@@ -39,6 +43,9 @@ typedef struct {
     char const *loop;      /**< Target intercom loop identifier. */
     uint64_t from_epoch;   /**< Validity start UNIX epoch in seconds (0 for no limit). */
     uint64_t until_epoch;  /**< Validity end UNIX epoch in seconds (0 for no limit). */
+
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
 
 } ov_sip_permission;
 
@@ -90,4 +97,9 @@ bool ov_sip_permission_equals(const ov_sip_permission p1,
 ov_data_function ov_sip_permission_data_functions(void);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif

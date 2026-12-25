@@ -277,8 +277,13 @@ void ov_peer_login_check_file(const char *path) {
     // (one which is not there is logged when it is used)
     if (!path || (0 != stat(path, &st))) return;
 
-    if (st.st_mode & (S_IRGRP | S_IROTH | S_IWGRP | S_IWOTH))
-        ov_log_warning("password file %s is accessible by others (chmod 600)",
+    /* root:openvocs 0640 (ov_config.sh): of root, read by the group of the
+     * services. Read by the group of a file of another owner, written by
+     * its group or accessible by everybody is too much. */
+    if ((st.st_mode & (S_IROTH | S_IWOTH | S_IXOTH | S_IWGRP | S_IXGRP)) ||
+        ((st.st_mode & S_IRGRP) && (0 != st.st_uid)))
+        ov_log_warning("password file %s is accessible by others (chmod 600, "
+                       "or root:openvocs 0640)",
                        path);
 
     char buffer[PASSWORD_MAX];
@@ -436,4 +441,70 @@ bool ov_peer_login_path_allowed(const char *path, const char *dir) {
     bool ok = (0 == fstat(fd, &st)) && S_ISREG(st.st_mode);
     close(fd);
     return ok;
+}
+
+/*----------------------------------------------------------------------------*/
+
+ov_peer_login_local ov_peer_login_local_from_value(const ov_value *config,
+                                                   const char *dir) {
+
+    ov_peer_login_local local = {0};
+
+    const ov_value *service = ov_value_object_get(config, "service");
+
+    local.plaintext =
+        ov_value_is_true(ov_value_object_get(service, "plaintext"));
+
+    const char *path =
+        ov_value_get_string(ov_value_pointer_get(service, "/login/path"));
+
+    int len = 0;
+
+    if (path) {
+        len = snprintf(local.path, sizeof(local.path), "%s", path);
+    } else if (dir) {
+        len = snprintf(local.path, sizeof(local.path), "%s%s%s", dir,
+                       ((0 == dir[0]) || ('/' == dir[strlen(dir) - 1])) ? ""
+                                                                         : "/",
+                       OV_PEER_LOGIN_LOCAL_DEFAULT_FILE);
+    }
+
+    // a path cut would be another file
+    if ((0 > len) || ((size_t)len >= sizeof(local.path))) {
+        ov_log_error("service/login/path is too long");
+        local.path[0] = 0;
+    }
+
+    return local;
+}
+
+/*----------------------------------------------------------------------------*/
+
+bool ov_peer_login_local_apply(const ov_peer_login_local *local, char *path,
+                               size_t size, bool *plaintext, const char *name) {
+
+    if (!local || !path || (0 == size) || !plaintext) return false;
+    if (!name) name = "service";
+
+    if ((0 != path[0]) && (0 != strncmp(path, local->path, size)))
+        ov_log_warning("%s: login/path assigned by the control is ignored, "
+                       "the password file is the one of the local config "
+                       "(control/service/login/path): %s",
+                       name, local->path);
+
+    if (*plaintext && !local->plaintext)
+        ov_log_warning("%s: \"plaintext\" assigned by the control is ignored, "
+                       "it is taken from the local config only "
+                       "(control/service/plaintext)",
+                       name);
+
+    *plaintext = local->plaintext;
+
+    if (strlen(local->path) >= size) {
+        path[0] = 0;
+        return false;
+    }
+
+    snprintf(path, size, "%s", local->path);
+    return true;
 }

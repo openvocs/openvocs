@@ -27,11 +27,14 @@
 #include "../include/ov_domain.h"
 #include <ov_http/ov_mimetype.h>
 
+#include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <netdb.h>
 #include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <strings.h>
 #include <sys/socket.h>
@@ -40,11 +43,13 @@
 
 #include <ov_arch/ov_arch_compile.h>
 #include <ov_arch/ov_arch_memory.h>
+#include <ov_arch/ov_arch_pthread.h>
 #include <ov_arch/ov_arch_socket.h>
 #include <ov_base/ov_config_keys.h>
 #include <ov_base/ov_dir.h>
 #include <ov_base/ov_dict.h>
 #include <ov_base/ov_list.h>
+#include <ov_base/ov_random.h>
 #include <ov_base/ov_string.h>
 #include <ov_base/ov_thread_lock.h>
 #include <ov_net/ov_thread_loop.h>
@@ -95,6 +100,9 @@
 #define OV_IO_CONNECT_SLICE_MSEC 50
 #define OV_IO_LOOPBACK_WAIT_MSEC 5     // fast kernel-local loopback wait
 
+/* A timer which could not be set is not tried again with each event */
+#define OV_IO_TIMERS_RETRY_USEC (100 * 1000)
+
 /* Time without output taken by the socket after which a connection is
  * closed which has something left to send before its close (see
  * close_after_flush). A peer that does not read is cut off then, one that
@@ -118,6 +126,9 @@
 
 /* Cap for exponential auto-reconnect backoff (60 s) */
 #define OV_IO_RECONNECT_BACKOFF_MAX_USEC (60ULL * 1000 * 1000)
+
+// certificates of clients of which is known when they were logged last
+#define OV_IO_CLIENT_CERTIFICATES 64
 
 #define OV_IO_THREAD_MSG_RECONNECT 123
 #define OV_IO_THREAD_MSG_CONNECTED 124
@@ -312,6 +323,12 @@ typedef struct Connection {
 
     uint32_t timer_id;
 
+    /* to be closed by the ov_io_close_userdata with this number */
+    uint64_t close_mark;
+
+    /* Its close callbacks run: the next one of io->in_close */
+    struct Connection *in_close_next;
+
 } Connection;
 
 /*----------------------------------------------------------------------------*/
@@ -364,6 +381,10 @@ struct ov_io {
         uint32_t timeouts;
         uint32_t deferred;
 
+        /* since when reconnects or timeouts could not be set (0: they
+         * are), see timers_retry */
+        uint64_t lost_usec;
+
     } timer;
 
     struct {
@@ -372,16 +393,15 @@ struct ov_io {
         ov_list *list; // of Reconnect, waiting for the next timer
 
         /* Reconnects which are with a thread (in flight) are not within
-         * the list. To cancel them for some userdata the userdata is
-         * noted with the serial of the newest reconnect of that time
-         * (struct Cancelled), each reconnect in flight is checked against
-         * this before it is used again.
+         * the list, but each has a Flight, which was allocated with it: to
+         * cancel the ones of some userdata needs no memory, and each is
+         * checked before it is used again.
          *
-         * cancelled is changed by the thread of the event loop only, and
-         * with the lock held. */
+         * The list of flights is used by the thread of the event loop only,
+         * which frees those which are done (flights_purge). */
 
         uint64_t serial;
-        ov_list *cancelled;
+        struct Flight *flights;
         atomic_size_t in_flight;
 
         /* With the threads (in flight), used with the lock held: the
@@ -405,6 +425,12 @@ struct ov_io {
     /* Used within the thread of the event loop ONLY. The threads of tloop
      * connect sockets and hand them over to the loop, see handle_in_loop. */
     ov_dict *connections;
+
+    /* The connections whose close callbacks run right now, the innermost
+     * first. They are not in connections any more, but the userdata may be
+     * torn down by one of these callbacks (closing_forget_userdata). */
+    Connection *in_close;
+
     ov_dict *ip_counts;
     uint64_t accepted_connections;
 
@@ -419,9 +445,27 @@ struct ov_io {
     uint64_t evict_fail_min_count;
     uint64_t evict_fail_usec;
     uint64_t connection_counter;
+    uint64_t close_marks; // calls of ov_io_close_userdata
     size_t total_out_bytes;
 
     IoJsonBuffer *json_io_buffer;
+
+    /* When it was logged how long the certificates are still valid, see
+     * io_certificates_check */
+    struct {
+
+        uint64_t all_usec;
+
+        /* of the clients, by a hash of the path: when it was logged, 0 is a
+         * free one */
+        struct {
+
+            uint64_t path;
+            uint64_t usec;
+
+        } client[OV_IO_CLIENT_CERTIFICATES];
+
+    } certificates;
 
     /* Who is to be told when this io is freed (struct owner) */
     ov_list *owners;
@@ -457,9 +501,25 @@ struct deferred {
 
 /*----------------------------------------------------------------------------*/
 
+/* A reconnect which is with a thread, or on its way back to the loop. Whoever
+ * holds it sets done as the last thing it does with it. */
+typedef struct Flight {
+
+    struct Flight *next;
+    ov_io *io;
+    const void *userdata;
+    atomic_bool cancelled; // set by the loop, see ov_io_close_userdata
+    atomic_bool done;      // to be freed by the loop
+
+} Flight;
+
+/*----------------------------------------------------------------------------*/
+
 typedef struct Reconnect {
 
     ov_io_socket_config config;
+    Flight *flight; // allocated with it, NULL once handed on
+    bool flying;    // flight is one of io->reconnects.flights
     uint64_t serial;
     uint32_t failures;
     uint64_t next_try_usec;
@@ -491,15 +551,6 @@ typedef struct Connecting {
 
 /*----------------------------------------------------------------------------*/
 
-typedef struct Cancelled {
-
-    const void *userdata;
-    uint64_t serial; // reconnects up to this one are cancelled
-
-} Cancelled;
-
-/*----------------------------------------------------------------------------*/
-
 typedef struct ThreadMsg {
 
     ov_thread_message public;
@@ -512,7 +563,7 @@ typedef struct ThreadMsg {
     // OV_IO_THREAD_MSG_CONNECTED: a connected socket, for the loop
     int socket;
     ov_io_socket_config config;
-    uint64_t serial;
+    Flight *flight;
 
 } ThreadMsg;
 
@@ -597,6 +648,20 @@ OV_IO_INTERNAL size_t io_json_buffer_pending_bytes(IoJsonBuffer *buf,
 
 /* Connection / event loop / reconnect internals (ov_io_connection.c) */
 OV_IO_INTERNAL Connection *connection_get(ov_io *self, int socket, uint64_t id);
+
+/* Nothing is called with userdata any more by the connections whose close
+ * callbacks run right now, and none of them is queued for a reconnect */
+OV_IO_INTERNAL void closing_forget_userdata(ov_io *self, const void *userdata);
+
+/* The connection of socket is not queued for a reconnect once its close
+ * callback, which runs right now, returned.
+ * @returns false if there is none */
+OV_IO_INTERNAL bool closing_forget_reconnect(ov_io *self, int socket);
+
+/* Tries again to set the timers for timeouts and reconnects, if one could not
+ * be set when it was due: called with whatever happens at the io, by the
+ * thread of the event loop only. */
+OV_IO_INTERNAL void timers_retry(ov_io *self);
 /* drop the processed input before in.offset (see Connection) */
 OV_IO_INTERNAL void connection_input_compact(Connection *conn);
 OV_IO_INTERNAL bool defer(ov_io *self, Connection *conn, DeferredAction action);
@@ -615,6 +680,13 @@ OV_IO_INTERNAL bool set_events(ov_io *self, Connection *conn, bool out);
 OV_IO_INTERNAL bool input_pause(ov_io *self, Connection *conn);
 OV_IO_INTERNAL bool input_resume(ov_io *self, Connection *conn);
 OV_IO_INTERNAL bool queue_reconnect(ov_io *self, const ov_io_socket_config *config);
+/* Reconnects of userdata which are with a thread are given up (no memory is
+ * needed). Before the ones of reconnects.list are: a thread which failed looks
+ * at this with the lock held, when it queues one again. */
+OV_IO_INTERNAL void flights_cancel(ov_io *self, const void *userdata);
+/* Frees the flights which are done, or all (no thread runs any more) */
+OV_IO_INTERNAL void flights_purge(ov_io *self, bool all);
+OV_IO_INTERNAL void *reconnect_free(void *self);
 OV_IO_INTERNAL void *connection_free(void *self);
 OV_IO_INTERNAL Connection *connection_create(
     ov_io *self, int socket,
@@ -623,6 +695,7 @@ OV_IO_INTERNAL ov_thread_message *thread_message_reconnect(ov_io *self);
 OV_IO_INTERNAL bool check_connection_timeout(const void *key, void *val,
                                              void *data);
 OV_IO_INTERNAL bool run_timeout_check(uint32_t timer, void *data);
+OV_IO_INTERNAL uint64_t reconnect_interval(const ov_io *self);
 OV_IO_INTERNAL bool run_reconnect(uint32_t timer, void *data);
 OV_IO_INTERNAL bool handle_in_thread(ov_thread_loop *self,
                                      ov_thread_message *msg);
@@ -659,6 +732,29 @@ OV_IO_INTERNAL int connection_file_stream_pump(Connection *conn,
 OV_IO_INTERNAL bool io_send(ov_io *self, Connection *conn,
                             ov_memory_pointer buffer);
 OV_IO_INTERNAL void io_out_bytes_sync(ov_io *self, Connection *conn);
+
+/* Certificate files, for ov_domain.c and ov_io_tls.c (ov_io_certificate.c) */
+
+/* Why a call of OpenSSL (or a check of a file before it) failed: the first
+ * error OpenSSL queued, without any the errno err. Empties the queue.
+ * @returns out or a constant string, never NULL */
+OV_IO_INTERNAL const char *io_tls_reason(int err, char *out, size_t size);
+/* false with errno set (what is wrong with the file itself is logged) */
+OV_IO_INTERNAL bool io_check_regular_readable_file(const char *path,
+                                                   bool is_private_key);
+OV_IO_INTERNAL bool io_check_readable_dir(const char *path);
+/* Certificate chain and its key to ctx, a failure is logged with its reason.
+ * name: whose certificate it is, for the log only */
+OV_IO_INTERNAL bool io_load_certificate(SSL_CTX *ctx, const char *name,
+                                        const char *cert, const char *key);
+
+/* How long the certificates of the domains, the listeners and the clients of
+ * self are still valid, once a day (called with each timeout check) */
+OV_IO_INTERNAL void io_certificates_check(ov_io *self);
+/* ... of a client which is about to connect. Not with each reconnect: once a
+ * day, unless it is another certificate. */
+OV_IO_INTERNAL void io_client_certificate_log(ov_io *self, SSL_CTX *ctx,
+                                              const char *cert);
 
 /* TLS / SNI / domain internals (ov_io_tls.c / ov_domain.c) */
 OV_IO_INTERNAL bool ov_domain_init_tls_context(ov_domain *domain);

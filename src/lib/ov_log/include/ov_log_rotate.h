@@ -34,6 +34,10 @@
 #include <stdbool.h>
 #include <stdlib.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 /*----------------------------------------------------------------------------*/
 
 /** Upper bound on the number of rotated log files kept (inclusive). */
@@ -56,4 +60,9 @@
 bool ov_log_rotate_files(char const *path, size_t max_num_files);
 
 /*----------------------------------------------------------------------------*/
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
+
 #endif

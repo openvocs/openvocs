@@ -27,11 +27,12 @@
 
     ---------------------------------------------------------------------------
 */
-import * as CSS from "/css/css.js";
+import * as CSS from "../../../css/css.js";
 
-import ov_User from "/lib/ov_object_model/ov_user_model.js";
+import ov_User from "../../../lib/ov_object_model/ov_user_model.js";
+import { config } from "../../../lib/ov_config.js";
 
-import ov_Dialog from "/components/dialog/dialog.js";
+import ov_Dialog from "../../dialog/dialog.js";
 
 export default class ov_Loop extends HTMLElement {
     // attributes
@@ -51,6 +52,7 @@ export default class ov_Loop extends HTMLElement {
     #participants;
     #active_speakers;
     #links;
+    #merge;
 
     static CONTENT = {
         ACTIVITY: "loop_activity",
@@ -92,7 +94,7 @@ export default class ov_Loop extends HTMLElement {
             }
         }
         if (name === "name") {
-            this.#name = newValue.replace(/\\n/g, "<br> ");
+            this.#name = newValue ? newValue.replace(/\\n/g, "\n") : "";
             if (this.shadowRoot.isConnected)
                 this.update_name();
         }
@@ -200,7 +202,9 @@ export default class ov_Loop extends HTMLElement {
             participants = 0;
         this.#participants = participants;
         if (this.shadowRoot.isConnected) {
-            this.shadowRoot.querySelector("#loop_participants_indicator_value").textContent = this.#participants;
+            const indicator = this.shadowRoot.querySelector("#loop_participants_indicator_value");
+            if (indicator)
+                indicator.textContent = this.#participants;
             console.log("number of participants in loop " + this.#loop_id + " changed to " + this.#participants);
         }
     }
@@ -223,6 +227,10 @@ export default class ov_Loop extends HTMLElement {
         console.log("voice activity: " + active_speaker.id + " starts speaking in loop " + this.#loop_id);
     }
 
+    is_active_speaker(key) {
+        return this.#active_speakers.has(key);
+    }
+
     remove_active_speaker(key) {
         if (key) {
             this.#active_speakers.delete(key);
@@ -231,19 +239,51 @@ export default class ov_Loop extends HTMLElement {
         }
     }
 
+    // Who speaks is in the loop: the others are gone. By the id of the client, a
+    // user may be there with several. True if one was removed.
+    remove_absent_speakers(participants) {
+        const clients = new Set(participants.map(participant => participant.client));
+        const absent = [...this.#active_speakers.keys()].filter(key => !clients.has(key));
+        for (const key of absent)
+            this.remove_active_speaker(key);
+        return absent.length > 0;
+    }
+
     update_active_speakers_list() {
         let value;
-        if (ACTIVITY_CONTENT === "display_name")
+        if (config.ACTIVITY_CONTENT === "display_name")
             value = this.active_speakers.map(participant => participant["name"]).toString();
         else
             value = this.active_speakers.map(participant => participant["id"]).toString();
-        if (this.shadowRoot.isConnected)
-            this.shadowRoot.querySelector("#loop_activity").textContent = value;
+        if (this.shadowRoot.isConnected) {
+            const activity = this.shadowRoot.querySelector("#loop_activity");
+            if (activity)
+                activity.textContent = value;
+        }
         this.shadowRoot.host.classList.toggle("activity", this.has_active_speakers());
     }
 
     vad(value) {
         this.shadowRoot.host.classList.toggle("vad", value);
+    }
+
+    // the loop this one is merged with, { name, active }, or null
+    set merge(merge) {
+        this.#merge = merge || null;
+        this.update_merge();
+    }
+
+    get merge() {
+        return this.#merge || null;
+    }
+
+    update_merge() {
+        const element = this.shadowRoot.isConnected && this.shadowRoot.querySelector("#loop_merge");
+        if (element) // (also shown to who does not see the icon)
+            element.textContent = this.#merge ?
+                (this.#merge.active ? "" : "no audio: ") + "merged with " + this.#merge.name : "";
+        this.classList.toggle("merged", !!this.#merge);
+        this.classList.toggle("merge_inactive", !!this.#merge && !this.#merge.active);
     }
 
     get is_highlighted() {
@@ -278,6 +318,7 @@ export default class ov_Loop extends HTMLElement {
         this.participants = this.#participants;
         this.volume = this.#volume;
         this.update_state();
+        this.update_merge();
         if (this.#highlight_color)
             this.highlight_color = this.#highlight_color;
 
@@ -323,11 +364,19 @@ export default class ov_Loop extends HTMLElement {
 
     update_name() {
         let element = this.shadowRoot.querySelector("#loop_name");
-        let string = this.name;
+        let string = this.name || "";
         if (string.length > 30)
             string = string.slice(0, 30) + "...";
-        if (element)
-            element.innerText = string;
+        if (element) {
+            const parts = string.split("\n");
+            const nodes = [];
+            for (let i = 0; i < parts.length; i++) {
+                if (i > 0)
+                    nodes.push(document.createElement("br"));
+                nodes.push(document.createTextNode(parts[i]));
+            }
+            element.replaceChildren(...nodes);
+        }
     }
 
     update_state() {
@@ -383,7 +432,7 @@ export default class ov_Loop extends HTMLElement {
             json.permission = ov_Loop.STATE.MONITOR;
 
         if (!json.hasOwnProperty("volume"))
-            json.volume = DEFAULT_LOOP_VOLUME;
+            json.volume = config.DEFAULT_LOOP_VOLUME;
 
         if (!position)
             position = 0;
@@ -419,11 +468,7 @@ export default class ov_Loop extends HTMLElement {
     }
 
     static style_sheet = CSS.fetch_style_sheet("/components/loops/loop/loop.css");
-    static template = async function () {
-        const response = await fetch('/components/loops/loop/loop.html');
-        let dom = new DOMParser().parseFromString(await response.text(), 'text/html');
-        return dom.querySelector('template');
-    }();
+    static template = CSS.fetch_template('/components/loops/loop/loop.html');
 }
 
 customElements.define('ov-loop', ov_Loop);

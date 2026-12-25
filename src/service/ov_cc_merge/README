@@ -1,0 +1,124 @@
+# ov_cc_merge
+
+Merges two loops of a vocs instance: whatever is said in one of them is heard in
+the other one as well.
+
+ov_cc_merge is a daemon of ov_cc: it logs in there, registers with type "merge"
+and its name, and starts with the configuration ov_cc has for it. It is kept if
+the connection to ov_cc is lost. Once the configuration is changed at ov_cc, it
+starts again with the new one.
+
+It connects to the merge socket of the vocs (the manager), logs in, registers and
+asks for the merges. For each one it joins the multicast groups of both loops,
+and sends the packets of each group to the other one. It tells the manager
+whether a merge is active.
+
+The manager is ov_cc_vocs, if its configuration has a section "merge". There the
+users create and end the merges, see "merge_loops" in docs/api.md. It uses one
+ov_cc_merge at a time, another one has to wait.
+
+# What is forwarded
+
+The RTP of the talkers, octet by octet as it is. As the SSRC is kept, the mixers
+know a talker in the other loop too: nobody hears himself, and nobody of this
+instance is heard twice.
+
+Not forwarded are
+
+- the packets ov_cc_merge sent itself, they would go in circles
+- a packet of a talker which was forwarded already (sequence number, the last 64;
+  a talker may start again with other numbers once in a second, what continues
+  the former ones is forwarded still)
+- a talker who sends to both groups anyway
+- a talker (SSRC) from a second source address, until the first one was silent
+  for 5 seconds
+- RTCP, and whatever is no RTP
+- more than 64 talkers of one merge at the same time
+
+A loop is part of one merge at a time. The groups are opened again every 5
+seconds if this failed.
+
+If both loops are shared with another instance by one ov_cc_interconnect, they may
+be merged at one of the instances, or at both. The interconnect does not send the
+audio of the other instance back to it, so it does not go round. Merged at both,
+who talks is mixed twice at the other instance, louder or with a short echo. See
+docs/ARCHITECTURE.md, "Merging two loops".
+
+If the network interface of the groups is deleted and created again (a VLAN, a
+bridge), the merge goes on within some seconds.
+
+The packets are sent with the TTL 1, as the ones of the other services: the mixers
+and ov_cc_merge are in one network.
+
+If the connection to the manager is lost all merges stop at once: nobody would
+see them, or could end them. They go on when the manager is back and tells them.
+
+# How to start ov_cc_merge
+
+`./build/bin/ov_cc_merge -c <config file>`
+
+Options:
+
+- `-c <config file>` how to connect to ov_cc, the default is
+  src/service/config/default_config.yaml, see the README there (built for
+  the packages: /etc/openvocs/config.yaml)
+- `-v` prints the version and exits
+
+Any other option or argument is refused: the service does not start.
+
+Relative paths are relative to the working directory: start it from the root of
+the repository, or use absolute paths.
+
+SIGINT and SIGTERM (e.g. `systemctl stop`) stop the service.
+
+"multicast/interface" of the config file is the interface of the network of the
+loops, for joining the groups and for sending to them.
+
+# How to configure ov_cc_merge
+
+At the web page of ov_cc ("Loop merge"), or with the event "set_configuration",
+see src/service/config/README. The configuration of type "merge":
+
+    "merge" :
+    {
+        "socket" : { "host" : "127.0.0.1", "port" : 11614, "type" : "TCP" },
+        "login"  : { "path" : "<password file of the manager>" }
+    }
+
+- socket: the merge socket of the manager, "merge/socket" of ov_cc_vocs
+  (REQUIRED). If the manager is not there (yet), or the connection is lost, the
+  service connects again.
+- login/path: ignored, see "Login at the manager" below.
+
+## Login at the manager
+
+Password and plaintext of the login at the manager are taken from the local
+config file only, never from the configuration at ov_cc: whoever controls ov_cc
+must not send the password to a host of its choice, or in the clear.
+
+    control:
+      service:
+        login:
+          path: /etc/openvocs/services/password_media   # the default
+        plaintext: false                              # the default
+
+"login" and "plaintext" of the configuration at ov_cc are ignored (a warning is
+logged if they differ). A manager it assigns is reached over TCP at a loopback
+address only, unless "control/service/plaintext" is true. TLS is not available
+for this connection: set "plaintext" within a protected network or a tunnel only.
+
+## Copyright
+
+    Copyright (c) 2026 Spacecomms GmbH
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+            http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.

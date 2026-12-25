@@ -27,14 +27,74 @@
         ------------------------------------------------------------------------
 */
 #include <ov_test/testrun.h>
+#include <errno.h>
 #include <ov_vocs/ov_vocs_api.h>
+#include <ov_vocs_db/ov_vocs_db_changes.h>
+
+/* What only has to happen gets 10 s, counted by the clock: the turns of a loop
+ * are no time, there are many of them while a thread waits for a processor */
+#define WAIT_USEC (10ULL * 1000 * 1000)
 
 static void count_drop_sessions(ov_vocs_api *self, const char *user);
 #define ov_vocs_api_drop_user count_drop_sessions
 #define ANSWER_USEC 500000
 #define TELL_USEC 1500000
 
+/* No memory for the copy of a value, that many times */
+static int fail_clones = 0;
+static ov_value *test_clone(const ov_value *value) {
+
+    if (0 == fail_clones) return ov_value_clone(value);
+    fail_clones--;
+    return NULL;
+}
+#define ov_value_clone test_clone
+
+/* The same for the ones of the DB */
+static int fail_inject = 0;
+static int injected = 0; // calls
+static int fail_eject = 0;
+static int skip_eject = 0; // the ones before
+static int fail_create = 0;
+
+static bool test_inject(ov_vocs_db *db, ov_vocs_db_type type, ov_value *data) {
+
+    injected++;
+    if (0 == fail_inject) return ov_vocs_db_inject(db, type, data);
+    fail_inject--;
+    return false;
+}
+
+static ov_value *test_eject(ov_vocs_db *db, ov_vocs_db_type type) {
+
+    if ((0 == fail_eject) || (0 < skip_eject)) {
+        if (0 < skip_eject) skip_eject--;
+        return ov_vocs_db_eject(db, type);
+    }
+
+    fail_eject--;
+    errno = ENOMEM;
+    return NULL;
+}
+
+static ov_value *test_create(const ov_value *old, const ov_value *now) {
+
+    if (0 == fail_create) return ov_vocs_db_changes_create(old, now);
+    fail_create--;
+    return NULL;
+}
+
+#define APPLY_USEC 1000ULL
+#define ov_vocs_db_inject test_inject
+#define ov_vocs_db_eject test_eject
+#define ov_vocs_db_changes_create test_create
+
 #include "ov_vocs.c"
+
+#undef ov_value_clone
+#undef ov_vocs_db_inject
+#undef ov_vocs_db_eject
+#undef ov_vocs_db_changes_create
 
 #undef ov_vocs_api_drop_user
 #undef CHECK_USEC
@@ -185,9 +245,28 @@ static void run_msec(ov_event_loop *loop, size_t msec) {
         ov_event_loop_run(loop, 10000);
 }
 
+/* A port which is free, and none of the last ones: they may not be in use yet,
+ * and the listeners of one test got the same one now and then */
 static ov_socket_configuration free_socket(void) {
-    return ov_socket_load_dynamic_port(
-        (ov_socket_configuration){.type = TCP, .host = "127.0.0.1"});
+
+    static uint16_t last[8] = {0};
+    static size_t pos = 0;
+
+    ov_socket_configuration out = {0};
+    bool again = true;
+
+    while (again) {
+
+        out = ov_socket_load_dynamic_port(
+            (ov_socket_configuration){.type = TCP, .host = "127.0.0.1"});
+
+        again = false;
+        for (size_t i = 0; (0 != out.port) && (i < 8); i++)
+            again = again || (out.port == last[i]);
+    }
+
+    last[pos++ % 8] = out.port;
+    return out;
 }
 
 static bool write_file(const char *path, const char *text) {
@@ -405,7 +484,9 @@ static bool web_is_open(const Sockets *sockets) {
 
 #define WAIT(condition)                                                        \
     do {                                                                       \
-        for (size_t i = 0; (i < 1000) && !(condition); i++)                    \
+        for (uint64_t start_ = ov_time_get_current_time_usecs();               \
+             !(condition) && \
+             (ov_time_get_current_time_usecs() - start_ < WAIT_USEC);)         \
             ov_event_loop_run(loop, 10000);                                    \
         testrun(condition);                                                    \
     } while (0)
@@ -1007,12 +1088,151 @@ int test_db_changed(void) {
 
     // never told: replaced after a while
     testrun(create_user(vocs->db, "secret"));
+    ov_value_free(parameter);
+    parameter = ov_value_object();
+    testrun(ov_value_object_set(parameter, "auth", AUTH(db)));
     cb_update(vocs, parameter);
     testrun(vocs->changes.waiting);
     WAIT(!EXISTS(vocs, "secret"));
     testrun(!vocs->changes.waiting);
     testrun(send_update(&control, "auth", AUTH(db)));
     WAIT(same_db(vocs, db));
+
+    /* A user who was deleted at the control, and no memory to take that: tried
+     * again, the update is sent once only */
+    testrun(create_user(db, "removed"));
+    testrun(send_update(&control, "auth", AUTH(db)));
+    WAIT(EXISTS(vocs, "removed"));
+    WAIT(same_db(vocs, db));
+    testrun(ov_vocs_db_delete_entity(db, OV_VOCS_DB_USER, "removed"));
+    fail_clones = 2;
+    testrun(send_update(&control, "auth", AUTH(db)));
+    WAIT(0 == fail_clones);
+    WAIT(!EXISTS(vocs, "removed"));
+    testrun(same_db(vocs, db));
+    testrun(!vocs->changes.waiting);
+
+    // the same if it cannot be put into the DB
+    testrun(create_user(db, "removed"));
+    testrun(send_update(&control, "auth", AUTH(db)));
+    WAIT(EXISTS(vocs, "removed"));
+    testrun(ov_vocs_db_delete_entity(db, OV_VOCS_DB_USER, "removed"));
+    fail_inject = 3;
+    testrun(send_update(&control, "auth", AUTH(db)));
+    WAIT(0 == fail_inject);
+    WAIT(!EXISTS(vocs, "removed"));
+    testrun(same_db(vocs, db));
+    testrun(!vocs->changes.waiting);
+    testrun(0 == vocs->changes.tries);
+
+    // not for ever, and the next one is used
+    testrun(create_user(db, "after"));
+    fail_inject = 1000;
+    injected = 0;
+    testrun(send_update(&control, "auth", AUTH(db)));
+    WAIT(1 + RETRIES == injected);
+    WAIT(!vocs->changes.waiting);
+    run_msec(loop, 1000);
+    testrun(1 + RETRIES == injected);
+    testrun(!EXISTS(vocs, "after"));
+    fail_inject = 0;
+    testrun(send_update(&control, "auth", AUTH(db)));
+    WAIT(EXISTS(vocs, "after"));
+    testrun(same_db(vocs, db));
+
+    // changes of a plugin are not dropped if there is no memory for a moment
+    control.answer = 2;
+    testrun(create_user(vocs->db, "kept"));
+    cb_db_changed(vocs);
+    WAIT(vocs->changes.uuid[0]);
+    testrun(create_user(db, "after2"));
+    fail_inject = 1;
+    testrun(send_update(&control, "auth", AUTH(db)));
+    WAIT(EXISTS(vocs, "after2"));
+    testrun(0 == fail_inject);
+    testrun(EXISTS(vocs, "kept"));
+    testrun(vocs->changes.list);
+    control.answer = 1;
+    WAIT(!vocs->changes.list);
+    testrun(ov_vocs_db_check_id_exists(db, "kept"));
+    WAIT(same_db(vocs, db));
+
+    // no memory for the copy of the DB: nothing is told to be deleted
+    int count = control.changed;
+    fail_eject = 2;
+    cb_db_changed(vocs);
+    WAIT(0 == fail_eject);
+    run_msec(loop, 600);
+    testrun(count == control.changed);
+    testrun(!vocs->changes.list);
+    testrun(same_db(vocs, db));
+
+    // nor lost: neither by the copy, nor by what is compared with it
+    fail_eject = 1;
+    fail_create = 1;
+    testrun(create_user(vocs->db, "told"));
+    cb_db_changed(vocs);
+    WAIT(ov_vocs_db_check_id_exists(db, "told"));
+    testrun(0 == fail_eject);
+    testrun(0 == fail_create);
+    WAIT(!vocs->changes.list);
+    WAIT(same_db(vocs, db));
+
+    // the same if an update of the control comes with it
+    fail_create = 1;
+    testrun(create_user(vocs->db, "told2"));
+    testrun(create_user(db, "after3"));
+    atomic_store(&vocs->changes.told, true);
+    ov_value_free(parameter);
+    parameter = ov_value_object();
+    testrun(ov_value_object_set(parameter, "auth", AUTH(db)));
+    cb_update(vocs, parameter);
+    testrun(0 == fail_create);
+    testrun(EXISTS(vocs, "told2"));
+    WAIT(EXISTS(vocs, "after3"));
+    testrun(EXISTS(vocs, "told2"));
+    WAIT(ov_vocs_db_check_id_exists(db, "told2"));
+    WAIT(!vocs->changes.list);
+    WAIT(same_db(vocs, db));
+
+    /* Without a copy of the DB after the update (the first one is of the DB
+     * before): what is within is known nevertheless */
+    testrun(create_user(db, "after4"));
+    ov_value_free(parameter);
+    parameter = ov_value_object();
+    testrun(ov_value_object_set(parameter, "auth", AUTH(db)));
+    count = control.changed;
+    testrun(vocs->auth);
+    vocs->auth = ov_value_free(vocs->auth);
+    vocs->auth = ov_value_object_remove(parameter, "auth");
+    skip_eject = 1;
+    fail_eject = 1;
+    apply_auth(vocs, true);
+    testrun(0 == fail_eject);
+    testrun(same_db(vocs, db));
+    testrun(ov_value_equals(vocs->changes.base, vocs->auth));
+    cb_db_changed(vocs);
+    run_msec(loop, 600);
+    testrun(count == control.changed);
+
+    // at the end nothing is told to be deleted either
+    atomic_store(&vocs->changes.told, true);
+    fail_eject = 1;
+    ov_value *again = ov_value_json_decode(one);
+    ov_value *changed_config = ov_value_json_decode(one);
+    testrun(ov_value_object_set(changed_config, "other", ov_value_number(1)));
+    testrun(cb_configuration(vocs, changed_config));
+    testrun(0 == fail_eject);
+    testrun(!vocs->changes.list);
+    testrun(same_db(vocs, db));
+
+    // not started without the copy: all of the DB seemed to be new later on
+    fail_eject = 1;
+    testrun(!cb_configuration(vocs, again));
+    testrun(cb_configuration(vocs, again));
+    testrun(same_db(vocs, db));
+    ov_value_free(again);
+    ov_value_free(changed_config);
 
     // the same id at both: the control counts
     control.answer = 2;
@@ -1180,9 +1400,13 @@ int test_start_fails(void) {
     testrun(!EXISTS(vocs, "alice"));
     cb_update(vocs, NULL);
     testrun(!EXISTS(vocs, "alice"));
+    const ov_value *users = ov_value_object_get(update, "auth");
     cb_update(vocs, update);
     testrun(EXISTS(vocs, "alice"));
     testrun(api == vocs->api);
+
+    // taken, a copy could fail and leave the users of before
+    testrun(users == vocs->auth);
 
     update = ov_value_free(update);
     config = ov_value_free(config);

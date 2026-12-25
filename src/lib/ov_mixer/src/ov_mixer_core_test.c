@@ -28,11 +28,20 @@
         ------------------------------------------------------------------------
 */
 #include "ov_mixer_core.c"
-#include <poll.h>
-#include <fcntl.h>
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <ov_test/ov_test_multicast.h>
+#include <ov_net/ov_mc_socket.h>
 #include <ov_test/testrun.h>
+#include <poll.h>
+
+/* The stream of an SSRC, created if there is none (no takeover) */
+static RtpStream *rtp_stream_for_ssrc(ov_mixer_core *self, uint32_t ssrc,
+                                      const sender_id *from) {
+
+    return rtp_stream_create(self, ssrc, from, false);
+}
 
 /*
  *      ------------------------------------------------------------------------
@@ -1253,6 +1262,76 @@ static int check_conceal_advances_codec_seq(void) {
 /*----------------------------------------------------------------------------*/
 
 /* Muted and silent streams are not concealed, a late frame is played */
+/* Frames of 80 ms and more without voice, which are dropped, and then one which
+ * cannot be decoded: the mix was filled up to 20 ms, although more than that
+ * was pending, with a negative number of samples (found by the fuzzer) */
+int check_corrupt_frame_after_long_silence(void) {
+
+    ov_event_loop *loop = test_loop();
+    testrun(loop);
+
+    ov_mixer_config config = {.incoming_vad = true,
+                              .drop_no_va = true,
+                              // nothing is voice
+                              .vad.zero_crossings_rate_threshold_hertz = 1,
+                              .vad.powerlevel_density_threshold_db = 0};
+
+    ov_mixer_core *core = ov_mixer_core_create(
+        (ov_mixer_core_config){.loop = loop, .mixer = config});
+    testrun(core);
+
+    ov_rtp_frame_buffer_free(core->frame_buffer);
+    core->frame_buffer = ov_rtp_frame_buffer_create(
+        (ov_rtp_frame_buffer_config){.num_frames_to_buffer_per_stream = 10});
+
+    // code 3, 6 frames of 20 ms (CELT, fullband, mono) without data: 120 ms
+    uint8_t silence[] = {(31 << 3) | 3, 6};
+    // code 3 without its number of frames
+    uint8_t corrupt[] = {(31 << 3) | 3};
+
+    ov_rtp_frame_expansion exp = {.version = RTP_VERSION_2,
+                                  .payload_type = 100,
+                                  .sequence_number = 1,
+                                  .timestamp = 1,
+                                  .ssrc = 1,
+                                  .payload.length = sizeof(silence),
+                                  .payload.data = silence};
+
+    uint32_t ssrcs[1] = {0};
+    ov_rtp_frame *frame = received(core, ov_rtp_frame_encode(&exp));
+    testrun(frame);
+    testrun(!ov_rtp_frame_buffer_add(core->frame_buffer, frame));
+    testrun(0 == mix_once(core, ssrcs, 1));
+
+    RtpStream *stream = ov_dict_get(core->codec.codecs, (void *)(intptr_t)1);
+    testrun(stream && stream->heard);
+    testrun(5 * FRAME_SAMPLES == stream->pending_samples);
+
+    // each takes its 20 ms of what is pending, and conceals nothing
+    for (size_t i = 4; i > 0; --i) {
+
+        ++exp.sequence_number;
+        ++exp.timestamp;
+        exp.payload.data = corrupt;
+        exp.payload.length = sizeof(corrupt);
+
+        frame = received(core, ov_rtp_frame_encode(&exp));
+        testrun(frame);
+        testrun(!ov_rtp_frame_buffer_add(core->frame_buffer, frame));
+        testrun(0 == mix_once(core, ssrcs, 1));
+        testrun(i * FRAME_SAMPLES == stream->pending_samples);
+        testrun(0 == stream->concealed);
+    }
+
+    testrun(!conceal(core, stream));
+
+    testrun(NULL == ov_mixer_core_free(core));
+    testrun(NULL == ov_event_loop_free(loop));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int check_late_and_muted_frames(void) {
 
     ov_event_loop *loop = test_loop();
@@ -1423,6 +1502,15 @@ int check_stream_limit(void) {
     // idle streams are replaced
 
     ov_dict_for_each(core->codec.codecs, NULL, set_unused);
+
+    // ... once the new one is there: one which cannot be created costs none
+    g_test_stream_create_fails = true;
+    testrun(NULL == rtp_stream_for_ssrc(core, 100000, &e));
+    g_test_stream_create_fails = false;
+    testrun(OV_MIXER_CORE_MAX_STREAMS == ov_dict_count(core->codec.codecs));
+    for (uint32_t i = 0; i < OV_MIXER_CORE_MAX_STREAMS; ++i)
+        testrun(ov_dict_get(core->codec.codecs, (void *)(intptr_t)(1 + i)));
+
     testrun(rtp_stream_for_ssrc(core, 100000, &e));
     testrun(OV_MIXER_CORE_MAX_STREAMS == ov_dict_count(core->codec.codecs));
 
@@ -1664,10 +1752,10 @@ int check_forward_addresses(void) {
 
 /* An RTP frame with ssrc and sequence number seq from the IPv4 address
  * `from` */
-static void frame_of(ov_mixer_core *core, uint32_t ssrc, uint16_t seq,
-                     uint32_t from) {
+static void frame_in_loop(ov_mixer_core *core, uint32_t ssrc, uint16_t seq,
+                          uint32_t from, uint8_t volume, uint8_t payload) {
 
-    ov_mc_loop_data data = {.name = "loop", .volume = 50};
+    ov_mc_loop_data data = {.name = "loop", .volume = volume};
     ov_socket_data remote = {0};
     struct sockaddr_in *in = (struct sockaddr_in *)&remote.sa;
     in->sin_family = AF_INET;
@@ -1685,9 +1773,16 @@ static void frame_of(ov_mixer_core *core, uint32_t ssrc, uint16_t seq,
                      (uint8_t)(ssrc >> 16),
                      (uint8_t)(ssrc >> 8),
                      (uint8_t)ssrc,
-                     0xf8};
+                     0xf8,
+                     payload};
 
     cb_io_multicast(core, &data, rtp, sizeof(rtp), &remote);
+}
+
+static void frame_of(ov_mixer_core *core, uint32_t ssrc, uint16_t seq,
+                     uint32_t from) {
+
+    frame_in_loop(core, ssrc, seq, from, 50, 0);
 }
 
 /* An RTP frame with ssrc from the IPv4 address `from` */
@@ -1740,6 +1835,8 @@ int check_stream_of_other_sender(void) {
 
     /* Dropped frames are logged, at most once within the interval: the
      * stream stayed silent without a word for up to 60 s */
+    for (uint16_t n = 100; n < 100 + EARLY_COPIES_MAX; n++)
+        frame_of(core, 7, n, b);
     testrun(0 != core->foreign_logged_usecs);
     const uint64_t logged = core->foreign_logged_usecs;
     frame_of(core, 7, 4, b);
@@ -1750,7 +1847,7 @@ int check_stream_of_other_sender(void) {
      * sender moved. It is a new stream, counted for the new address. */
     RtpStream *idle = ov_dict_get(core->codec.codecs, (void *)7);
     testrun(idle);
-    idle->last_used_secs = now_secs() - STREAM_TAKEOVER_SECS;
+    idle->last_frame_usecs = now_usecs() - STREAM_TAKEOVER_USECS;
 
     sender_id id_b = {0};
     in->sin_addr.s_addr = htonl(b);
@@ -1766,13 +1863,277 @@ int check_stream_of_other_sender(void) {
     frame_of(core, 7, 6, a);
     testrun(!ov_rtp_frame_buffer_find(core->frame_buffer, 7, 6));
 
-    // not idle long enough: kept
+    // not idle long enough: kept, whenever it was mixed last
     idle = ov_dict_get(core->codec.codecs, (void *)7);
-    idle->last_used_secs = now_secs() - STREAM_TAKEOVER_SECS + 2;
+    idle->last_used_secs = 0;
+    idle->last_frame_usecs = now_usecs();
     frame_of(core, 7, 7, a);
     testrun(!ov_rtp_frame_buffer_find(core->frame_buffer, 7, 7));
     stream = ov_dict_get(core->codec.codecs, (void *)7);
     testrun(stream && sender_id_equal(&stream->sender, &id_b));
+
+    testrun(NULL == ov_mixer_core_free(core));
+    testrun(NULL == ov_event_loop_free(loop));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* (sockaddr_in copied into the storage: written through a cast pointer,
+ * gcc -O2 read the storage as not written - strict aliasing) */
+static struct sockaddr_storage ipv4_address(uint32_t ipv4) {
+
+    struct sockaddr_in in = {0};
+    in.sin_family = AF_INET;
+    in.sin_addr.s_addr = htonl(ipv4);
+
+    struct sockaddr_storage sa = {0};
+    memcpy(&sa, &in, sizeof(in));
+    return sa;
+}
+
+static sender_id sender_of(uint32_t ipv4) {
+
+    sender_id id = {0};
+    struct sockaddr_storage sa = ipv4_address(ipv4);
+    sender_id_from_sockaddr(&id, &sa);
+    return id;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The frame of SSRC 7 buffered with this number: its volume, -1 if there is
+ * none or if its payload is another one */
+static int volume_of(ov_mixer_core *core, uint16_t seq, uint8_t payload) {
+
+    const ov_rtp_frame *frame =
+        ov_rtp_frame_buffer_find(core->frame_buffer, 7, seq);
+
+    if (!frame || (2 != frame->expanded.payload.length) ||
+        (payload != frame->expanded.payload.data[1]))
+        return -1;
+
+    return frame->expanded.payload_type;
+}
+
+/* Two merged loops, the merge service at another host than the talker: he is
+ * as loud as in the loudest one, whatever comes first */
+/* Copies are read before the frames they are copies of */
+int check_volume_of_early_copies(void) {
+
+    ov_event_loop *loop = test_loop();
+    ov_mixer_core *core =
+        ov_mixer_core_create((ov_mixer_core_config){.loop = loop});
+    testrun(core);
+
+    const uint32_t talker = 0x0a000001;
+    const uint32_t merge = 0x0a000002;
+    const uint32_t other = 0x0a000003;
+
+    frame_in_loop(core, 7, 1, talker, 0, 1);
+
+    // several of them, and other frames in between
+    frame_in_loop(core, 7, 2, merge, 100, 2);
+    frame_in_loop(core, 7, 3, merge, 90, 3);
+    frame_in_loop(core, 7, 3, other, 100, 66);
+    frame_in_loop(core, 7, 4, merge, 70, 4);
+    frame_in_loop(core, 7, 4, other, 80, 4);
+    frame_in_loop(core, 7, 4, merge, 60, 4);
+    frame_in_loop(core, 7, 2, talker, 0, 2);
+    frame_in_loop(core, 7, 3, talker, 0, 3);
+    frame_in_loop(core, 7, 4, talker, 0, 4);
+    testrun(100 == volume_of(core, 2, 2));
+    testrun(90 == volume_of(core, 3, 3));
+    testrun(80 == volume_of(core, 4, 4));
+
+    const RtpStream *stream = ov_dict_get(core->codec.codecs, (void *)7);
+    testrun(stream && (0 == stream->early.count));
+
+    // any number of them: the last ones count
+    for (uint8_t n = 10; n < 11 + EARLY_COPIES_MAX; n++)
+        frame_in_loop(core, 7, n, merge, 100, n);
+    testrun(EARLY_COPIES_MAX == stream->early.count);
+
+    frame_in_loop(core, 7, 10, talker, 0, 10);
+    frame_in_loop(core, 7, 11, talker, 0, 11);
+    frame_in_loop(core, 7, 10 + EARLY_COPIES_MAX, talker, 0,
+                  10 + EARLY_COPIES_MAX);
+    testrun(0 == volume_of(core, 10, 10));
+    testrun(100 == volume_of(core, 11, 11));
+    testrun(100 == volume_of(core, 10 + EARLY_COPIES_MAX,
+                             10 + EARLY_COPIES_MAX));
+    testrun(EARLY_COPIES_MAX == stream->early.count + 2);
+
+    testrun(NULL == ov_mixer_core_free(core));
+    testrun(NULL == ov_event_loop_free(loop));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int check_volume_of_merged_loops(void) {
+
+    ov_event_loop *loop = test_loop();
+    ov_mixer_core *core =
+        ov_mixer_core_create((ov_mixer_core_config){.loop = loop});
+    testrun(core);
+
+    const uint32_t talker = 0x0a000001;
+    const uint32_t merge = 0x0a000002;
+
+    // the own loop is muted, or quieter
+    frame_in_loop(core, 7, 1, talker, 0, 11);
+    frame_in_loop(core, 7, 1, merge, 100, 11);
+    testrun(100 == volume_of(core, 1, 11));
+    testrun(0 == core->foreign_logged_usecs);
+
+    // or louder
+    frame_in_loop(core, 7, 2, talker, 60, 12);
+    frame_in_loop(core, 7, 2, merge, 30, 12);
+    testrun(60 == volume_of(core, 2, 12));
+
+    // the copy is read first
+    frame_in_loop(core, 7, 3, merge, 80, 13);
+    testrun(-1 == volume_of(core, 3, 13));
+    frame_in_loop(core, 7, 3, talker, 10, 13);
+    testrun(80 == volume_of(core, 3, 13));
+
+    // which is no reason to warn of another sender with this SSRC
+    testrun(0 == core->foreign_logged_usecs);
+
+    // no other frame gets its volume
+    frame_in_loop(core, 7, 4, talker, 10, 14);
+    testrun(10 == volume_of(core, 4, 14));
+
+    // a foreign host which has not the audio changes nothing, first or last
+    frame_in_loop(core, 7, 5, talker, 0, 15);
+    frame_in_loop(core, 7, 5, merge, 100, 66);
+    testrun(0 == volume_of(core, 5, 15));
+    frame_in_loop(core, 7, 6, merge, 100, 66);
+    frame_in_loop(core, 7, 6, talker, 0, 16);
+    testrun(0 == volume_of(core, 6, 16));
+
+    // and nobody gets louder than the loop his frame is in
+    frame_in_loop(core, 7, 7, talker, 20, 17);
+    frame_in_loop(core, 7, 7, merge, 40, 17);
+    frame_in_loop(core, 7, 7, 0x0a000003, 40, 17);
+    testrun(40 == volume_of(core, 7, 17));
+
+    // the stream is the one of the talker still
+    const RtpStream *stream = ov_dict_get(core->codec.codecs, (void *)7);
+    const sender_id id = sender_of(talker);
+    testrun(stream && sender_id_equal(&stream->sender, &id));
+    testrun(1 == ov_dict_count(core->codec.codecs));
+
+    testrun(NULL == ov_mixer_core_free(core));
+    testrun(NULL == ov_event_loop_free(loop));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Somebody talks in one of two merged loops, heard here from the merge service
+ * (at b), and in this loop himself then (his ICE proxy, at a): he is heard
+ * again after a moment, not after seconds */
+int check_talker_of_merged_loops(void) {
+
+    ov_event_loop *loop = test_loop();
+    testrun(loop);
+
+    ov_mixer_core *core =
+        ov_mixer_core_create((ov_mixer_core_config){.loop = loop});
+    testrun(core);
+
+    const uint32_t a = 0x0a000001;
+    const uint32_t b = 0x0a000002;
+
+    uint16_t sequence = 1;
+    frame_of(core, 7, sequence, b);
+    testrun(ov_rtp_frame_buffer_find(core->frame_buffer, 7, sequence));
+
+    const uint64_t start = now_usecs();
+    bool heard = false;
+
+    while (!heard && (now_usecs() - start < 10000000)) {
+        usleep(20000);
+        frame_of(core, 7, ++sequence, a);
+        heard = (NULL !=
+                 ov_rtp_frame_buffer_find(core->frame_buffer, 7, sequence));
+    }
+
+    testrun(heard);
+    testrun(now_usecs() - start >= STREAM_TAKEOVER_USECS);
+
+    // (generous: the machine may be busy)
+    testrun(now_usecs() - start < 3000000);
+
+    // his copies out of the other loop do not take it back
+    frame_of(core, 7, ++sequence, a);
+    frame_of(core, 7, sequence, b);
+    const RtpStream *stream = ov_dict_get(core->codec.codecs, (void *)7);
+    const sender_id id_a = sender_of(a);
+    testrun(stream && sender_id_equal(&stream->sender, &id_a));
+
+    testrun(NULL == ov_mixer_core_free(core));
+    testrun(NULL == ov_event_loop_free(loop));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* A takeover gives up the old stream only once the new one is there */
+int check_stream_takeover_refused(void) {
+
+    ov_event_loop *loop = test_loop();
+    testrun(loop);
+
+    ov_mixer_core *core = ov_mixer_core_create((ov_mixer_core_config){
+        .loop = loop, .mixer.limit.streams_per_sender = 1});
+    testrun(core);
+
+    const uint32_t a = 0x0a000001;
+    const uint32_t b = 0x0a000002;
+    const sender_id id_a = sender_of(a);
+    const sender_id id_b = sender_of(b);
+
+    struct sockaddr_storage sa_b = ipv4_address(b);
+
+    frame_of(core, 100, 1, a);
+    frame_of(core, 200, 1, b);
+    testrun(2 == ov_dict_count(core->codec.codecs));
+
+    // A silent for long enough: SSRC 100 may be taken over
+    RtpStream *old = ov_dict_get(core->codec.codecs, (void *)(intptr_t)100);
+    testrun(old);
+    old->last_frame_usecs = now_usecs() - 2 * STREAM_TAKEOVER_USECS;
+
+    /* B is at its share, its stream in use: no room for a new stream of B,
+     * the stream of A is kept (was deleted before the new one was refused) */
+    testrun(FRAME_DROPPED == stream_for_frame(core, 100, &sa_b));
+    testrun(2 == ov_dict_count(core->codec.codecs));
+    const RtpStream *stream =
+        ov_dict_get(core->codec.codecs, (void *)(intptr_t)100);
+    testrun(stream == old);
+    testrun(sender_id_equal(&stream->sender, &id_a));
+
+    // the new stream cannot be created (out of memory): the old one stays
+    RtpStream *own = ov_dict_get(core->codec.codecs, (void *)(intptr_t)200);
+    testrun(own);
+    own->last_used_secs = now_secs() - 2 * STREAM_IDLE_SECS;
+    g_test_stream_create_fails = true;
+    testrun(FRAME_DROPPED == stream_for_frame(core, 100, &sa_b));
+    g_test_stream_create_fails = false;
+    testrun(2 == ov_dict_count(core->codec.codecs));
+    testrun(old == ov_dict_get(core->codec.codecs, (void *)(intptr_t)100));
+    testrun(own == ov_dict_get(core->codec.codecs, (void *)(intptr_t)200));
+
+    /* Own stream idle: B takes SSRC 100 over and gives up its idle stream
+     * for it - the stream replaced does not count for room */
+    testrun(FRAME_OF_STREAM == stream_for_frame(core, 100, &sa_b));
+    stream = ov_dict_get(core->codec.codecs, (void *)(intptr_t)100);
+    testrun(stream && sender_id_equal(&stream->sender, &id_b));
+    testrun(NULL == ov_dict_get(core->codec.codecs, (void *)(intptr_t)200));
+    testrun(1 == ov_dict_count(core->codec.codecs));
 
     testrun(NULL == ov_mixer_core_free(core));
     testrun(NULL == ov_event_loop_free(loop));
@@ -1819,6 +2180,51 @@ int check_new_streams_per_sender(void) {
     core->new_streams.since_usecs -= NEW_STREAMS_WINDOW_USECS;
     frame_from(core, 3000, a);
     testrun(MAX_NEW_STREAMS + 1 == ov_dict_count(core->codec.codecs));
+
+    testrun(NULL == ov_mixer_core_free(core));
+    testrun(NULL == ov_event_loop_free(loop));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+int check_new_stream_budget_charged_if_created(void) {
+
+    /* A frame of a new SSRC refused for want of room costs nothing of the
+     * new stream budget: once there is room, the sender gets its stream */
+
+    ov_event_loop *loop = test_loop();
+    testrun(loop);
+
+    const size_t share = 4;
+
+    ov_mixer_core *core = ov_mixer_core_create((ov_mixer_core_config){
+        .loop = loop, .mixer.limit.streams_per_sender = share});
+    testrun(core);
+
+    const uint32_t a = 0x0a000001;
+    sender_id id_a = sender_v4(a);
+
+    // a holds its share, all streams in use
+    for (uint32_t ssrc = 1; ssrc <= share; ++ssrc)
+        testrun(rtp_stream_for_ssrc(core, ssrc, &id_a));
+    testrun(share == streams_of(core, &id_a));
+
+    // many more new SSRCs than its budget of the window: no room
+    for (uint32_t ssrc = 100; ssrc < 100 + 2 * MAX_NEW_STREAMS; ++ssrc)
+        frame_from(core, ssrc, a);
+
+    testrun((int64_t)share == ov_dict_count(core->codec.codecs));
+    testrun(0 == core->new_streams.count);
+
+    // its streams are idle now: the next new SSRC in the same window gets
+    // its stream (before, the budget was used up by the refused ones)
+    ov_dict_for_each(core->codec.codecs, NULL, set_unused);
+    frame_from(core, 1000, a);
+    testrun(ov_dict_get(core->codec.codecs, (void *)(intptr_t)1000));
+    testrun(ov_rtp_frame_buffer_find(core->frame_buffer, 1000, 1));
+    testrun(1 == core->new_streams.count);
+    testrun(share == streams_of(core, &id_a));
 
     testrun(NULL == ov_mixer_core_free(core));
     testrun(NULL == ov_event_loop_free(loop));
@@ -2239,20 +2645,42 @@ int check_mix_rate(void) {
     uint16_t first = core->output.sequence_number;
     uint64_t start = ov_time_get_current_time_usecs();
 
+    /* The deadline of the next mix: each mix has a deadline of its own, at
+     * least MIX_INTERVAL_USECS after the one before, and is not done before
+     * it. The upper bound counts these deadlines (a loop which was busy
+     * catches up with a burst, which a bound by start was exceeded by). */
+    const uint64_t deadline = core->next_mix_usecs;
+
     /* A busy event loop: each mix was late by this, and the next one by the
      * sum of it. 3 seconds were 117 frames of 150. */
 
-    while (ov_time_get_current_time_usecs() < start + 3000000) {
+    uint64_t longest = 0;
+    uint64_t last = start;
+
+    while (last < start + 3000000) {
         loop->run(loop, 1000);
         usleep(10000);
+
+        const uint64_t round_end = ov_time_get_current_time_usecs();
+        if (round_end - last > longest) longest = round_end - last;
+        last = round_end;
     }
 
-    uint64_t expected =
-        (ov_time_get_current_time_usecs() - start) / MIX_INTERVAL_USECS;
     uint64_t mixed = (uint16_t)(core->output.sequence_number - first);
+    const uint64_t now = ov_time_get_current_time_usecs();
+    uint64_t expected = (now - start) / MIX_INTERVAL_USECS;
 
-    testrun(mixed + 2 >= expected);
-    testrun(mixed <= expected + 1);
+    // (what is too late is not made up for, see below)
+    if (longest < MIX_LATE_MAX_USECS / 2) {
+        testrun(mixed + 2 >= expected);
+    } else {
+        testrun_log("host too slow to count the mixes: a round of %" PRIu64
+                    " usec", longest);
+    }
+
+    // no more mixes than deadlines passed
+    testrun(now >= deadline);
+    testrun(mixed <= (now - deadline) / MIX_INTERVAL_USECS + 1);
 
     // too late: not made up for
 
@@ -2362,6 +2790,88 @@ int check_filter(void) {
     testrun(ov_mixer_core_set_filter(core, accept_not, &refused));
     testrun(ov_mixer_core_release(core));
     testrun(NULL == core->filter.accept);
+
+    ov_codec_free(encoder);
+    testrun(NULL == ov_mixer_core_free(core));
+    testrun(NULL == ov_event_loop_free(loop));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* Frames of the SSRCs which are ignored are not mixed */
+int check_ignored(void) {
+
+    ov_event_loop *loop = test_loop();
+    ov_mixer_core *core =
+        ov_mixer_core_create((ov_mixer_core_config){.loop = loop});
+    testrun(core);
+
+    ov_codec *encoder = ov_codec_factory_get_codec(core->codec.factory,
+                                                   ov_codec_opus_id(), 1, 0);
+    const uint8_t volume = 100;
+
+    uint32_t ssrcs[OV_MIXER_MSG_IGNORE_MAX + 1] = {0};
+
+    // the same slot for many of them, and any one
+    for (uint32_t i = 0; i <= OV_MIXER_MSG_IGNORE_MAX; i++)
+        ssrcs[i] = (i < 512) ? (i + 1) << 28 | (i + 1) << 16 : 1000 + i;
+
+    testrun(!is_ignored(core, ssrcs[0]));
+    testrun(!ov_mixer_core_set_ignored(NULL, ssrcs, 1));
+    testrun(!ov_mixer_core_set_ignored(core, NULL, 1));
+    testrun(ov_mixer_core_set_ignored(core, ssrcs, OV_MIXER_MSG_IGNORE_MAX));
+
+    for (size_t i = 0; i < OV_MIXER_MSG_IGNORE_MAX; i++)
+        testrun(is_ignored(core, ssrcs[i]));
+
+    testrun(!is_ignored(core, 0));
+    testrun(!is_ignored(core, ssrcs[OV_MIXER_MSG_IGNORE_MAX]));
+    for (uint32_t i = 1; i < 1000; i++)
+        testrun(!is_ignored(core, i));
+
+    // refused: the former ones are kept
+    testrun(
+        !ov_mixer_core_set_ignored(core, ssrcs, OV_MIXER_MSG_IGNORE_MAX + 1));
+    testrun(!ov_mixer_core_set_ignored(core, (uint32_t[]){7, 0}, 2));
+    testrun(is_ignored(core, ssrcs[0]));
+    testrun(!is_ignored(core, 7));
+
+    // they are replaced, not added
+    testrun(ov_mixer_core_set_ignored(core, (uint32_t[]){2, 3, 3}, 3));
+    testrun(!is_ignored(core, ssrcs[0]));
+
+    to_loops(core, encoder, 1, 1, &volume, 1);
+    to_loops(core, encoder, 2, 1, &volume, 1);
+    to_loops(core, encoder, 3, 1, &volume, 1);
+    testrun(ov_rtp_frame_buffer_find(core->frame_buffer, 1, 1));
+    testrun(!ov_rtp_frame_buffer_find(core->frame_buffer, 2, 1));
+    testrun(!ov_rtp_frame_buffer_find(core->frame_buffer, 3, 1));
+
+    // no decoder is made for them
+    testrun(!ov_dict_get(core->codec.codecs, (void *)(intptr_t)2));
+
+    // kept with another configuration and forward
+    testrun(ov_mixer_core_reconfigure(core, (ov_mixer_config){0}));
+    testrun(ov_mixer_core_set_forward(
+        core, (ov_mixer_forward){.socket = {.host = "127.0.0.1",
+                                            .port = 12345,
+                                            .type = UDP},
+                                 .ssrc = 4,
+                                 .payload_type = 100}));
+    testrun(is_ignored(core, 2));
+
+    testrun(ov_mixer_core_set_ignored(core, NULL, 0));
+    to_loops(core, encoder, 2, 2, &volume, 1);
+    testrun(ov_rtp_frame_buffer_find(core->frame_buffer, 2, 2));
+
+    // not kept for the next user
+    testrun(ov_mixer_core_set_ignored(core, (uint32_t[]){2}, 1));
+    testrun(ov_mixer_core_release(core));
+    testrun(!is_ignored(core, 2));
+
+    // freed with the mixer
+    testrun(ov_mixer_core_set_ignored(core, (uint32_t[]){2}, 1));
 
     ov_codec_free(encoder);
     testrun(NULL == ov_mixer_core_free(core));
@@ -2677,8 +3187,26 @@ int check_pcm(void) {
 
 /* Mean amplitude of 400 Hz within the mix received at fd, while frames of
  * ssrc are sent to the loop */
+static int compare_double(const void *a, const void *b) {
+
+    double x = *(const double *)a;
+    double y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+/* The level of the tone of 400 Hz in the mix forwarded to fd, while a tone
+ * is sent from ssrc to the loop of data: the median of the frames measured
+ * (a mean took frames of comfort noise or of codecs which settle as well,
+ * which made it flaky). -1 if not measured (a socket or sending failed, or
+ * too few frames arrived). errno is cleared: an assert of the caller would
+ * tell some errno of a non-blocking recv. */
 static double mixed_tone(ov_event_loop *loop, ov_mixer_core *core, int fd,
                          const ov_mc_loop_data *data, uint32_t ssrc) {
+
+    double result = -1;
+    double levels[256] = {0};
+    size_t measured = 0;
+    size_t failed = 0;
 
     ov_codec *encoder = ov_codec_factory_get_codec(core->codec.factory,
                                                    ov_codec_opus_id(), ssrc, 0);
@@ -2692,6 +3220,9 @@ static double mixed_tone(ov_event_loop *loop, ov_mixer_core *core, int fd,
     int sender = ov_socket_create(
         (ov_socket_configuration){.type = UDP, .host = "0.0.0.0"}, false, NULL);
 
+    if (!encoder || !decoder || (0 > sender))
+        goto done;
+
     // not beyond this host
     unsigned char ttl = 0;
     setsockopt(sender, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
@@ -2700,15 +3231,34 @@ static double mixed_tone(ov_event_loop *loop, ov_mixer_core *core, int fd,
     while (0 < recv(fd, buffer, sizeof(buffer), 0))
         ;
 
-    double level = 0;
-    size_t measured = 0;
+    /* Measured from the first mixed frame on, not from the first one sent:
+     * the first multicast datagrams of a process may be lost (macOS), and
+     * the join may take a while on a loaded host. 14 frames after the
+     * first one to settle, 36 measured. */
+    uint16_t first = 0;
 
-    for (uint16_t seq = 1; seq <= 50; seq++) {
+    for (uint16_t seq = 1; seq <= 300; seq++) {
+
+        if ((0 == first) && (seq > 250))
+            break;
+
+        if ((0 != first) && (seq >= first + 50))
+            break;
 
         ov_rtp_frame *frame = opus_frame(encoder, FRAME_SAMPLES, ssrc, seq, 10);
-        sendto(sender, frame->bytes.data, frame->bytes.length, 0,
-               (struct sockaddr *)&dest, sizeof(struct sockaddr_in));
+        if (!frame)
+            goto done;
+
+        ssize_t sent = sendto(sender, frame->bytes.data, frame->bytes.length,
+                              0, (struct sockaddr *)&dest,
+                              sizeof(struct sockaddr_in));
+        bool complete = (sent == (ssize_t)frame->bytes.length);
         frame = ov_rtp_frame_free(frame);
+
+        /* A send may fail once (e.g. the route of the multicast group is
+         * not there yet): more than a few, and nothing is measured */
+        if (!complete && (++failed > 5))
+            goto done;
 
         run_loop_usecs(loop, MIX_INTERVAL_USECS);
 
@@ -2716,6 +3266,9 @@ static double mixed_tone(ov_event_loop *loop, ov_mixer_core *core, int fd,
         while (0 < (bytes = recv(fd, buffer, sizeof(buffer), 0))) {
 
             frame = ov_rtp_frame_decode(buffer, (size_t)bytes);
+            if (!frame)
+                continue;
+
             int16_t pcm[FRAME_SAMPLES] = {0};
 
             int32_t got = ov_codec_decode(
@@ -2724,8 +3277,13 @@ static double mixed_tone(ov_event_loop *loop, ov_mixer_core *core, int fd,
                 (uint8_t *)pcm, sizeof(pcm));
             frame = ov_rtp_frame_free(frame);
 
-            // the codecs need some frames to settle
-            if ((got != (int32_t)sizeof(pcm)) || (seq < 15))
+            if ((got == (int32_t)sizeof(pcm)) && (0 == first))
+                first = seq;
+
+            // the codecs need some frames to settle (warm-up)
+            if ((got != (int32_t)sizeof(pcm)) || (0 == first) ||
+                (seq < first + 14) ||
+                (measured >= sizeof(levels) / sizeof(levels[0])))
                 continue;
 
             double re = 0;
@@ -2735,21 +3293,58 @@ static double mixed_tone(ov_event_loop *loop, ov_mixer_core *core, int fd,
                 im += pcm[i] * sin(2 * M_PI * 400 * i / 48000.0);
             }
 
-            level += 2 * sqrt(re * re + im * im) / FRAME_SAMPLES;
-            measured++;
+            levels[measured++] = 2 * sqrt(re * re + im * im) / FRAME_SAMPLES;
         }
     }
 
-    close(sender);
+    if (measured > 10) {
+        qsort(levels, measured, sizeof(levels[0]), compare_double);
+        result = levels[measured / 2];
+    }
+
+done:
+    if (0 <= sender)
+        close(sender);
     ov_codec_free(encoder);
     ov_codec_free(decoder);
 
-    return (measured > 10) ? level / (double)measured : -1;
+    errno = 0;
+    return result;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* mixed_tone, measured again (as a new stream, ssrc + 1000 * attempt) if out
+ * of (min, max): under CPU load the mix timer may run late and frames miss
+ * their mix, which lowers a measurement. The bounds stay as they are: a
+ * level wrong by design is out of them in each attempt. */
+static double mixed_tone_within(ov_event_loop *loop, ov_mixer_core *core,
+                                int fd, const ov_mc_loop_data *data,
+                                uint32_t ssrc, double min, double max) {
+
+    double level = -1;
+
+    for (uint32_t attempt = 0; attempt < 3; ++attempt) {
+
+        level = mixed_tone(loop, core, fd, data, ssrc + 1000 * attempt);
+        if ((level > min) && (level < max))
+            break;
+
+        fprintf(stderr, "tone of %" PRIu32 " at %f, not within %f .. %f%s\n",
+                ssrc + 1000 * attempt, level, min, max,
+                attempt < 2 ? ": measured again" : "");
+    }
+
+    return level;
 }
 
 /*----------------------------------------------------------------------------*/
 
 int check_audio_of_loops(void) {
+
+    // nothing to measure where multicast is not delivered
+    if (!ov_test_multicast_delivered())
+        return testrun_log_success();
 
     ov_event_loop *loop = test_loop();
     testrun(loop);
@@ -2766,20 +3361,36 @@ int check_audio_of_loops(void) {
     testrun(ov_mixer_core_set_forward(
         core, forward_to("127.0.0.1", receiver.port)));
 
-    ov_mc_loop_data data = {.socket.host = "229.0.0.7",
-                            .socket.port = receiver.port,
+    /* A group and a port of this run: the port of the forward was the one
+     * of the loop as well (the mixed frames could go to the socket of the
+     * loop, bound with SO_REUSEPORT), and tests run in parallel join
+     * groups of 229.0.0.x (a socket of Linux gets the datagrams of each
+     * group joined at its port, IP_MULTICAST_ALL) */
+    ov_socket_configuration mc = {0};
+    for (size_t i = 0;
+         (i < 10) && ((0 == mc.port) || (mc.port == receiver.port)); i++)
+        mc = ov_socket_load_dynamic_port(
+            (ov_socket_configuration){.type = UDP, .host = "127.0.0.1"});
+    testrun(0 != mc.port);
+    testrun(mc.port != receiver.port);
+
+    unsigned int pid = (unsigned int)getpid();
+    ov_mc_loop_data data = {.socket.port = mc.port,
                             .socket.type = UDP,
                             .name = "loop1",
                             .volume = 100};
+    snprintf(data.socket.host, sizeof(data.socket.host), "229.%u.%u.%u",
+             1 + ((pid >> 16) & 0x7f), (pid >> 8) & 0xff, 1 + (pid & 0xfe));
     testrun(ov_mixer_core_join(core, data));
 
     // a tone of 8000 from the loop to the forward, scaled by the volume
-    double full = mixed_tone(loop, core, fd, &data, 1);
+    double full = mixed_tone_within(loop, core, fd, &data, 1, 7000, 9000);
     testrun(full > 7000);
     testrun(full < 9000);
 
     testrun(ov_mixer_core_set_volume(core, "loop1", 50));
-    double half = mixed_tone(loop, core, fd, &data, 2);
+    double half =
+        mixed_tone_within(loop, core, fd, &data, 2, 0.4 * full, 0.6 * full);
     testrun(half > 0.4 * full);
     testrun(half < 0.6 * full);
 
@@ -2792,12 +3403,12 @@ int check_audio_of_loops(void) {
                                 .agc.min_gain_db = -30,
                                 .agc.max_gain_db = 20}));
     testrun(ov_mixer_core_set_volume(core, "loop1", 100));
-    full = mixed_tone(loop, core, fd, &data, 5);
+    full = mixed_tone_within(loop, core, fd, &data, 5, 1200, 1700);
     testrun(full > 1200);
     testrun(full < 1700);
 
     testrun(ov_mixer_core_set_volume(core, "loop1", 50));
-    half = mixed_tone(loop, core, fd, &data, 6);
+    half = mixed_tone_within(loop, core, fd, &data, 6, 0.4 * full, 0.6 * full);
     testrun(half > 0.4 * full);
     testrun(half < 0.6 * full);
 
@@ -3020,6 +3631,112 @@ int check_input_at_forward_socket(void) {
 
 /*----------------------------------------------------------------------------*/
 
+static int check_loops_are_checked(void) {
+
+    ov_event_loop *loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 100, .max.timers = 100});
+    testrun(loop);
+
+    ov_mixer_core *core =
+        ov_mixer_core_create((ov_mixer_core_config){.loop = loop});
+    testrun(core);
+    testrun(ov_mixer_core_join(core,
+                               (ov_mc_loop_data){.socket.host = "229.0.0.1",
+                                                 .socket.port = 12345,
+                                                 .socket.type = UDP,
+                                                 .name = "loop1"}));
+
+    ov_value *value = ov_mixer_loop_to_value(ov_dict_get(core->loops, "loop1"));
+    int fd = (int)ov_value_get_number(ov_value_object_get(value, "socket"));
+    value = ov_value_free(value);
+    testrun(0 < fd);
+
+    // gone, as with an interface which is created again
+    testrun(ov_mc_socket_drop_membership(fd));
+    core->loops_checked_usecs = 0;
+
+    for (size_t i = 0; (i < 500) && (0 == core->loops_checked_usecs); i++)
+        ov_event_loop_run(loop, 20 * 1000);
+
+    testrun(0 != core->loops_checked_usecs);
+
+    value = ov_mixer_loop_to_value(ov_dict_get(core->loops, "loop1"));
+    fd = (int)ov_value_get_number(ov_value_object_get(value, "socket"));
+    value = ov_value_free(value);
+    testrun(0 < fd);
+    testrun(!ov_mc_socket_membership_lost(fd));
+
+    testrun(NULL == ov_mixer_core_free(core));
+    testrun(NULL == ov_event_loop_free(loop));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
+static struct {
+
+    uint32_t (*set)(ov_event_loop *, uint64_t, void *,
+                    bool (*)(uint32_t, void *));
+    bool none;
+    size_t refuse;
+    size_t refused;
+
+} gate;
+
+static uint32_t gate_set(ov_event_loop *l, uint64_t usec, void *data,
+                         bool (*callback)(uint32_t, void *)) {
+
+    if (gate.none || (0 < gate.refuse)) {
+
+        if (0 < gate.refuse)
+            gate.refuse--;
+        gate.refused++;
+        return OV_TIMER_INVALID;
+    }
+
+    return gate.set(l, usec, data, callback);
+}
+
+/* No timer for the next mix, and nobody talks */
+static int check_mix_without_timer(void) {
+
+    ov_event_loop *loop = ov_event_loop_default(
+        (ov_event_loop_config){.max.sockets = 100, .max.timers = 100});
+    testrun(loop);
+
+    ov_mixer_core *core =
+        ov_mixer_core_create((ov_mixer_core_config){.loop = loop});
+    testrun(core);
+    ov_event_loop_run(loop, 100 * 1000);
+
+    memset(&gate, 0, sizeof(gate));
+    gate.set = loop->timer.set;
+    loop->timer.set = gate_set;
+
+    // refused once: another one stands in
+    gate.refuse = 1;
+    for (size_t i = 0; (i < 500) && (0 == gate.refused); i++)
+        ov_event_loop_run(loop, 20 * 1000);
+    testrun(1 == gate.refused);
+    testrun(OV_TIMER_INVALID != core->mix_timer);
+    ov_event_loop_run(loop, 100 * 1000);
+    testrun(OV_TIMER_INVALID != core->spare_timer);
+
+    // the spare one finds that there is none
+    testrun(ov_event_loop_timer_unset(loop, core->mix_timer, NULL));
+    core->mix_timer = OV_TIMER_INVALID;
+    for (size_t i = 0; (i < 500) && (OV_TIMER_INVALID == core->mix_timer); i++)
+        ov_event_loop_run(loop, 20 * 1000);
+    testrun(OV_TIMER_INVALID != core->mix_timer);
+
+    loop->timer.set = gate.set;
+    testrun(NULL == ov_mixer_core_free(core));
+    testrun(NULL == ov_event_loop_free(loop));
+    return testrun_log_success();
+}
+
+/*----------------------------------------------------------------------------*/
+
 int all_tests(void) {
 
     testrun_init();
@@ -3053,6 +3770,7 @@ int all_tests(void) {
     testrun_test(check_lost_frames_are_concealed);
     testrun_test(check_corrupt_frames_are_concealed);
     testrun_test(check_conceal_advances_codec_seq);
+    testrun_test(check_corrupt_frame_after_long_silence);
     testrun_test(check_late_and_muted_frames);
     testrun_test(check_stream_limit);
     testrun_test(check_streams_per_sender);
@@ -3060,13 +3778,19 @@ int all_tests(void) {
     testrun_test(check_frames_of_replaced_stream);
     testrun_test(check_forward_addresses);
     testrun_test(check_stream_of_other_sender);
+    testrun_test(check_stream_takeover_refused);
+    testrun_test(check_talker_of_merged_loops);
+    testrun_test(check_volume_of_merged_loops);
+    testrun_test(check_volume_of_early_copies);
     testrun_test(check_new_streams_per_sender);
+    testrun_test(check_new_stream_budget_charged_if_created);
     testrun_test(check_rtcp_and_short_packets);
     testrun_test(check_config_applied);
     testrun_test(check_join_again);
     testrun_test(check_mix_rate);
     testrun_test(check_talk_in_two_loops);
     testrun_test(check_filter);
+    testrun_test(check_ignored);
     testrun_test(check_muted_frames);
     testrun_test(check_loudest_frames);
     testrun_test(check_pause);
@@ -3076,6 +3800,8 @@ int all_tests(void) {
     testrun_test(check_volume_after_agc);
     testrun_test(check_agc_with_vad);
 
+    testrun_test(check_loops_are_checked);
+    testrun_test(check_mix_without_timer);
     testrun_test(check_loop_refuses);
     testrun_test(check_invalid_parameter);
     testrun_test(check_input_at_forward_socket);

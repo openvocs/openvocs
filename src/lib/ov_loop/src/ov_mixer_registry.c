@@ -34,6 +34,7 @@
 #include <ov_net/ov_socket.h>
 #include <ov_base/ov_string.h>
 #include <ov_base/ov_thread_lock.h>
+#include <ov_log/ov_log.h>
 #include <ov_base/ov_utils.h>
 
 #define OV_MIXER_REGISTRY_MAGIC_BYTES 0x3106
@@ -60,6 +61,22 @@ static ov_mixer_registry *mixer_registry_cast(const void *data) {
         return NULL;
 
     return (ov_mixer_registry *)data;
+}
+
+/*----------------------------------------------------------------------------*/
+
+/* The lock is waited for (ov_thread_lock warns each timeout), it fails on
+ * an error only (e.g. a call while the thread holds it): the caller then
+ * returns what it returns for no mixer, which is logged here */
+static bool registry_lock(ov_mixer_registry *self, const char *function) {
+
+    if (ov_thread_lock_lock(&self->lock))
+        return true;
+
+    ov_log_warning("mixer registry: %s: lock not acquired - answered as "
+                   "without mixer",
+                   function);
+    return false;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -116,7 +133,7 @@ ov_mixer_registry *ov_mixer_registry_free(ov_mixer_registry *self) {
         return self;
 
     if (self->lock_init) {
-        if (!ov_thread_lock_lock(&self->lock))
+        if (!registry_lock(self, __func__))
             return self;
         self->users = ov_dict_free(self->users);
         self->sockets = ov_dict_free(self->sockets);
@@ -141,7 +158,7 @@ bool ov_mixer_registry_register_mixer(ov_mixer_registry *self, int socket,
     if (!mixer_registry_cast(self) || !remote || (0 >= socket))
         goto error;
 
-    if (!ov_thread_lock_lock(&self->lock))
+    if (!registry_lock(self, __func__))
         goto error;
 
     /* A mixer registered again is some new mixer: the user of the former
@@ -194,7 +211,7 @@ bool ov_mixer_registry_unregister_mixer(ov_mixer_registry *self, int socket) {
     if (!mixer_registry_cast(self) || (0 >= socket))
         goto error;
 
-    if (!ov_thread_lock_lock(&self->lock))
+    if (!registry_lock(self, __func__))
         goto error;
 
     ov_mixer_data *data = ov_dict_get(self->sockets, (void *)(intptr_t)socket);
@@ -259,7 +276,7 @@ ov_mixer_data ov_mixer_registry_acquire_user(ov_mixer_registry *self,
     struct container container = (struct container){.slot = 0};
     bool result = false;
 
-    if (!ov_thread_lock_lock(&self->lock))
+    if (!registry_lock(self, __func__))
         goto error;
 
     /* A user who acquired some mixer already got another one, the first
@@ -326,7 +343,7 @@ ov_mixer_data ov_mixer_registry_get_user(ov_mixer_registry *self,
     if (OV_HOST_NAME_MAX <= strlen(uuid))
         goto error;
 
-    if (!ov_thread_lock_lock(&self->lock))
+    if (!registry_lock(self, __func__))
         goto error;
 
     // a user unknown is not the user of the mixer at socket 0
@@ -356,7 +373,7 @@ ov_mixer_data ov_mixer_registry_get_socket(ov_mixer_registry *self,
     if (!mixer_registry_cast(self) || (0 >= socket))
         goto error;
 
-    if (!ov_thread_lock_lock(&self->lock))
+    if (!registry_lock(self, __func__))
         goto error;
 
     ov_mixer_data *val = ov_dict_get(self->sockets, (void *)(intptr_t)socket);
@@ -380,7 +397,7 @@ bool ov_mixer_registry_release_user(ov_mixer_registry *self, const char *uuid) {
     if (OV_HOST_NAME_MAX <= strlen(uuid))
         goto error;
 
-    if (!ov_thread_lock_lock(&self->lock))
+    if (!registry_lock(self, __func__))
         goto error;
 
     if (ov_dict_is_set(self->users, uuid)) {
@@ -430,7 +447,7 @@ ov_mixer_registry_count_mixers(ov_mixer_registry *self) {
 
     struct container container = (struct container){.slot = 0, .user = 0};
 
-    if (!ov_thread_lock_lock(&self->lock))
+    if (!registry_lock(self, __func__))
         goto error;
 
     ov_dict_for_each(self->sockets, &container, count_sockets);

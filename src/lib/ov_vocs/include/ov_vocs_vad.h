@@ -54,6 +54,11 @@
 
 #include <limits.h>
 #include <stdbool.h>
+#include <stdint.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
 
 /** Opaque instance. */
 typedef struct ov_vocs_vad ov_vocs_vad;
@@ -100,6 +105,9 @@ typedef struct ov_vocs_vad_config {
 
     } callback; /**< Callback, optional. */
 
+    /** For later versions, MUST be 0. */
+    uint64_t reserved[8];
+
 } ov_vocs_vad_config;
 
 /** Create the manager and open its socket. @returns NULL on error */
@@ -132,5 +140,10 @@ void ov_vocs_vad_update_loops(ov_vocs_vad *self);
 
 /** True if some ov_cc_vad is registered. */
 bool ov_vocs_vad_is_connected(const ov_vocs_vad *self);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_vocs_vad_h */

@@ -477,6 +477,18 @@ static int check_checksum(void) {
     testrun(0 == payload.start);
     testrun(ov_format_ipv4_checksum_valid(ipv4));
 
+    /* The buffer is replaced and freed, nothing is read since: it was read
+     * again for the checksum */
+    uint8_t *gone = malloc(24);
+    testrun(gone);
+    memcpy(gone, with_options, 24);
+    testrun(ov_format_buffered_update(buffered, gone, 24));
+    payload = ov_format_payload_read_chunk_nocopy(ipv4, 0);
+    testrun(ov_format_buffered_update(buffered, with_options, 24));
+    memset(gone, 0, 24);
+    free(gone);
+    testrun(ov_format_ipv4_checksum_valid(ipv4));
+
     with_options[21] = 9;
     payload = ov_format_payload_read_chunk_nocopy(ipv4, 0);
     testrun(!ov_format_ipv4_checksum_valid(ipv4));

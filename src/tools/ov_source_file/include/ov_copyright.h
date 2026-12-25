@@ -37,6 +37,10 @@
 #ifndef ov_copyright_h
 #define ov_copyright_h
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility push(default)
+#endif
+
 typedef struct ov_copyright ov_copyright;
 typedef struct ov_copyright_gpl_v3_parameter ov_copyright_gpl_v3_parameter;
 typedef struct ov_copyright_config ov_copyright_config;
@@ -323,5 +327,10 @@ struct ov_copyright ov_copyright_mit(void);
 
 */
 struct ov_copyright ov_copyright_gpl_version_3(void);
+
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC visibility pop
+#endif
 
 #endif /* ov_copyright_h */

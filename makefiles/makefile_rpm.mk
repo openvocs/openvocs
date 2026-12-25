@@ -30,6 +30,7 @@
 #       ------------------------------------------------------------------------
 
 -include makefiles/makefile_const.mk
+-include makefiles/makefile_dist.mk
 
 OV_RPM_ARCH ?= $(shell uname -m)
 
@@ -40,7 +41,7 @@ RPM_BUILD_DIR=$(OV_BUILDDIR)/rpmbuild
 #-------------------------------------------------------------------------------
 
 PACKAGE_BASE_NAME=openvocs-$(OV_VERSION)
-RPM_PACKAGE_BASE_NAME=$(PACKAGE_BASE_NAME)-$(OV_VERSION_BUILD_ID).$(OV_RPM_ARCH)
+RPM_PACKAGE_BASE_NAME=$(PACKAGE_BASE_NAME)-$(OV_PACKAGE_RELEASE).$(OV_RPM_ARCH)
 RPM_PACKAGE_DIR=$(RPM_BUILD_DIR)/$(RPM_PACKAGE_BASE_NAME)
 
 #-------------------------------------------------------------------------------
@@ -54,6 +55,9 @@ $(RPM_BUILD_DIR)/SOURCES/$(PACKAGE_BASE_NAME).tar.gz: localdist
 	$(OV_QUIET)$(OV_RMDIR) $(RPM_BUILD_DIR)/$(PACKAGE_BASE_NAME)
 	$(OV_QUIET)$(OV_MKDIR)  $(RPM_BUILD_DIR)/$(PACKAGE_BASE_NAME)
 	$(OV_QUIET)$(OV_COPY) $(OV_LOCAL_DIST_DIR)/* $(RPM_BUILD_DIR)/$(PACKAGE_BASE_NAME)
+	$(OV_QUIET)install -d -m 0755 $(RPM_BUILD_DIR)/$(PACKAGE_BASE_NAME)/usr/share/licenses/openvocs-common
+	$(OV_QUIET)bash $(OPENVOCS_ROOT)/scripts/copyright.sh > $(RPM_BUILD_DIR)/$(PACKAGE_BASE_NAME)/usr/share/licenses/openvocs-common/copyright
+	$(OV_QUIET)chmod 0644 $(RPM_BUILD_DIR)/$(PACKAGE_BASE_NAME)/usr/share/licenses/openvocs-common/copyright
 	cd $(RPM_BUILD_DIR); tar cf - $(PACKAGE_BASE_NAME) | gzip - > $@
 
 # the spec must be built every time since it incorporates VARIABLES that might
@@ -61,8 +65,8 @@ $(RPM_BUILD_DIR)/SOURCES/$(PACKAGE_BASE_NAME).tar.gz: localdist
 .PHONY: $(RPM_BUILD_DIR)/SPECS/openvocs.spec
 $(RPM_BUILD_DIR)/SPECS/openvocs.spec: $(OPENVOCS_ROOT)/resources/suse/openvocs.spec
 	$(OV_MKDIR) $(dir $@)
-	echo "Building openvocs.spec for $(OV_VERSION) $(OV_RPM_ARCH) $(OV_VERSION_BUILD_ID)"
-	$(OV_QUIET)cat $< | bash $(OPENVOCS_ROOT)/scripts/fill_placeholders.sh $(OV_VERSION) $(OV_RPM_ARCH) $(OV_VERSION_BUILD_ID) > $@
+	echo "Building openvocs.spec for $(OV_VERSION) $(OV_RPM_ARCH) $(OV_PACKAGE_RELEASE)"
+	$(OV_QUIET)cat $< | bash $(OPENVOCS_ROOT)/scripts/fill_placeholders.sh $(OV_VERSION) $(OV_RPM_ARCH) $(OV_PACKAGE_RELEASE) > $@
 
 $(RPM_BUILD_DIR)/BUILD:
 	$(OV_MKDIR) $@
@@ -91,3 +95,16 @@ $(RPM_BUILD_DIR)/RPMS/$(OV_RPM_ARCH)/$(RPM_PACKAGE_BASE_NAME).rpm: rpm_dist_tree
 $(OV_BUILDDIR)/$(RPM_PACKAGE_BASE_NAME).rpm: $(RPM_BUILD_DIR)/RPMS/$(OV_RPM_ARCH)/$(RPM_PACKAGE_BASE_NAME).rpm
 	$(OV_QUIET)mv $(RPM_BUILD_DIR)/RPMS/$(OV_RPM_ARCH)/openvocs-*-$(OV_VERSION)-*.rpm $(OV_BUILDDIR)/
 	$(OV_QUIET)mv $< $@
+	$(OV_QUIET)if [ -n "$$OV_GPG_KEY_ID" ] || [ -n "$$OV_GPG_PRIVATE_KEY" ]; then \
+	    bash $(OPENVOCS_ROOT)/scripts/sign_packages.sh sign \
+	        --export-key $(OV_BUILDDIR) $(OV_BUILDDIR)/*.rpm; \
+	fi
+
+.PHONY: sign-rpm rpm-repo
+sign-rpm:
+	$(OV_QUIET)bash $(OPENVOCS_ROOT)/scripts/sign_packages.sh sign \
+	    --export-key $(OV_BUILDDIR) $(OV_BUILDDIR)/*.rpm
+
+rpm-repo:
+	$(OV_QUIET)bash $(OPENVOCS_ROOT)/scripts/build_repo.sh rpm \
+	    --in $(OV_BUILDDIR) --out $(OV_BUILDDIR)/repo/rpm $(if $(OV_REPO_URL),--url $(OV_REPO_URL))

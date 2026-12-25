@@ -64,6 +64,9 @@
 
 #define OV_HTTPS_MAX_FILE_BYTES (512ULL * 1024ULL * 1024ULL)
 #define OV_HTTPS_MAX_HEADER_BYTES (64U * 1024U)
+
+/* Interim responses (1xx) before the one to the request */
+#define OV_HTTPS_MAX_INTERIM 8
 #define OV_HTTPS_IO_BUF_SIZE (16U * 1024U)
 #define OV_HTTPS_CONNECT_TIMEOUT_MS 15000
 #define OV_HTTPS_TOTAL_TIMEOUT_MS 120000
@@ -419,7 +422,8 @@ static int connect_with_timeout(const char *host, const char *port,
             break;
         }
 
-        if (EINPROGRESS != errno) {
+        // (interrupted, the connect goes on: POSIX)
+        if ((EINPROGRESS != errno) && (EINTR != errno)) {
             close(fd);
             continue;
         }
@@ -1068,6 +1072,8 @@ static bool https_get(const char *ssl_authority, const char *url_string,
     size_t hdr_have = 0;
     size_t hdr_end = 0;
     bool found_hdr_end = false;
+    size_t interim = 0;
+    ov_https_response_meta meta;
 
     while (!found_hdr_end) {
         if (hdr_have >= OV_HTTPS_MAX_HEADER_BYTES) {
@@ -1089,16 +1095,34 @@ static bool https_get(const char *ssl_authority, const char *url_string,
 
         const uint8_t *sep =
             find_bytes(hdr_buf, hdr_have, (const uint8_t *)"\r\n\r\n", 4);
-        if (sep) {
-            hdr_end = (size_t)(sep - hdr_buf) + 4;
-            found_hdr_end = true;
-        }
-    }
+        while (sep && !found_hdr_end) {
 
-    ov_https_response_meta meta;
-    if (!parse_response_headers((const char *)hdr_buf, hdr_end, &meta)) {
-        ov_log_error("Malformed HTTPS response headers from %s", where);
-        goto error;
+            hdr_end = (size_t)(sep - hdr_buf) + 4;
+
+            if (!parse_response_headers((const char *)hdr_buf, hdr_end,
+                                        &meta)) {
+                ov_log_error("Malformed HTTPS response headers from %s", where);
+                goto error;
+            }
+
+            /* An interim response (e.g. 103), the one to the request follows
+             * (RFC 9110 15.2). Nothing was asked to be switched to (101). */
+            if ((100 > meta.status_code) || (199 < meta.status_code) ||
+                (101 == meta.status_code)) {
+                found_hdr_end = true;
+                break;
+            }
+
+            if (OV_HTTPS_MAX_INTERIM < ++interim) {
+                ov_log_error("Too many interim HTTPS responses from %s", where);
+                goto error;
+            }
+
+            hdr_have -= hdr_end;
+            memmove(hdr_buf, hdr_buf + hdr_end, hdr_have);
+            hdr_buf[hdr_have] = '\0';
+            sep = find_bytes(hdr_buf, hdr_have, (const uint8_t *)"\r\n\r\n", 4);
+        }
     }
 
     if (meta.status_code < 200 || meta.status_code > 299) {

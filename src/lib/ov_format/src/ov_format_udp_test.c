@@ -451,6 +451,26 @@ static int check_checksum(void) {
 
     udp = ov_format_close(udp);
 
+    // the buffer is changed, replaced and freed: it was read for the checksum
+    uint8_t *gone = malloc(sizeof(ipv4_udp));
+    testrun(gone);
+    memcpy(gone, ipv4_udp, sizeof(ipv4_udp));
+    ov_format *buffered = ov_format_buffered(gone, sizeof(ipv4_udp));
+    udp = ov_format_as(ov_format_as(buffered, "ipv4", 0, 0), "udp", 0, 0);
+    testrun(0 != udp);
+    payload = ov_format_payload_read_chunk_nocopy(udp, 0);
+    testrun(3 == payload.length);
+    testrun(ov_format_buffered_update(buffered, packet, sizeof(ipv4_udp)));
+    memset(gone, 0, sizeof(ipv4_udp));
+    free(gone);
+    testrun(ov_format_udp_checksum_valid(udp));
+
+    // ... and the wrong one of the next datagram
+    payload = ov_format_payload_read_chunk_nocopy(udp, 0);
+    testrun(3 == payload.length);
+    testrun(!ov_format_udp_checksum_valid(udp));
+    udp = ov_format_close(udp);
+
     // another address is another pseudo header
     packet[20 + 7] ^= 1;
     packet[15] = 3;

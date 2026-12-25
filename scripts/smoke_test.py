@@ -29,7 +29,7 @@
 #         password and an unknown event are refused, each with a response
 #       - ov_cc starts with a DB and the configurations of its services, all
 #         within a temporary directory (class System). ov_cc_vocs,
-#         ov_cc_ice_proxy, ov_cc_mixer and ov_cc_vad connect to it with their
+#         ov_cc_ice_proxy, ov_cc_mixer, ov_cc_vad and ov_cc_merge connect to it with their
 #         certificate (TLS, both sides show one), log in, register, get
 #         their configuration and start with it: the vocs has the users of
 #         ov_cc and its web server answers, proxy, mixer and voice detection
@@ -45,14 +45,17 @@
 #       ------------------------------------------------------------------------
 
 import base64
+import hashlib
 import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import signal
 import socket
 import ssl
+import stat
 import struct
 import subprocess
 import sys
@@ -65,6 +68,13 @@ LIB = os.path.join(ROOT, "build", "lib")
 INCLUDE = os.path.join(ROOT, "build", "include")
 CERTIFICATES = os.path.join(ROOT, "resources", "certificate")
 
+# Services of another release (scripts/ci.sh mixed): the ones named, e.g.
+# "cc,mixer" (see System.BINARIES), run with the binaries, libraries and
+# plugins of that tree. The helpers of the tests are of this one.
+OTHER_TREE = os.environ.get("OV_TEST_OTHER_TREE", "")
+OTHER_SERVICES = [s for s in
+                  os.environ.get("OV_TEST_OTHER_SERVICES", "").split(",") if s]
+
 # helpers of the tests (test/e2e), built by the tests themselves
 HELPERS = os.path.join(ROOT, "build", "e2e")
 
@@ -73,6 +83,7 @@ HELPERS = os.path.join(ROOT, "build", "e2e")
 DAEMON_CONFIG = "src/service/config/default_config.yaml"
 SERVICES = {
     "ov_cc_vad": DAEMON_CONFIG,
+    "ov_cc_merge": DAEMON_CONFIG,
     "ov_cc_interconnect": DAEMON_CONFIG,
     "ov_cc_ice_proxy": DAEMON_CONFIG,
     "ov_cc_mixer": DAEMON_CONFIG,
@@ -88,6 +99,16 @@ failures = []
 TAG = "[SMOKE  ] "
 
 
+def is_of_other_tree(key):
+    """Whether this service is one of OV_TEST_OTHER_TREE. The interconnect
+    which is the client goes with the mixers, unless it is named: so one of
+    the two instances is of the other release"""
+    if not OTHER_TREE:
+        return False
+    return (key in OTHER_SERVICES or key.split("_")[0] in OTHER_SERVICES
+            or ("interconnect_client" == key and "mixer" in OTHER_SERVICES))
+
+
 def log(text):
     print(TAG + text, flush=True)
 
@@ -97,16 +118,19 @@ def fail(text):
     print("[FAILED ] " + text, flush=True)
 
 
-def environment():
+def environment(tree=ROOT):
     env = dict(os.environ)
     for key in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"):
-        env[key] = LIB + (os.pathsep + env[key] if env.get(key) else "")
-    env["OPENVOCS_ROOT"] = ROOT
+        lib = os.path.join(tree, "build", "lib")
+        # (env.sh puts the libraries of this tree there)
+        former = "" if tree != ROOT else env.get(key)
+        env[key] = lib + (os.pathsep + former if former else "")
+    env["OPENVOCS_ROOT"] = tree
     return env
 
 
-def start(name, config, logfile, arguments=(), env=None):
-    binary = os.path.join(BIN, name)
+def start(name, config, logfile, arguments=(), env=None, tree=ROOT):
+    binary = os.path.join(tree, "build", "bin", name)
     if not os.path.exists(binary):
         fail("%s is not built" % name)
         return None
@@ -114,8 +138,8 @@ def start(name, config, logfile, arguments=(), env=None):
     out = open(logfile, "a")
     process = subprocess.Popen(
         [binary, "-c", config] + list(arguments),
-        cwd=ROOT,
-        env=env or environment(),
+        cwd=tree,
+        env=env or environment(tree),
         stdin=subprocess.DEVNULL,
         stdout=out,
         stderr=subprocess.STDOUT,
@@ -320,12 +344,19 @@ class Websocket:
 # ------------------------------------------------------------------------------
 
 
-def build_helper(source, libraries=(), packages=(), shared=False):
+def build_helper(source, libraries=(), packages=(), shared=False, tree=ROOT):
     """Builds test/e2e/<source> with the libraries of the build, to
-    build/e2e. Returns its path, None if it cannot be built"""
+    build/e2e, or with the ones of another tree. Returns its path, None if
+    it cannot be built"""
+
+    LIB = os.path.join(tree, "build", "lib")
 
     path = os.path.join(ROOT, "test", "e2e", source)
-    name = os.path.splitext(source)[0] + (".so" if shared else "")
+    # (one for each other tree: it is linked with the libraries there)
+    other = "" if ROOT == tree else "_other_" + hashlib.sha256(
+        os.path.abspath(tree).encode()).hexdigest()[:12]
+    name = (os.path.splitext(source)[0] + other
+            + (".so" if shared else ""))
     target = os.path.join(HELPERS, name)
 
     # the libraries have the edition within their name: libov_app2.so
@@ -419,22 +450,25 @@ def _delivered_from(source):
 _MULTICAST_SOURCE = []
 
 
-def multicast_source():
-    """The address the internal socket of the ICE proxy is bound to: it
-    sends to the multicast groups of the loops, and may not be bound to
-    0.0.0.0.
+def multicast_source(key="proxy"):
+    """The address the internal socket of the ICE proxy (or of the
+    interconnect, key) is bound to: 127.0.0.1, as in the example
+    configuration. The service sends to the multicast groups of the loops
+    from another socket.
 
-    127.0.0.1 if a group gets what is sent from there (macOS sends on lo).
-    Linux sends by the route all the same: the copy for the host comes from
-    127.0.0.1 on another interface and is dropped - no mixer, voice
-    detection or recorder of the host gets anything, and sendto() does not
-    fail. Then the address of the interface of the route, which a proxy has
-    in a deployment as well."""
+    The one of a version before 4.8.0 (OV_TEST_OTHER_TREE) sends from the
+    internal socket. On Linux nobody at the interface of the groups gets what
+    comes from 127.0.0.1, and sendto() does not fail: it has the address of
+    the interface of the route."""
+    if not is_of_other_tree(key):
+        return "127.0.0.1"
+
     if _MULTICAST_SOURCE:
         return _MULTICAST_SOURCE[0]
 
     source = "127.0.0.1"
-    if not _delivered_from(source):
+    # (macOS: delivered at first, and not between the services of 4.7)
+    if "Darwin" == platform.system() or not _delivered_from(source):
         probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             probe.connect(("239.255.255.255", 9))
@@ -450,10 +484,9 @@ def multicast_source():
 
 
 def multicast_is_delivered():
-    """A datagram sent to a multicast group from multicast_source(), where
-    the ICE proxy sends from, arrives at this host (as ov_test_multicast.h
-    does it): not so in some containers"""
-    return _delivered_from(multicast_source())
+    """A datagram sent to a multicast group arrives at this host (as
+    ov_test_multicast.h does it): not so in some containers"""
+    return _delivered_from("0.0.0.0")
 
 
 # ------------------------------------------------------------------------------
@@ -464,8 +497,8 @@ class System:
     services as its daemons: all within one temporary directory, on free
     ports of 127.0.0.1, with the test certificates of the repository.
 
-    The services are the ones of build/bin. ov_cc_mixer, ov_cc_ice_proxy and
-    ov_cc_vad take the password of their manager from a file below
+    The services are the ones of build/bin. ov_cc_mixer, ov_cc_ice_proxy,
+    ov_cc_vad, ov_cc_merge and ov_cc_interconnect take the password of their manager from a file below
     /etc/openvocs/services/ only: test/e2e/ov_e2e_password_dir.c, loaded
     into them, makes this the directory "services" of the test."""
 
@@ -475,6 +508,8 @@ class System:
         "proxy": "ov_cc_ice_proxy",
         "mixer": "ov_cc_mixer",
         "vad": "ov_cc_vad",
+        "merge": "ov_cc_merge",
+        "interconnect": "ov_cc_interconnect",
     }
 
     # users of the services, the ones ov_config.sh creates
@@ -490,8 +525,16 @@ class System:
         self.work = os.path.realpath(tempfile.mkdtemp(prefix="ov_%s_" % name))
         self.preload = build_helper("ov_e2e_password_dir.c", ["ov_app"],
                                     shared=True)
+        # macOS replaces the function of the library the helper was linked
+        # with only: services of another tree have their own
+        self.preload_other = self.preload
+        if OTHER_TREE and "Darwin" == platform.system():
+            self.preload_other = build_helper(
+                "ov_e2e_password_dir.c", ["ov_app"], shared=True,
+                tree=OTHER_TREE)
         self.ports = {key: free_port() for key in
-                      ("cc", "cc_web", "web", "frontend", "backend", "vad")}
+                      ("cc", "cc_web", "web", "frontend", "backend", "vad",
+                       "merge")}
 
         certificate = {
             "file": os.path.join(CERTIFICATES, "openvocs.test.crt"),
@@ -552,6 +595,8 @@ class System:
                 "backend": {"socket": self.socket("backend"),
                             "password": login},
                 "vad": {"socket": self.socket("vad"), "password": login},
+                "merge": {"socket": self.socket("merge"),
+                          "password": login},
             }},
             "ice_proxy": {name: {"proxy": {
                 "multiplexing": False,
@@ -562,7 +607,7 @@ class System:
                 "manager": self.socket("frontend"),
                 "login": login,
                 "external": {"host": "127.0.0.1", "port": 0, "type": "UDP"},
-                # sends to the multicast groups, see multicast_source()
+                # receives the mix of the mixers, see multicast_source()
                 "internal": {"host": multicast_source(), "port": 0,
                              "type": "UDP"},
             }}},
@@ -583,6 +628,10 @@ class System:
                 "login": login,
                 "vad": thresholds,
                 "limits": {"activate": 3, "deactivate": 25},
+            }}},
+            "merge": {name: {"merge": {
+                "socket": self.socket("merge"),
+                "login": login,
             }}},
         })
 
@@ -659,7 +708,71 @@ class System:
         self.write(self.path("cc", "db", "auth", "localhost", project["id"],
                              "config.json"), project)
 
-    def daemon_config(self, filename, user, password=None, name=None):
+    def add_interconnects(self, loop, server_loop, client_loop):
+        """Two ov_cc_interconnect which are connected with each other,
+        "interconnect_server" and "interconnect_client", with the example
+        configurations of the service. Changed are the ports, the directory
+        of the password files, and the groups of loop: the one of
+        server_loop at the server, the one of client_loop at the client.
+        To be called before ov_cc is started"""
+
+        keys = ["ic_" + key for key in
+                ("signaling", "server_media", "server_internal",
+                 "server_mixer", "client_media", "client_internal",
+                 "client_mixer")]
+        self.ports.update({key: free_port() for key in keys})
+        self.write(os.path.join(self.services, "interconnect_peer_password"),
+                   "password of the interconnects\n")
+
+        store_file = self.path("cc", "state", "config_store.json")
+        with open(store_file) as f:
+            store = json.load(f)
+        store["interconnect"] = {}
+
+        for role, group in (("server", server_loop), ("client", client_loop)):
+
+            key = "interconnect_" + role
+            with open(os.path.join(ROOT, "src", "service",
+                                   "ov_cc_interconnect", "config",
+                                   role + ".example.json")) as f:
+                config = json.loads(f.read().replace(
+                    "/etc/openvocs/services/", self.services))
+
+            interconnect = config["interconnect"]
+            sockets = interconnect["socket"]
+            sockets["signaling"]["port"] = self.ports["ic_signaling"]
+            for socket_key in ("media", "internal", "mixer"):
+                sockets[socket_key]["port"] = \
+                    self.ports["ic_%s_%s" % (role, socket_key)]
+            sockets["internal"]["host"] = multicast_source(key)
+            interconnect["loops"][loop] = group["multicast"]
+
+            name = "%s_%s" % (self.name, role)
+            store["interconnect"][name] = config
+            self.daemon_config(key + ".json", "ov_services", name=name,
+                               mixer=self.mixer_of_interconnect(key))
+
+        self.write(store_file, store)
+
+    def mixer_of_interconnect(self, key):
+        """ov_cc_interconnect starts its mixers with an empty environment:
+        this script sets what they need to run without being installed"""
+        tree = self.tree(key)
+        env = self.environment(tree)
+        script = self.path(key + "_mixer")
+        self.write(script, "#!/bin/sh\n" + "".join(
+            "export %s=%s\n" % (name, shlex.quote(env[name]))
+            for name in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "LD_PRELOAD",
+                         "DYLD_INSERT_LIBRARIES", "OV_E2E_PASSWORD_DIR",
+                         "OPENVOCS_ROOT") if name in env)
+            + "exec %s \"$@\"\n" % shlex.quote(
+                os.path.join(tree, "build", "bin", "ov_cc_mixer")))
+        os.chmod(script, 0o700)
+        return script
+
+    def daemon_config(self, filename, user, password=None, name=None,
+                      mixer=None):
+        """mixer: the binary an interconnect starts for its loops"""
         self.write(self.path(filename), {
             "log": {"systemd": False, "file": "stdout", "level": "debug"},
             "control": {
@@ -679,18 +792,29 @@ class System:
                 "login_vocs": {"user": "ov_vocs",
                                "path": self.path(password
                                                  or "password_ov_vocs")},
+                # the password of the managers (mixer, ICE proxy, VAD) is
+                # taken from the local config only, never from the one
+                # assigned by ov_cc: without it the default below
+                # /etc/openvocs/services/ is taken, which the test has not
+                "service": {"login": {"path": self.peer_password}},
+                **({"mixer_process": {"binary": mixer}} if mixer else {}),
             },
         })
 
     # --------------------------------------------------------------------------
 
-    def environment(self):
-        env = environment()
+    def tree(self, key):
+        """Where the service is from: this tree, or OV_TEST_OTHER_TREE"""
+        return OTHER_TREE if is_of_other_tree(key) else ROOT
+
+    def environment(self, tree=ROOT):
+        env = environment(tree)
         env["OV_E2E_PASSWORD_DIR"] = self.services
-        if self.preload:
+        preload = self.preload if ROOT == tree else self.preload_other
+        if preload:
             key = ("DYLD_INSERT_LIBRARIES" if "Darwin" == platform.system()
                    else "LD_PRELOAD")
-            env[key] = self.preload
+            env[key] = preload
         return env
 
     def logfile(self, key):
@@ -701,14 +825,19 @@ class System:
         return self.BINARIES[key.split("_")[0]]
 
     def start(self, key, config="daemon.json"):
-        """Starts the service "cc", "vocs", "proxy", "vad" or "mixer", or
+        """Starts the service "cc", "vocs", "proxy", "vad", "merge" or "mixer", or
         another one of them as e.g. "mixer_2" (one process is the mixer of
-        one user)"""
+        one user), or one of add_interconnects"""
         binary = self.binary(key)
         if "cc" == key:
             config = os.path.join("cc", "config.json")
+        elif key.startswith("interconnect_"):
+            config = key + ".json"
+        tree = self.tree(key)
+        if tree != ROOT:
+            log("%s: of %s" % (binary, tree))
         process = start(binary, self.path(config), self.logfile(key),
-                        env=self.environment())
+                        env=self.environment(tree), tree=tree)
         if process:
             self.processes[key] = process
         return process
@@ -852,12 +981,13 @@ def check_system():
 
         # --- the services: certificate, login, register, configuration
 
-        for key in ("vocs", "proxy", "mixer", "vad"):
+        for key in ("vocs", "proxy", "mixer", "vad", "merge"):
             if not system.start(key):
                 return
 
         for key, kind in (("vocs", "vocs"), ("proxy", "ice_proxy"),
-                          ("mixer", "mixer"), ("vad", "vad")):
+                          ("mixer", "mixer"), ("vad", "vad"),
+                          ("merge", "merge")):
             binary = System.BINARIES[key]
             ok &= system.expect_log(
                 key, "registered at the control",
@@ -890,6 +1020,11 @@ def check_system():
             % system.ports["vad"],
             "ov_cc_vad: started with the configuration of ov_cc")
 
+        ok &= system.expect_log(
+            "merge", "merges started for the manager 127.0.0.1:%i"
+            % system.ports["merge"],
+            "ov_cc_merge: started with the configuration of ov_cc")
+
         # --- and with it they find each other
 
         ok &= system.expect_log(
@@ -901,6 +1036,9 @@ def check_system():
         ok &= system.expect_log(
             "vocs", "voice detection registered",
             "ov_cc_vocs: the voice detection is registered")
+        ok &= system.expect_log(
+            "vocs", "merge service registered",
+            "ov_cc_vocs: the merge service is registered")
 
         try:
             ws = Websocket(system.ports["web"], "localhost", "/api")
@@ -932,7 +1070,7 @@ def check_system():
         # --- SIGTERM ends each of them with exit code 0
 
         before = len(failures)
-        for key in ("vad", "mixer", "proxy", "vocs", "cc"):
+        for key in ("merge", "vad", "mixer", "proxy", "vocs", "cc"):
             system.stop(key)
         ok &= before == len(failures)
 
@@ -958,6 +1096,8 @@ def check_mfa():
         source = os.path.join(ROOT, "src", "service", name, "config")
         config_dir = os.path.join(work, "config")
         shutil.copytree(source, config_dir)
+        # (copied with the modes of the checkout)
+        not_writable_by_others(config_dir)
 
         with open(os.path.join(config_dir, "domains", "localhost.json"), "w") as f:
             json.dump(
@@ -1045,18 +1185,29 @@ def check_starts(name, config):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def not_writable_by_others(top):
+    """Take the write bits of group and others from top and all below it,
+    directories as well: who may write to a directory of domains may add one
+    (ov_domain_load() refuses it). Links are not followed."""
+    for path, _, files in os.walk(top):
+        for p in [path] + [os.path.join(path, f) for f in files]:
+            if os.path.islink(p):
+                continue
+            mode = os.stat(p).st_mode
+            if mode & 0o022:
+                os.chmod(p, stat.S_IMODE(mode) & ~0o022)
+
+
 def files_of_the_user_only():
-    """A checkout may leave the files writable by anybody (the GitLab docker
-    runner checks out with umask 0): the services refuse configs and
-    secrets anybody can write, as they should"""
+    """A checkout may leave files and directories writable by anybody (the
+    GitLab docker runner checks out with umask 0): the services refuse
+    configs, directories of configs and secrets anybody can write, as they
+    should. The same goes for the directories made from now on, whatever the
+    umask of the user is (002 at some systems)"""
+    os.umask(0o022)
     for top in [os.path.join(ROOT, "src", "service"),
                 os.path.join(ROOT, "resources", "certificate")]:
-        for path, _, files in os.walk(top):
-            for f in files:
-                p = os.path.join(path, f)
-                mode = os.stat(p).st_mode
-                if mode & 0o022:
-                    os.chmod(p, mode & ~0o022)
+        not_writable_by_others(top)
 
 
 def main():

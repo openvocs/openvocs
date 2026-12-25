@@ -42,26 +42,6 @@ This file is part of the openvocs project. http://openvocs.org
 
 #endif
 
-#ifdef DEBUG
-
-/* Frames are created and freed by any thread: a plain ++ lost counts (and
- * is a data race). Counted are frames whose memory is allocated / released,
- * not those which go to or come from the cache. */
-_Atomic uint64_t num_frames_created = 0;
-_Atomic uint64_t num_frames_freed = 0;
-
-#define STATISTICS_INCREASE_NUM_FRAMES_CREATED                                 \
-    atomic_fetch_add(&num_frames_created, 1)
-#define STATISTICS_INCREASE_NUM_FRAMES_TERMINATED                              \
-    atomic_fetch_add(&num_frames_freed, 1)
-
-#else
-
-#define STATISTICS_INCREASE_NUM_FRAMES_CREATED
-#define STATISTICS_INCREASE_NUM_FRAMES_TERMINATED
-
-#endif
-
 /*----------------------------------------------------------------------------*/
 
 static _Atomic(ov_registered_cache *) g_rtp_frame_cache = 0;
@@ -130,7 +110,6 @@ static void *frame_free(void *vframe) {
 
     free(frame);
 
-    STATISTICS_INCREASE_NUM_FRAMES_TERMINATED;
     frame = 0;
 
     return 0;
@@ -256,7 +235,6 @@ static ov_rtp_frame *rtp_frame_create(void) {
 
     ov_rtp_frame *frame = (ov_rtp_frame *)internal;
 
-    STATISTICS_INCREASE_NUM_FRAMES_CREATED;
 
     ov_rtp_frame_expansion *frame_data = (ov_rtp_frame_expansion *)frame;
 

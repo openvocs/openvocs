@@ -32,6 +32,8 @@
 */
 #include "ov_vocs_db_internal.h"
 
+#include <strings.h>
+
 #include <ov_ldap/ov_ldap_import.h>
 
 /*---------------------------------------------------------------------------*/
@@ -45,7 +47,40 @@ struct container_ldap {
 
 /*---------------------------------------------------------------------------*/
 
-/* Collect user IDs that are invalid or already owned by another domain/project. */
+struct reserved_check {
+    const char *id;
+    bool found;
+};
+
+static bool reserved_equal(size_t index, ov_value *item, void *data) {
+
+    UNUSED(index);
+    struct reserved_check *check = data;
+    const char *name = ov_value_get_string(item);
+
+    if (name && (0 == strcasecmp(name, check->id))) {
+        check->found = true;
+        return false; // found, stop
+    }
+
+    return true;
+}
+
+/* One of the names of ov_vocs_db_set_ldap_reserved_users. With the DB
+ * locked. */
+bool ov_vocs_db_i_is_ldap_reserved(const ov_vocs_db *self, const char *id) {
+
+    struct reserved_check check = {.id = id};
+
+    if (!self || !id || (0 == ov_value_array_count(self->ldap_reserved)))
+        return false;
+
+    ov_value_array_for_each(self->ldap_reserved, &check, reserved_equal);
+    return check.found;
+}
+
+/* Collect user IDs that are invalid, reserved, or already owned by another
+ * domain/project. */
 static bool collect_foreign_users(const char *key, ov_value *val, void *data) {
 
     if (!key)
@@ -54,7 +89,7 @@ static bool collect_foreign_users(const char *key, ov_value *val, void *data) {
     UNUSED(val);
     struct container_ldap *c = data;
 
-    bool invalid = !ov_vocs_db_valid_id(key);
+    bool invalid = !ov_vocs_db_valid_id(key) || ov_vocs_db_i_is_ldap_reserved(c->self, key);
     ov_value *entity = invalid ? NULL : ov_dict_get(c->self->index.users, key);
 
     if (invalid ||
@@ -127,7 +162,8 @@ bool ov_vocs_db_i_ldap_filter_users(ov_vocs_db *self, const char *domain_id,
     for (size_t i = 0; result && (i < ov_value_array_count(c.drop)); ++i) {
 
         const char *id = ov_value_get_string(ov_value_array_get(c.drop, i));
-        ov_log_error("LDAP: user %s invalid or in use by another domain, ignored",
+        ov_log_error("LDAP: user %s invalid, reserved (a user of the config "
+                     "of the service) or in use by another domain, ignored",
                      ov_string_sanitize(id));
         ov_value_object_del(users, id);
     }

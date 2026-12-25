@@ -951,14 +951,25 @@ static bool session_renew(ov_app *self, const char *client, const char *user,
 
 /*----------------------------------------------------------------------------*/
 
-size_t ov_app_drop_sessions(ov_app *self, const char *user) {
-
-    if (!self || !user) return 0;
+/* @returns false if the user may have sessions still */
+static bool drop_sessions(ov_app *self, const char *user, size_t *dropped) {
 
     // a login which is checked right now is none any more, see login_outdated
     atomic_fetch_add(&self->drops, 1);
 
-    return ov_event_session_delete_user(self->sessions, user);
+    // (no sessions with events_in_loop)
+    return !self->sessions || ov_event_session_delete_user_checked(
+                                  self->sessions, user, dropped);
+}
+
+size_t ov_app_drop_sessions(ov_app *self, const char *user) {
+
+    size_t dropped = 0;
+
+    if (!self || !user) return 0;
+
+    drop_sessions(self, user, &dropped);
+    return dropped;
 }
 
 /*----------------------------------------------------------------------------*/
@@ -1023,9 +1034,8 @@ bool ov_app_drop_user(ov_app *self, const char *user) {
 
     if (!ov_app_cast(self) || !user) return false;
 
-    bool ok = true;
-
-    ov_app_drop_sessions(self, user);
+    // whatever comes of it, the connections are closed
+    bool ok = drop_sessions(self, user, NULL);
 
     struct find_login find = {
         .user = user,
@@ -1303,6 +1313,15 @@ void ov_app_i_process_auth_result(ov_app *self, AppAsyncData adata,
 
             if (self->config.mfa) {
 
+                /* the password only: the second factor is to follow, with a
+                 * challenge (mfa) or the registration of the first one */
+                ov_value *required = ov_value_true();
+                if (!required ||
+                    !ov_value_object_set(res, "mfa_required", required)) {
+                    ov_value_free(required);
+                    goto reject;
+                }
+
                 ov_value *mfa = ov_auth_create_mfa_login_challenge(
                     self->auth, user, ov_app_i_socket_domain(self, adata.socket));
 
@@ -1486,11 +1505,20 @@ static void cb_event_login_update(void *userdata, const char *name,
 
     }
 
-    if (self->config.mfa && !ov_app_is_authenticated(self, socket)) {
+    /* With MFA a session is no login, it is kept by the one logged in on
+     * this connection: the user of the session is that one. Another one,
+     * who knew the session, kept the session of somebody else alive. */
+    if (self->config.mfa) {
 
-        out = ov_value_api_create_error_response(request, OV_ERROR_CODE_AUTH,
-                                                 OV_ERROR_DESC_AUTH);
-        goto response;
+        char *logged_in = ov_app_get_user(self, socket);
+        bool own = logged_in && (0 == strcmp(logged_in, user));
+        logged_in = ov_data_pointer_free(logged_in);
+
+        if (!own) {
+            out = ov_value_api_create_error_response(
+                request, OV_ERROR_CODE_AUTH, OV_ERROR_DESC_AUTH);
+            goto response;
+        }
     }
 
     /* As in cb_event_login: the backoff of the peer refuses at once, the
@@ -1575,13 +1603,14 @@ error:
 
 /* Check the password of the pending request id, which is answered in any case */
 void ov_app_i_login_check_password(ov_app *self, const char *id, const char *user,
-                                 const char *pass) {
+                                 const char *pass, bool use_ldap) {
 
-    if (ov_auth_authenticate_password(
+    if (ov_auth_i_authenticate_password(
         self->auth,
         id,
         user,
         pass,
+        use_ldap,
         (ov_ldap_auth_callback){
             .userdata = self,
             .callback = cb_auth_result
@@ -1688,7 +1717,8 @@ bool ov_app_i_handle_in_login_thread(ov_thread_loop *tloop,
 
     if (!expired && open) {
 
-        ov_app_i_login_check_password(self, msg->id, msg->user, msg->password);
+        ov_app_i_login_check_password(self, msg->id, msg->user, msg->password,
+                                      false);
 
     } else if (!open) {
 
@@ -1977,12 +2007,14 @@ static void cb_event_login(void *userdata, const char *name, int socket,
     /* LDAP is used, and calls back, within the event loop. The users of the
      * DB are checked by the workers, also with LDAP on: a slow hash within
      * the loop would stall all of the service. */
-    bool ldap = self->config.ldap.enabled &&
-                (!self->config.db || ov_vocs_db_user_is_ldap(self->config.db, user));
+    /* The backend chosen as the one of ov_auth_i_authenticate_password: a
+     * reserved name (a user of the config of the service) is never one of
+     * LDAP, else it was forwarded to the loop and checked by the workers */
+    bool ldap = ov_auth_uses_ldap(self->auth, user);
 
     if (ldap && in_loop_thread(self)) {
 
-        ov_app_i_login_check_password(self, id, user, pass);
+        ov_app_i_login_check_password(self, id, user, pass, true);
 
     } else if (!login_forward(self, ldap ? APP_MSG_LDAP : APP_MSG_LOGIN, socket, id,
                               user, pass)) {

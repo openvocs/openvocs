@@ -157,6 +157,33 @@ int test_ov_host_run(void){
         testrun(ov_host_run(grep, "user:secret\n"));
         testrun(!ov_host_run(grep, "other:secret\n"));
 
+        /* the command gets the default action of each signal and none of
+         * them blocked, whatever the caller ignores or blocks: a shell
+         * sending itself the signal is ended by it */
+        struct sigaction ign = {0}, old_usr1 = {0};
+        ign.sa_handler = SIG_IGN;
+        sigemptyset(&ign.sa_mask);
+        testrun(0 == sigaction(SIGUSR1, &ign, &old_usr1));
+
+        sigset_t usr2, old_mask;
+        sigemptyset(&usr2);
+        sigaddset(&usr2, SIGUSR2);
+        testrun(0 == pthread_sigmask(SIG_BLOCK, &usr2, &old_mask));
+
+        const char *kill_usr1[] = {"sh", "-c", "kill -USR1 $$; exit 0", NULL};
+        const char *kill_usr2[] = {"sh", "-c", "kill -USR2 $$; exit 0", NULL};
+        bool usr1_survived = ov_host_run(kill_usr1, NULL);
+        bool usr2_survived = ov_host_run(kill_usr2, NULL);
+
+        testrun(0 == pthread_sigmask(SIG_SETMASK, &old_mask, NULL));
+        testrun(0 == sigaction(SIGUSR1, &old_usr1, NULL));
+
+        testrun(!usr1_survived);
+        testrun(!usr2_survived);
+
+        const char *no_kill[] = {"sh", "-c", "exit 0", NULL};
+        testrun(ov_host_run(no_kill, NULL));
+
         return testrun_log_success();
 }
 
@@ -798,6 +825,25 @@ static void *host_test_interrupt(void *arg){
         return NULL;
 }
 
+/* Runs the command while signals arrive. The thread which sends them has ended
+ * when this returns: a check which fails later leaves the test, and the thread
+ * signalled whatever was in its place on the stack then. */
+static bool host_test_run_interrupted(const char *const argv[],
+                                      const char *input, bool *result){
+
+        struct host_test_interrupter in = {
+                .target = pthread_self(), .count = 15};
+        pthread_t thread;
+
+        host_test_signals = 0;
+        if (0 != pthread_create(&thread, NULL, host_test_interrupt, &in))
+                return false;
+
+        *result = ov_host_run(argv, input);
+
+        return (0 == pthread_join(thread, NULL)) && (0 < host_test_signals);
+}
+
 int test_ov_host_run_interrupted(void){
 
         /* Signals which interrupt the calls waiting for the command (no
@@ -811,25 +857,15 @@ int test_ov_host_run_interrupted(void){
         testrun(0 == sigaction(SIGUSR1, &act, &old));
 
         /* 1. waiting for the command to end */
-        struct host_test_interrupter in = {
-                .target = pthread_self(), .count = 15};
-        pthread_t thread;
-
-        host_test_signals = 0;
-        testrun(0 == pthread_create(&thread, NULL, host_test_interrupt, &in));
+        bool result = false;
 
         const char *slow_ok[] = {"sh", "-c", "sleep 0.3; exit 0", NULL};
-        testrun(ov_host_run(slow_ok, NULL));
-        testrun(0 < host_test_signals);
-        testrun(0 == pthread_join(thread, NULL));
-
-        host_test_signals = 0;
-        testrun(0 == pthread_create(&thread, NULL, host_test_interrupt, &in));
+        testrun(host_test_run_interrupted(slow_ok, NULL, &result));
+        testrun(result);
 
         const char *slow_fail[] = {"sh", "-c", "sleep 0.3; exit 4", NULL};
-        testrun(!ov_host_run(slow_fail, NULL));
-        testrun(0 < host_test_signals);
-        testrun(0 == pthread_join(thread, NULL));
+        testrun(host_test_run_interrupted(slow_fail, NULL, &result));
+        testrun(!result);
 
         /* 2. writing input the command does not read yet */
         size_t size = 1024 * 1024;
@@ -842,12 +878,8 @@ int test_ov_host_run_interrupted(void){
                  "sleep 0.3; test \"$(wc -c)\" -eq %zu", size);
         const char *slow_reader[] = {"sh", "-c", script, NULL};
 
-        host_test_signals = 0;
-        testrun(0 == pthread_create(&thread, NULL, host_test_interrupt, &in));
-
-        testrun(ov_host_run(slow_reader, big));
-        testrun(0 < host_test_signals);
-        testrun(0 == pthread_join(thread, NULL));
+        testrun(host_test_run_interrupted(slow_reader, big, &result));
+        testrun(result);
 
         free(big);
 
@@ -2133,8 +2165,12 @@ int check_run_timeout_without_group(void){
 
         // ignores SIGTERM: the same holds for the SIGKILL
         // (one process: what it started was not signalled by this kill)
+        // (it ends by itself: a test which is killed here, as with the fault
+        // injection, left a loop without end, which took a CPU for good)
         const char *stubborn[] = {
-                "sh", "-c", "trap '' TERM; while :; do :; done", NULL};
+                "sh", "-c",
+                "trap '' TERM; i=0; "
+                "while [ $i -lt 10000000 ]; do i=$((i + 1)); done", NULL};
         bool result_stubborn = ov_host_run(stubborn, NULL);
 
         if (host_reap_abandoned() > left)
